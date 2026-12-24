@@ -543,7 +543,10 @@ pub fn parse_request(line: [u8]) -> Result<RequestMeta, PluginError> {
     } else {
         match sc_val.as_bool() {
             .Some(b) => b,
-            .None => return .Err(PluginError.make(.BadRequest, "invalid sc")),
+            .None => match sc_val.as_f64() {
+                .Some(x) => x != 0.0,
+                .None => return .Err(PluginError.make(.BadRequest, "invalid sc")),
+            },
         }
     }
     .Ok(RequestMeta { op: "process", frames, out_buses, has_sidechain, is_process: true })

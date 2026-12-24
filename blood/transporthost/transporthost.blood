@@ -401,7 +401,7 @@ priv fn interleave(audio: wav.Audio) -> Result<Vec<u8>, str> {
     .Ok(out)
 }
 
-priv fn render_window(home: str, dir: str, score: std.json.Value, from: u64, until: u64) -> Result<wav.Audio, str> needs { std.sys.Fs } {
+priv fn render_window(home: str, dir: str, score: std.json.Value, from: u64, until: u64) -> Result<wav.Audio, str> needs { std.sys.Fs, plugrun.Plugins } {
     let opts: std.json.ObjectBuilder = std.json.object()
     opts.push("sampleRate", uv(SAMPLE_RATE))
     opts.push("fromFrame", uv(from))
@@ -512,7 +512,7 @@ priv fn hot_swap(mut entry: Entry, home: str, dir: str, revision: str, audio: wa
     .Ok(())
 }
 
-priv fn swap(mut session: Session, home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+priv fn swap(mut session: Session, home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, plugrun.Plugins } {
     let id: str = req_str(args, "session")
     let head: str = store.head(home, id)?
     let revision: str = opt_str(args, "revision") ?? head
@@ -745,7 +745,7 @@ priv fn flush(mut entry: Entry) -> Result<(), str> needs { std.sys.Fs, std.sys.C
     .Ok(())
 }
 
-priv fn dispatch(mut session: Session, home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+priv fn dispatch(mut session: Session, home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { plugrun.Plugins, std.sys.Fs, std.sys.Clock, std.sys.Env } {
     match validate_args(name, args) {
         .Ok(_) => {},
         .Err(reason) => return .Err(reason),
@@ -782,7 +782,7 @@ pub fn close(mut session: Session, id: str) {
     }
 }
 
-pub fn call(mut session: Session, home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+pub fn call(mut session: Session, home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, plugrun.Plugins } {
     if !handles(name) { return .Err("UNKNOWN_COMMAND: Unknown command ${name}") }
     let outcome: Result<std.json.Value, str> = dispatch(mut session, home, name, args)
     match outcome {

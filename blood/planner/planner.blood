@@ -258,7 +258,17 @@ priv fn parse_args(args_value: std.json.Value) -> Result<PlanArgs, str> {
     })
 }
 
-priv fn check_devices(score_value: std.json.Value) -> Result<(), str> {
+priv struct PluginRef {
+    device: str,
+    plugin: str,
+    kind: str,
+    latency: u64,
+    sidechain: bool,
+    out_buses: u64,
+}
+
+priv fn collect_plugins(score_value: std.json.Value, home: str) -> Result<Vec<PluginRef>, str> needs { plugrun.Plugins } {
+    let out: Vec<PluginRef> = Vec.new<PluginRef>()
     let chains = key(score_value, "chains")
     let devices = key(score_value, "devices")
     for ci in 0..chains.len() {
@@ -269,12 +279,16 @@ priv fn check_devices(score_value: std.json.Value) -> Result<(), str> {
                 let d = devices.at(di) ?? .Null
                 if (str_field(d, "id") ?? "") == did {
                     let typ = str_field(d, "type") ?? ""
-                    if typ == "plugin" { return .Err("UNSUPPORTED: plugin device ${did} is not supported") }
+                    if typ != "plugin" { continue }
+                    let plugin = str_field(d, "plugin") ?? ""
+                    let digest = str_field(d, "binaryDigest") ?? ""
+                    let meta: plugrun.Meta = plugrun.Plugins.meta(home, did, plugin, digest)?
+                    out.push(PluginRef { device: did.clone(), plugin: plugin, kind: meta.kind, latency: meta.latency, sidechain: meta.sidechain, out_buses: meta.out_buses })
                 }
             }
         }
     }
-    .Ok(())
+    .Ok(out)
 }
 
 priv fn dsl_instrument(d: std.json.Value) -> bool {
@@ -291,7 +305,14 @@ priv fn dsl_instrument(d: std.json.Value) -> bool {
     }
 }
 
-priv fn chain_instrument(score_value: std.json.Value, track_id: str) -> Option<str> {
+priv fn plugin_kind_of(plugins: Vec<PluginRef>, device_id: str) -> str {
+    for i in 0..plugins.len() {
+        if plugins[i].device == device_id { return plugins[i].kind.clone() }
+    }
+    ""
+}
+
+priv fn chain_instrument(score_value: std.json.Value, track_id: str, plugins: Vec<PluginRef>) -> Option<str> {
     let chains = key(score_value, "chains")
     let devices = key(score_value, "devices")
     for ci in 0..chains.len() {
@@ -305,6 +326,7 @@ priv fn chain_instrument(score_value: std.json.Value, track_id: str) -> Option<s
                 if (str_field(d, "id") ?? "") == did {
                     let typ = str_field(d, "type") ?? ""
                     if instrument_type(typ) || (typ == "dsl" && dsl_instrument(d)) { return .Some(typ) }
+                    if typ == "plugin" && plugin_kind_of(plugins, did) == "instrument" { return .Some("plugin") }
                 }
             }
         }
@@ -523,18 +545,18 @@ priv fn frozen_end_tick_f(raw_track: std.json.Value, patterns: std.json.Value, p
     end_tick
 }
 
-pub fn plan(score_value: std.json.Value, args_value: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> {
+pub fn plan(score_value: std.json.Value, args_value: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
     build_plan(score_value, args_value, inputs, false)
 }
 
-pub fn bounce_plan(score_value: std.json.Value, args_value: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> {
+pub fn bounce_plan(score_value: std.json.Value, args_value: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
     build_plan(score_value, args_value, inputs, true)
 }
 
-priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inputs: renderinputs.Inputs, with_warning: bool) -> Result<std.json.Value, str> {
+priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inputs: renderinputs.Inputs, with_warning: bool) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
     let args: PlanArgs = parse_args(args_value)?
     score.validate(score_value)?
-    check_devices(score_value)?
+    let plugin_refs: Vec<PluginRef> = collect_plugins(score_value.clone(), inputs.home.clone())?
     let tm: timing.Timing = timing.parse(score_value)?
     let ir_frames: Vec<routing.IrFrames> = Vec.new<routing.IrFrames>()
     for i in 0..inputs.ir_meta.len() {
@@ -544,7 +566,16 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inpu
             ir_frames.push(routing.IrFrames { device: im.id.clone(), frames: im.frames })
         }
     }
-    let ropts = routing.Options { sample_rate: args.sample_rate.to_f64(), plugins: [], ir_frames: ir_frames }
+    let plugin_entries: Vec<routing.PluginEntry> = Vec.new<routing.PluginEntry>()
+    for pi in 0..plugin_refs.len() {
+        let pid = plugin_refs[pi].plugin.clone()
+        let seen = false
+        for ei in 0..plugin_entries.len() { if plugin_entries[ei].id == pid { seen = true } }
+        if !seen {
+            plugin_entries.push(routing.PluginEntry { id: pid, latency_frames: plugin_refs[pi].latency.to_f64(), sidechain: plugin_refs[pi].sidechain })
+        }
+    }
+    let ropts = routing.Options { sample_rate: args.sample_rate.to_f64(), plugins: plugin_entries, ir_frames: ir_frames }
     let graph: std.json.Value = routing.graph_with(score_value, ropts)?
     let nodes = key(graph, "nodes")
     let edges = key(graph, "edges")
@@ -626,7 +657,7 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inpu
         let end_frame = timing.frame_at(tm, track_end_tick, sr)
         if end_frame > score_end { score_end = end_frame }
         if audio_end > score_end { score_end = audio_end }
-        let chain_inst: Option<str> = chain_instrument(score_value, id)
+        let chain_inst: Option<str> = chain_instrument(score_value, id, plugin_refs)
         let instrument: Option<str> = match chain_inst {
             .Some(x) => .Some(x.clone()),
             .None => if notes.len() > 0u64 { .Some(default_instrument(id)) } else { .None },
@@ -771,4 +802,151 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inpu
         }
     }
     .Ok(out.finish())
+}
+
+priv fn warn_get(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn str_field_or(v: view std.json.Value, key: str) -> str {
+    (v.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn plugin_warn(mut warnings: Vec<str>, dev: view std.json.Value, label: str, inv_plugins: view std.json.Value, frozen: Set<str>) {
+    let pid: str = str_field_or(dev, "plugin")
+    let did: str = str_field_or(dev, "id")
+    let entry: std.json.Value = .Null
+    for pi in 0..inv_plugins.len() {
+        let e: std.json.Value = inv_plugins.at(pi) ?? .Null
+        if str_field_or(e, "id") == pid { entry = e.clone(); break }
+    }
+    let status: str = str_field_or(entry, "status")
+    if frozen.contains(did) {
+        if entry.is_null() || status != "ok" {
+            warnings.push("${label}: plugin ${pid} unresolved; frozen dependency parameter constraints not verified")
+        } else {
+            warnings.push("${label}: plugin ${pid} is a frozen dependency; live parameter constraints skipped")
+        }
+        return
+    }
+    if entry.is_null() || status != "ok" {
+        warnings.push("${label}: plugin ${pid} unresolved; parameter constraints not verified")
+        return
+    }
+    let fmt: str = str_field_or(entry, "format")
+    let path: str = str_field_or(entry, "path")
+    if !(fmt == "clap" || fmt == "vst3") || path.len() == 0u64 {
+        warnings.push("${label}: plugin ${pid} has no live metadata; parameter constraints not verified")
+    }
+}
+
+pub fn mix_warnings(home: str, score: std.json.Value) -> Vec<str> needs { std.sys.Fs } {
+    let warnings: Vec<str> = Vec.new()
+    let live: Set<str> = Set.new()
+    let chains: std.json.Value = warn_get(score.clone(), "chains")
+    for ci in 0..chains.len() {
+        let order: std.json.Value = warn_get(chains.at(ci) ?? .Null, "order")
+        for oi in 0..order.len() {
+            let did: str = (order.at(oi) ?? .Null).as_str() ?? ""
+            let _ = live.insert(did.clone())
+        }
+    }
+    let frozen: Set<str> = Set.new()
+    let tracks: std.json.Value = warn_get(score.clone(), "tracks")
+    for ti in 0..tracks.len() {
+        let tr: std.json.Value = tracks.at(ti) ?? .Null
+        let order: std.json.Value = warn_get(warn_get(warn_get(tr, "frozen"), "chain"), "order")
+        for oi in 0..order.len() {
+            let did: str = (order.at(oi) ?? .Null).as_str() ?? ""
+            if did.len() > 0u64 && !live.contains(did.clone()) { let _ = frozen.insert(did.clone()) }
+        }
+    }
+    let inv_path: str = std.path.join(std.path.join(home.clone(), "plugins"), "inventory.json")
+    let inv_text: str = try { std.sys.Fs.read_text(inv_path.clone())? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => "{}",
+    }
+    let inv_plugins: std.json.Value = if inv_text.len() > 0u64 {
+        try { warn_get(std.json.Value.parse(inv_text)?, "plugins") } catch { std.json.Bad { .. } => .Null }
+    } else { .Null }
+    let devs: std.json.Value = warn_get(score.clone(), "devices")
+    for di in 0..devs.len() {
+        let dev: std.json.Value = devs.at(di) ?? .Null
+        if (dev.get("type") ?? .Null).as_str() == .Some("plugin") {
+            let dev_label: str = str_field_or(dev, "id")
+            plugin_warn(mut warnings, dev, "device ${dev_label}", inv_plugins, frozen)
+        }
+    }
+    let autos: std.json.Value = warn_get(score.clone(), "automation")
+    for ai in 0..autos.len() {
+        let lane: std.json.Value = autos.at(ai) ?? .Null
+        if !warn_get(lane, "target").is_null() { continue }
+        let did: str = str_field_or(lane, "device")
+        let param: str = str_field_or(lane, "parameter")
+        if did.len() == 0u64 || param.trim().len() == 0u64 { continue }
+        let found: std.json.Value = .Null
+        for di in 0..devs.len() {
+            let dev: std.json.Value = devs.at(di) ?? .Null
+            if str_field_or(dev, "id") == did { found = dev.clone(); break }
+        }
+        if !found.is_null() && (found.get("type") ?? .Null).as_str() == .Some("plugin") {
+            let lane_label: str = str_field_or(lane, "id")
+            plugin_warn(mut warnings, found, "automation ${lane_label}", inv_plugins, frozen)
+        }
+    }
+    warnings
+}
+
+priv fn determinism(entry: std.json.Value) -> str {
+    let flag = warn_get(entry.clone(), "nondeterministic").as_bool()
+    let claimed = warn_get(entry.clone(), "deterministic").as_bool()
+    let exact = warn_get(entry.clone(), "bitExact").as_bool()
+    let features = warn_get(entry, "features")
+    let denied = false
+    let listed = false
+    for i in 0..features.len() {
+        let name = std.text.lower((features.at(i) ?? .Null).as_str() ?? "")
+        if name.contains("nondeterministic") { denied = true }
+        let word = name.trim()
+        if word == "deterministic" || word == "bit-exact" || word == "bit_exact" || word == "bit exact" || word == "bitexact" { listed = true }
+    }
+    if flag == .Some(true) || claimed == .Some(false) || denied { return "nondeterministic" }
+    if claimed == .Some(true) || exact == .Some(true) || listed { return "deterministic" }
+    "unknown"
+}
+
+pub fn assert_deterministic(home: str, score: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
+    let live: Set<str> = Set.new()
+    let chains: std.json.Value = warn_get(score.clone(), "chains")
+    for ci in 0..chains.len() {
+        let order: std.json.Value = warn_get(chains.at(ci) ?? .Null, "order")
+        for oi in 0..order.len() {
+            let did: str = (order.at(oi) ?? .Null).as_str() ?? ""
+            let _ = live.insert(did.clone())
+        }
+    }
+    let inv_path: str = std.path.join(std.path.join(home.clone(), "plugins"), "inventory.json")
+    let inv_text: str = try { std.sys.Fs.read_text(inv_path.clone())? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => "{}",
+    }
+    let inv_plugins: std.json.Value = if inv_text.len() > 0u64 {
+        try { warn_get(std.json.Value.parse(inv_text)?, "plugins") } catch { std.json.Bad { .. } => .Null }
+    } else { .Null }
+    let devs: std.json.Value = warn_get(score.clone(), "devices")
+    for di in 0..devs.len() {
+        let dev: std.json.Value = devs.at(di) ?? .Null
+        if (dev.get("type") ?? .Null).as_str() != .Some("plugin") { continue }
+        let did: str = str_field_or(dev, "id")
+        if !live.contains(did.clone()) { continue }
+        let pid: str = str_field_or(dev, "plugin")
+        let entry: std.json.Value = .Null
+        for pi in 0..inv_plugins.len() {
+            let e: std.json.Value = inv_plugins.at(pi) ?? .Null
+            if str_field_or(e, "id") == pid { entry = e.clone(); break }
+        }
+        let status = determinism(entry)
+        if status == "deterministic" { continue }
+        let reason: str = if status == "nondeterministic" { "is marked nondeterministic" } else { "is not positively established deterministic" }
+        return .Err("NONDETERMINISTIC_MULTIPASS: multi-pass render rejected: live plugin ${pid} (device ${did}) ${reason}; freeze the track first to render frozen audio, or use a single-pass render")
+    }
+    .Ok(())
 }

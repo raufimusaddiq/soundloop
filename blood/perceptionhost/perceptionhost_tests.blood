@@ -46,7 +46,7 @@ priv fn approx_equal(a: std.json.Value, b: std.json.Value) -> bool {
     }
 }
 
-priv fn check_tool(home: str, tool: str, args: std.json.Value, expected: std.json.Value) needs { std.sys.Fs, std.test.Asserts } {
+priv fn check_tool(home: str, tool: str, args: std.json.Value, expected: std.json.Value) needs { std.sys.Fs, std.test.Asserts, plugrun.Plugins } {
     match call(home, tool, args) {
         .Ok(value) => {
             if !approx_equal(value, expected) {
@@ -68,7 +68,7 @@ priv fn norm_session(text: str) -> str {
     out
 }
 
-priv fn check_error(home: str, tool: str, args: std.json.Value, expected: str) needs { std.sys.Fs, std.test.Asserts } {
+priv fn check_error(home: str, tool: str, args: std.json.Value, expected: str) needs { std.sys.Fs, std.test.Asserts, plugrun.Plugins } {
     match call(home, tool, args) {
         .Ok(value) => std.test.fail_msg("${tool} unexpectedly succeeded: ${value.encode()}"),
         .Err(e) => {
@@ -113,6 +113,7 @@ priv fn formula_wav() -> Vec<u8> needs { std.test.Asserts } {
 }
 
 test "native-perceptionhost-fixture" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -166,9 +167,11 @@ test "native-perceptionhost-fixture" {
             check_error(home, tool, item.get("args")?, item.get("error")?.as_str() ?? "")
         }
     }
+    }
 }
 
 test "native-perceptionhost-validation" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
@@ -186,5 +189,6 @@ test "native-perceptionhost-validation" {
         let no_track = std.json.Value.parse("{\"session\":\"s\",\"audio\":\"x\",\"fromBar\":1,\"untilBar\":2}")?
         check_error(home.path(), "transients", no_track, "MISSING_ARGUMENT: Missing track")
         check_error(home.path(), "nope", empty, "UNKNOWN_COMMAND: Unknown command nope")
+    }
     }
 }

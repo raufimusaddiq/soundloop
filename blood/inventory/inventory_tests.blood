@@ -521,3 +521,24 @@ test "native-inventory-describe-and-state-objects" {
         assert contains(errstr(inventory.read_state(objects.clone(), hash.clone())), "is corrupted")
     }
 }
+
+test "native-inventory-pinned-plugin-digest-must-match" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let binary = std.path.join(home, "fake.clap")
+        std.sys.write_text(binary, "abc")?
+        std.sys.Fs.make_dir_all(std.path.join(home, "plugins"))?
+        let actual = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let wrong = "0000000000000000000000000000000000000000000000000000000000000000"
+        let entry = "{\"id\":\"clap:x\",\"format\":\"clap\",\"status\":\"ok\",\"path\":\"$binary\",\"binaryDigest\":\"$actual\"}"
+        std.sys.write_text(std.path.join(home, "plugins/inventory.json"), "{\"version\":1,\"plugins\":[$entry]}")?
+        let device = "{\"id\":\"d\",\"type\":\"plugin\",\"plugin\":\"clap:x\",\"binaryDigest\":\"PIN\"}"
+        let score = "{\"devices\":[$device],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"d\"]}]}"
+        assert inventory.check_pins(home, json(score.replace("PIN", actual))) is .Ok(_)
+        let refused = inventory.check_pins(home, json(score.replace("PIN", wrong)))
+        let .Err(reason) = refused else { assert false; return }
+        assert reason == "PLUGIN_MISMATCH: [device d, plugin clap:x] plugin binary mismatch: expected $wrong, actual $actual"
+    }
+}

@@ -254,6 +254,7 @@ priv fn write_audio(home: str, session: str, id: str) needs { std.sys.Fs, std.te
 }
 
 test "native-judgehost-handles-and-tools" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let td: std.r#test.TempDir = setup_root()?
         defer { std.r#test.TempDir.close_quiet(move td) }
@@ -292,6 +293,7 @@ test "native-judgehost-handles-and-tools" {
         assert err_text(judgehost.call(home.clone(), "review", std.json.Value.parse("{\"session\":\"s-judge\",\"audio\":\"bad\"}") ?? .Null)) == (errors_v.get("invalidAudio")?.as_str() ?? "")
         assert err_text(judgehost.call(home.clone(), "preflight", std.json.Value.parse("{\"session\":\"s-judge\",\"fromBar\":1}") ?? .Null)) == (errors_v.get("preflightCompare")?.as_str() ?? "")
         assert err_text(judgehost.call(home.clone(), "critique", std.json.Value.parse("{\"session\":\"s-judge\",\"sectionIntents\":{\"1\":\"lift\"}}") ?? .Null)) == (errors_v.get("badIntent")?.as_str() ?? "")
+    }
     }
 }
 priv fn put_file(home: str, session: str, sub: str, name: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -338,7 +340,7 @@ priv fn cases_fixture() -> std.json.Value needs { std.sys.Fs, std.test.Asserts }
     }
 }
 
-priv fn run_recorded_case(c: std.json.Value) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+priv fn run_recorded_case(c: std.json.Value) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.test.Asserts, plugrun.Plugins } fails { std.sys.IoError } {
     let name: str = (c.get("name") ?? .Null).as_str() ?? ""
     let td: std.r#test.TempDir = setup_root()?
     defer { std.r#test.TempDir.close_quiet(move td) }
@@ -403,6 +405,7 @@ priv fn song_cases_fixture() -> std.json.Value needs { std.sys.Fs, std.test.Asse
 
 @timeout(secs: 600)
 test "native-judgehost-recorded-mix-and-review-cases" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let fx: std.json.Value = cases_fixture()
         let cases: std.json.Value = fx.get("cases") ?? .Null
@@ -416,10 +419,12 @@ test "native-judgehost-recorded-mix-and-review-cases" {
             }
         }
     }
+    }
 }
 
 @timeout(secs: 2400)
 test "native-judgehost-recorded-song-cases" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let fx: std.json.Value = song_cases_fixture()
         let cases: std.json.Value = fx.get("cases") ?? .Null
@@ -433,9 +438,11 @@ test "native-judgehost-recorded-song-cases" {
             }
         }
     }
+    }
 }
 
 test "native-judgehost-review-does-not-mark-fingerprint-as-run" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let td: std.r#test.TempDir = setup_root()?
         defer { std.r#test.TempDir.close_quiet(move td) }
@@ -455,5 +462,6 @@ test "native-judgehost-review-does-not-mark-fingerprint-as-run" {
         let marks: str = "${home}/sessions/s-judge/production/v1/${rev}/${audio_id}"
         assert std.sys.Fs.exists("${marks}/review.json")?
         assert !std.sys.Fs.exists("${marks}/fingerprint.json")?
+    }
     }
 }

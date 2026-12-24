@@ -10,7 +10,7 @@ priv fn rp_score(gain: i64, lookahead: u64, release: u64) -> str {
     pl_score(pl_track("t0", "premaster", ",\"gainDb\":6"), "", "", "", devices, chains, "")
 }
 
-priv fn rp_differs(first: i64, second: i64, lookahead: u64, release: u64) -> str {
+priv fn rp_differs(first: i64, second: i64, lookahead: u64, release: u64) -> str needs { plugrun.Plugins } {
     let plan: std.json.Value = parse(plan_json(0, 12000))
     let held: Captured = match capture(parse(rp_score(first, lookahead, release)), plan, ["master"], "lim", renderinputs.empty()) {
         .Ok(x) => x,
@@ -37,11 +37,13 @@ priv fn rp_differs(first: i64, second: i64, lookahead: u64, release: u64) -> str
 }
 
 test "native-replayed-limiter-matches-a-full-render" {
+    provide { plugrun.Unavailable } {
     verify.property(seed: 11, trials: 12) { mut t =>
         let first: i64 = t.pick(49).to_i64() - 24
         let second: i64 = t.pick(49).to_i64() - 24
         let why: str = rp_differs(first, second, t.pick(11), 10 + t.pick(400))
         if !why.is_empty() { dbg(why.clone()) }
         why.is_empty()
+    }
     }
 }

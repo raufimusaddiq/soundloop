@@ -157,15 +157,65 @@ priv fn push_value_list(items: Vec<std.json.Value>) -> std.json.Value {
     .List { items: b }
 }
 
-priv fn critique_options(args: std.json.Value) -> std.json.Value {
+priv fn plugin_defaults(home: str, dir: str, score: std.json.Value) -> std.json.Value needs { std.sys.Fs, plugrun.Plugins } {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let devs: std.json.Value = jget(score, "devices")
+    for di in 0..devs.len() {
+        let dev: std.json.Value = devs.at(di) ?? .Null
+        if jtext(dev, "type") != "plugin" { continue }
+        let pid: str = jtext(dev, "plugin")
+        if pid.is_empty() { continue }
+        let seen = false
+        for ki in 0..keys.len() { if keys.get(ki) == pid { seen = true } }
+        if seen { continue }
+        let pvals: Vec<plugrun.ParamValue> = Vec.new<plugrun.ParamValue>()
+        let spec: plugrun.OpenSpec = plugrun.OpenSpec {
+            home: home.clone(),
+            objects_dir: std.path.join(dir, "objects"),
+            device: jtext(dev, "id"),
+            plugin: pid.clone(),
+            binary_digest: jtext(dev, "binaryDigest"),
+            state: "",
+            sample_rate: 48000u64,
+            max_frames: 4096u64,
+            params: pvals,
+        }
+        match plugrun.Plugins.open(spec) {
+            .Ok(handle) => {
+                match plugrun.Plugins.info(handle) {
+                    .Ok(info) => {
+                        let dk: buf<str> = std.buf.new<str>()
+                        let dv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                        for pi in 0..info.params.len() {
+                            dk.push(info.params[pi].id.clone())
+                            dv.push(std.json.Value.from_f64(info.params[pi].default_value))
+                        }
+                        keys.push(pid.clone())
+                        values.push(.Object { keys: dk, values: dv })
+                    },
+                    .Err(_) => {},
+                }
+                plugrun.Plugins.close(handle)
+            },
+            .Err(_) => {},
+        }
+    }
+    if keys.len() == 0u64 { return .Null }
+    .Object { keys: keys, values: values }
+}
+
+priv fn critique_options(home: str, dir: str, score: std.json.Value, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, plugrun.Plugins } {
     let o = std.json.object()
     if has(args, "sectionBars") { o.push("sectionBars", jget(args, "sectionBars")) }
     if has(args, "sectionIntents") { o.push("sectionIntents", jget(args, "sectionIntents")) }
+    let pd: std.json.Value = plugin_defaults(home, dir, score.clone())
+    if !pd.is_null() { o.push("pluginDefaults", pd) }
     o.finish()
 }
 
-priv fn run_critique(dir: str, revision: str, score: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
-    let checks: std.json.Value = rules.critique(score, critique_options(args))?
+priv fn run_critique(home: str, dir: str, revision: str, score: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
+    let checks: std.json.Value = rules.critique(score, critique_options(home, dir, score, args))?
     progress.record(dir, revision, .None, "critique", bval(true))?
     .Ok(checks)
 }
@@ -190,8 +240,8 @@ priv fn layer_assets(dir: str, score: std.json.Value) -> Result<std.json.Value, 
     .Ok(out.finish())
 }
 
-priv fn run_preflight(_home: str, revision: str, dir: str, score: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock } {
-    let checks: std.json.Value = run_critique(dir, revision, score, args)?
+priv fn run_preflight(home: str, revision: str, dir: str, score: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, plugrun.Plugins } {
+    let checks: std.json.Value = run_critique(home, dir, revision, score.clone(), args)?
     let has_from: bool = has(args, "fromBar")
     let has_until: bool = has(args, "untilBar")
     let has_against: bool = has(args, "againstBar")
@@ -784,7 +834,7 @@ priv fn mix_warnings(home: str, score: std.json.Value) -> Vec<str> needs { std.s
     warnings
 }
 
-priv fn run_mix(home: str, revision: str, dir: str, score: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+priv fn run_mix(home: str, revision: str, dir: str, score: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
     let want_tails: bool = has(args, "verifyTails") && (jget(args, "verifyTails").as_bool() ?? false)
     let want_tones: bool = has(args, "monoTones") && (jget(args, "monoTones").as_bool() ?? false)
     let graph: std.json.Value = routing.graph_with(score, routing.Options { sample_rate: 48000.0, plugins: [], ir_frames: [] })?
@@ -1377,7 +1427,7 @@ priv fn normalize_section_checks(checks: Vec<std.json.Value>) -> Vec<std.json.Va
     out
 }
 
-priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, plugrun.Plugins } {
     let audio_id: str = jtext(args, "audio")
     let audio: wav.Audio = read_audio(dir, audio_id)?
     if audio.channels.len() == 0u64 || audio.channels[0].len() == 0u64 || audio.channels.len() > 2u64 {
@@ -1389,7 +1439,7 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     }
     let tm: timing.Timing = timing.parse(score)?
     let sections_value: std.json.Value = review_sections(home, revision, args, audio)?
-    let checks_base: std.json.Value = run_critique(dir, revision, score, args)?
+    let checks_base: std.json.Value = run_critique(home, dir, revision, score.clone(), args)?
     let role_opts = std.json.object()
     let no_lift: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let lift: buf<std.json.Value> = std.buf.new<std.json.Value>()
@@ -1621,14 +1671,14 @@ pub fn handles(name: str) -> bool {
     name == "critique" || name == "preflight" || name == "review" || name == "mix"
 }
 
-pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock } {
+pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, plugrun.Plugins } {
     if !handles(name) {
         return .Err("UNKNOWN_COMMAND: Unknown command ${name}")
     }
     if name == "critique" {
         validate_args(args, CRITIQUE_KEYS, false)?
         let opened = open_score(home, args)?
-        return run_critique(opened.2, opened.1, opened.3, args)
+        return run_critique(home, opened.2, opened.1, opened.3, args)
     }
     if name == "preflight" {
         validate_args(args, PREFLIGHT_KEYS, false)?

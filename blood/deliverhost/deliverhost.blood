@@ -267,7 +267,7 @@ priv fn preview_publish_peak(dir: str, channels: Vec<Vec<f32>>, peak: f64) -> Re
     .Ok(out.finish())
 }
 
-priv fn render_window(score: std.json.Value, inputs: renderinputs.Inputs, from: u64, until: u64, tap: str) -> Result<wav.Audio, str> {
+priv fn render_window(score: std.json.Value, inputs: renderinputs.Inputs, from: u64, until: u64, tap: str) -> Result<wav.Audio, str> needs { plugrun.Plugins } {
     let pa: std.json.ObjectBuilder = std.json.object()
     pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
     pa.push("fromFrame", std.json.Value.from_u64(from))
@@ -336,7 +336,7 @@ priv fn track_exists(score: std.json.Value, id: str) -> bool {
     return find_index(tracks, "id", id).is_some()
 }
 
-priv fn film_archive(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+priv fn film_archive(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
     let (session, revision, dir, score) = session_context(home, args)?
     let _ = session
     let inputs = renderinputs.collect(home, dir, score, SAMPLE_RATE)?
@@ -415,8 +415,28 @@ priv fn probe_truthy(v: std.json.Value) -> bool {
     }
 }
 
-priv fn device_kind(d: std.json.Value) -> str {
+priv fn device_kind(d: std.json.Value, home: str) -> str needs { std.sys.Fs } {
     let typ: str = text(d, "type")
+    if typ == "plugin" {
+        let plug: str = text(d, "plugin")
+        let path: str = std.path.join(std.path.join(home.clone(), "plugins"), "inventory.json")
+        let raw: str = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => return "unknown",
+            std.Malformed { .. } => return "unknown",
+        }
+        let parsed: std.json.Value = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return "unknown" }
+        let pv: std.json.Value = value(parsed, "plugins")
+        if pv.is_array() {
+            for i in 0..pv.len() {
+                let e: std.json.Value = pv.at(i) ?? .Null
+                if text(e.clone(), "id") == plug {
+                    let k: str = text(e, "kind")
+                    if k == "instrument" || k == "effect" { return k }
+                }
+            }
+        }
+        return "unknown"
+    }
     if typ == "dsl" {
         let src: str = match value(d, "source").as_str() {
             .Some(s) => s,
@@ -545,7 +565,7 @@ priv fn multisampler_report(home: str, dir: str, score: std.json.Value, temp_sco
     .Ok(.Some(ms.finish()))
 }
 
-priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
     let (session, revision, dir, score_head) = session_context(home, args)?
     let _ = session
     let bpm_val: std.json.Value = score_head.get("bpm") ?? .Null
@@ -609,7 +629,7 @@ priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> ne
         }
         .None => {}
     }
-    let impulse: bool = if has_source { source_kind == "effect" } else { device_kind(chain[0]) == "effect" }
+    let impulse: bool = if has_source { source_kind == "effect" } else { device_kind(chain[0].clone(), home.clone()) == "effect" }
     if impulse && args.get_view("notes").is_some() {
         return .Err("ERROR: For custom notes, place an instrument before the effects")
     }
@@ -826,7 +846,7 @@ priv fn set_node_muted(score: std.json.Value, node: str) -> Result<(std.json.Val
     .Ok((out.finish(), is_return))
 }
 
-priv fn without_effect(score: std.json.Value, effect: str) -> Result<std.json.Value, str> {
+priv fn without_effect(score: std.json.Value, effect: str, home: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
     let dev: Option<std.json.Value> = .None
     let devs: Vec<std.json.Value> = items_of(value(score, "devices"))
     for i in 0..devs.len() {
@@ -834,7 +854,7 @@ priv fn without_effect(score: std.json.Value, effect: str) -> Result<std.json.Va
     }
     match dev {
         .None => return .Err("ERROR: Expected an attached effect device ID"),
-        .Some(d) => if device_kind(d) != "effect" {
+        .Some(d) => if device_kind(d, home.clone()) != "effect" {
             return .Err("ERROR: Expected an attached effect device ID")
         },
     }
@@ -913,7 +933,7 @@ priv fn db_power(power: f64, denom: f64) -> Option<f64> {
     .Some(round2(10.0 * std.f64.log10(power / denom)))
 }
 
-priv fn contribution(home: str, args: std.json.Value, metadata_only: bool) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+priv fn contribution(home: str, args: std.json.Value, metadata_only: bool) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
     let (session, revision, dir, score) = session_context(home, args)?
     let _ = session
     let node_opt: Option<str> = match args.get_view("node") {
@@ -951,6 +971,7 @@ priv fn contribution(home: str, args: std.json.Value, metadata_only: bool) -> Re
         },
         .None => "original",
     }
+    planner.assert_deterministic(home.clone(), score.clone())?
     let inputs = renderinputs.collect(home, dir, score, SAMPLE_RATE)?
     let without: std.json.Value = if has_node {
         let node_id: str = match node_opt {
@@ -963,7 +984,7 @@ priv fn contribution(home: str, args: std.json.Value, metadata_only: bool) -> Re
             .Some(s) => s.clone(),
             .None => "",
         }
-        without_effect(score, effect_id)?
+        without_effect(score, effect_id, home.clone())?
     }
     let full: wav.Audio = render_window(score, inputs, from, until, "master")?
     let cut: wav.Audio = render_window(without, inputs, from, until, "master")?
@@ -1134,14 +1155,14 @@ priv fn merge_telemetry(all: std.json.Value, part: std.json.Value) -> std.json.V
     out.finish()
 }
 
-priv fn master_plan(score: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> {
+priv fn master_plan(score: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
     let pa: std.json.ObjectBuilder = std.json.object()
     pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
     pa.push("tap", .Str { value: "master" })
     planner.plan(score, pa.finish(), inputs)
 }
 
-priv fn rendered_master(mut cached: Cached, score: std.json.Value, inputs: renderinputs.Inputs, plan: std.json.Value, lim_id: str) -> Result<(wav.Audio, std.json.Value), str> {
+priv fn rendered_master(mut cached: Cached, score: std.json.Value, inputs: renderinputs.Inputs, plan: std.json.Value, lim_id: str) -> Result<(wav.Audio, std.json.Value), str> needs { plugrun.Plugins } {
     if cached.premaster.len() == 0 {
         let first: renderer.Captured = renderer.capture(score, plan, ["master", "premaster"], lim_id, inputs)?
         let audio: Vec<wav.Audio> = std.mem.take(mut first.audio)
@@ -1167,7 +1188,7 @@ priv fn rendered_master(mut cached: Cached, score: std.json.Value, inputs: rende
     renderer.render_with_telemetry(score, plan, inputs)
 }
 
-priv fn measure(mut cached: Cached, known: Vec<M>, score: std.json.Value, inputs: renderinputs.Inputs, stage_devices: Vec<std.json.Value>, lim_id: str, base_params: std.json.Value, gain: f64, ceiling: f64, chain_id: str, order: Vec<str>) -> Result<M, str> {
+priv fn measure(mut cached: Cached, known: Vec<M>, score: std.json.Value, inputs: renderinputs.Inputs, stage_devices: Vec<std.json.Value>, lim_id: str, base_params: std.json.Value, gain: f64, ceiling: f64, chain_id: str, order: Vec<str>) -> Result<M, str> needs { plugrun.Plugins } {
     for i in 0..known.len() {
         if known[i].gain == gain { return .Ok(known[i].clone()) }
     }
@@ -1240,7 +1261,7 @@ priv fn next_gain(hist: Vec<M>, target: f64) -> Option<f64> {
     .Some(mut_next)
 }
 
-priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, plugrun.Plugins } {
     let (session, revision_head, dir, score_head_unused) = session_context(home, args)?
     let _ = revision_head
     let _ = dir
@@ -1455,6 +1476,10 @@ priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> n
     sizing.push("tap", .Str { value: "master" })
     let sized: std.json.Value = planner.plan(master_score(source_score, stage_devices, lim_id, base_params, initial_gain, ceiling, chain_id, order), sizing.finish(), inputs)?
     if renderer.retention(sized, inputs)? < 2 { return .Err("RENDER_MEMORY: render memory budget exceeded: retained outputs for 2 taps need ${(value(sized, "frames").as_u64() ?? 0) * 16} bytes > ${renderer.MAX_OUTPUT_BYTES} bytes") }
+    if max_iterations > 1 {
+        let first = master_score(source_score.clone(), stage_devices.clone(), lim_id.clone(), base_params.clone(), initial_gain, ceiling, chain_id.clone(), order.clone())
+        planner.assert_deterministic(home.clone(), first)?
+    }
     let predicted: Vec<M> = Vec.new<M>()
     let cached: Cached = Cached { capture: .None, premaster: Vec.new<wav.Audio>(), telemetry: .Null, last_gain: 0.0, last: Vec.new<wav.Audio>() }
     let cache_reason: Option<str> = if max_iterations == 1 { .Some("single pass") } else { .None }
@@ -1830,7 +1855,7 @@ priv fn master_chain_list(score: std.json.Value) -> std.json.Value {
     .List { items: out }
 }
 
-priv fn render_taps(score: std.json.Value, inputs: renderinputs.Inputs, taps: [str]) -> Result<Vec<wav.Audio>, str> {
+priv fn render_taps(score: std.json.Value, inputs: renderinputs.Inputs, taps: [str]) -> Result<Vec<wav.Audio>, str> needs { plugrun.Plugins } {
     let pa: std.json.ObjectBuilder = std.json.object()
     pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
     pa.push("tap", .Str { value: taps[0].clone() })
@@ -1877,7 +1902,7 @@ priv fn ensure_code(e: str) -> str {
     "ERROR: ${e}"
 }
 
-pub fn call(mut host: publication.Host, home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+pub fn call(mut host: publication.Host, home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, plugrun.Plugins } {
     let _ = host
     if !handles(name) { return .Err("UNKNOWN_COMMAND: Unknown command ${name}") }
     let result: Result<std.json.Value, str> = if name == "master" {

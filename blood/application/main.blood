@@ -27,7 +27,7 @@ priv fn accepts(name: str) -> bool {
     name == "scan-plugins" || name == "soundfont-list" || name == "soundfont-import" || builtin(name) || renders(name) || name == "dsl" || pluginhost.handles(name) || perceptionhost.handles(name) || deliverhost.handles(name) || judgehost.handles(name) || transporthost.handles(name) || freezehost.handles(name) || name == "sheet" || name == "dawproject" || presets.handles(name) || name == "encode" || cataloghost.handles(name) || sessions.handles(name) || notation.handles(name) || mediahost.handles(name)
 }
 
-priv fn dispatch(home: str, name: str, args: std.json.Value, mut runtime: Studio) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+priv fn dispatch(home: str, name: str, args: std.json.Value, mut runtime: Studio) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.tasks.Tasks, plugrun.Plugins } {
     runtime.image.clear()
     runtime.audio.clear()
     if name == "sheet" || name == "dawproject" {
@@ -228,7 +228,7 @@ priv fn root(cwd: str, configured: str) -> str {
     std.path.normalize(std.path.join(cwd, raw))
 }
 
-priv layer Operations: entry.Operations needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks } {
+priv layer Operations: entry.Operations needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, plugrun.Plugins } {
     let state: std.sync.Shared<std.sync.Mutex<Studio>> = std.sync.Shared.new_mutex<Studio>(new_runtime())
     fn attachment() -> entry.Attachment {
         state.with_mutex(|mut current: Studio| -> entry.Attachment {
@@ -274,7 +274,9 @@ pub fn main() -> u8 {
             return 0
         }
         provide { std.tasks.PoolTasks } {
-            provide { Operations } { entry.run() }
+            provide { plugrun.Live } {
+                provide { Operations } { entry.run() }
+            }
         }
     }
 }

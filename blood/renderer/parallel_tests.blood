@@ -52,23 +52,26 @@ priv fn pl_same(one: (wav.Audio, std.json.Value), many: (wav.Audio, std.json.Val
     ""
 }
 
-priv fn pl_taken(score: str, plan: str, args: str, threads: u64) -> str needs { std.tasks.Tasks } {
+priv fn pl_taken(score: str, plan: str, args: str, threads: u64) -> str needs { std.tasks.Tasks, plugrun.Plugins } {
     let inputs = args_inputs(parse(args), 48000)
-    let ready = match prepare(parse(score), parse(plan), [get_str(parse(plan), "tap", "master")], [], inputs, true) {
+    let handles: Vec<u64> = Vec.new<u64>()
+    let ready = match prepare(parse(score), parse(plan), [get_str(parse(plan), "tap", "master")], [], inputs, true, mut handles) {
         .Ok(x) => x,
-        .Err(e) => return "prepare: ${e}",
+        .Err(e) => { close_handles(handles); return "prepare: ${e}" },
     }
     let levels = mixgraph.levels(ready.mixer)
     let count = thread_count(threads, false, ready.nodes, levels, ready.end)
-    if count < 2 { return "stayed on one thread" }
+    if count < 2 { close_handles(handles); return "stayed on one thread" }
     let nodes = std.mem.replace<Vec<NodeState>>(mut ready.nodes, [])
-    match mix_parallel(mut ready.mixer, move nodes, levels, ready.events, ready.tm, ready.base, ready.windows, ready.end, count, { _, _, _ => }, ready.banks.view_of()) {
+    let res = match mix_parallel(mut ready.mixer, move nodes, levels, ready.events, ready.tm, ready.base, ready.windows, ready.end, count, { _, _, _ => }, ready.banks.view_of()) {
         .Some(_) => "",
         .None => "parallel path fell back",
     }
+    close_handles(handles)
+    res
 }
 
-priv fn check_pl_same(name: str, score: str, args: str, until: u64, tap: str) needs { std.tasks.Tasks, std.test.Asserts } {
+priv fn check_pl_same(name: str, score: str, args: str, until: u64, tap: str) needs { std.tasks.Tasks, std.test.Asserts, plugrun.Plugins } {
     let plan = "{\"sampleRate\":48000,\"fromFrame\":0,\"untilFrame\":${until},\"tap\":\"${tap}\"}"
     let inputs = args_inputs(parse(args), 48000)
     let one = match render_inner(parse(score), parse(plan), inputs, true) {
@@ -108,7 +111,7 @@ priv fn pl_nodes(score: str) -> Vec<str> {
     out
 }
 
-priv fn check_pl_nodes(name: str, score: str, args: str, from: u64, until: u64) needs { std.tasks.Tasks, std.test.Asserts } {
+priv fn check_pl_nodes(name: str, score: str, args: str, from: u64, until: u64) needs { std.tasks.Tasks, std.test.Asserts, plugrun.Plugins } {
     let plan = "{\"sampleRate\":48000,\"fromFrame\":${from},\"untilFrame\":${until},\"tap\":\"master\"}"
     let inputs = args_inputs(parse(args), 48000)
     let ids = pl_nodes(score)
@@ -137,7 +140,7 @@ priv fn check_pl_nodes(name: str, score: str, args: str, from: u64, until: u64) 
     }
 }
 
-priv fn check_pl_error(name: str, score: str, args: str, until: u64, expect: str) needs { std.tasks.Tasks, std.test.Asserts } {
+priv fn check_pl_error(name: str, score: str, args: str, until: u64, expect: str) needs { std.tasks.Tasks, std.test.Asserts, plugrun.Plugins } {
     let plan = "{\"sampleRate\":48000,\"fromFrame\":0,\"untilFrame\":${until},\"tap\":\"master\"}"
     let inputs = args_inputs(parse(args), 48000)
     let one = match render_inner(parse(score), parse(plan), inputs, true) {
@@ -154,6 +157,7 @@ priv fn check_pl_error(name: str, score: str, args: str, until: u64, expect: str
 }
 
 test "native-parallel-independent-tracks-and-custom-dsl" {
+    provide { plugrun.Unavailable } {
     let tracks: Vec<str> = []
     let devices: Vec<str> = []
     let chains: Vec<str> = []
@@ -174,9 +178,11 @@ test "native-parallel-independent-tracks-and-custom-dsl" {
         check_pl_nodes("nodes", score, "{}", 0, 16000)
         check_pl_nodes("window", score, "{}", 7001, 14003)
     }
+    }
 }
 
 test "native-parallel-nested-buses-pre-and-post-sends" {
+    provide { plugrun.Unavailable } {
     let tracks: Vec<str> = [pl_track("t0", "inner", ""), pl_track("t1", "inner", ""), pl_track("t2", "outer", ""), pl_track("t3", "premaster", "")]
     let buses = "{\"id\":\"inner\",\"name\":\"I\",\"output\":\"outer\",\"gainDb\":-3},{\"id\":\"outer\",\"name\":\"O\",\"output\":\"premaster\"}"
     let returns = "{\"id\":\"wet\",\"output\":\"premaster\"},{\"id\":\"echo\",\"output\":\"premaster\"}"
@@ -200,9 +206,11 @@ test "native-parallel-nested-buses-pre-and-post-sends" {
         check_pl_nodes("buses nodes", score, "{}", 3001, 20000)
         check_pl_same("bus tap", score, "{}", 50000, "outer")
     }
+    }
 }
 
 test "native-parallel-sidechain-keys-and-freeze" {
+    provide { plugrun.Unavailable } {
     let tracks: Vec<str> = [
         pl_track("kick", "premaster", ""),
         pl_track("pad", "premaster", ""),
@@ -225,17 +233,21 @@ test "native-parallel-sidechain-keys-and-freeze" {
         check_pl_same("sidechain", score, args, 45000, "master")
         check_pl_nodes("sidechain nodes", score, args, 3001, 30000)
     }
+    }
 }
 
 test "native-parallel-choke-across-tracks" {
+    provide { plugrun.Unavailable } {
     let args = "{\"samples\":{\"oh\":{\"name\":\"oh\",\"left\":[0.5,0.5,0.5,0.5],\"regions\":[{\"sample\":\"oh\",\"lokey\":46,\"hikey\":46,\"offBy\":1,\"offTime\":0.001,\"loopMode\":\"loop_continuous\",\"loopStart\":1,\"loopEnd\":3}]},\"ch\":{\"name\":\"ch\",\"left\":[0.25,0.25,0.25,0.25],\"regions\":[{\"sample\":\"ch\",\"lokey\":42,\"hikey\":42,\"group\":1,\"loopMode\":\"loop_continuous\",\"loopStart\":0,\"loopEnd\":3}]}}}"
     provide { std.tasks.PoolTasks } {
         check_pl_same("choke", choke_score(42), args, 30000, "master")
         check_pl_nodes("choke nodes", choke_score(42), args, 0, 20000)
     }
+    }
 }
 
 test "native-parallel-errors-match-one-thread" {
+    provide { plugrun.Unavailable } {
     let tracks: Vec<str> = []
     let devices: Vec<str> = []
     let chains: Vec<str> = []
@@ -258,6 +270,7 @@ test "native-parallel-errors-match-one-thread" {
     provide { std.tasks.PoolTasks } {
         check_pl_error("dsl", score, "{}", 30000, "")
         check_pl_error("overflow", over, "{}", 30000, "Non-finite left sample at frame 1 on node t3, device fader")
+    }
     }
 }
 
@@ -319,7 +332,7 @@ priv fn pl_random(start: u64) -> (str, str) {
     (score, "random ${start}")
 }
 
-priv fn check_pl_random_range(from: u64, to: u64) needs { std.tasks.Tasks, std.test.Asserts } {
+priv fn check_pl_random_range(from: u64, to: u64) needs { std.tasks.Tasks, std.test.Asserts, plugrun.Plugins } {
     for seed in from..to {
         let made = pl_random(seed)
         check_pl_same(made.1, made.0, "{}", 20000, "master")
@@ -327,17 +340,25 @@ priv fn check_pl_random_range(from: u64, to: u64) needs { std.tasks.Tasks, std.t
 }
 
 test "native-parallel-seeded-random-graphs-first" {
+    provide { plugrun.Unavailable } {
     provide { std.tasks.PoolTasks } { check_pl_random_range(0, 3) }
+    }
 }
 
 test "native-parallel-seeded-random-graphs-second" {
+    provide { plugrun.Unavailable } {
     provide { std.tasks.PoolTasks } { check_pl_random_range(3, 6) }
+    }
 }
 
 test "native-parallel-seeded-random-graphs-third" {
+    provide { plugrun.Unavailable } {
     provide { std.tasks.PoolTasks } { check_pl_random_range(6, 9) }
+    }
 }
 
 test "native-parallel-seeded-random-graphs-fourth" {
+    provide { plugrun.Unavailable } {
     provide { std.tasks.PoolTasks } { check_pl_random_range(9, 12) }
+    }
 }

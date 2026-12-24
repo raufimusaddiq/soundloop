@@ -63,6 +63,16 @@ pub struct SampleMeta {
     pub frames: u64,
 }
 
+pub struct PluginInfo {
+    pub id: str,
+    pub kind: str,
+    pub status: str,
+    pub latency_frames: f64,
+    pub sidechain: bool,
+    pub out_buses: u64,
+    pub binary_digest: str,
+}
+
 pub struct Inputs {
     pub pcms: Vec<Pcm>,
     pub assets: Vec<AssetBuf>,
@@ -73,6 +83,9 @@ pub struct Inputs {
     pub ir_meta: Vec<IrMeta>,
     pub tables: Vec<TableBuf>,
     pub memory_bytes: u64,
+    pub home: str,
+    pub objects_dir: str,
+    pub plugins: Vec<PluginInfo>,
 }
 
 pub fn empty() -> Inputs {
@@ -86,6 +99,9 @@ pub fn empty() -> Inputs {
         ir_meta: Vec.new<IrMeta>(),
         tables: Vec.new<TableBuf>(),
         memory_bytes: 0u64,
+        home: "",
+        objects_dir: "",
+        plugins: Vec.new<PluginInfo>(),
     }
 }
 
@@ -1340,6 +1356,73 @@ priv fn metadata_multisampler_frames(mut inputs: Inputs, dir: str, score: std.js
     .Ok((names[0].clone(), total))
 }
 
+priv fn plugin_infos(home: str, score: std.json.Value) -> Result<Vec<PluginInfo>, str> needs { std.sys.Fs } {
+    let devices = key(score, "devices")
+    let any_plugin = false
+    if devices.is_array() {
+        for i in 0..devices.len() {
+            let d = devices.at(i) ?? .Null
+            if text(d, "type") == "plugin" { any_plugin = true }
+        }
+    }
+    if !any_plugin { return .Ok(Vec.new<PluginInfo>()) }
+    let path: str = std.path.join(std.path.join(home.clone(), "plugins"), "inventory.json")
+    let exists: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists { return .Ok(Vec.new<PluginInfo>()) }
+    let raw: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return .Err("ERROR: invalid plugin inventory"),
+        std.Malformed { .. } => return .Err("ERROR: invalid plugin inventory"),
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => return .Err("ERROR: invalid plugin inventory"),
+    }
+    if !parsed.is_object() { return .Err("ERROR: invalid plugin inventory") }
+    let ver: f64 = (key(parsed.clone(), "version")).as_f64() ?? 0.0
+    if ver != 1.0 { return .Err("ERROR: invalid plugin inventory") }
+    let pv: std.json.Value = key(parsed.clone(), "plugins")
+    if !pv.is_array() { return .Err("ERROR: invalid plugin inventory") }
+    let out: Vec<PluginInfo> = Vec.new<PluginInfo>()
+    for i in 0..pv.len() {
+        let e: std.json.Value = pv.at(i) ?? .Null
+        if !e.is_object() { continue }
+        let id: str = text(e.clone(), "id")
+        if id.is_empty() { continue }
+        let ports: std.json.Value = key(e.clone(), "ports")
+        let sc: bool = match ports.get_view("audioInBuses") {
+            .Some(b) => match b.get_view("hasSidechain") {
+                .Some(x) => x.as_bool() ?? false,
+                .None => false,
+            },
+            .None => false,
+        }
+        let buses: u64 = match ports.get_view("audioOutBuses") {
+            .Some(b) => match b.get_view("count") {
+                .Some(x) => x.as_u64() ?? 1u64,
+                .None => 1u64,
+            },
+            .None => 1u64,
+        }
+        out.push(PluginInfo {
+            id: id,
+            kind: text(e.clone(), "kind"),
+            status: text(e.clone(), "status"),
+            latency_frames: (key(e.clone(), "latency")).as_f64() ?? 0.0,
+            sidechain: sc,
+            out_buses: buses,
+            binary_digest: text(e.clone(), "binaryDigest"),
+        })
+    }
+    .Ok(out)
+}
+
 pub fn metadata(home: str, dir: str, score: std.json.Value, rate: u64) -> Result<Inputs, str> needs { std.sys.Fs } {
     let _ = home
     if rate < 1u64 || rate > 384000u64 {
@@ -1433,6 +1516,9 @@ pub fn metadata(home: str, dir: str, score: std.json.Value, rate: u64) -> Result
             }
         }
     }
+    inputs.home = home.clone()
+    inputs.objects_dir = std.path.join(dir.clone(), "objects")
+    inputs.plugins = plugin_infos(home, score)?
     .Ok(inputs)
 }
 
@@ -1463,7 +1549,8 @@ pub fn material(home: str, dir: str, score: std.json.Value, rate: u64) -> std.js
     let devices = key(score, "devices")
     if devices.is_array() {
         for i in 0..devices.len() {
-            out.push(sample_fields(devices.at(i) ?? .Null))
+            let device = devices.at(i) ?? .Null
+            if text(device, "type") == "plugin" { out.push(device) } else { out.push(sample_fields(device)) }
         }
     }
     let tracks = key(score, "tracks")
@@ -1740,5 +1827,8 @@ pub fn collect(home: str, dir: str, score: std.json.Value, rate: u64) -> Result<
             }
         }
     }
+    inputs.home = home.clone()
+    inputs.objects_dir = std.path.join(dir.clone(), "objects")
+    inputs.plugins = plugin_infos(home, score)?
     .Ok(inputs)
 }

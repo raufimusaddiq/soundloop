@@ -9,7 +9,7 @@ priv fn findings_out(items: Vec<renderer.NonFinite>) -> Vec<publication.Finding>
     out
 }
 
-priv layer Engine(inputs: renderinputs.Inputs): publication.Render {
+priv layer Engine(inputs: renderinputs.Inputs): publication.Render needs { plugrun.Plugins } {
     fn run(score: std.json.Value, plan: std.json.Value, args: std.json.Value, pass: publication.Pass, mut stems: cache.StemCache) -> Result<publication.Rendered, str> {
         if (args.get("onNonFinite") ?? .Null).as_str() == .Some("contain") {
             let pair = renderer.render_contained(score, plan, inputs)?
@@ -23,7 +23,7 @@ priv layer Engine(inputs: renderinputs.Inputs): publication.Render {
     }
 }
 
-priv layer ParallelEngine(inputs: renderinputs.Inputs): publication.Render needs { std.tasks.Tasks } {
+priv layer ParallelEngine(inputs: renderinputs.Inputs): publication.Render needs { std.tasks.Tasks, plugrun.Plugins } {
     fn run(score: std.json.Value, plan: std.json.Value, args: std.json.Value, pass: publication.Pass, mut stems: cache.StemCache) -> Result<publication.Rendered, str> {
         if (args.get("onNonFinite") ?? .Null).as_str() == .Some("contain") {
             let pair = renderer.render_contained(score, plan, inputs)?
@@ -47,14 +47,14 @@ priv fn admit(revision: str, plan: std.json.Value, args: std.json.Value) -> Resu
     .Ok(())
 }
 
-pub fn bounce(mut jobs: publication.Host, project: str, revision: str, score: std.json.Value, plan: std.json.Value, args: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+pub fn bounce(mut jobs: publication.Host, project: str, revision: str, score: std.json.Value, plan: std.json.Value, args: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
     admit(revision, plan, args)?
     provide { Engine(inputs) } {
         jobs.bounce(project, revision, score, plan, args)
     }
 }
 
-pub fn bounce_parallel(mut jobs: publication.Host, project: str, revision: str, score: std.json.Value, plan: std.json.Value, args: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn bounce_parallel(mut jobs: publication.Host, project: str, revision: str, score: std.json.Value, plan: std.json.Value, args: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> needs { std.sys.Fs, std.tasks.Tasks, plugrun.Plugins } {
     admit(revision, plan, args)?
     provide { ParallelEngine(inputs) } {
         jobs.bounce(project, revision, score, plan, args)

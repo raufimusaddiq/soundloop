@@ -132,15 +132,18 @@ priv fn with_packages(score: std.json.Value) -> std.json.Value {
 }
 
 test "native-freezehost-handles" {
+    provide { plugrun.Unavailable } {
     assert freezehost.handles("freeze")
     assert freezehost.handles("consolidate")
     assert freezehost.handles("thaw")
     assert freezehost.handles("ensure")
     assert !freezehost.handles("bounce")
     assert !freezehost.handles("")
+    }
 }
 
 test "native-freezehost-rejects-unknown-command" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -149,9 +152,11 @@ test "native-freezehost-rejects-unknown-command" {
         let unknown: str = err_of(freezehost.call(mut host, temp.path(), "bounce", args))
         assert unknown == "UNKNOWN_COMMAND: Unknown command bounce"
     }
+    }
 }
 
 test "native-freezehost-freeze-thaw-matches-legacy-fixture" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let fx: std.json.Value = fixture()
         let temp = std.r#test.TempDir.new()?
@@ -186,6 +191,7 @@ test "native-freezehost-freeze-thaw-matches-legacy-fixture" {
         let no_track: str = err_of(freezehost.call(mut host, home.clone(), "consolidate", change_args("s", thawed.get("revision")?.as_str() ?? "", "cn", "nope")))
         assert no_track == ((errors_v.get("consolidateMissingTrack") ?? .Null).as_str() ?? "")
     }
+    }
 }
 
 priv fn consolidate_wav() -> Vec<u8> needs { std.test.Asserts } {
@@ -207,6 +213,7 @@ priv fn consolidate_wav() -> Vec<u8> needs { std.test.Asserts } {
 }
 
 test "native-freezehost-consolidate-matches-legacy-fixture" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let fx: std.json.Value = fixture()
         let cons: std.json.Value = fx.get("consolidate")?
@@ -232,9 +239,11 @@ test "native-freezehost-consolidate-matches-legacy-fixture" {
         let replay: std.json.Value = ok_of(freezehost.call(mut host, home.clone(), "consolidate", change_args("s", base.clone(), "c1", "a")))
         compare_value(replay, cons.get("result")?, "consolidateReplay")
     }
+    }
 }
 
 test "native-freezehost-ensure-matches-legacy-fixture" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let fx: std.json.Value = fixture()
         let temp = std.r#test.TempDir.new()?
@@ -256,9 +265,11 @@ test "native-freezehost-ensure-matches-legacy-fixture" {
         let pres: std.json.Value = ok_of(freezehost.call(mut host, home.clone(), "ensure", pargs))
         compare_value(pres, fx.get("ensure")?.get("missingPackage")?, "ensureMissingPackage")
     }
+    }
 }
 
 test "native-freezehost-simple-freeze-thaw-and-routing-error" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let fx: std.json.Value = fixture()
         let simple: std.json.Value = fx.get("simple")?
@@ -286,9 +297,11 @@ test "native-freezehost-simple-freeze-thaw-and-routing-error" {
         let err: str = err_of(freezehost.call(mut host, home.clone(), "freeze", change_args("r", rbase, "r1", "lead")))
         assert err == ((fx.get("errors")?.get("incomingRouting") ?? .Null).as_str() ?? "")
     }
+    }
 }
 
 test "native-freezehost-bad-base-matches-legacy-revision-error" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let fx: std.json.Value = fixture()
         let temp = std.r#test.TempDir.new()?
@@ -315,5 +328,6 @@ test "native-freezehost-bad-base-matches-legacy-revision-error" {
         let ensure_args: std.json.Value = std.json.Value.parse("{\"session\":\"s\",\"revision\":\"bad\"}")?
         let ensure_err: str = err_of(freezehost.call(mut host, home, "ensure", ensure_args))
         assert ensure_err == "ERROR: Invalid revision digest"
+    }
     }
 }

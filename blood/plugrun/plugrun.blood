@@ -1,0 +1,103 @@
+namespace plugrun
+
+const MAX_BINARY_BYTES: u64 = 536870912u64
+const DEFAULT_TIMEOUT_MS: u64 = 2000u64
+const STARTUP_TIMEOUT_MS: u64 = 30000u64
+
+pub const EV_NOTE: u8 = 0u8
+pub const EV_CC: u8 = 1u8
+pub const EV_BEND: u8 = 2u8
+pub const EV_EXPR: u8 = 3u8
+pub const EV_PARAM: u8 = 4u8
+
+pub struct ParamValue {
+    pub id: str,
+    pub value: f64,
+}
+
+pub struct ParamSpec {
+    pub id: str,
+    pub name: str,
+    pub min: f64,
+    pub max: f64,
+    pub default_value: f64,
+    pub stepped: bool,
+    pub automatable: bool,
+    pub readonly: bool,
+}
+
+pub struct Info {
+    pub kind: str,
+    pub latency: u64,
+    pub sidechain: bool,
+    pub out_buses: u64,
+    pub params: Vec<ParamSpec>,
+}
+
+pub struct Meta {
+    pub kind: str,
+    pub latency: u64,
+    pub sidechain: bool,
+    pub out_buses: u64,
+}
+
+pub struct OpenSpec {
+    pub home: str,
+    pub objects_dir: str,
+    pub device: str,
+    pub plugin: str,
+    pub binary_digest: str,
+    pub state: str,
+    pub sample_rate: u64,
+    pub max_frames: u64,
+    pub params: Vec<ParamValue>,
+}
+
+pub struct Event {
+    pub kind: u8,
+    pub offset: u64,
+    pub pitch: u8,
+    pub velocity: u8,
+    pub duration: u64,
+    pub cc: u8,
+    pub value: f64,
+    pub name: str,
+}
+
+pub struct Transport {
+    pub bpm: f64,
+    pub song_pos_beats: f64,
+    pub song_pos_seconds: f64,
+    pub bar_start_beats: f64,
+    pub bar_number: i64,
+    pub tsig_num: u64,
+    pub tsig_denom: u64,
+    pub playing: bool,
+}
+
+pub service Plugins {
+    fn open(spec: OpenSpec) -> Result<u64, str>;
+    fn info(id: u64) -> Result<Info, str>;
+    fn process(id: u64, block: signal.Block, sidechain: Option<signal.Block>, events: Vec<Event>, transport: Transport, mut output: signal.Block, mut aux: Vec<signal.Block>) -> Result<(), str>;
+    fn reset(id: u64) -> Result<(), str>;
+    fn save_state(id: u64) -> Result<str, str>;
+    fn load_state(id: u64, state: str) -> Result<(), str>;
+    fn set_param(id: u64, name: str, value: f64) -> Result<(), str>;
+    fn close(id: u64);
+    fn close_all();
+    fn meta(home: str, device: str, plugin: str, binary_digest: str) -> Result<Meta, str>;
+}
+
+pub layer Unavailable: Plugins {
+    fn open(_spec: OpenSpec) -> Result<u64, str> { .Err("UNSUPPORTED: plugin is not supported") }
+    fn info(_id: u64) -> Result<Info, str> { .Err("UNSUPPORTED: plugin is not supported") }
+    fn process(_id: u64, _block: signal.Block, _sidechain: Option<signal.Block>, _events: Vec<Event>, _transport: Transport, mut _output: signal.Block, mut _aux: Vec<signal.Block>) -> Result<(), str> { .Err("UNSUPPORTED: plugin is not supported") }
+    fn reset(_id: u64) -> Result<(), str> { .Err("UNSUPPORTED: plugin is not supported") }
+    fn save_state(_id: u64) -> Result<str, str> { .Err("UNSUPPORTED: plugin is not supported") }
+    fn load_state(_id: u64, _state: str) -> Result<(), str> { .Err("UNSUPPORTED: plugin is not supported") }
+    fn set_param(_id: u64, _name: str, _value: f64) -> Result<(), str> { .Err("UNSUPPORTED: plugin is not supported") }
+    fn close(_id: u64) {}
+    fn close_all() {}
+    fn meta(_home: str, _device: str, _plugin: str, _binary_digest: str) -> Result<Meta, str> { .Err("UNSUPPORTED: plugin is not supported") }
+}
+

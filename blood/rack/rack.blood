@@ -6,7 +6,21 @@ const SFX: u8 = 3
 const SMP: u8 = 4
 const VC: u8 = 5
 const DSL: u8 = 6
+const PLUGIN: u8 = 7
 const MAX_RATE: u64 = 384000
+
+priv struct PluginState {
+    handle: u64,
+    latency: u64,
+    instrument: bool,
+    sidechain: bool,
+    out_buses: u64,
+    params: u64,
+    frames: u64,
+    blocks: u64,
+    left: Vec<f32>,
+    right: Vec<f32>,
+}
 
 pub struct Device {
     priv kind: str
@@ -19,6 +33,7 @@ pub struct Device {
     priv dsl: Option<dspvm.Instance>
     priv dsl_peak: f32
     priv dsl_calls: u64
+    priv pl: Option<PluginState>
 }
 
 pub fn kind(d: Device) -> str {
@@ -42,6 +57,10 @@ pub struct ParamInfo {
 }
 
 pub fn is_device_instrument(d: Device) -> bool {
+    if d.tag == PLUGIN {
+        if d.pl is .Some(p) { return p.instrument }
+        return false
+    }
     if d.tag == DSL {
         return match d.dsl {
             .Some(inst) => dspvm.Instance.mode(inst) == dspvm.Mode.Instrument,
@@ -52,6 +71,10 @@ pub fn is_device_instrument(d: Device) -> bool {
 }
 
 pub fn supports_sidechain_device(d: Device) -> bool {
+    if d.tag == PLUGIN {
+        if d.pl is .Some(p) { return p.sidechain }
+        return false
+    }
     if d.tag == DSL {
         return match d.dsl {
             .Some(inst) => dspvm.Instance.mode(inst) == dspvm.Mode.Effect,
@@ -96,7 +119,7 @@ pub fn open_dsl(prog: dspvm.Program, params: std.json.Value, tables: std.json.Va
         .Ok(_) => {},
         .Err(e) => return .Err("dsl: ${dspvm.Error.text(e)}"),
     }
-    .Ok(Device { kind: "dsl", tag: DSL, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .Some(mut_inst), dsl_peak: 0.0, dsl_calls: 0 })
+    .Ok(Device { kind: "dsl", tag: DSL, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .Some(mut_inst), dsl_peak: 0.0, dsl_calls: 0, pl: .None })
 }
 
 priv fn family(kind: str) -> Result<u8, str> {
@@ -257,6 +280,77 @@ pub fn open_with_latency(kind: str, params: std.json.Value, rate: u64, latency: 
     open_inner(kind, params, rate, max_ms)
 }
 
+pub fn open_plugin(handle: u64, latency: u64, instrument: bool, sidechain: bool, out_buses: u64, params: u64) -> Device {
+    Device {
+        kind: "plugin",
+        tag: PLUGIN,
+        fx: .None,
+        dy: .None,
+        sfx: .None,
+        smp: .None,
+        vc: .None,
+        dsl: .None,
+        dsl_peak: 0.0,
+        dsl_calls: 0,
+        pl: .Some(PluginState { handle: handle, latency: latency, instrument: instrument, sidechain: sidechain, out_buses: out_buses, params: params, frames: 0u64, blocks: 0u64, left: Vec.new<f32>(), right: Vec.new<f32>() }),
+    }
+}
+
+pub fn plugin_handle(d: Device) -> u64 {
+    if d.pl is .Some(p) { return p.handle }
+    0u64
+}
+
+pub fn plugin_out_buses(d: Device) -> u64 {
+    if d.pl is .Some(p) { return p.out_buses }
+    1u64
+}
+
+pub fn plugin_take_output(mut d: Device, frames: u64) -> signal.Block {
+    let taken: Option<PluginState> = std.mem.replace<Option<PluginState>>(mut d.pl, .None)
+    match taken {
+        .Some(ps) => {
+            let h: u64 = ps.handle
+            let lat: u64 = ps.latency
+            let ins: bool = ps.instrument
+            let sc: bool = ps.sidechain
+            let ob: u64 = ps.out_buses
+            let pa: u64 = ps.params
+            let fr: u64 = ps.frames
+            let bl: u64 = ps.blocks
+            let l: Vec<f32> = ps.left
+            let r: Vec<f32> = ps.right
+            l.clear()
+            r.clear()
+            let i: u64 = 0u64
+            while i < frames { l.push(0.0f32); r.push(0.0f32); i += 1u64 }
+            d.pl = .Some(PluginState { handle: h, latency: lat, instrument: ins, sidechain: sc, out_buses: ob, params: pa, frames: fr, blocks: bl, left: Vec.new<f32>(), right: Vec.new<f32>() })
+            signal.Block { left: l, right: r }
+        },
+        .None => signal.Block { left: Vec.filled(frames, 0.0f32), right: Vec.filled(frames, 0.0f32) },
+    }
+}
+
+pub fn plugin_put_output(mut d: Device, move block: signal.Block) {
+    let taken: Option<PluginState> = std.mem.replace<Option<PluginState>>(mut d.pl, .None)
+    match taken {
+        .Some(ps) => {
+            let h: u64 = ps.handle
+            let lat: u64 = ps.latency
+            let ins: bool = ps.instrument
+            let sc: bool = ps.sidechain
+            let ob: u64 = ps.out_buses
+            let pa: u64 = ps.params
+            let fr: u64 = ps.frames
+            let bl: u64 = ps.blocks
+            let l: Vec<f32> = block.left
+            let r: Vec<f32> = block.right
+            d.pl = .Some(PluginState { handle: h, latency: lat, instrument: ins, sidechain: sc, out_buses: ob, params: pa, frames: fr, blocks: bl, left: l, right: r })
+        },
+        .None => {},
+    }
+}
+
 priv fn open_inner(kind: str, params: std.json.Value, rate: u64, max_latency_ms: Option<f64>) -> Result<Device, str> {
     let fam = family(kind)?
     if rate < 1u64 || rate > MAX_RATE {
@@ -268,22 +362,22 @@ priv fn open_inner(kind: str, params: std.json.Value, rate: u64, max_latency_ms:
             .Some(ms) => effects.open_with_latency(kind, params, rate, ms)?,
             .None => effects.open(kind, params, rate)?,
         }
-        return .Ok(Device { kind: kind.clone(), tag: FX, fx: .Some(dev), dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0 })
+        return .Ok(Device { kind: kind.clone(), tag: FX, fx: .Some(dev), dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
     }
     if fam == DY {
         let dev = dynamics.open(kind, params, rate)?
-        return .Ok(Device { kind: kind.clone(), tag: DY, fx: .None, dy: .Some(dev), sfx: .None, smp: .None, vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0 })
+        return .Ok(Device { kind: kind.clone(), tag: DY, fx: .None, dy: .Some(dev), sfx: .None, smp: .None, vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
     }
     if fam == SFX {
         let dev = spacefx.open(kind, params, rate)?
-        return .Ok(Device { kind: kind.clone(), tag: SFX, fx: .None, dy: .None, sfx: .Some(dev), smp: .None, vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0 })
+        return .Ok(Device { kind: kind.clone(), tag: SFX, fx: .None, dy: .None, sfx: .Some(dev), smp: .None, vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
     }
     if fam == SMP {
         let dev = sampler.open(kind, params, rate)?
-        return .Ok(Device { kind: kind.clone(), tag: SMP, fx: .None, dy: .None, sfx: .None, smp: .Some(dev), vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0 })
+        return .Ok(Device { kind: kind.clone(), tag: SMP, fx: .None, dy: .None, sfx: .None, smp: .Some(dev), vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
     }
     let dev = voices.open(kind, params, rate)?
-    .Ok(Device { kind: kind.clone(), tag: VC, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .Some(dev), dsl: .None, dsl_peak: 0.0, dsl_calls: 0 })
+    .Ok(Device { kind: kind.clone(), tag: VC, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .Some(dev), dsl: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
 }
 
 pub fn validate_block(block: signal.Block) -> Result<(), str> {
@@ -547,6 +641,9 @@ pub fn take_bank(mut d: Device) -> sampler.Bank {
 pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
     validate_block(block)?
     check_context(d, ctx, block.left.len())?
+    if d.tag == PLUGIN {
+        return .Err("rack.process: plugin devices are processed through plugrun")
+    }
     let res = device_apply(mut d, mut block, ctx, sampler.Bank.empty())
     if res.is_ok() { check_output(d.kind, block)? }
     res
@@ -661,6 +758,7 @@ priv fn device_apply(mut d: Device, mut block: signal.Block, ctx: signal.Context
 }
 
 pub fn reset(mut d: Device) {
+    if d.tag == PLUGIN { return }
     if d.tag == DSL {
         let inst = match std.mem.replace<Option<dspvm.Instance>>(mut d.dsl, .None) {
             .Some(x) => x,
@@ -718,6 +816,10 @@ pub fn reset(mut d: Device) {
 }
 
 pub fn latency(d: Device) -> u64 {
+    if d.tag == PLUGIN {
+        if d.pl is .Some(p) { return p.latency }
+        return 0u64
+    }
     if d.fx is .Some(dev) { return effects.latency(dev) }
     if d.dy is .Some(dev) { return dynamics.latency(dev) }
     if d.sfx is .Some(dev) { return spacefx.latency(dev) }
@@ -726,7 +828,38 @@ pub fn latency(d: Device) -> u64 {
     0
 }
 
+pub fn plugin_record_block(mut d: Device, frames: u64) {
+    let taken: Option<PluginState> = std.mem.replace<Option<PluginState>>(mut d.pl, .None)
+    match taken {
+        .Some(ps) => {
+            let h: u64 = ps.handle
+            let lat: u64 = ps.latency
+            let ins: bool = ps.instrument
+            let sc: bool = ps.sidechain
+            let ob: u64 = ps.out_buses
+            let pa: u64 = ps.params
+            let fr: u64 = ps.frames + frames
+            let bl: u64 = ps.blocks + 1u64
+            let l: Vec<f32> = ps.left
+            let r: Vec<f32> = ps.right
+            d.pl = .Some(PluginState { handle: h, latency: lat, instrument: ins, sidechain: sc, out_buses: ob, params: pa, frames: fr, blocks: bl, left: l, right: r })
+        },
+        .None => {},
+    }
+}
+
 pub fn telemetry(d: Device) -> std.json.Value {
+    if d.tag == PLUGIN {
+        let o = std.json.object()
+        if d.pl is .Some(p) {
+            o.push("latency", std.json.Value.from_u64(p.latency))
+            o.push("frames", std.json.Value.from_u64(p.frames))
+            o.push("blocks", std.json.Value.from_u64(p.blocks))
+            o.push("params", std.json.Value.from_u64(p.params))
+            o.push("shmActive", std.json.Value.from_u64(0u64))
+        }
+        return o.finish()
+    }
     if d.tag == DSL {
         match d.dsl {
             .Some(inst) => {
@@ -748,6 +881,7 @@ pub fn telemetry(d: Device) -> std.json.Value {
 }
 
 pub fn set_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    if d.tag == PLUGIN { return .Err("rack.set_param: plugin parameters are set through plugrun") }
     if d.tag == DSL {
         let inst = match std.mem.replace<Option<dspvm.Instance>>(mut d.dsl, .None) {
             .Some(x) => x,

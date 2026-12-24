@@ -196,7 +196,7 @@ priv fn int_req(args: std.json.Value, key: str) -> Result<i64, str> {
 }
 
 priv fn ensure_code(e: str) -> str {
-    let prefixes: [str; 12] = ["BAD_", "ERROR:", "INVALID_", "MISSING_", "UNKNOWN_", "TOO_", "IO_", "NOT_", "SYMLINK", "CORRUPT", "NO_PROJECT", "ENOENT"]
+    let prefixes: [str; 13] = ["BAD_", "ERROR:", "INVALID_", "MISSING_", "UNKNOWN_", "TOO_", "IO_", "NOT_", "SYMLINK", "CORRUPT", "NO_PROJECT", "ENOENT", "NONDETERMINISTIC_"]
     for i in 0..prefixes.len() {
         if e.starts_with(prefixes[i]) { return e.clone() }
     }
@@ -310,7 +310,7 @@ priv struct Window {
     plan: std.json.Value,
 }
 
-priv fn open_window(home: str, dir: str, score: std.json.Value, tap: str, from: Option<u64>, until: Option<u64>) -> Result<Window, str> needs { std.sys.Fs } {
+priv fn open_window(home: str, dir: str, score: std.json.Value, tap: str, from: Option<u64>, until: Option<u64>) -> Result<Window, str> needs { std.sys.Fs, plugrun.Plugins } {
     let opts = std.json.object()
     opts.push("sampleRate", uv(SAMPLE_RATE))
     opts.push("tap", sv(tap))
@@ -1236,7 +1236,7 @@ priv fn batch_of(ids: [str], at: u64, size: u64) -> Vec<str> {
     out
 }
 
-priv fn fingerprint_rows(mut rows: buf<std.json.Value>, home: str, dir: str, score: std.json.Value, ids: [str], prefix: str) -> Result<(), str> needs { std.sys.Fs } {
+priv fn fingerprint_rows(mut rows: buf<std.json.Value>, home: str, dir: str, score: std.json.Value, ids: [str], prefix: str) -> Result<(), str> needs { std.sys.Fs, plugrun.Plugins } {
     if ids.len() == 0 { return .Ok(()) }
     let window = open_window(home, dir, score, ids[0], .None, .None)?
     let size = renderer.retention(window.plan, window.inputs)?
@@ -1256,8 +1256,9 @@ priv fn fingerprint_rows(mut rows: buf<std.json.Value>, home: str, dir: str, sco
     .Ok(())
 }
 
-priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
     let (score, revision, dir) = open_session(home, args)?
+    planner.assert_deterministic(home.clone(), score.clone())?
     let all = track_ids(score)
     let ids: Vec<str> = Vec.new()
     match args.get_view("tracks") {
@@ -1312,7 +1313,7 @@ priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value,
     .Ok(o.finish())
 }
 
-priv fn palette_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+priv fn palette_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { plugrun.Plugins, std.sys.Fs } {
     let (score, revision, dir) = open_session(home, args)?
     let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let all = track_ids(score)
@@ -1398,7 +1399,7 @@ priv fn sounding_tracks_in_frames(score: std.json.Value, from_frame: u64, until_
     .Ok(out)
 }
 
-priv fn masking_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+priv fn masking_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
     let (score, revision, dir) = open_session(home, args)?
     let from_bar = int_req(args, "fromBar")?
     let until_bar = int_req(args, "untilBar")?
@@ -1975,6 +1976,33 @@ priv fn add_frame_chroma(mags: [f64], sr: u64, win: u64, mut out: Vec<f64>) {
     }
 }
 
+
+pub fn fingerprint_sections(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let (score, _revision, dir) = open_session(home, args)?
+    let (audio, _audio_id) = read_audio_arg(dir, args)?
+    let section_bars_raw: Option<std.json.Value> = match args.get_view("sectionBars") {
+        .Some(v) => .Some(v.to_owned()),
+        .None => {
+            let sections = score.get("sections") ?? .Null
+            if sections.is_array() && sections.len() > 0 {
+                let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for i in 0..sections.len() {
+                    let sec = sections.at(i) ?? .Null
+                    match sec.get_view("startBar") {
+                        .Some(sb) => items.push(sb.to_owned()),
+                        .None => items.push(.Null),
+                    }
+                }
+                .Some(.List { items })
+            } else { .None }
+        },
+    }
+    let grid = fingerprint_bars(score, audio, section_bars_raw)?
+    let o = std.json.object()
+    o.push("sections", grid.get("sections") ?? .Null)
+    .Ok(o.finish())
+}
+
 priv fn fingerprint_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
     let (score, revision, dir) = open_session(home, args)?
     let (audio, audio_id) = read_audio_arg(dir, args)?
@@ -2033,7 +2061,7 @@ priv fn fingerprint_output(score: std.json.Value, revision: str, dir: str, args:
     .Ok(o.finish())
 }
 
-pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
     if !handles(name) { return .Err("UNKNOWN_COMMAND: Unknown command ${name}") }
     validate_args(name, args)?
     let result: Result<std.json.Value, str> = if name == "layers" {

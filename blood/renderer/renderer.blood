@@ -2,11 +2,14 @@ namespace renderer
 
 pub const BLOCK_FRAMES: u64 = 256
 pub const MAX_OUTPUT_BYTES: u64 = 512 * 1024 * 1024
+const PLUGIN_INSTANCE_BYTES: u64 = 681400u64
 const MAX_SAFE: u64 = 9007199254740991
 
 priv struct Slot {
     id: str,
     kind: str,
+    plugin_id: str,
+    plugin_params: Vec<plugrun.ParamSpec>,
     is_source: bool,
     keyed: bool,
     has_auto: bool,
@@ -30,8 +33,16 @@ priv struct Probe {
     window: u64,
     slot: u64,
     det: bool,
+    aux_bus: u64,
     left: Vec<f32>,
     right: Vec<f32>,
+}
+
+priv struct AuxTap {
+    window: u64,
+    node: str,
+    device: str,
+    bus: u64,
 }
 
 priv struct Window {
@@ -91,6 +102,9 @@ priv struct InsertDef {
     source: Option<str>,
     patch: Option<str>,
     tables: Option<std.json.Value>,
+    plugin: str,
+    binary_digest: str,
+    state: str,
     keyed: bool,
     latency_ms: f64,
 }
@@ -440,8 +454,16 @@ priv fn parse_plan(plan: std.json.Value) -> Result<Plan, str> {
 }
 
 priv fn validate_device_kind(kind: str, ins: view std.json.Value, id: str) -> Result<(), str> {
-    if kind == "plugin" || ins.get_view("plugin").is_some() {
-        return .Err("UNSUPPORTED: plugin device ${id} is not supported")
+    if kind == "plugin" {
+        let plugin: str = get_str(ins, "plugin", "")
+        if plugin.is_empty() { return .Err("device ${id}: plugin id is required") }
+        if !plugin.starts_with("clap:") && !plugin.starts_with("vst3:") {
+            return .Err("device ${id}: plugin must be a format-prefixed id (clap: or vst3:)")
+        }
+        return .Ok(())
+    }
+    if ins.get_view("plugin").is_some() {
+        return .Err("device ${id}: type must be plugin when plugin is set")
     }
     if kind == "dsl" {
         return .Ok(())
@@ -676,6 +698,9 @@ priv fn parse_inserts(node: view std.json.Value) -> Result<Vec<InsertDef>, str> 
                         source: opt_str(ins, "source"),
                         patch: opt_str(ins, "patch"),
                         tables: tables,
+                        plugin: get_str(ins, "plugin", ""),
+                        binary_digest: get_str(ins, "binaryDigest", ""),
+                        state: get_str(ins, "state", ""),
                         keyed: keyed,
                         latency_ms: get_f64(ins, "latencyMs", 0.0),
                     })
@@ -933,9 +958,56 @@ priv fn resolve_dsl_device(ins: InsertDef, rate: u64, inputs: renderinputs.Input
     rack.open_dsl(prog, ins.params, tables, rate)
 }
 
-priv fn open_device(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, score: view std.json.Value, latency: u64) -> Result<rack.Device, str> {
+priv struct OpenedDev {
+    dev: rack.Device,
+    plugin_params: Vec<plugrun.ParamSpec>,
+}
+
+priv fn open_device(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, score: view std.json.Value, latency: u64, mut handles: Vec<u64>) -> Result<OpenedDev, str> needs { plugrun.Plugins } {
+    if ins.kind != "plugin" { return open_native(ins, rate, inputs, score, latency) }
+    let pvals: Vec<plugrun.ParamValue> = Vec.new<plugrun.ParamValue>()
+    match ins.params {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                let vv = values.get(i).clone()
+                let val: f64 = match vv {
+                    .Number { .. } => match vv.as_f64() {
+                        .Some(x) => x,
+                        .None => return .Err("device ${ins.id}: param ${k} must be a finite number"),
+                    },
+                    _ => return .Err("device ${ins.id}: param ${k} must be a finite number"),
+                }
+                if !std.f64.is_finite(val) { return .Err("device ${ins.id}: param ${k} must be a finite number") }
+                pvals.push(plugrun.ParamValue { id: k, value: val })
+            }
+        },
+        _ => {},
+    }
+    let spec: plugrun.OpenSpec = plugrun.OpenSpec {
+        home: inputs.home.clone(),
+        objects_dir: inputs.objects_dir.clone(),
+        device: ins.id.clone(),
+        plugin: ins.plugin.clone(),
+        binary_digest: ins.binary_digest.clone(),
+        state: ins.state.clone(),
+        sample_rate: rate,
+        max_frames: 4096u64,
+        params: pvals,
+    }
+    let handle: u64 = plugrun.Plugins.open(spec)?
+    handles.push(handle)
+    let info: plugrun.Info = plugrun.Plugins.info(handle)?
+    let instrument: bool = info.kind == "instrument"
+    let dev: rack.Device = rack.open_plugin(handle, info.latency, instrument, info.sidechain, info.out_buses, info.params.len())
+    .Ok(OpenedDev { dev: dev, plugin_params: info.params })
+}
+
+priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, score: view std.json.Value, latency: u64) -> Result<OpenedDev, str> {
     if ins.kind == "dsl" {
-        return resolve_dsl_device(ins, rate, inputs, score)
+        let dev = resolve_dsl_device(ins, rate, inputs, score)?
+        return .Ok(OpenedDev { dev: dev, plugin_params: Vec.new<plugrun.ParamSpec>() })
     }
     let dev = rack.open_with_latency(ins.kind, ins.params, rate, latency)?
     let mdev = dev
@@ -984,7 +1056,7 @@ priv fn open_device(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
             rack.set_ir(mut mdev, left, right)?
         }
     }
-    .Ok(mdev)
+    .Ok(OpenedDev { dev: mdev, plugin_params: Vec.new<plugrun.ParamSpec>() })
 }
 
 priv fn stock_insert(kind: str, params: std.json.Value, id: str) -> InsertDef {
@@ -995,12 +1067,15 @@ priv fn stock_insert(kind: str, params: std.json.Value, id: str) -> InsertDef {
         source: .None,
         patch: .None,
         tables: .None,
+        plugin: "",
+        binary_digest: "",
+        state: "",
         keyed: false,
         latency_ms: 0.0,
     }
 }
 
-priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, expanded: view std.json.Value, tm: timing.Timing, rate: u64, inputs: renderinputs.Inputs, mut banks: Banks) -> Result<NodeState, str> {
+priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, expanded: view std.json.Value, tm: timing.Timing, rate: u64, inputs: renderinputs.Inputs, mut banks: Banks, mut handles: Vec<u64>) -> Result<NodeState, str> needs { plugrun.Plugins } {
     let nodes_v = match graph.get_view("nodes") { .Some(x) => x, .None => return .Err("renderer: graph has no nodes") }
     let node = match find_item_by_id(nodes_v, id) {
         .Some(x) => x,
@@ -1048,13 +1123,15 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
     }
     let inserts = parse_inserts(node)?
     let opened: Vec<Option<rack.Device>> = Vec.with_capacity<Option<rack.Device>>(inserts.len())
+    let opened_params: Vec<Vec<plugrun.ParamSpec>> = Vec.with_capacity<Vec<plugrun.ParamSpec>>(inserts.len())
     let mut_has_instrument = false
     let shared: Vec<u64> = Vec.with_capacity<u64>(inserts.len())
     for i in 0..inserts.len() {
-        let dev = open_device(inserts[i], rate, inputs, score, ms_to_frames(inserts[i].latency_ms, rate))?
-        shared.push(share_bank(mut banks, mut dev, inserts[i], inputs))
-        if rack.is_device_instrument(dev) { mut_has_instrument = true }
-        opened.push(.Some(dev))
+        let od = open_device(inserts[i], rate, inputs, score, ms_to_frames(inserts[i].latency_ms, rate), mut handles)?
+        shared.push(share_bank(mut banks, mut od.dev, inserts[i], inputs))
+        if rack.is_device_instrument(od.dev) { mut_has_instrument = true }
+        opened.push(.Some(od.dev))
+        opened_params.push(od.plugin_params)
     }
     let runs_source2 = mut_note_count > 0 && (!silent || det_src)
     let slots: Vec<Slot> = Vec.new<Slot>()
@@ -1062,12 +1139,14 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
     if runs_source2 && !mut_has_instrument {
         let ikind = default_instrument(id)
         let fallback = stock_insert(ikind, empty_object(), "${id}:default")
-        let dev = open_device(fallback, rate, inputs, score, 0)?
+        let dev = open_device(fallback, rate, inputs, score, 0, mut handles)?.dev
         let bank = share_bank(mut banks, mut dev, fallback, inputs)
         slots.push(Slot {
             bank,
             id: "${id}:default",
             kind: ikind,
+            plugin_id: "",
+            plugin_params: Vec.new<plugrun.ParamSpec>(),
             is_source: true,
             keyed: false,
             has_auto: false,
@@ -1090,7 +1169,7 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
         let is_src = runs_source2 && !mut_source_assigned && rack.is_device_instrument(dev)
         if is_src { mut_source_assigned = true }
         let det_dev: Option<rack.Device> = if det_src && !rack.is_device_instrument(dev) {
-            .Some(open_device(ins, rate, inputs, score, ms_to_frames(ins.latency_ms, rate))?)
+            .Some(open_device(ins, rate, inputs, score, ms_to_frames(ins.latency_ms, rate), mut handles)?.dev)
         } else {
             .None
         }
@@ -1103,9 +1182,12 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
             ins_key_node = pair.0
             ins_key_active = pair.1
         }
+        let slot_params: Vec<plugrun.ParamSpec> = std.mem.replace<Vec<plugrun.ParamSpec>>(mut opened_params[i], [])
         slots.push(Slot {
             id: ins.id,
             kind: ins.kind,
+            plugin_id: ins.plugin.clone(),
+            plugin_params: slot_params,
             is_source: is_src,
             keyed: ins.keyed,
             has_auto: device_has_automation(score, ins.id),
@@ -1118,6 +1200,17 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
             key_active: ins_key_active,
         })
         mut_cum_latency += ins.latency_ms
+    }
+    for si in 0..slots.len() {
+        if slots[si].is_source && slots[si].kind == "plugin" {
+            if mut_notes is .Some(ns) {
+                for k in 0..ns.notes.len() {
+                    if ns.notes[k].bend_ramp is .Some(_) || ns.notes[k].expression_ramp is .Some(_) || ns.notes[k].curves.len() > 0u64 {
+                        return .Err("Track ${id}: plugin instruments do not support per-note ramps. Use a DSP or stock instrument.")
+                    }
+                }
+            }
+        }
     }
     let has_controls = kind == "track" && track_has_controls(score, id)
     .Ok(NodeState {
@@ -1138,10 +1231,10 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
     })
 }
 
-priv fn build_nodes(order: Vec<str>, graph: std.json.Value, score: std.json.Value, expanded: std.json.Value, tm: timing.Timing, rate: u64, inputs: renderinputs.Inputs, mut banks: Banks) -> Result<Vec<NodeState>, str> {
+priv fn build_nodes(order: Vec<str>, graph: std.json.Value, score: std.json.Value, expanded: std.json.Value, tm: timing.Timing, rate: u64, inputs: renderinputs.Inputs, mut banks: Banks, mut handles: Vec<u64>) -> Result<Vec<NodeState>, str> needs { plugrun.Plugins } {
     let out: Vec<NodeState> = Vec.with_capacity<NodeState>(order.len())
     for i in 0..order.len() {
-        let node = build_node(order[i].clone(), graph, score, expanded, tm, rate, inputs, mut banks)?
+        let node = build_node(order[i].clone(), graph, score, expanded, tm, rate, inputs, mut banks, mut handles)?
         out.push(node)
     }
     .Ok(out)
@@ -1169,6 +1262,31 @@ priv fn find_dsl_param(nodes: Vec<NodeState>, device_id: str, parameter: str) ->
         }
     }
     .None
+}
+
+priv fn find_plugin_spec(nodes: Vec<NodeState>, device_id: str, parameter: str) -> Option<plugrun.ParamSpec> {
+    for ni in 0..nodes.len() {
+        for si in 0..nodes[ni].slots.len() {
+            if nodes[ni].slots[si].id == device_id && nodes[ni].slots[si].kind == "plugin" {
+                for pi in 0..nodes[ni].slots[si].plugin_params.len() {
+                    if nodes[ni].slots[si].plugin_params[pi].id == parameter {
+                        let p = nodes[ni].slots[si].plugin_params[pi]
+                        return .Some(plugrun.ParamSpec { id: p.id.clone(), name: p.name.clone(), min: p.min, max: p.max, default_value: p.default_value, stepped: p.stepped, automatable: p.automatable, readonly: p.readonly })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_slot_plugin_id(nodes: Vec<NodeState>, device_id: str) -> str {
+    for ni in 0..nodes.len() {
+        for si in 0..nodes[ni].slots.len() {
+            if nodes[ni].slots[si].id == device_id { return nodes[ni].slots[si].plugin_id.clone() }
+        }
+    }
+    ""
 }
 
 priv struct AutoSpec {
@@ -1306,6 +1424,46 @@ priv fn map_device_automation(score: view std.json.Value, nodes: Vec<NodeState>)
                                                     if unit == "normalized" {
                                                         mut_row = mapped_automation_row(row, spec)?
                                                     }
+                                                } else if kind == "plugin" {
+                                                    let p = match find_plugin_spec(nodes, did.clone(), param_name.clone()) {
+                                                        .Some(x) => x,
+                                                        .None => return .Err("automation ${pid}: unknown parameter ${param_name} on ${find_slot_plugin_id(nodes, did.clone())}"),
+                                                    }
+                                                    if unit != "normalized" && unit != "native" {
+                                                        return .Err("automation ${pid}: unit must be normalized or native, got ${unit}")
+                                                    }
+                                                    if p.readonly { return .Err("automation ${pid}: parameter ${param_name} is readonly") }
+                                                    if !p.automatable { return .Err("automation ${pid}: parameter ${param_name} is not automatable") }
+                                                    let curve: str = get_str(row, "curve", "")
+                                                    if p.stepped && curve != "step" { return .Err("automation ${pid}: requires step curve") }
+                                                    let lo: f64 = if unit == "native" { p.min } else { 0.0 }
+                                                    let hi: f64 = if unit == "native" { p.max } else { 1.0 }
+                                                    match row.get_view("points") {
+                                                        .Some(pv) => match pv {
+                                                            .List { items } => {
+                                                                for k in 0..items.len() {
+                                                                    let pt = items.slice(k, k + 1)[0]
+                                                                    match pt.get_view("value") {
+                                                                        .Some(vv) => match vv.as_f64() {
+                                                                            .Some(x) => {
+                                                                                if !std.f64.is_finite(x) { continue }
+                                                                                if x < lo || x > hi { return .Err("automation ${pid}: value ${x} out of ${lo}..${hi}") }
+                                                                                if p.stepped && unit == "native" && std.f64.floor(x) != x {
+                                                                                    return .Err("automation ${pid}: ${param_name} ${x} must be an integer step")
+                                                                                }
+                                                                            },
+                                                                            .None => {},
+                                                                        },
+                                                                        .None => {},
+                                                                    }
+                                                                }
+                                                            },
+                                                            _ => {},
+                                                        },
+                                                        .None => {},
+                                                    }
+                                                    let spec: AutoSpec = AutoSpec { min: p.min, max: p.max, unit: "", step: p.stepped }
+                                                    mut_row = mapped_automation_row(row, spec)?
                                                 } else if kind.starts_with("stock.") {
                                                     let spec_opt = find_stock_param(kind, param_name)
                                                     match spec_opt {
@@ -1921,7 +2079,194 @@ priv fn clone_opt_str(o: Option<str>) -> Option<str> {
     }
 }
 
+priv fn copy_plugin_event(e: plugrun.Event) -> plugrun.Event {
+    plugrun.Event { kind: e.kind, offset: e.offset, pitch: e.pitch, velocity: e.velocity, duration: e.duration, cc: e.cc, value: e.value, name: e.name.clone() }
+}
+
+priv fn plugin_transport(tm: timing.Timing, rate: u64, frame: u64) -> plugrun.Transport {
+    let tick: u64 = timing.tick_at(tm, frame, rate)
+    let bar: u64 = timing.bar_at(tm, tick)
+    let meter: timing.MeterPoint = timing.meter_at_tick(tm, tick)
+    let bpm: f64 = timing.bpm_at(tm, tick)
+    let secs: f64 = timing.seconds_at(tm, tick)
+    let bar_start: u64 = timing.bar_start(tm, bar)
+    plugrun.Transport {
+        bpm: bpm,
+        song_pos_beats: tick.to_f64() / 960.0,
+        song_pos_seconds: secs,
+        bar_start_beats: bar_start.to_f64() / 960.0,
+        bar_number: bar.to_i64() - 1i64,
+        tsig_num: meter.numerator,
+        tsig_denom: meter.denominator,
+        playing: true,
+    }
+}
+
+priv fn plugin_events(ctx: signal.Context, is_source: bool) -> Vec<plugrun.Event> {
+    let out: Vec<plugrun.Event> = Vec.new<plugrun.Event>()
+    for i in 0..ctx.notes.len() {
+        let nt = ctx.notes[i]
+        out.push(plugrun.Event { kind: plugrun.EV_NOTE, offset: nt.offset, pitch: nt.pitch, velocity: nt.velocity, duration: nt.duration, cc: 0u8, value: 0.0, name: "" })
+        if nt.detune != 0.0 {
+            out.push(plugrun.Event { kind: plugrun.EV_EXPR, offset: nt.offset, pitch: nt.pitch, velocity: 0u8, duration: 0u64, cc: 0u8, value: nt.detune / 100.0, name: "tuning" })
+        }
+        if nt.pan != 0.0 {
+            out.push(plugrun.Event { kind: plugrun.EV_EXPR, offset: nt.offset, pitch: nt.pitch, velocity: 0u8, duration: 0u64, cc: 0u8, value: nt.pan, name: "pan" })
+        }
+    }
+    for i in 0..ctx.controls.len() {
+        let c = ctx.controls[i]
+        out.push(plugrun.Event { kind: plugrun.EV_EXPR, offset: c.offset, pitch: c.pitch, velocity: 0u8, duration: 0u64, cc: 0u8, value: c.value, name: c.kind.clone() })
+    }
+    for i in 0..ctx.events.len() {
+        let e = ctx.events[i]
+        let p: str = e.parameter.clone()
+        if is_source && p == "pitchBend" {
+            out.push(plugrun.Event { kind: plugrun.EV_BEND, offset: e.offset, pitch: 0u8, velocity: 0u8, duration: 0u64, cc: 0u8, value: std.num.clamp<f64>(e.value, -12.0, 12.0), name: "" })
+        } else if is_source && (p == "cc1" || p == "modWheel") {
+            out.push(plugrun.Event { kind: plugrun.EV_CC, offset: e.offset, pitch: 0u8, velocity: 0u8, duration: 0u64, cc: 1u8, value: js_round(std.num.clamp<f64>(e.value, 0.0, 127.0)), name: "" })
+        } else if is_source && p == "cc11" {
+            out.push(plugrun.Event { kind: plugrun.EV_CC, offset: e.offset, pitch: 0u8, velocity: 0u8, duration: 0u64, cc: 11u8, value: js_round(std.num.clamp<f64>(e.value, 0.0, 127.0)), name: "" })
+        } else if is_source && (p == "cc64" || p == "sustain") {
+            out.push(plugrun.Event { kind: plugrun.EV_CC, offset: e.offset, pitch: 0u8, velocity: 0u8, duration: 0u64, cc: 64u8, value: js_round(std.num.clamp<f64>(e.value, 0.0, 127.0)), name: "" })
+        } else {
+            out.push(plugrun.Event { kind: plugrun.EV_PARAM, offset: e.offset, pitch: 0u8, velocity: 0u8, duration: 0u64, cc: 0u8, value: e.value, name: p })
+        }
+    }
+    if out.len() <= 1u64 { return out }
+    let sorted: Vec<plugrun.Event> = Vec.with_capacity<plugrun.Event>(out.len())
+    for i in 0..out.len() {
+        let item: plugrun.Event = copy_plugin_event(out[i])
+        sorted.push(copy_plugin_event(item))
+        let last: u64 = sorted.len() - 1u64
+        let jj: u64 = last
+        while jj > 0u64 && sorted[jj - 1u64].offset > item.offset {
+            sorted[jj] = copy_plugin_event(sorted[jj - 1u64])
+            jj -= 1u64
+        }
+        sorted[jj] = copy_plugin_event(item)
+    }
+    sorted
+}
+
+priv fn process_plugin_block(mut dev: rack.Device, mut block: signal.Block, ctx: signal.Context, is_source: bool, transport: plugrun.Transport, mut aux: Vec<signal.Block>) -> Result<(), str> needs { plugrun.Plugins } {
+    let handle: u64 = rack.plugin_handle(dev)
+    let n: u64 = block.left.len()
+    let evs: Vec<plugrun.Event> = plugin_events(ctx, is_source)
+    let sc: Option<signal.Block> = clone_option_block(ctx.sidechain)
+    let out_b: signal.Block = rack.plugin_take_output(mut dev, n)
+    let res: Result<(), str> = plugrun.Plugins.process(handle, block, sc, evs, transport, mut out_b, mut aux)
+    match res {
+        .Ok(_) => {
+            for i in 0..n {
+                block.left[i] = out_b.left[i]
+                block.right[i] = out_b.right[i]
+            }
+            rack.plugin_record_block(mut dev, n)
+            rack.plugin_put_output(mut dev, move out_b)
+            .Ok(())
+        },
+        .Err(e) => {
+            rack.plugin_put_output(mut dev, move out_b)
+            .Err(e)
+        },
+    }
+}
+
+priv fn process_plugin_faulted(
+    mut dev: rack.Device,
+    mut block: signal.Block,
+    ctx: signal.Context,
+    is_source: bool,
+    transport: plugrun.Transport,
+    node_id: str,
+    device: str,
+    mut contain: Contain,
+    block_start: u64,
+    mut aux: Vec<signal.Block>,
+) -> Result<(), str> needs { plugrun.Plugins } {
+    match signal.first_fault(block) {
+        .Some(f) => {
+            handle_fault(mut contain, node_id, "input", f, block_start)?
+            zero_block(mut block)
+        },
+        .None => {},
+    }
+    let handle: u64 = rack.plugin_handle(dev)
+    process_plugin_block(mut dev, mut block, ctx, is_source, transport, mut aux)?
+    match signal.first_fault(block) {
+        .Some(f) => {
+            handle_fault(mut contain, node_id, device, f, block_start)?
+            zero_block(mut block)
+            match plugrun.Plugins.reset(handle) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        },
+        .None => {},
+    }
+    for bi in 0..aux.len() {
+        match signal.first_fault(aux[bi]) {
+            .Some(f) => {
+                handle_fault(mut contain, node_id, device, f, block_start)?
+                zero_block(mut aux[bi])
+                match plugrun.Plugins.reset(handle) {
+                    .Ok(_) => {},
+                    .Err(_) => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    .Ok(())
+}
+
 priv fn process_slot(
+    mut dev: rack.Device,
+    mut block: signal.Block,
+    ctx: signal.Context,
+    slot_id: str,
+    kind: str,
+    params: std.json.Value,
+    key_node: Option<str>,
+    key_active: bool,
+    is_source: bool,
+    slot_offset: u64,
+    mc: MeterCtx,
+    mut accs: Vec<TelAcc>,
+    mut lim_states: Vec<Option<LimState>>,
+    slot_idx: u64,
+    node_id: str,
+    mut contain: Contain,
+    transport: Option<plugrun.Transport>,
+    mut aux: Vec<signal.Block>,
+    bank: sampler.Bank,
+) -> Result<(), str> needs { plugrun.Plugins } {
+    let n = block.left.len()
+    if kind == "plugin" {
+        let tr: plugrun.Transport = match transport { .Some(t) => t, .None => return .Err("renderer: missing plugin transport") }
+        match process_plugin_faulted(mut dev, mut block, ctx, is_source, tr, node_id, slot_id, mut contain, mc.block_start, mut aux) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        if mc.want && !is_source {
+            let dev_latency = rack.latency(dev)
+            match meter_range(slot_offset, dev_latency, mc.block_start, n, mc.plan_from, mc.plan_until) {
+                .Some(_) => {
+                    let acc_idx = tel_acc_index(mut accs, slot_id, kind)
+                    let tv_final = rack.telemetry(dev)
+                    let (keys_raw, vals_raw) = tel_block_values(tv_final)
+                    tel_add_block(mut accs[acc_idx], keys_raw, vals_raw)
+                },
+                .None => {},
+            }
+        }
+        return .Ok(())
+    }
+    process_slot_core(mut dev, mut block, ctx, slot_id, kind, params, key_node, key_active, is_source, slot_offset, mc, mut accs, mut lim_states, slot_idx, node_id, mut contain, bank)
+}
+
+priv fn process_slot_core(
     mut dev: rack.Device,
     mut block: signal.Block,
     ctx: signal.Context,
@@ -2111,41 +2456,47 @@ priv fn process_slot(
     .Ok(())
 }
 
-pub fn render_with_telemetry(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs) -> Result<(wav.Audio, std.json.Value), str> {
+pub fn render_with_telemetry(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs) -> Result<(wav.Audio, std.json.Value), str> needs { plugrun.Plugins } {
     render_inner(score_value, plan, inputs, true)
 }
 
-pub fn render_parallel(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs) -> Result<wav.Audio, str> needs { std.tasks.Tasks } {
+pub fn render_parallel(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs) -> Result<wav.Audio, str> needs { std.tasks.Tasks, plugrun.Plugins } {
     match render_threads(score_value, plan, inputs, false, 0) {
         .Ok(pair) => .Ok(pair.0),
         .Err(e) => .Err(e),
     }
 }
 
-pub fn render_parallel_with_telemetry(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs) -> Result<(wav.Audio, std.json.Value), str> needs { std.tasks.Tasks } {
+pub fn render_parallel_with_telemetry(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs) -> Result<(wav.Audio, std.json.Value), str> needs { std.tasks.Tasks, plugrun.Plugins } {
     render_threads(score_value, plan, inputs, true, 0)
 }
 
-pub fn render(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs) -> Result<wav.Audio, str> {
+pub fn render(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs) -> Result<wav.Audio, str> needs { plugrun.Plugins } {
     match render_inner(score_value, plan, inputs, false) {
         .Ok(pair) => .Ok(pair.0),
         .Err(e) => .Err(e),
     }
 }
 
-pub fn render_contained(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs) -> Result<(wav.Audio, Vec<NonFinite>), str> {
+pub fn render_contained(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs) -> Result<(wav.Audio, Vec<NonFinite>), str> needs { plugrun.Plugins } {
     let tap = get_str(plan, "tap", "master")
-    let ready = prepare(score_value, plan, [tap], [], inputs, false)?
+    let handles: Vec<u64> = Vec.new<u64>()
+    let ready = match prepare(score_value, plan, [tap], [], inputs, false, mut handles) {
+        .Ok(r) => r,
+        .Err(e) => { close_handles(handles); return .Err(e) },
+    }
     let frames = ready.base.plan_frames
     let rate = ready.base.rate
     let limits = trims(ready.graph, ready.windows, rate)
     let left = buffers(1u64, frames)
     let right = buffers(1u64, frames)
     let contain = new_contain(true)
-    let (_, findings) = mix_serial(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.windows, ready.end, { w, l, r =>
+    let mixed_res = mix_serial(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.windows, ready.end, { w, l, r =>
         append(mut left[w], l)
         append(mut right[w], r)
-    }, mut contain, ready.banks.view_of())?
+    }, mut contain, ready.banks.view_of())
+    close_handles(handles)
+    let (_, findings) = mixed_res?
     trim_held(limits, mut left, mut right, rate)?
     let out = audios(mut left, mut right, rate, frames)?
     let audio = match (try out.pop()).ok() {
@@ -2186,6 +2537,273 @@ priv struct Job {
 }
 
 priv fn node_block(
+    mut node: NodeState,
+    mut block: signal.Block,
+    mut det_block: signal.Block,
+    mut events: schedule.EventSchedule,
+    mut sidechains: Vec<Result<Option<signal.Block>, str>>,
+    tm: timing.Timing,
+    mc: MeterCtx,
+    mut accs: Vec<TelAcc>,
+    mut lim_states: Vec<Option<LimState>>,
+    slot_base: u64,
+    mut contain: Contain,
+    banks: [sampler.Bank],
+) -> Result<(), str> needs { plugrun.Plugins } {
+    if !job_has_plugin(node) {
+        return node_block_plain(mut node, mut block, mut det_block, mut events, mut sidechains, tm, mc, mut accs, mut lim_states, slot_base, mut contain, banks)
+    }
+    let n = block.left.len()
+    let rate = mc.rate
+    let block_start = mc.block_start
+    let want_tel = mc.want
+    let node_id = node.id.clone()
+    let det_src = node.det_src
+    if det_src {
+        guard_block(mut contain, mut block, node_id, "input", block_start)?
+        for i in 0..n {
+            det_block.left[i] = block.left[i]
+            det_block.right[i] = block.right[i]
+        }
+    }
+    if node.kind == "track" {
+        let audio_opt = std.mem.replace<Option<audioinput.AudioTrackStreamer>>(mut node.audio, .None)
+        match audio_opt {
+            .Some(st) => {
+                let delay = node.upstream_frames
+                let res = if det_src {
+                    add_track_audio(mut det_block, st, block_start, n, delay)
+                } else {
+                    add_track_audio(mut block, st, block_start, n, delay)
+                }
+                node.audio = .Some(st)
+                match res {
+                    .Ok(_) => {},
+                    .Err(e) => return .Err(e),
+                }
+            },
+            .None => {},
+        }
+    }
+    if det_src {
+        guard_block(mut contain, mut det_block, node_id, "input", block_start)?
+    } else {
+        guard_block(mut contain, mut block, node_id, "input", block_start)?
+    }
+    let note_ctx = signal.Context {}
+    if node.has_notes {
+        let upstream = node.upstream_frames
+        let qfrom = if block_start > upstream { block_start - upstream } else { 0u64 }
+        let raw_end = block_start + n
+        let quntil = if raw_end > upstream { raw_end - upstream } else { 0u64 }
+        let base = qfrom + upstream - block_start
+        if quntil > qfrom {
+            let ns_opt = std.mem.replace<Option<schedule.NoteSchedule>>(mut node.notes, .None)
+            let ns = match ns_opt {
+                .Some(x) => x,
+                .None => return .Err("renderer: notes state missing for ${node_id}"),
+            }
+            let result = ns.attach(mut note_ctx, qfrom, quntil)
+            node.notes = .Some(ns)
+            if result is .Err(reason) { return .Err("SCHEDULE: $reason") }
+            for note in mut note_ctx.notes { note.offset += base }
+            for ctrl in mut note_ctx.controls { ctrl.offset += base }
+        }
+    }
+    let mut_controls: Vec<signal.Automation> = Vec.new<signal.Automation>()
+    if node.has_notes && node.has_controls && node.kind == "track" {
+        match query_shifted_events(mut events, node_id, node.upstream_frames, block_start, n, true) {
+            .Ok(res) => {
+                mut_controls = res
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
+    for si in 0..node.slots.len() {
+        let slot_idx = slot_base + si
+        let slot_id = node.slots[si].id.clone()
+        let slot_kind = node.slots[si].kind.clone()
+        let slot_params: std.json.Value = if want_tel { node.slots[si].params.clone() } else { .Null }
+        let slot_key_node: Option<str> = if want_tel { clone_opt_str(node.slots[si].key_node) } else { .None }
+        let slot_key_active = if want_tel { node.slots[si].key_active } else { false }
+        let is_source = node.slots[si].is_source
+        if is_source && node.slots[si].kind == "stock.synth" {
+            for i in 0..note_ctx.notes.len() { note_ctx.notes[i].detune /= 100.0 }
+        }
+        let has_auto = node.slots[si].has_auto
+        let offset_frames = node.slots[si].offset_frames
+        let mut_dev_events: Vec<signal.Automation> = Vec.new<signal.Automation>()
+        if has_auto {
+            match query_shifted_events(mut events, slot_id, offset_frames, block_start, n, false) {
+                .Ok(res) => {
+                    mut_dev_events = res
+                },
+                .Err(e) => return .Err(e),
+            }
+        }
+        let mut_sc: Option<signal.Block> = match move std.mem.replace<Result<Option<signal.Block>, str>>(mut sidechains[si], .Ok(.None)) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e),
+        }
+        let max_aux: u64 = 0u64
+        if slot_kind == "plugin" {
+            for p in 0..node.probes.len() {
+                if node.probes[p].slot == si && node.probes[p].aux_bus > max_aux { max_aux = node.probes[p].aux_bus }
+            }
+        }
+        let aux: Vec<signal.Block> = if max_aux > 0u64 {
+            let filled: Vec<signal.Block> = Vec.with_capacity<signal.Block>(max_aux)
+            for _ in 0..max_aux { filled.push(signal.silence(n)) }
+            filled
+        } else { Vec.new<signal.Block>() }
+        let device_frame = if block_start > offset_frames { block_start - offset_frames } else { 0u64 }
+        let mut_slot_transport: Option<plugrun.Transport> = .None
+        if slot_kind == "plugin" {
+            mut_slot_transport = .Some(plugin_transport(tm, rate, device_frame))
+        }
+        let bpm = timing.tempo_at_frame(tm, device_frame, rate)
+        let bpm_end = timing.tempo_at_frame(tm, device_frame + n, rate)
+        let slot_events = if is_source && node.kind == "track" {
+            merge_automations(clone_automations(mut_controls), mut_dev_events)
+        } else {
+            mut_dev_events
+        }
+        if !det_src {
+            let ctx = signal.Context {
+                frame: device_frame,
+                bpm: bpm,
+                bpm_end: bpm_end,
+                notes: if is_source { note_ctx.notes.clone() } else { [] },
+                controls: if is_source { note_ctx.controls.clone() } else { [] },
+                events: slot_events,
+                sidechain: clone_option_block(mut_sc),
+            }
+            let slot_res: Result<(), str> = if slot_kind == "plugin" {
+                process_slot(mut node.slots[si].dev, mut block, ctx, slot_id.clone(), slot_kind.clone(), slot_params.clone(), slot_key_node.clone(), slot_key_active, is_source, offset_frames, mc, mut accs, mut lim_states, slot_idx, node_id, mut contain, mut_slot_transport, mut aux, banks[node.slots[si].bank])
+            } else {
+                process_slot_core(mut node.slots[si].dev, mut block, ctx, slot_id.clone(), slot_kind.clone(), slot_params.clone(), slot_key_node.clone(), slot_key_active, is_source, offset_frames, mc, mut accs, mut lim_states, slot_idx, node_id, mut contain, banks[node.slots[si].bank])
+            }
+            match slot_res {
+                .Ok(_) => {},
+                .Err(e) => {
+                    if slot_kind == "plugin" { return .Err(e) }
+                    return .Err(device_error(e))
+                },
+            }
+        } else {
+            if is_source {
+                let ctx = signal.Context {
+                    frame: device_frame,
+                    bpm: bpm,
+                    bpm_end: bpm_end,
+                    notes: note_ctx.notes.clone(),
+                    controls: note_ctx.controls.clone(),
+                    events: slot_events,
+                    sidechain: clone_option_block(mut_sc),
+                }
+                if slot_kind == "plugin" {
+                    let tr: plugrun.Transport = match mut_slot_transport { .Some(t) => t, .None => return .Err("renderer: missing plugin transport") }
+                    match process_plugin_faulted(mut node.slots[si].dev, mut det_block, ctx, is_source, tr, node_id, slot_id, mut contain, block_start, mut aux) {
+                        .Ok(_) => {},
+                        .Err(e) => return .Err(e),
+                    }
+                } else {
+                    match rack.process_faulted_banked(mut node.slots[si].dev, mut det_block, ctx, contain.enabled, banks[node.slots[si].bank]) {
+                        .Ok(outcome) => {
+                            if outcome.input is .Some(f) {
+                                handle_fault(mut contain, node_id, "input", f, block_start)?
+                            }
+                            if outcome.output is .Some(f) {
+                                handle_fault(mut contain, node_id, slot_id, f, block_start)?
+                            }
+                        },
+                        .Err(e) => return .Err(device_error(e)),
+                    }
+                }
+            } else {
+                let det_opt = std.mem.replace<Option<rack.Device>>(mut node.slots[si].det_dev, .None)
+                match det_opt {
+                    .Some(ddev) => {
+                        let det_ctx = signal.Context {
+                            frame: device_frame,
+                            bpm: bpm,
+                            bpm_end: bpm_end,
+                            notes: Vec.new<signal.Note>(),
+                            events: clone_automations(slot_events),
+                            sidechain: clone_option_block(mut_sc),
+                        }
+                        let dres: Result<(), str> = if slot_kind == "plugin" {
+                            let tr: plugrun.Transport = match mut_slot_transport { .Some(t) => t, .None => return .Err("renderer: missing plugin transport") }
+                            let det_aux: Vec<signal.Block> = Vec.new()
+                            process_plugin_faulted(mut ddev, mut det_block, det_ctx, is_source, tr, node_id, slot_id, mut contain, block_start, mut det_aux)
+                        } else {
+                            match rack.process_faulted(mut ddev, mut det_block, det_ctx, contain.enabled) {
+                                .Ok(outcome) => {
+                                    if outcome.input is .Some(f) {
+                                        handle_fault(mut contain, node_id, "input", f, block_start)?
+                                    }
+                                    if outcome.output is .Some(f) {
+                                        handle_fault(mut contain, node_id, slot_id, f, block_start)?
+                                    }
+                                    .Ok(())
+                                },
+                                .Err(e) => .Err(device_error(e)),
+                            }
+                        }
+                        node.slots[si].det_dev = .Some(ddev)
+                        match dres {
+                            .Ok(_) => {},
+                            .Err(e) => {
+                                if slot_kind == "plugin" { return .Err(e) }
+                                return .Err(e)
+                            },
+                        }
+                    },
+                    .None => {},
+                }
+                let ctx = signal.Context {
+                    frame: device_frame,
+                    bpm: bpm,
+                    bpm_end: bpm_end,
+                    notes: Vec.new<signal.Note>(),
+                    events: slot_events,
+                    sidechain: mut_sc,
+                }
+                let slot_res: Result<(), str> = if slot_kind == "plugin" {
+                    process_slot(mut node.slots[si].dev, mut block, ctx, slot_id.clone(), slot_kind.clone(), slot_params.clone(), slot_key_node.clone(), slot_key_active, is_source, offset_frames, mc, mut accs, mut lim_states, slot_idx, node_id, mut contain, mut_slot_transport, mut aux, banks[node.slots[si].bank])
+                } else {
+                    process_slot_core(mut node.slots[si].dev, mut block, ctx, slot_id.clone(), slot_kind.clone(), slot_params.clone(), slot_key_node.clone(), slot_key_active, is_source, offset_frames, mc, mut accs, mut lim_states, slot_idx, node_id, mut contain, banks[node.slots[si].bank])
+                }
+                match slot_res {
+                    .Ok(_) => {},
+                    .Err(e) => {
+                        if slot_kind == "plugin" { return .Err(e) }
+                        return .Err(device_error(e))
+                    },
+                }
+            }
+        }
+        if node.probes.len() > 0 {
+            let detected = det_src && (is_source || node.slots[si].det_dev.is_some())
+            let audible = !(det_src && is_source)
+            for p in 0..node.probes.len() {
+                if node.probes[p].slot != si { continue }
+                if node.probes[p].det {
+                    if detected { push_block(mut node.probes[p].left, mut node.probes[p].right, det_block) }
+                } else if node.probes[p].aux_bus > 0u64 {
+                    if audible && node.probes[p].aux_bus <= aux.len() {
+                        push_block(mut node.probes[p].left, mut node.probes[p].right, aux[node.probes[p].aux_bus - 1u64])
+                    }
+                } else if audible {
+                    push_block(mut node.probes[p].left, mut node.probes[p].right, block)
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn node_block_plain(
     mut node: NodeState,
     mut block: signal.Block,
     mut det_block: signal.Block,
@@ -2310,9 +2928,12 @@ priv fn node_block(
                 events: slot_events,
                 sidechain: clone_option_block(mut_sc),
             }
-            match process_slot(mut node.slots[si].dev, mut block, ctx, slot_id.clone(), slot_kind.clone(), slot_params.clone(), slot_key_node.clone(), slot_key_active, is_source, offset_frames, mc, mut accs, mut lim_states, slot_idx, node_id, mut contain, banks[node.slots[si].bank]) {
+            match process_slot_core(mut node.slots[si].dev, mut block, ctx, slot_id.clone(), slot_kind.clone(), slot_params.clone(), slot_key_node.clone(), slot_key_active, is_source, offset_frames, mc, mut accs, mut lim_states, slot_idx, node_id, mut contain, banks[node.slots[si].bank]) {
                 .Ok(_) => {},
-                .Err(e) => return .Err(device_error(e)),
+                .Err(e) => {
+                    if slot_kind == "plugin" { return .Err(e) }
+                    return .Err(device_error(e))
+                },
             }
         } else {
             if is_source {
@@ -2348,9 +2969,7 @@ priv fn node_block(
                             events: clone_automations(slot_events),
                             sidechain: clone_option_block(mut_sc),
                         }
-                        let dres = rack.process_faulted(mut ddev, mut det_block, det_ctx, contain.enabled)
-                        node.slots[si].det_dev = .Some(ddev)
-                        match dres {
+                        let dres: Result<(), str> = match rack.process_faulted(mut ddev, mut det_block, det_ctx, contain.enabled) {
                             .Ok(outcome) => {
                                 if outcome.input is .Some(f) {
                                     handle_fault(mut contain, node_id, "input", f, block_start)?
@@ -2358,8 +2977,17 @@ priv fn node_block(
                                 if outcome.output is .Some(f) {
                                     handle_fault(mut contain, node_id, slot_id, f, block_start)?
                                 }
+                                .Ok(())
                             },
-                            .Err(e) => return .Err(device_error(e)),
+                            .Err(e) => .Err(device_error(e)),
+                        }
+                        node.slots[si].det_dev = .Some(ddev)
+                        match dres {
+                            .Ok(_) => {},
+                            .Err(e) => {
+                                if slot_kind == "plugin" { return .Err(e) }
+                                return .Err(e)
+                            },
                         }
                     },
                     .None => {},
@@ -2372,9 +3000,12 @@ priv fn node_block(
                     events: slot_events,
                     sidechain: mut_sc,
                 }
-                match process_slot(mut node.slots[si].dev, mut block, ctx, slot_id.clone(), slot_kind.clone(), slot_params.clone(), slot_key_node.clone(), slot_key_active, is_source, offset_frames, mc, mut accs, mut lim_states, slot_idx, node_id, mut contain, banks[node.slots[si].bank]) {
+                match process_slot_core(mut node.slots[si].dev, mut block, ctx, slot_id.clone(), slot_kind.clone(), slot_params.clone(), slot_key_node.clone(), slot_key_active, is_source, offset_frames, mc, mut accs, mut lim_states, slot_idx, node_id, mut contain, banks[node.slots[si].bank]) {
                     .Ok(_) => {},
-                    .Err(e) => return .Err(device_error(e)),
+                    .Err(e) => {
+                        if slot_kind == "plugin" { return .Err(e) }
+                        return .Err(device_error(e))
+                    },
                 }
             }
         }
@@ -2449,7 +3080,7 @@ priv fn mix_serial(
     sink: (u64, [f32], [f32]) -> (),
     mut contain: Contain,
     banks: [sampler.Bank],
-) -> Result<(Vec<TelAcc>, Vec<NonFinite>), str> {
+) -> Result<(Vec<TelAcc>, Vec<NonFinite>), str> needs { plugrun.Plugins } {
     let lanes: Vec<Lane> = []
     let stems = cache.StemCache.new(0)
     mix_serial_lanes(mut mixer, mut nodes, mut events, tm, base, windows, end, mut lanes, stems, { w, l, r => sink(w, l, r) }, mut contain, banks)
@@ -2468,7 +3099,7 @@ priv fn mix_serial_lanes(
     sink: (u64, [f32], [f32]) -> (),
     mut contain: Contain,
     banks: [sampler.Bank],
-) -> Result<(Vec<TelAcc>, Vec<NonFinite>), str> {
+) -> Result<(Vec<TelAcc>, Vec<NonFinite>), str> needs { plugrun.Plugins } {
     let frames = base.plan_frames
     let tel_accs: Vec<TelAcc> = Vec.new<TelAcc>()
     let lim_states: Vec<Option<LimState>> = Vec.new<Option<LimState>>()
@@ -2545,7 +3176,7 @@ priv fn slice_f32(src: [f32], from: u64, n: u64) -> Vec<f32> {
     out
 }
 
-priv fn run_job(mut job: Job, tm: timing.Timing, base: MeterCtx, start: u64, frames: u64, banks: [sampler.Bank]) -> bool {
+priv fn run_job(mut job: Job, tm: timing.Timing, base: MeterCtx, start: u64, frames: u64, banks: [sampler.Bank]) -> bool needs { plugrun.Plugins } {
     let pos = 0u64
     while pos < frames {
         let rem = frames - pos
@@ -2565,6 +3196,43 @@ priv fn run_job(mut job: Job, tm: timing.Timing, base: MeterCtx, start: u64, fra
         }
         let contain = new_contain(false)
         let res = node_block(mut job.node, mut block, mut det_block, mut job.events, mut sidechains, tm, mc, mut job.accs, mut job.lim_states, 0, mut contain, banks)
+        if res.is_err() { return false }
+        while job.firsts.len() < job.accs.len() { job.firsts.push(mc.block_start) }
+        for i in 0..n {
+            job.block.left[pos + i] = block.left[i]
+            job.block.right[pos + i] = block.right[i]
+        }
+        if job.node.det_src {
+            for i in 0..n {
+                job.det.left[pos + i] = det_block.left[i]
+                job.det.right[pos + i] = det_block.right[i]
+            }
+        }
+        pos += n
+    }
+    true
+}
+
+priv fn run_job_plain(mut job: Job, tm: timing.Timing, base: MeterCtx, start: u64, frames: u64, banks: [sampler.Bank]) -> bool {
+    let pos = 0u64
+    while pos < frames {
+        let rem = frames - pos
+        let n = if rem > BLOCK_FRAMES { BLOCK_FRAMES } else { rem }
+        let block = signal.Block { left: slice_f32(job.block.left.view_of(), pos, n), right: slice_f32(job.block.right.view_of(), pos, n) }
+        let det_block = signal.silence(n)
+        let sidechains: Vec<Result<Option<signal.Block>, str>> = Vec.with_capacity<Result<Option<signal.Block>, str>>(job.keys.len())
+        for si in 0..job.keys.len() {
+            match job.keys[si] {
+                .Some(key) => sidechains.push(.Ok(.Some(signal.Block { left: slice_f32(key.left.view_of(), pos, n), right: slice_f32(key.right.view_of(), pos, n) }))),
+                .None => sidechains.push(.Ok(.None)),
+            }
+        }
+        let mc = MeterCtx {
+            rate: base.rate, block_start: start + pos, plan_from: base.plan_from,
+            plan_until: base.plan_until, plan_frames: base.plan_frames, want: base.want,
+        }
+        let contain = new_contain(false)
+        let res = node_block_plain(mut job.node, mut block, mut det_block, mut job.events, mut sidechains, tm, mc, mut job.accs, mut job.lim_states, 0, mut contain, banks)
         if res.is_err() { return false }
         while job.firsts.len() < job.accs.len() { job.firsts.push(mc.block_start) }
         for i in 0..n {
@@ -2612,10 +3280,26 @@ priv fn widest_level(levels: Vec<u64>) -> u64 {
     best
 }
 
+priv fn nodes_have_plugin(nodes: Vec<NodeState>) -> bool {
+    for ni in 0..nodes.len() {
+        for si in 0..nodes[ni].slots.len() {
+            if nodes[ni].slots[si].kind == "plugin" { return true }
+        }
+    }
+    false
+}
+
 priv fn thread_count(width: u64, automatic: bool, nodes: Vec<NodeState>, levels: Vec<u64>, end: u64) -> u64 {
     if width < 2 || duplicate_slots(nodes) { return 1 }
     if automatic && end < MIN_PARALLEL_FRAMES { return 1 }
     std.num.min<u64>(width, widest_level(levels))
+}
+
+priv fn job_has_plugin(node: NodeState) -> bool {
+    for si in 0..node.slots.len() {
+        if node.slots[si].kind == "plugin" { return true }
+    }
+    false
 }
 
 priv fn mix_parallel(
@@ -2630,7 +3314,7 @@ priv fn mix_parallel(
     threads: u64,
     sink: (u64, [f32], [f32]) -> (),
     banks: [sampler.Bank],
-) -> Option<Vec<TelAcc>> needs { std.tasks.Tasks } {
+) -> Option<Vec<TelAcc>> needs { std.tasks.Tasks, plugrun.Plugins } {
     let lanes: Vec<Lane> = []
     let stems = cache.StemCache.new(0)
     mix_lanes(mut mixer, move nodes, levels, events, tm, base, windows, end, threads, mut lanes, stems, { w, l, r => sink(w, l, r) }, banks)
@@ -2650,7 +3334,7 @@ priv fn mix_lanes(
     stems: cache.StemCache,
     sink: (u64, [f32], [f32]) -> (),
     banks: [sampler.Bank],
-) -> Option<Vec<TelAcc>> needs { std.tasks.Tasks } {
+) -> Option<Vec<TelAcc>> needs { std.tasks.Tasks, plugrun.Plugins } {
     let depth = 0u64
     for i in 0..levels.len() { if levels[i] + 1 > depth { depth = levels[i] + 1 } }
     let groups: Vec<Vec<Job>> = []
@@ -2713,9 +3397,16 @@ priv fn mix_lanes(
             }
             let jobs = groups[level].len()
             let chunk = if threads >= jobs { 1u64 } else { (jobs + threads - 1) / threads }
+            for j in 0..groups[level].len() {
+                if !groups[level][j].skip && job_has_plugin(groups[level][j].node) {
+                    if !run_job(mut groups[level][j], tm, base, start, count, banks) { groups[level][j].failed = true }
+                }
+            }
             std.tasks.par_for_chunks_mut(mut groups[level], chunk, { _, part =>
                 for j in 0..part.len() {
-                    if !part[j].skip && !run_job(mut part[j], tm, base, start, count, banks) { part[j].failed = true }
+                    if !part[j].skip && !job_has_plugin(part[j].node) {
+                        if !run_job_plain(mut part[j], tm, base, start, count, banks) { part[j].failed = true }
+                    }
                 }
             })
             for j in 0..groups[level].len() {
@@ -2783,7 +3474,34 @@ priv fn ordered_accs(mut groups: Vec<Vec<Job>>, group_nodes: Vec<Vec<u64>>) -> V
     out
 }
 
-priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], inserts: [Insert], inputs: renderinputs.Inputs, want_tel: bool) -> Result<Prepared, str> {
+priv fn routing_options(rate: u64, inputs: renderinputs.Inputs) -> routing.Options {
+    let plugins: Vec<routing.PluginEntry> = Vec.new<routing.PluginEntry>()
+    for i in 0..inputs.plugins.len() {
+        plugins.push(routing.PluginEntry { id: inputs.plugins[i].id.clone(), latency_frames: inputs.plugins[i].latency_frames, sidechain: inputs.plugins[i].sidechain })
+    }
+    routing.Options { sample_rate: rate.to_f64(), plugins, ir_frames: [] }
+}
+
+priv fn parse_aux_tap(tap: str) -> Option<(str, u64)> {
+    if !tap.starts_with("aux:") { return .None }
+    let rest: str = tap[4u64..tap.len()].clone()
+    let hash: u64 = rest.find("#") ?? rest.len()
+    if hash == 0u64 || hash + 1u64 >= rest.len() { return .None }
+    let device: str = rest[0u64..hash].clone()
+    let digits: str = rest[hash + 1u64..rest.len()].clone()
+    if digits.len() == 0u64 { return .None }
+    for i in 0..digits.len() {
+        let c: u8 = digits.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+    }
+    let bus: u64 = try { std.num.parse_u64(digits.clone())? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some((device, bus))
+}
+
+priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], inserts: [Insert], inputs: renderinputs.Inputs, want_tel: bool, mut handles: Vec<u64>) -> Result<Prepared, str> needs { plugrun.Plugins } {
     let pl = parse_plan(plan)?
     let rate = pl.rate
     let frames = pl.frames
@@ -2800,7 +3518,7 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], 
         .Ok(v) => v,
         .Err(e) => return .Err("TIMING: ${e}"),
     }
-    let options = routing.Options { sample_rate: rate.to_f64(), plugins: [], ir_frames: [] }
+    let options = routing_options(rate, inputs)
     let graph = match routing.graph_with(score_value, options) {
         .Ok(v) => v,
         .Err(e) => return .Err("ROUTING: ${e}"),
@@ -2811,15 +3529,54 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], 
     }
     let mut_m = m
     let windows: Vec<Window> = Vec.with_capacity<Window>(taps.len() + inserts.len())
+    let aux_taps: Vec<AuxTap> = Vec.new<AuxTap>()
     for i in 0..taps.len() {
+        let tap_id: str = taps[i].clone()
+        if tap_id.starts_with("aux:") {
+            let (device, bus) = match parse_aux_tap(tap_id.clone()) {
+                .Some(v) => v,
+                .None => return .Err("tap: no plugin output bus ${taps[i]}"),
+            }
+            if bus < 1u64 || bus > 7u64 { return .Err("tap: no plugin output bus ${taps[i]}") }
+            let node_id: str = ""
+            let latency: u64 = 0u64
+            match graph.get_view("nodes") {
+                .Some(nv) => match nv {
+                    .List { items } => {
+                        for ni in 0..items.len() {
+                            let node = items.get(ni)
+                            let nid = get_str(node, "id", "")
+                            match parse_inserts(node) {
+                                .Ok(ins) => {
+                                    for j in 0..ins.len() {
+                                        if ins[j].id == device && ins[j].kind == "plugin" {
+                                            node_id = nid.clone()
+                                            latency = ms_to_frames(get_f64(node, "pathMs", 0.0), rate)
+                                        }
+                                    }
+                                },
+                                .Err(_) => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                },
+                .None => {},
+            }
+            if node_id.is_empty() { return .Err("tap: no plugin output bus ${taps[i]}") }
+            let at: u64 = windows.len()
+            windows.push(Window { node: node_id.clone(), probe: true, first_raw: pl.from + latency, frames })
+            aux_taps.push(AuxTap { window: at, node: node_id, device: device, bus: bus })
+            continue
+        }
         let latency = match graph.get_view("nodes") {
-            .Some(nv) => match find_item_by_id(nv, taps[i]) {
+            .Some(nv) => match find_item_by_id(nv, tap_id.clone()) {
                 .Some(node) => ms_to_frames(get_f64(node, "pathMs", 0.0), rate),
                 .None => return .Err("INVALID_PLAN: plan.tap ${taps[i]} is not a graph node"),
             },
             .None => return .Err("renderer: graph has no nodes"),
         }
-        windows.push(Window { node: taps[i].clone(), probe: false, first_raw: pl.from + latency, frames })
+        windows.push(Window { node: tap_id, probe: false, first_raw: pl.from + latency, frames })
     }
     let order = mixgraph.order(mut_m)
     let dsl_bytes = graph_dsl_bytes(graph)?
@@ -2827,7 +3584,29 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], 
         return .Err(mem_error("dsl devices"))
     }
     let banks = new_banks()
-    let nodes = build_nodes(order, graph, score_value, expanded, tm, rate, inputs, mut banks)?
+    let nodes = build_nodes(order, graph, score_value, expanded, tm, rate, inputs, mut banks, mut handles)?
+    let plugin_bytes = mem_mul(handles.len(), PLUGIN_INSTANCE_BYTES)
+    if mem_add(mem_add(mem_add(output_bytes, inputs.memory_bytes), dsl_bytes), plugin_bytes) > MAX_OUTPUT_BYTES {
+        return .Err(mem_error("plugin devices"))
+    }
+    for ai in 0..aux_taps.len() {
+        let at: AuxTap = aux_taps[ai]
+        let found = false
+        for ni in 0..nodes.len() {
+            if nodes[ni].id != at.node { continue }
+            for si in 0..nodes[ni].slots.len() {
+                if nodes[ni].slots[si].id == at.device && nodes[ni].slots[si].kind == "plugin" {
+                    let out_buses: u64 = rack.plugin_out_buses(nodes[ni].slots[si].dev)
+                    if at.bus >= out_buses {
+                        return .Err("BAD_REQUEST: [device ${at.device}] output bus ${at.bus} not available (plugin has ${out_buses})")
+                    }
+                    nodes[ni].probes.push(Probe { window: at.window, slot: si, det: false, aux_bus: at.bus, left: [], right: [] })
+                    found = true
+                }
+            }
+        }
+        if !found { return .Err("tap: no plugin output bus aux:${at.device}#${at.bus}") }
+    }
     let schedule_score = map_device_automation(score_value, nodes)?
     let mut_ev = match schedule.compile_events(tm, schedule_score, rate) {
         .Ok(v) => v,
@@ -2966,8 +3745,8 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], 
                 let length = if inserts[i].until > inserts[i].from { inserts[i].until - inserts[i].from } else { 0u64 }
                 let at = windows.len()
                 windows.push(Window { node: inserts[i].node.clone(), probe: true, first_raw, frames: length })
-                nodes[ni].probes.push(Probe { window: at, slot: si, det: false, left: [], right: [] })
-                if nodes[ni].det_src { nodes[ni].probes.push(Probe { window: at, slot: si, det: true, left: [], right: [] }) }
+                nodes[ni].probes.push(Probe { window: at, slot: si, det: false, aux_bus: 0u64, left: [], right: [] })
+                if nodes[ni].det_src { nodes[ni].probes.push(Probe { window: at, slot: si, det: true, aux_bus: 0u64, left: [], right: [] }) }
                 found = true
                 break
             }
@@ -3037,7 +3816,11 @@ priv fn telemetry_json(mut accs: Vec<TelAcc>) -> std.json.Value {
     out.finish()
 }
 
-priv fn run_serial(mut ready: Prepared, sink: (u64, [f32], [f32]) -> ()) -> Result<std.json.Value, str> {
+priv fn close_handles(handles: Vec<u64>) needs { plugrun.Plugins } {
+    for i in 0..handles.len() { plugrun.Plugins.close(handles[i]) }
+}
+
+priv fn run_serial(mut ready: Prepared, sink: (u64, [f32], [f32]) -> ()) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
     let rate = ready.base.rate
     let limits = trims(ready.graph, ready.windows, rate)
     let left = held(limits, ready.base.plan_frames)
@@ -3066,9 +3849,15 @@ priv fn run_serial(mut ready: Prepared, sink: (u64, [f32], [f32]) -> ()) -> Resu
     .Ok(telemetry_json(mut accs))
 }
 
-pub fn stream(score_value: std.json.Value, plan: std.json.Value, taps: [str], inserts: [Insert], inputs: renderinputs.Inputs, want_tel: bool, sink: (u64, [f32], [f32]) -> ()) -> Result<std.json.Value, str> {
-    let ready = prepare(score_value, plan, taps, inserts, inputs, want_tel)?
-    run_serial(mut ready, { w, l, r => sink(w, l, r) })
+pub fn stream(score_value: std.json.Value, plan: std.json.Value, taps: [str], inserts: [Insert], inputs: renderinputs.Inputs, want_tel: bool, sink: (u64, [f32], [f32]) -> ()) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
+    let handles: Vec<u64> = Vec.new<u64>()
+    let ready = match prepare(score_value, plan, taps, inserts, inputs, want_tel, mut handles) {
+        .Ok(r) => r,
+        .Err(e) => { close_handles(handles); return .Err(e) },
+    }
+    let res = run_serial(mut ready, { w, l, r => sink(w, l, r) })
+    close_handles(handles)
+    res
 }
 
 priv fn buffers(count: u64, frames: u64) -> Vec<Vec<f32>> {
@@ -3077,8 +3866,8 @@ priv fn buffers(count: u64, frames: u64) -> Vec<Vec<f32>> {
     out
 }
 
-priv fn prepare_retained(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool) -> Result<Prepared, str> {
-    let ready = prepare(score_value, plan, taps, [], inputs, want_tel)?
+priv fn prepare_retained(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, mut handles: Vec<u64>) -> Result<Prepared, str> needs { plugrun.Plugins } {
+    let ready = prepare(score_value, plan, taps, [], inputs, want_tel, mut handles)?
     if mem_add(mem_mul(ready.base.plan_frames * 8u64, taps.len()), inputs.memory_bytes) > MAX_OUTPUT_BYTES {
         return .Err(mem_error("retained nodes"))
     }
@@ -3097,17 +3886,23 @@ priv fn audios(mut left: Vec<Vec<f32>>, mut right: Vec<Vec<f32>>, rate: u64, fra
     .Ok(out)
 }
 
-priv fn collect_inner(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool) -> Result<(Vec<wav.Audio>, std.json.Value), str> {
+priv fn collect_inner(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { plugrun.Plugins } {
     let stems = cache.StemCache.new(0)
     collect_lanes(score_value, plan, taps, inputs, want_tel, mut stems)
 }
 
-priv fn collect_lanes(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, mut stems: cache.StemCache) -> Result<(Vec<wav.Audio>, std.json.Value), str> {
-    let ready = prepare_retained(score_value, plan, taps, inputs, want_tel)?
-    collect_ready(score_value, mut ready, taps.len(), mut stems)
+priv fn collect_lanes(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, mut stems: cache.StemCache) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { plugrun.Plugins } {
+    let handles: Vec<u64> = Vec.new<u64>()
+    let ready = match prepare_retained(score_value, plan, taps, inputs, want_tel, mut handles) {
+        .Ok(r) => r,
+        .Err(e) => { close_handles(handles); return .Err(e) },
+    }
+    let res = collect_ready(score_value, mut ready, taps.len(), mut stems)
+    close_handles(handles)
+    res
 }
 
-priv fn collect_ready(score_value: std.json.Value, mut ready: Prepared, taps: u64, mut stems: cache.StemCache) -> Result<(Vec<wav.Audio>, std.json.Value), str> {
+priv fn collect_ready(score_value: std.json.Value, mut ready: Prepared, taps: u64, mut stems: cache.StemCache) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { plugrun.Plugins } {
     let frames = ready.base.plan_frames
     let rate = ready.base.rate
     let limits = trims(ready.graph, ready.windows, rate)
@@ -3124,17 +3919,25 @@ priv fn collect_ready(score_value: std.json.Value, mut ready: Prepared, taps: u6
     .Ok((audios(mut left, mut right, rate, frames)?, telemetry_json(mut accs)))
 }
 
-priv fn collect_threads(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, threads: u64) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { std.tasks.Tasks } {
+priv fn collect_threads(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, threads: u64) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { std.tasks.Tasks, plugrun.Plugins } {
     let stems = cache.StemCache.new(0)
     collect_lanes_threads(score_value, plan, taps, inputs, want_tel, threads, mut stems)
 }
 
-priv fn collect_lanes_threads(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, threads: u64, mut stems: cache.StemCache) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { std.tasks.Tasks } {
-    let ready = prepare_retained(score_value, plan, taps, inputs, want_tel)?
+priv fn collect_lanes_threads(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, threads: u64, mut stems: cache.StemCache) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { std.tasks.Tasks, plugrun.Plugins } {
+    let handles: Vec<u64> = Vec.new<u64>()
+    let ready = match prepare_retained(score_value, plan, taps, inputs, want_tel, mut handles) {
+        .Ok(r) => r,
+        .Err(e) => { close_handles(handles); return .Err(e) },
+    }
     let levels = mixgraph.levels(ready.mixer)
     let width = if threads == 0 { std.num.min<u64>(std.tasks.Tasks.width(), MAX_THREADS) } else { threads }
     let count = thread_count(width, threads == 0, ready.nodes, levels, ready.end)
-    if count < 2 { return collect_ready(score_value, mut ready, taps.len(), mut stems) }
+    if count < 2 {
+        let res = collect_ready(score_value, mut ready, taps.len(), mut stems)
+        close_handles(handles)
+        return res
+    }
     let lanes = plan_lanes(score_value, ready, mut stems)
     let frames = ready.base.plan_frames
     let rate = ready.base.rate
@@ -3147,8 +3950,8 @@ priv fn collect_lanes_threads(score_value: std.json.Value, plan: std.json.Value,
         append(mut right[w], r)
     }, ready.banks.view_of())
     let accs = match move mixed {
-        .Some(found) => found,
-        .None => return collect_inner(score_value, plan, taps, inputs, want_tel),
+        .Some(found) => { close_handles(handles); found },
+        .None => { close_handles(handles); return collect_inner(score_value, plan, taps, inputs, want_tel) },
     }
     trim_held(limits, mut left, mut right, rate)?
     store_lanes(mut lanes, mut stems)
@@ -3162,12 +3965,12 @@ pub fn retention(plan: std.json.Value, inputs: renderinputs.Inputs) -> Result<u6
     .Ok(std.num.max<u64>(1u64, room / each))
 }
 
-pub fn collect(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs) -> Result<Vec<wav.Audio>, str> {
+pub fn collect(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs) -> Result<Vec<wav.Audio>, str> needs { plugrun.Plugins } {
     let (out, _) = collect_inner(score_value, plan, taps, inputs, false)?
     .Ok(out)
 }
 
-pub fn collect_parallel(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs) -> Result<Vec<wav.Audio>, str> needs { std.tasks.Tasks } {
+pub fn collect_parallel(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs) -> Result<Vec<wav.Audio>, str> needs { std.tasks.Tasks, plugrun.Plugins } {
     let (out, _) = collect_threads(score_value, plan, taps, inputs, false, 0)?
     .Ok(out)
 }
@@ -3198,8 +4001,12 @@ priv fn holds(mut ready: Prepared, device: str) -> Option<u64> {
     .None
 }
 
-pub fn capture(score_value: std.json.Value, plan: std.json.Value, taps: [str], device: str, inputs: renderinputs.Inputs) -> Result<Captured, str> {
-    let ready = prepare_retained(score_value, plan, taps, inputs, true)?
+pub fn capture(score_value: std.json.Value, plan: std.json.Value, taps: [str], device: str, inputs: renderinputs.Inputs) -> Result<Captured, str> needs { plugrun.Plugins } {
+    let handles: Vec<u64> = Vec.new<u64>()
+    let ready = match prepare_retained(score_value, plan, taps, inputs, true, mut handles) {
+        .Ok(r) => r,
+        .Err(e) => { close_handles(handles); return .Err(e) },
+    }
     let frames = ready.base.plan_frames
     let rate = ready.base.rate
     let found = holds(mut ready, device)
@@ -3212,10 +4019,12 @@ pub fn capture(score_value: std.json.Value, plan: std.json.Value, taps: [str], d
     let left = buffers(taps.len(), frames)
     let right = buffers(taps.len(), frames)
     let contain = new_contain(false)
-    let (accs, _) = mix_serial(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.windows, ready.end, { w, l, r =>
+    let mixed = mix_serial(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.windows, ready.end, { w, l, r =>
         append(mut left[w], l)
         append(mut right[w], r)
-    }, mut contain, ready.banks.view_of())?
+    }, mut contain, ready.banks.view_of())
+    close_handles(handles)
+    let (accs, _) = mixed?
     trim_held(limits, mut left, mut right, rate)?
     let audio = audios(mut left, mut right, rate, frames)?
     let telemetry = telemetry_json(mut accs)
@@ -3243,7 +4052,7 @@ pub fn replay(mut capture: Capture, score_value: std.json.Value, plan: std.json.
     let base = capture.ready.base
     if pl.rate != base.rate || pl.from != base.plan_from || pl.until != base.plan_until || pl.frames != base.plan_frames { return .Ok(.None) }
     validate_score_devices(score_value)?
-    let options = routing.Options { sample_rate: rate.to_f64(), plugins: [], ir_frames: [] }
+    let options = routing_options(rate, inputs)
     let graph = match routing.graph_with(score_value, options) {
         .Ok(v) => v,
         .Err(e) => return .Err("ROUTING: ${e}"),
@@ -3262,7 +4071,7 @@ pub fn replay(mut capture: Capture, score_value: std.json.Value, plan: std.json.
     if inserts.len() == 0 { return .Ok(.None) }
     let last = inserts.len() - 1
     if inserts[last].id != capture.device || inserts[last].kind != "stock.limiter" || inserts[last].keyed || device_has_automation(score_value, capture.device) { return .Ok(.None) }
-    let dev = open_device(inserts[last], rate, inputs, score_value, ms_to_frames(inserts[last].latency_ms, rate))?
+    let dev = open_native(inserts[last], rate, inputs, score_value, ms_to_frames(inserts[last].latency_ms, rate))?.dev
     if rack.latency(dev) != rack.latency(capture.ready.nodes[0].slots[0].dev) { return .Ok(.None) }
     capture.ready.nodes[0].slots[0].dev = dev
     capture.ready.nodes[0].slots[0].params = inserts[last].params.clone()
@@ -3289,7 +4098,7 @@ pub fn replay(mut capture: Capture, score_value: std.json.Value, plan: std.json.
             rate: rate, block_start: block_start, plan_from: base.plan_from,
             plan_until: base.plan_until, plan_frames: base.plan_frames, want: true,
         }
-        node_block(mut capture.ready.nodes[0], mut block, mut det_block, mut capture.ready.events, mut sidechains, capture.ready.tm, mc, mut accs, mut lim_states, 0, mut contain, bank.view_of())?
+        node_block_plain(mut capture.ready.nodes[0], mut block, mut det_block, mut capture.ready.events, mut sidechains, capture.ready.tm, mc, mut accs, mut lim_states, 0, mut contain, bank.view_of())?
         match mixgraph.post(mut mixer, "master", block) {
             .Ok(_) => {},
             .Err(e) => return .Err("MIX: ${e}"),
@@ -3321,12 +4130,12 @@ priv fn single(move found: (Vec<wav.Audio>, std.json.Value)) -> Result<(wav.Audi
     .Ok((audio, telemetry))
 }
 
-priv fn render_inner(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, want_tel: bool) -> Result<(wav.Audio, std.json.Value), str> {
+priv fn render_inner(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, want_tel: bool) -> Result<(wav.Audio, std.json.Value), str> needs { plugrun.Plugins } {
     let tap = get_str(plan, "tap", "master")
     single(collect_inner(score_value, plan, [tap], inputs, want_tel)?)
 }
 
-priv fn render_threads(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, want_tel: bool, threads: u64) -> Result<(wav.Audio, std.json.Value), str> needs { std.tasks.Tasks } {
+priv fn render_threads(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, want_tel: bool, threads: u64) -> Result<(wav.Audio, std.json.Value), str> needs { std.tasks.Tasks, plugrun.Plugins } {
     let tap = get_str(plan, "tap", "master")
     single(collect_threads(score_value, plan, [tap], inputs, want_tel, threads)?)
 }
@@ -3554,17 +4363,17 @@ priv fn store_lanes(mut lanes: Vec<Lane>, mut stems: cache.StemCache) {
     }
 }
 
-pub fn render_cached(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, mut stems: cache.StemCache) -> Result<wav.Audio, str> {
+pub fn render_cached(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, mut stems: cache.StemCache) -> Result<wav.Audio, str> needs { plugrun.Plugins } {
     let tap = get_str(plan, "tap", "master")
     let (audio, _) = single(collect_lanes(score_value, plan, [tap], inputs, false, mut stems)?)?
     .Ok(audio)
 }
 
-pub fn render_parallel_cached(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, mut stems: cache.StemCache) -> Result<wav.Audio, str> needs { std.tasks.Tasks } {
+pub fn render_parallel_cached(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, mut stems: cache.StemCache) -> Result<wav.Audio, str> needs { std.tasks.Tasks, plugrun.Plugins } {
     render_cached_threads(score_value, plan, inputs, mut stems, 0)
 }
 
-priv fn render_cached_threads(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, mut stems: cache.StemCache, threads: u64) -> Result<wav.Audio, str> needs { std.tasks.Tasks } {
+priv fn render_cached_threads(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, mut stems: cache.StemCache, threads: u64) -> Result<wav.Audio, str> needs { std.tasks.Tasks, plugrun.Plugins } {
     let tap = get_str(plan, "tap", "master")
     let (audio, _) = single(collect_lanes_threads(score_value, plan, [tap], inputs, false, threads, mut stems)?)?
     .Ok(audio)

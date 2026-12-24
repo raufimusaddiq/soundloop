@@ -897,3 +897,69 @@ pub fn read_state(objects_dir: str, hash: str) -> Result<str, str> needs { std.s
     }
     .Ok(std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard))
 }
+
+priv fn pin_refusal(entry: std.json.Value, device: str, plugin: str, pin: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
+    let format = str_field(entry.clone(), "format")
+    let path = str_field(entry.clone(), "path")
+    if (format != "clap" && format != "vst3") || path.is_empty() || has_nul(path) { return .Ok(()) }
+    let tag = "[device $device, plugin $plugin] "
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return .Err("PLUGIN_MISSING: ${tag}plugin is not available in the inventory; scan or install it, or use frozen audio")
+    }
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(path, MAX_BINARY_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return .Ok(()),
+    }
+    let actual = identity.digest(raw.view_of())
+    for wanted in [field(entry.clone(), "binaryDigest"), pin.clone()] {
+        if wanted.is_null() { continue }
+        let expected = wanted.as_str() ?? wanted.encode()
+        if expected != actual {
+            return .Err("PLUGIN_MISMATCH: ${tag}plugin binary mismatch: expected $expected, actual $actual")
+        }
+    }
+    .Ok(())
+}
+
+pub fn check_pins(home: str, score: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
+    let devices = items_of(field(score.clone(), "devices"))
+    let any = false
+    for i in 0..devices.len() {
+        if str_field(devices[i].clone(), "type") == "plugin" { any = true }
+    }
+    if !any { return .Ok(()) }
+    let path = std.path.join(std.path.join(home, "plugins"), "inventory.json")
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .Ok(()),
+    }
+    let entries = items_of(field(std.json.Value.parse(text) ?? .Null, "plugins"))
+    let live: Set<str> = Set.new()
+    for chain in items_of(field(score.clone(), "chains")) {
+        for id in items_of(field(chain, "order")) {
+            let _ = live.insert(id.as_str() ?? "")
+        }
+    }
+    let frozen: Set<str> = Set.new()
+    for track in items_of(field(score.clone(), "tracks")) {
+        for id in items_of(field(field(field(track, "frozen"), "chain"), "order")) {
+            let device = id.as_str() ?? ""
+            if !live.contains(device) { let _ = frozen.insert(device.clone()) }
+        }
+    }
+    for i in 0..devices.len() {
+        let device = devices[i].clone()
+        if str_field(device.clone(), "type") != "plugin" { continue }
+        let id = str_field(device.clone(), "id")
+        if frozen.contains(id) { continue }
+        let plugin = str_field(device.clone(), "plugin")
+        for j in 0..entries.len() {
+            if str_field(entries[j].clone(), "id") != plugin { continue }
+            if str_field(entries[j].clone(), "status") == "ok" { pin_refusal(entries[j].clone(), id, plugin, field(device.clone(), "binaryDigest"))? }
+            break
+        }
+    }
+    .Ok(())
+}

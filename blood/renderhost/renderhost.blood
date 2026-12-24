@@ -42,13 +42,13 @@ priv fn inputs_of(mut host: publication.Host, home: str, dir: str, score: std.js
 }
 
 priv fn remember(mut host: publication.Host, move material: str, move inputs: renderinputs.Inputs) {
-    if inputs.memory_bytes <= MEMO_BYTES {
+    if inputs.plugins.is_empty() && inputs.memory_bytes <= MEMO_BYTES {
         host.memo_key = material
         host.memo = .Some(inputs)
     }
 }
 
-pub fn call(mut host: publication.Host, home: str, name: str, args: std.json.Value, blocks: cache.BlockCache) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+pub fn call(mut host: publication.Host, home: str, name: str, args: std.json.Value, blocks: cache.BlockCache) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
     if name != "plan" && name != "phase" && name != "bounce" { return .Err("UNKNOWN_COMMAND: Unknown command $name") }
     let session = text(args, "session")
     let head = store.head(home, session)?
@@ -61,7 +61,8 @@ pub fn call(mut host: publication.Host, home: str, name: str, args: std.json.Val
         let inputs = renderinputs.metadata(home, dir, score, 48000)?
         let plan = planner.plan(score, options, inputs)?
         progress.record(dir, revision, .None, "plan", .Bool { value: true })?
-        return .Ok(merge("revision", .Str { value: revision }, plan))
+        let plan_warnings: Vec<str> = planner.mix_warnings(home.clone(), score.clone())
+        return .Ok(with_warnings(plan_warnings, merge("revision", .Str { value: revision }, plan)))
     }
     if name == "phase" {
         let inputs = renderinputs.collect(home, dir, score, 48000)?
@@ -72,12 +73,14 @@ pub fn call(mut host: publication.Host, home: str, name: str, args: std.json.Val
     }
     let (material, inputs) = inputs_of(mut host, home, dir, score, args)?
     let plan = planner.bounce_plan(score, options, inputs)?
+    let bounce_warnings: Vec<str> = planner.mix_warnings(home.clone(), score.clone())
+    if value(args, "verifyCache").as_bool() == .Some(true) { planner.assert_deterministic(home.clone(), score.clone())? }
     let result = offline.bounce(mut host, dir, revision, score, plan, args, inputs)?
     remember(mut host, move material, move inputs)
-    .Ok(merge("blockCache", cataloghost.block_stats(blocks), result))
+    .Ok(with_warnings(bounce_warnings, merge("blockCache", cataloghost.block_stats(blocks), result)))
 }
 
-pub fn call_parallel(mut host: publication.Host, home: str, name: str, args: std.json.Value, blocks: cache.BlockCache) -> Result<std.json.Value, str> needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn call_parallel(mut host: publication.Host, home: str, name: str, args: std.json.Value, blocks: cache.BlockCache) -> Result<std.json.Value, str> needs { std.sys.Fs, std.tasks.Tasks, plugrun.Plugins } {
     if name != "bounce" { return call(mut host, home, name, args, blocks) }
     let session = text(args, "session")
     let head = store.head(home, session)?
@@ -87,7 +90,24 @@ pub fn call_parallel(mut host: publication.Host, home: str, name: str, args: std
     let dir = paths.session_dir(std.path.join(home, "sessions"), session)?
     let (material, inputs) = inputs_of(mut host, home, dir, score, args)?
     let plan = planner.bounce_plan(score, plan_args(args), inputs)?
+    let bounce_warnings: Vec<str> = planner.mix_warnings(home.clone(), score.clone())
+    if value(args, "verifyCache").as_bool() == .Some(true) { planner.assert_deterministic(home.clone(), score.clone())? }
     let result = offline.bounce_parallel(mut host, dir, revision, score, plan, args, inputs)?
     remember(mut host, move material, move inputs)
-    .Ok(merge("blockCache", cataloghost.block_stats(blocks), result))
+    .Ok(with_warnings(bounce_warnings, merge("blockCache", cataloghost.block_stats(blocks), result)))
+}
+
+priv fn with_warnings(warnings: Vec<str>, value: std.json.Value) -> std.json.Value {
+    if warnings.is_empty() { return value.clone() }
+    let out = std.json.object()
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { out.push(keys.get(i).clone(), values.get(i).clone()) }
+        },
+        _ => {},
+    }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..warnings.len() { items.push(.Str { value: warnings[i].clone() }) }
+    out.push("warnings", .List { items: items })
+    out.finish()
 }

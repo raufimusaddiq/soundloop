@@ -431,6 +431,43 @@ priv fn bad_intent_details(message: str) -> Option<std.json.Value> {
     .Some(details.finish())
 }
 
+
+priv fn plugin_error_details(code: str, message: str, details: std.json.Value) -> std.json.Value {
+    if !(code == "PLUGIN_MISSING" || code == "PLUGIN_MISMATCH" || code == "PLUGIN_CRASHED" || code == "PLUGIN_TIMEOUT") {
+        return details.clone()
+    }
+    if details.is_object() { return details.clone() }
+    let out = std.json.object()
+    if message.starts_with("[device ") {
+        let close: u64 = message.find("] ") ?? message.len()
+        if close > 8u64 && close <= message.len() {
+            let inside: str = message[8u64..close].clone()
+            let sep: u64 = inside.find(", plugin ") ?? inside.len()
+            if sep > 0u64 && sep + 9u64 < inside.len() {
+                let device: str = inside[0u64..sep].clone()
+                let plugin: str = inside[sep + 9u64..inside.len()].clone()
+                out.push("device", .Str { value: device })
+                out.push("plugin", .Str { value: plugin })
+            }
+        }
+    }
+    if code == "PLUGIN_MISMATCH" {
+        let marker: str = "plugin binary mismatch: expected "
+        let at: u64 = message.find(marker) ?? message.len()
+        if at < message.len() {
+            let rest: str = message[at + marker.len()..message.len()].clone()
+            let sep: u64 = rest.find(", actual ") ?? rest.len()
+            if sep > 0u64 && sep + 9u64 < rest.len() {
+                let expected: str = rest[0u64..sep].clone()
+                let actual: str = rest[sep + 9u64..rest.len()].clone()
+                out.push("expected", .Str { value: expected })
+                out.push("actual", .Str { value: actual })
+            }
+        }
+    }
+    out.finish()
+}
+
 pub fn project(reason: str, head: str) -> std.json.Value ensures { r => r.is_object() } {
     project_details(reason, head, .Null)
 }
@@ -470,5 +507,5 @@ pub fn project_details(reason: str, head: str, details: std.json.Value) -> std.j
             }
         }
     }
-    public_error(code, message, head, resolved)
+    public_error(code, message, head, plugin_error_details(code.clone(), message.clone(), resolved))
 }

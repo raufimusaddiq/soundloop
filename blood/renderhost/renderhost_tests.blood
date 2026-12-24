@@ -142,6 +142,7 @@ priv fn check_audio_summary(audio: wav.Audio, expected: std.json.Value, label: s
 }
 
 test "native-renderhost-matches-legacy-renderinputs-bounces" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let fixture = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/renderinputs.json")?)?
         let cases = fixture.get("cases")?
@@ -224,9 +225,11 @@ test "native-renderhost-matches-legacy-renderinputs-bounces" {
             for e in errors { std.test.fail_msg(e) }
         }
     }
+    }
 }
 
 test "native-renderhost-phase-uses-renderinputs" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let fixture = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/renderinputs.json")?)?
         let row = fixture.get("cases")?.at(0)?
@@ -261,9 +264,11 @@ test "native-renderhost-phase-uses-renderinputs" {
         assert result.get("onset")?.get("correlation")?.as_f64().is_some()
         assert result.get("lowPassHz")?.as_u64() == .Some(120u64)
     }
+    }
 }
 
 test "native-renderhost-e2e-renderinputs-cases" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let fixture = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/inputs_e2e.json")?)?
         let cases = fixture.get("cases")?
@@ -316,13 +321,14 @@ test "native-renderhost-e2e-renderinputs-cases" {
             for e in errors { std.test.fail_msg(e) }
         }
     }
+    }
 }
 
 priv fn edit_score(pitch: u64, preset: str, bell: u64) -> std.json.Value {
     std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":240,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":96,\"pitch\":$pitch,\"velocity\":100}]},{\"id\":\"q\",\"length\":240,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":96,\"pitch\":67,\"velocity\":90}]}],\"tracks\":[{\"id\":\"a\",\"name\":\"a\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"b\",\"name\":\"b\",\"clips\":[{\"pattern\":\"q\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"da\",\"type\":\"stock.multisampler\",\"preset\":\"$preset\",\"params\":{}},{\"id\":\"db\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"eq\",\"type\":\"stock.eq\",\"params\":{\"bellGainDb\":$bell}}],\"chains\":[{\"id\":\"ca\",\"owner\":\"a\",\"order\":[\"da\"]},{\"id\":\"cb\",\"owner\":\"b\",\"order\":[\"db\"]},{\"id\":\"cm\",\"owner\":\"master\",\"order\":[\"eq\"]}]}") ?? .Null
 }
 
-priv fn bounced(mut host: publication.Host, home: str, session: str, verify_cache: bool) -> str needs { std.sys.Fs, std.test.Asserts } {
+priv fn bounced(mut host: publication.Host, home: str, session: str, verify_cache: bool) -> str needs { std.sys.Fs, std.test.Asserts, plugrun.Plugins } {
     let args = std.json.object()
     args.push("session", .Str { value: session.clone() })
     if verify_cache { args.push("verifyCache", .Bool { value: true }) }
@@ -335,7 +341,7 @@ priv fn bounced(mut host: publication.Host, home: str, session: str, verify_cach
     }
 }
 
-priv fn warm_matches_fresh(home: str, edits: Vec<std.json.Value>, verify_at: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.test.Asserts } {
+priv fn warm_matches_fresh(home: str, edits: Vec<std.json.Value>, verify_at: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.test.Asserts, plugrun.Plugins } {
     if store.create(home, "warm", edits[0]) is .Err(why) { std.test.fail_msg(why) }
     let warm = publication.Host.new()
     let first = bounced(mut warm, home, "warm", false)
@@ -357,22 +363,26 @@ priv fn warm_matches_fresh(home: str, edits: Vec<std.json.Value>, verify_at: u64
 }
 
 test "native-renderhost-warm-bounces-after-note-and-effect-edits-match-fresh-hosts" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         warm_matches_fresh(temp.path(), [edit_score(36, "stock.kit", 1), edit_score(38, "stock.kit", 1), edit_score(38, "stock.kit", 4)], 2)
     }
+    }
 }
 
 test "native-renderhost-warm-bounce-after-a-preset-edit-matches-a-fresh-host" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         warm_matches_fresh(temp.path(), [edit_score(60, "stock.kit", 1), edit_score(60, "stock.winds", 1)], 1)
     }
+    }
 }
 
-priv fn refused(mut host: publication.Host, home: str) -> str needs { std.sys.Fs } {
+priv fn refused(mut host: publication.Host, home: str) -> str needs { std.sys.Fs, plugrun.Plugins } {
     let args = std.json.object()
     args.push("session", .Str { value: "clip" })
     match call(mut host, home, "bounce", args.finish(), cache.BlockCache.default()) {
@@ -382,6 +392,7 @@ priv fn refused(mut host: publication.Host, home: str) -> str needs { std.sys.Fs
 }
 
 test "native-renderhost-warm-bounce-notices-a-damaged-or-missing-sample" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -406,5 +417,6 @@ test "native-renderhost-warm-bounce-notices-a-damaged-or-missing-sample" {
         assert refused(mut host, home) != ""
         std.sys.Fs.write_atomic(path, good.view_of())?
         assert bounced(mut host, home, "clip", false) == first
+    }
     }
 }

@@ -1,12 +1,15 @@
 namespace application
 
 test "native-application-session-home" {
+    provide { plugrun.Unavailable } {
     assert root("/tmp/scores", "") == "/tmp/scores/.soundloop"
     assert root("/tmp/scores", "alt/../home") == "/tmp/scores/home"
     assert root("/tmp/scores", "/library") == "/library"
+    }
 }
 
 test "native-application-redacts-physical-and-configured-roots" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.MemFs, std.sys.Env.Empty } {
         std.sys.Fs.make_dir_all("/data/store")?
         std.sys.Fs.make_dir_all("/work")?
@@ -15,9 +18,11 @@ test "native-application-redacts-physical-and-configured-roots" {
         let public = safe_error(move reason, "/work/alternate", "/work")
         assert public.get("message")?.as_str() == .Some("could not open <home>/session, <home>/session or <repo>/copy")
     }
+    }
 }
 
 test "native-application-dispatch-matches-discovery" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
         let args = std.json.object().finish()
         let runtime = new_runtime()
@@ -31,6 +36,7 @@ test "native-application-dispatch-matches-discovery" {
         assert accepts("plugins.scan") && accepts("scan-plugins")
         assert accepts("soundfont-list") && accepts("soundfont-import")
         assert dispatch("/absent", "workflow", args, mut runtime).is_ok()
+    }
     }
 }
 

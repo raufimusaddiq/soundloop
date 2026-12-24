@@ -66,7 +66,7 @@ priv fn error_text(v: std.json.Value) -> str {
 }
 
 priv fn check(mut session: Session, home: str, tool: str, args: std.json.Value, expected: std.json.Value)
-    needs { std.test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    needs { std.test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Env, plugrun.Plugins } {
     match call(mut session, home, tool, args) {
         .Ok(value) => {
             if !approx_equal(value, expected) {
@@ -78,7 +78,7 @@ priv fn check(mut session: Session, home: str, tool: str, args: std.json.Value, 
 }
 
 priv fn check_error(mut session: Session, home: str, tool: str, args: std.json.Value, expected: str)
-    needs { std.test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    needs { std.test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Env, plugrun.Plugins } {
     match call(mut session, home, tool, args) {
         .Ok(value) => std.test.fail_msg("${tool} unexpectedly succeeded: ${value.encode()}"),
         .Err(reason) => {
@@ -90,7 +90,7 @@ priv fn check_error(mut session: Session, home: str, tool: str, args: std.json.V
 }
 
 priv fn ok_call(mut session: Session, home: str, tool: str, args: std.json.Value)
-    -> std.json.Value needs { std.test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    -> std.json.Value needs { std.test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Env, plugrun.Plugins } {
     match call(mut session, home, tool, args) {
         .Ok(value) => value,
         .Err(reason) => {
@@ -125,6 +125,7 @@ priv fn commit_on(home: str, id: str, base: str, request: str, score: std.json.V
 }
 
 test "native-transporthost-fixture" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
         let data: std.json.Value = parse_json(std.sys.Fs.read_text("../fixtures/blood/transporthost.json")?)
         let expected: std.json.Value = field(data, "expected")
@@ -224,9 +225,11 @@ test "native-transporthost-fixture" {
         assert field(null_status, "activeSlot").as_i64() == .Some(0i64)
         assert field(null_status, "durationTicks").as_u64() == .Some(3840u64)
     }
+    }
 }
 
 test "native-transporthost-validation" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
         let session: Session = Session.new()
         assert handles("transport.status") && handles("transport.play") && handles("transport.seek") && handles("transport.loop") && handles("transport.swap")
@@ -241,9 +244,11 @@ test "native-transporthost-validation" {
         check(mut session, "/h", "transport.status", parse_json("{\"session\":\"nope\"}"), parse_json("{\"open\":false}"))
         check_error(mut session, "/h", "transport.swap", parse_json("{\"session\":\"nope\",\"fromBar\":1,\"untilBar\":2,\"device\":\"offline\"}"), "UNKNOWN_SESSION: no session nope")
     }
+    }
 }
 
 test "native-transporthost-swap-with-audio-clip-and-close" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
         let fixture = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/inputs_e2e.json")?)?
         let cases = fixture.get("cases")?
@@ -285,9 +290,11 @@ test "native-transporthost-swap-with-audio-clip-and-close" {
         close(mut session, name)
         check(mut session, home, "transport.status", parse_json("{\"session\":\"${name}\"}"), parse_json("{\"open\":false}"))
     }
+    }
 }
 
 test "native-transporthost-close-releases-and-caps-entries" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
         std.sys.Env.Test.set("TMPDIR", "/")
         let home = "/home"
@@ -317,5 +324,6 @@ test "native-transporthost-close-releases-and-caps-entries" {
         assert session.entries.len() == 255u64
         let closed = ok_call(mut session, home, "transport.status", parse_json("{\"session\":\"new\"}"))
         assert (closed.get("open") ?? .Null).as_bool() == .Some(false)
+    }
     }
 }

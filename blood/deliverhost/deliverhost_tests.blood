@@ -242,7 +242,7 @@ priv fn check_audio_summary(audio: wav.Audio, expected: std.json.Value, label: s
     }
 }
 
-priv fn render_film_stem(score: std.json.Value, inputs: renderinputs.Inputs, tap: str, until: u64) -> Result<wav.Audio, str> {
+priv fn render_film_stem(score: std.json.Value, inputs: renderinputs.Inputs, tap: str, until: u64) -> Result<wav.Audio, str> needs { plugrun.Plugins } {
     let pa: std.json.ObjectBuilder = std.json.object()
     pa.push("sampleRate", std.json.Value.from_u64(48000u64))
     pa.push("tap", .Str { value: tap.clone() })
@@ -252,6 +252,7 @@ priv fn render_film_stem(score: std.json.Value, inputs: renderinputs.Inputs, tap
 }
 
 test "native-deliverhost-handles" {
+    provide { plugrun.Unavailable } {
     assert deliverhost.handles("master")
     assert deliverhost.handles("deliver")
     assert deliverhost.handles("film")
@@ -260,9 +261,11 @@ test "native-deliverhost-handles" {
     assert deliverhost.handles("audibility")
     assert !deliverhost.handles("bounce")
     assert !deliverhost.handles("")
+    }
 }
 
 test "native-deliverhost-rejects-unknown-and-bad-session" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -281,9 +284,11 @@ test "native-deliverhost-rejects-unknown-and-bad-session" {
         let rev_err: str = err_of(deliverhost.call(mut host, home, "film", bad_rev))
         assert rev_err == strf(errors_v, "badRevision")
     }
+    }
 }
 
 test "native-deliverhost-deliver-matches-oracle" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -319,9 +324,11 @@ test "native-deliverhost-deliver-matches-oracle" {
         let early_result: std.json.Value = ok_of(deliverhost.call(mut host, home, "deliver", early))
         assert (early_result.get("ready") ?? .Null).as_bool() == .Some(false)
     }
+    }
 }
 
 test "native-deliverhost-film-matches-oracle-metadata" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -368,9 +375,11 @@ test "native-deliverhost-film-matches-oracle-metadata" {
         let bad_tracks: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"tracks\":[\"lead\",\"lead\"]}")?
         assert err_of(deliverhost.call(mut host, home, "film", bad_tracks)) == strf(errors_v, "badTracks")
     }
+    }
 }
 
 test "native-deliverhost-probe-matches-oracle-core-and-options" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -397,9 +406,11 @@ test "native-deliverhost-probe-matches-oracle-core-and-options" {
         let too_many: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"chain\":[{\"id\":\"1\",\"type\":\"stock.gain\"},{\"id\":\"2\",\"type\":\"stock.gain\"},{\"id\":\"3\",\"type\":\"stock.gain\"},{\"id\":\"4\",\"type\":\"stock.gain\"},{\"id\":\"5\",\"type\":\"stock.gain\"},{\"id\":\"6\",\"type\":\"stock.gain\"},{\"id\":\"7\",\"type\":\"stock.gain\"},{\"id\":\"8\",\"type\":\"stock.gain\"},{\"id\":\"9\",\"type\":\"stock.gain\"},{\"id\":\"10\",\"type\":\"stock.gain\"},{\"id\":\"11\",\"type\":\"stock.gain\"},{\"id\":\"12\",\"type\":\"stock.gain\"},{\"id\":\"13\",\"type\":\"stock.gain\"},{\"id\":\"14\",\"type\":\"stock.gain\"},{\"id\":\"15\",\"type\":\"stock.gain\"},{\"id\":\"16\",\"type\":\"stock.gain\"},{\"id\":\"17\",\"type\":\"stock.gain\"}]}")?
         assert err_of(deliverhost.call(mut host, home, "probe", too_many)) == strf(errors_v, "probeChain")
     }
+    }
 }
 
 test "native-deliverhost-contribution-matches-oracle-core" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -434,9 +445,11 @@ test "native-deliverhost-contribution-matches-oracle-core" {
         let missing_effect: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"fromBar\":1,\"untilBar\":2,\"effect\":\"nope\"}")?
         assert err_of(deliverhost.call(mut host, home, "audibility", missing_effect)) == strf(errors_v, "contributionEffect")
     }
+    }
 }
 
 test "native-deliverhost-master-matches-oracle" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -452,9 +465,11 @@ test "native-deliverhost-master-matches-oracle" {
             .Err(e) => std.test.fail_msg(e),
         }
     }
+    }
 }
 
 test "native-deliverhost-master-validates-and-reports-noncompliance" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -487,10 +502,12 @@ test "native-deliverhost-master-validates-and-reports-noncompliance" {
             .Err(e) => std.test.fail_msg(e),
         }
     }
+    }
 }
 
 
 test "native-deliverhost-master-limiter-active-and-idle" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -511,9 +528,11 @@ test "native-deliverhost-master-limiter-active-and-idle" {
         assert ((idle_gr.get("maxDb") ?? .Null).as_f64() ?? 1.0) == 0.0
         assert ((idle_gr.get("activeShare") ?? .Null).as_f64() ?? 1.0) == 0.0
     }
+    }
 }
 
 test "native-deliverhost-master-partial-stages" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -549,9 +568,11 @@ test "native-deliverhost-master-partial-stages" {
             assert (det.get("suggestions") ?? .Null).len() == 1u64
         }
     }
+    }
 }
 
 test "native-deliverhost-probe-source-and-harmonics" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -571,9 +592,11 @@ test "native-deliverhost-probe-source-and-harmonics" {
         let bad: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"source\":\"function voice( {\",\"seconds\":0.1}")?
         assert err_of(deliverhost.call(mut host, home, "probe", bad)).starts_with("ERROR:")
     }
+    }
 }
 
 test "native-deliverhost-contribution-audibility-bands" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -591,9 +614,11 @@ test "native-deliverhost-contribution-audibility-bands" {
         compare_value(a.get("audibility") ?? .Null, ea.get("audibility") ?? .Null, "audibility.audibility")
         compare_value(a.get("bands") ?? .Null, ea.get("bands") ?? .Null, "audibility.bands")
     }
+    }
 }
 
 test "native-deliverhost-film-stem-audio-matches-oracle" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -614,9 +639,11 @@ test "native-deliverhost-film-stem-audio-matches-oracle" {
         let master: wav.Audio = match render_film_stem(score, inputs, "master", until) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); wav.Audio { rate: 48000u64, channels: Vec.new<Vec<f32>>() } } }
         check_audio_summary(master, fa.get("master") ?? .Null, "filmMaster")
     }
+    }
 }
 
 test "native-deliverhost-probe-sampler-preset-keys-six-notes" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -629,9 +656,11 @@ test "native-deliverhost-probe-sampler-preset-keys-six-notes" {
         let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "probe", args))
         compare_multisampler(result, fx.get("probeSamplerKeys") ?? .Null, "probeSamplerKeys")
     }
+    }
 }
 
 test "native-deliverhost-probe-sampler-keyswitch-articulation" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -644,9 +673,11 @@ test "native-deliverhost-probe-sampler-keyswitch-articulation" {
         let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "probe", args))
         compare_multisampler(result, fx.get("probeSamplerKeyswitch") ?? .Null, "probeSamplerKeyswitch")
     }
+    }
 }
 
 test "native-deliverhost-probe-sampler-inline-round-robin-release" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -660,9 +691,11 @@ test "native-deliverhost-probe-sampler-inline-round-robin-release" {
         let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "probe", args))
         compare_multisampler(result, fx.get("probeSamplerRoundRobin") ?? .Null, "probeSamplerRoundRobin")
     }
+    }
 }
 
 test "native-deliverhost-probe-sampler-inline-unsupported-opcode" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -675,9 +708,11 @@ test "native-deliverhost-probe-sampler-inline-unsupported-opcode" {
         let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "probe", args))
         compare_multisampler(result, fx.get("probeSamplerOpcode") ?? .Null, "probeSamplerOpcode")
     }
+    }
 }
 
 test "native-deliverhost-probe-sampler-sfz-asset" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -695,9 +730,11 @@ test "native-deliverhost-probe-sampler-sfz-asset" {
         let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "probe", args))
         compare_multisampler(result, fx.get("probeSamplerAsset") ?? .Null, "probeSamplerAsset")
     }
+    }
 }
 
 test "native-deliverhost-sampler-asset-cases" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -729,9 +766,11 @@ test "native-deliverhost-sampler-asset-cases" {
         let master_result: std.json.Value = ok_of(deliverhost.call(mut host, home, "master", master_args))
         compare_value(master_result, smp.get("master") ?? .Null, "masterSampler")
     }
+    }
 }
 
 test "native-deliverhost-film-sampler-fixture" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -774,8 +813,10 @@ test "native-deliverhost-film-sampler-fixture" {
         let bytes = std.sys.Fs.read(std.path.join("${home}/sessions/test", strf(result, "name")))?
         assert identity.digest(bytes.view_of()) == archive_id
     }
+    }
 }
 test "native-deliverhost-film-without-tracks-exports-the-master" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -798,9 +839,11 @@ test "native-deliverhost-film-without-tracks-exports-the-master" {
             compare_value(stem.get(key) ?? .Null, wanted.get(key) ?? .Null, "filmMaster.stem.${key}")
         }
     }
+    }
 }
 
 test "native-probe-rejects-mixed-chain-and-reports-note-range-fields" {
+    provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -837,10 +880,11 @@ test "native-probe-rejects-mixed-chain-and-reports-note-range-fields" {
         let tips = details.get("suggestions")?
         assert (tips.at(0) ?? .Null).as_str() == .Some("Set duration to 192 or less, or lengthen pattern \"probe-pattern\" to 240.")
     }
+    }
 }
 
 test "native-deliverhost-master-refuses-an-oversized-song-before-rendering" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, plugrun.Unavailable } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home = temp.path()
