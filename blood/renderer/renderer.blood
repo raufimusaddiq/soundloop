@@ -3375,7 +3375,8 @@ priv fn mix_lanes(
                     if !run_job(mut groups[level][j], tm, base, start, count, banks) { groups[level][j].failed = true }
                 }
             }
-            let chunk = std.num.max<u64>(1, groups[level].len() / (threads * 4))
+            let jobs = groups[level].len()
+            let chunk = if threads >= jobs { 1u64 } else { (jobs + threads - 1) / threads }
             std.tasks.par_for_chunks_mut(mut groups[level], chunk, { _, part =>
                 for j in 0..part.len() {
                     if !part[j].skip && !job_has_plugin(part[j].node) {
@@ -4476,9 +4477,9 @@ pub fn render_cached_reporting(score_value: std.json.Value, plan: std.json.Value
     .Ok(audio)
 }
 
-pub fn render_parallel_cached(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, mut stems: cache.StemCache, disk: Disk, mut stolen: Vec<faults.Stolen>) -> Result<wav.Audio, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
+pub fn render_parallel_cached(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, mut stems: cache.StemCache, mut stolen: Vec<faults.Stolen>) -> Result<wav.Audio, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let tap = get_str(plan, "tap", "master")
-    let (audio, _) = single(collect_lanes_threads(score_value, plan, [tap], inputs, false, 0, mut stems, disk, mut stolen)?)?
+    let (audio, _) = single(collect_lanes_threads(score_value, plan, [tap], inputs, false, 0, mut stems, Disk.off(), mut stolen)?)?
     .Ok(audio)
 }
 
