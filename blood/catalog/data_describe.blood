@@ -214,6 +214,57 @@ priv const DESCRIBE_JSON: str = r####"{
           "compare",
           "rules"
         ]
+      },
+      {
+        "topic": "acoustic",
+        "question": "Should a real instrument be a recording or PsychoScript, and how do I build one that is believable?",
+        "tools": [
+          "capabilities",
+          "sfz.import",
+          "samples",
+          "dsl",
+          "probe",
+          "compare"
+        ]
+      },
+      {
+        "topic": "resonance",
+        "question": "How do I tune and damp a waveguide or filter without guessing?",
+        "tools": [
+          "lab",
+          "dsl",
+          "probe"
+        ]
+      },
+      {
+        "topic": "envelopes",
+        "question": "What do adsr, legato and note endings really do?",
+        "tools": [
+          "dsl",
+          "plan",
+          "bounce",
+          "sheet",
+          "transients"
+        ]
+      },
+      {
+        "topic": "budget",
+        "question": "Will this patch fit the 50000 operations limit, and how much polyphony does it need?",
+        "tools": [
+          "dsl",
+          "probe",
+          "bounce"
+        ]
+      },
+      {
+        "topic": "sections",
+        "question": "How do I make one track sound like several players?",
+        "tools": [
+          "dsl",
+          "probe",
+          "layers",
+          "contribution"
+        ]
       }
     ],
     "use": "guide <topic> or guide {topic}. Follow the evidence back to any stage. Set textOnly:true to omit MCP attachments without losing numeric results.",
@@ -302,7 +353,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "guide": {
-      "description": "Start here for production decisions. Omit topic to discover all topics, including timeline, plugins, vocals and delivery. Use textOnly:true on media tools to omit MCP attachments.",
+      "description": "Start here for production decisions. Omit topic to discover all topics, including sound design, timeline, plugins, vocals and delivery. Use textOnly:true on media tools to omit MCP attachments.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3190,7 +3241,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "bounce": {
-      "description": "Render after preflight. Default length includes tails. For exact duration set untilFrame (seconds × 48000 from frame zero). Default float32; optionally pcm24. onNonFinite \"abort\" (default) throws on any NaN/Infinity; \"contain\" zeroes the offending block, resets the device, keeps rendering and reports nonFinite findings. verifyCache:true checks the output bytes against an independent render with no scheduler, stem or block cache before publishing (deterministic devices only). blockCache reports cumulative host-lifetime block-cache stats, not per-render counts. Next run review.",
+      "description": "Render after preflight. Default length includes effect tails but not the release of a dsl instrument: set untilFrame past it (guide envelopes). For exact duration set untilFrame (seconds × 48000 from frame zero). Default float32; optionally pcm24. onNonFinite \"abort\" (default) throws on any NaN/Infinity; \"contain\" zeroes the offending block, resets the device, keeps rendering and reports nonFinite findings. verifyCache:true checks the output bytes against an independent render with no scheduler, stem or block cache before publishing (deterministic devices only). blockCache reports cumulative host-lifetime block-cache stats, not per-render counts. Next run review.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3952,7 +4003,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "dsl": {
-      "description": "Author or adapt custom PsychoScript instruments or effects for a brief-specific signature sound. Use patches and patch as references to adapt; don't ship library patches at defaults. Compile-check here, then probe to audition. Compile-check numeric PsychoScript DSP (CRLF tolerated). voice(v,p,s,d) returns mono or stereo [outL,outR]; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.duration, v.releaseAge, v.voiceId (slot index), v.pitch (scheduled MIDI note number, not Hz), v.bendCents (per-note bend ramp; already applied to v.freq), v.expression (per-note gain ramp; applied to the output automatically), v.sr, v.gate, v.bpm, and expression v.bend (semitones), v.expr (CC11, default 1), v.mod (CC1), v.pressure, v.bright (CC74, default 0.5), v.sustain (CC64 pedal 0/1; holds notes past note-off), v.legato, v.pan (-1..1). Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numbers or fixed numeric arrays: s.bank[i], 1..256 entries, integer indices), delays (sizes), polyphony, tables (read-only wavetables: \"builtin:analog_morph\" | \"asset:<sha256>\" | {asset|builtin,frames}; add t as the last voice/process parameter, then readTable(t.wt, phase) / readTable2D(t.wt, morph, phase), 4-point Hermite, phase wraps, morph clamps). Math, whiteNoise(), noise(), pinkNoise(), fract, clamp, adsr(v,a,d,s,r), expAdsr(v,a,d,s,r), svf(d.line,x,hz,res,mode), ladder(d.line,x,hz,res,drive), resonate, waveguide, reflect, coupledBody. See lab for modeling. source may be a built-in patch name (\"rhodes_tine\") or \"patch:rhodes_tine\".",
+      "description": "Author or adapt custom PsychoScript instruments or effects: synths, textures, effects, special colours, or acoustic sounds when recordings are not allowed (guide acoustic). Use patches and patch as references to adapt; don't ship library patches at defaults. Compile-check here, then probe to audition. Compile-check numeric PsychoScript DSP (CRLF tolerated). voice(v,p,s,d) returns mono or stereo [outL,outR]; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.duration, v.releaseAge, v.voiceId (slot index), v.pitch (scheduled MIDI note number, not Hz), v.bendCents (per-note bend ramp; already applied to v.freq), v.expression (per-note gain ramp; applied to the output automatically), v.sr, v.gate, v.bpm, and expression v.bend (semitones), v.expr (CC11, default 1), v.mod (CC1), v.pressure, v.bright (CC74, default 0.5), v.sustain (CC64 pedal 0/1; holds notes past note-off), v.legato, v.pan (-1..1). Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numbers or fixed numeric arrays: s.bank[i], 1..256 entries, integer indices), delays (sizes), polyphony, tables (read-only wavetables: \"builtin:analog_morph\" | \"asset:<sha256>\" | {asset|builtin,frames}; add t as the last voice/process parameter, then readTable(t.wt, phase) / readTable2D(t.wt, morph, phase), 4-point Hermite, phase wraps, morph clamps). Math, whiteNoise(), noise(), pinkNoise(), fract, clamp, adsr(v,a,d,s,r), expAdsr(v,a,d,s,r), svf(d.line,x,hz,res,mode), ladder(d.line,x,hz,res,drive), resonate, waveguide, reflect, coupledBody. See lab for modeling, and guide resonance, envelopes, budget, acoustic and sections for measured behaviour with tested examples. source may be a built-in patch name (\"rhodes_tine\") or \"patch:rhodes_tine\".",
       "inputSchema": {
         "type": "object",
         "properties": {
