@@ -91,7 +91,19 @@ priv fn dispatch(mut host: Host, req: std.json.Value, mut reader: Reader) -> (bo
     }
 }
 
+const RLIMIT_CORE: i32 = 4i32
+
+priv fn skip_crash_reports() needs { VstSys, std.Unsafe } {
+    let limits: u64 = VstSys.malloc(16u64)
+    if limits == 0u64 { return }
+    st_u64(limits, 1u64)
+    st_u64(limits + 8u64, 1u64)
+    let _ = VstSys.setrlimit(RLIMIT_CORE, limits)
+    VstSys.free(limits)
+}
+
 priv fn serve() -> u8 needs { VstCall, VstSys, std.Unsafe, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    skip_crash_reports()
     let host: Host = Host.new()
     host.state_dir = std.sys.Env.var("SOUNDLOOP_STATE_DIR")
     let reader: Reader = Reader.new()
