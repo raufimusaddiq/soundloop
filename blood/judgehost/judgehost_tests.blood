@@ -201,14 +201,56 @@ priv fn synth_wav() -> Vec<u8> {
     b.into_vec()
 }
 
+priv fn long_wav() -> Vec<u8> {
+    let samples: Vec<u16> = Vec.with_capacity(96000u64)
+    for i in 0..96000u64 {
+        let amp: u64 = if i < 48000u64 { 8000u64 } else { 24000u64 }
+        let v: u64 = if i % 2u64 == 0u64 { 32768u64 + amp } else { 32768u64 - amp }
+        samples.push(v.to_u16())
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192044u64)
+    let tag: [u8; 4] = ['R', 'I', 'F', 'F']
+    for x in tag { b.push_byte(x) }
+    let data_size: u64 = 192000u64
+    b.push_u32_le((36u64 + data_size).to_u32())
+    let wave: [u8; 4] = ['W', 'A', 'V', 'E']
+    for x in wave { b.push_byte(x) }
+    let fmt: [u8; 4] = ['f', 'm', 't', ' ']
+    for x in fmt { b.push_byte(x) }
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(48000u32)
+    b.push_u32_le(96000u32)
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    let data: [u8; 4] = ['d', 'a', 't', 'a']
+    for x in data { b.push_byte(x) }
+    b.push_u32_le(data_size.to_u32())
+    for i in 0..samples.len() { b.push_u16_le(samples[i]) }
+    b.into_vec()
+}
+
+priv fn audio_bytes_for(id: str) -> Vec<u8> needs { std.test.Asserts } {
+    let synth: str = "ea116e4d83968fd3f5b4f1938b4ad375ce4b7a9bb7962e524176b1a228ff3d54"
+    let long: str = "cf33a19aeeb60c08740b27fcba43fd31d5b772d74026bcdc661e73ae5405e491"
+    let bytes: Vec<u8> = if id == synth { synth_wav() } else if id == long { long_wav() } else {
+        std.test.fail_msg("unknown audio generator for ${id}")
+        Vec.new<u8>()
+    }
+    let hash: str = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    if hash != id { std.test.fail_msg("audio generator hash ${hash} != ${id}") }
+    bytes
+}
+
 priv fn setup_root() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     std.r#test.TempDir.with_prefix("judgehost")?
 }
 
-priv fn write_audio(home: str, session: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_audio(home: str, session: str, id: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
     let dir: str = std.path.join(std.path.join(std.path.join(home, "sessions"), session), "exports")
     std.sys.Fs.make_dir_all(dir)?
-    std.sys.Fs.write_atomic(std.path.join(dir, "${id}.wav"), synth_wav().view_of())?
+    std.sys.Fs.write_atomic(std.path.join(dir, "${id}.wav"), audio_bytes_for(id).view_of())?
 }
 
 test "native-judgehost-handles-and-tools" {
@@ -250,5 +292,145 @@ test "native-judgehost-handles-and-tools" {
         assert err_text(judgehost.call(home.clone(), "review", std.json.Value.parse("{\"session\":\"s-judge\",\"audio\":\"bad\"}") ?? .Null)) == (errors_v.get("invalidAudio")?.as_str() ?? "")
         assert err_text(judgehost.call(home.clone(), "preflight", std.json.Value.parse("{\"session\":\"s-judge\",\"fromBar\":1}") ?? .Null)) == (errors_v.get("preflightCompare")?.as_str() ?? "")
         assert err_text(judgehost.call(home.clone(), "critique", std.json.Value.parse("{\"session\":\"s-judge\",\"sectionIntents\":{\"1\":\"lift\"}}") ?? .Null)) == (errors_v.get("badIntent")?.as_str() ?? "")
+    }
+}
+priv fn put_file(home: str, session: str, sub: str, name: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir: str = std.path.join(std.path.join(std.path.join(home, "sessions"), session), sub)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write(std.path.join(dir, name), data)?
+}
+
+priv fn svalue(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn case_args(case: std.json.Value, session: str, audio_id: str) -> std.json.Value {
+    let o = std.json.object()
+    let raw: std.json.Value = case.get("args") ?? .Null
+    match raw {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n { o.push(keys.get(i).clone(), values.get(i).clone()) }
+        },
+        _ => {},
+    }
+    o.push("session", svalue(session))
+    if audio_id.len() > 0u64 { o.push("audio", svalue(audio_id)) }
+    o.finish()
+}
+
+priv fn cases_fixture() -> std.json.Value needs { std.sys.Fs, std.test.Asserts } {
+    let text: str = try {
+        std.sys.Fs.read_text("../fixtures/blood/judgehost_cases.json")?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            std.test.fail_msg("failed to read judgehost_cases.json")
+            ""
+        },
+    }
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            std.test.fail_msg("invalid judgehost_cases.json")
+            .Null
+        },
+    }
+}
+
+priv fn run_recorded_case(c: std.json.Value) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let name: str = (c.get("name") ?? .Null).as_str() ?? ""
+    let td: std.r#test.TempDir = setup_root()?
+    defer { std.r#test.TempDir.close_quiet(move td) }
+    let home: str = td.path()
+    let score: std.json.Value = c.get("score") ?? .Null
+    let session: str = "s-${name}"
+    let rev: str = match transaction.create(home, session, score) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.test.fail_msg("${name}: transaction.create failed: ${e.encode()}")
+            ""
+        },
+    }
+    let audio_id: str = (c.get("audioId") ?? .Null).as_str() ?? ""
+    if audio_id.len() > 0u64 {
+        let bytes: Vec<u8> = audio_bytes_for(audio_id)
+        put_file(home, session, "exports", "${audio_id}.wav", bytes)?
+    }
+    if name == "sampler" {
+        let av: std.json.Value = score.get("assets") ?? .Null
+        match av {
+            .List { items } => {
+                for ai in 0..items.len() {
+                    let item: std.json.Value = items.get(ai).clone()
+                    let hash: str = (item.get("hash") ?? .Null).as_str() ?? ""
+                    put_file(home, session, "assets", hash, audio_bytes_for(hash))?
+                }
+            },
+            _ => {},
+        }
+    }
+    let a: std.json.Value = case_args(c, session, audio_id)
+    let expected: std.json.Value = c.get("expected") ?? .Null
+    let cmd: str = if audio_id.len() > 0u64 { "review" } else { "mix" }
+    let actual: std.json.Value = ok(judgehost.call(home, cmd, a))
+    if cmd == "review" {
+        compare_review_allowing_1ulp_sheet_file_ids(actual, expected, name)
+    } else {
+        compare_value(actual, expected, name)
+    }
+    let _ = rev
+}
+
+priv fn song_cases_fixture() -> std.json.Value needs { std.sys.Fs, std.test.Asserts } {
+    let text: str = try {
+        std.sys.Fs.read_text("../fixtures/blood/judgehost_song.json")?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            std.test.fail_msg("failed to read judgehost_song.json")
+            ""
+        },
+    }
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            std.test.fail_msg("invalid judgehost_song.json")
+            .Null
+        },
+    }
+}
+
+@timeout(secs: 600)
+test "native-judgehost-recorded-mix-and-review-cases" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let fx: std.json.Value = cases_fixture()
+        let cases: std.json.Value = fx.get("cases") ?? .Null
+        assert cases.len() == 7u64
+        for ci in 0..cases.len() {
+            let c: std.json.Value = cases.at(ci) ?? .Null
+            try {
+                run_recorded_case(c)?
+            } catch {
+                std.sys.IoError { .. } => std.test.fail_msg("io error in recorded case"),
+            }
+        }
+    }
+}
+
+@timeout(secs: 2400)
+test "native-judgehost-recorded-song-cases" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let fx: std.json.Value = song_cases_fixture()
+        let cases: std.json.Value = fx.get("cases") ?? .Null
+        assert cases.len() == 4u64
+        for ci in 0..cases.len() {
+            let c: std.json.Value = cases.at(ci) ?? .Null
+            try {
+                run_recorded_case(c)?
+            } catch {
+                std.sys.IoError { .. } => std.test.fail_msg("io error in recorded song case"),
+            }
+        }
     }
 }

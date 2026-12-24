@@ -341,7 +341,7 @@ priv fn read_pack(home: str, score: std.json.Value, dev: std.json.Value) -> Resu
     }
     let picked = match lock {
         .Some(v) => v,
-        .None => return .Err("MISSING: Missing package lock for multisampler pack ${pack}: ${id}"),
+        .None => return .Err("Missing package lock for multisampler pack ${pack}: ${id}"),
     }
     let lock_hash = text(picked, "hash")
     let artifact = match samplesets.read(home, picked) {
@@ -374,7 +374,7 @@ priv fn source_of(home: str, dir: str, score: std.json.Value, dev: std.json.Valu
         let ref = text(dev, "asset")
         let asset = match find_asset(score, ref) {
             .Some(a) => a,
-            .None => return .Err("MISSING: Missing SFZ asset: ${id} (${ref})"),
+            .None => return .Err("Missing SFZ asset: ${id} (${ref})"),
         }
         let hash = text(asset, "hash")
         let bytes = read_hash(dir, hash, MAX_INPUT_BYTES)?
@@ -387,7 +387,13 @@ priv fn source_of(home: str, dir: str, score: std.json.Value, dev: std.json.Valu
         return .Ok(SfzSource { sfz: sfz_text, pack_files: .Null, skip_hash: "", identity: "sfz:${digest}" })
     }
     let preset = str_opt(dev, "preset") ?? "stock.keys"
-    let sfz_text = preset_sfz(preset)?
+    let sfz_text = match preset_sfz(preset) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.starts_with("unknown preset ") { return .Err("ERROR: device ${id}: ${e}") }
+            return .Err(e)
+        }
+    }
     .Ok(SfzSource { sfz: sfz_text, pack_files: .Null, skip_hash: "", identity: "preset:${preset}" })
 }
 
@@ -629,7 +635,7 @@ priv fn preset_sfz(preset: str) -> Result<str, str> {
         .Some(sfz_text) => return .Ok(sfz_text),
         .None => {},
     }
-    .Err("UNSUPPORTED: unknown multisampler preset ${std.json.encode(preset)}; built-ins: stock.keys, stock.kit, stock.strings, stock.winds, stock.brass")
+    .Err("unknown preset ${std.json.encode(preset)}; built-ins: stock.keys, stock.kit, stock.strings, stock.winds, stock.brass")
 }
 
 priv fn builtin_sample(name: str) -> Result<wav.Audio, str> {
@@ -641,8 +647,8 @@ priv fn builtin_sample(name: str) -> Result<wav.Audio, str> {
             let center = try {
                 std.num.parse_u64(parts[0])?
             } catch {
-                std.Malformed { .. } => return .Err("UNSUPPORTED: built-in sample ${name} is not supported"),
-                std.Overflow { .. } => return .Err("UNSUPPORTED: built-in sample ${name} is not supported"),
+                std.Malformed { .. } => return .Err("multisampler: missing sample ${name}"),
+                std.Overflow { .. } => return .Err("multisampler: missing sample ${name}"),
             }
             let layer: Option<u64> = if parts[1] == "soft" {
                 .Some(0u64)
@@ -655,7 +661,7 @@ priv fn builtin_sample(name: str) -> Result<wav.Audio, str> {
             }
             let li = match layer {
                 .Some(v) => v,
-                .None => return .Err("UNSUPPORTED: built-in sample ${name} is not supported"),
+                .None => return .Err("multisampler: missing sample ${name}"),
             }
             return .Ok(piano_note(center, li))
         }
@@ -675,7 +681,7 @@ priv fn builtin_sample(name: str) -> Result<wav.Audio, str> {
             }
         }
     }
-    .Err("UNSUPPORTED: built-in sample ${name} is not supported")
+    .Err("multisampler: missing sample ${name}")
 }
 
 priv fn decode_and_resample(bytes: [u8], name: str, rate: u64) -> Result<(u64, u64, Vec<f32>, Vec<f32>), str> {
@@ -754,7 +760,7 @@ priv fn load_sample(mut inputs: Inputs, dir: str, score: std.json.Value, source:
         }
         let b64 = match pack_text(source.pack_files, name) {
             .Some(s) => s,
-            .None => return .Err("MISSING: multisampler: missing sample ${name}"),
+            .None => return .Err("multisampler: missing sample ${name}"),
         }
         let bytes: Vec<u8> = try {
             std.enc.base64_decode_vec_with(b64, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?
@@ -767,7 +773,7 @@ priv fn load_sample(mut inputs: Inputs, dir: str, score: std.json.Value, source:
     }
     let hash = match hash_of(score, name, source.skip_hash) {
         .Some(h) => h,
-        .None => return .Err("MISSING: multisampler: missing sample ${name}"),
+        .None => return .Err("multisampler: missing sample ${name}"),
     }
     let key: str = "asset:${hash}@${rate}"
     match pcm_index(inputs, key) {
@@ -861,7 +867,7 @@ priv fn load_multisampler(mut inputs: Inputs, dir: str, score: std.json.Value, s
         let sname = text(regv, "sample")
         let pi = match find_placement(placements, sname) {
             .Some(v) => v,
-            .None => return .Err("MISSING: multisampler: missing sample ${sname}"),
+            .None => return .Err("multisampler: missing sample ${sname}"),
         }
         let pl = placements[pi]
         let raw_offset = (regv.get("offset") ?? .Null).as_u64() ?? 0u64
@@ -1226,7 +1232,7 @@ priv fn builtin_sample_frames(name: str) -> Result<u64, str> {
             }
         }
     }
-    .Err("UNSUPPORTED: built-in sample ${name} is not supported")
+    .Err("multisampler: missing sample ${name}")
 }
 
 priv fn resampled_frames(frames: u64, from: u64, to: u64) -> u64 {
@@ -1262,7 +1268,7 @@ priv fn metadata_multisampler_frames(mut inputs: Inputs, dir: str, score: std.js
         } else if source.pack_files.is_object() {
             let b64 = match pack_text(pack_files, name) {
                 .Some(s) => s,
-                .None => return .Err("MISSING: multisampler: missing sample ${name}"),
+                .None => return .Err("multisampler: missing sample ${name}"),
             }
             let bytes: Vec<u8> = try {
                 std.enc.base64_decode_vec_with(b64, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?
@@ -1279,7 +1285,7 @@ priv fn metadata_multisampler_frames(mut inputs: Inputs, dir: str, score: std.js
         } else {
             let hash = match hash_of(score, name, skip_hash) {
                 .Some(h) => h,
-                .None => return .Err("MISSING: multisampler: missing sample ${name}"),
+                .None => return .Err("multisampler: missing sample ${name}"),
             }
             let bytes = read_hash(dir, hash, MAX_INPUT_BYTES)?
             match audio_header(bytes.view_of()) {
@@ -1318,7 +1324,7 @@ pub fn metadata(home: str, dir: str, score: std.json.Value, rate: u64) -> Result
                 let asset_ref = text(clip, "asset")
                 let asset = match find_asset(score, asset_ref) {
                     .Some(a) => a,
-                    .None => return .Err("MISSING: Missing audio asset ${asset_ref} for clip ${text(clip, "id")} on track ${track_id}"),
+                    .None => return .Err("Missing audio asset ${asset_ref} for clip ${text(clip, "id")} on track ${track_id}"),
                 }
                 let hash = text(asset, "hash")
                 let label = asset_label(asset)
@@ -1338,7 +1344,7 @@ pub fn metadata(home: str, dir: str, score: std.json.Value, rate: u64) -> Result
                 let ref = str_opt(dev, "asset") ?? id
                 let asset = match find_asset_by_id(score, ref) {
                     .Some(a) => a,
-                    .None => return .Err("MISSING: Missing sampler asset: ${id}"),
+                    .None => return .Err("Missing sampler asset: ${id}"),
                 }
                 let hash = text(asset, "hash")
                 let label = asset_label(asset)
@@ -1353,7 +1359,7 @@ pub fn metadata(home: str, dir: str, score: std.json.Value, rate: u64) -> Result
                         }
                         add_sample_meta(mut inputs, id, "", rate, meta.frames)
                     },
-                    .None => return .Err("MISSING: Missing sampler asset: ${id}"),
+                    .None => return .Err("Missing sampler asset: ${id}"),
                 }
             } else if typ == "stock.multisampler" {
                 let source = source_of(home, dir, score, dev)?
@@ -1364,7 +1370,7 @@ pub fn metadata(home: str, dir: str, score: std.json.Value, rate: u64) -> Result
                     .Some(hash) => {
                         let asset = match find_asset(score, hash) {
                             .Some(a) => a,
-                            .None => return .Err("MISSING: Missing convolver asset: ${id} (${hash})"),
+                            .None => return .Err("Missing convolver asset: ${id} (${hash})"),
                         }
                         let ahash = text(asset, "hash")
                         let label = asset_label(asset)
@@ -1413,7 +1419,7 @@ pub fn collect(home: str, dir: str, score: std.json.Value, rate: u64) -> Result<
                 let asset_ref = text(clip, "asset")
                 let asset = match find_asset(score, asset_ref) {
                     .Some(a) => a,
-                    .None => return .Err("MISSING: Missing audio asset ${asset_ref} for clip ${text(clip, "id")} on track ${track_id}"),
+                    .None => return .Err("Missing audio asset ${asset_ref} for clip ${text(clip, "id")} on track ${track_id}"),
                 }
                 let hash = text(asset, "hash")
                 let mut_present = false
@@ -1457,7 +1463,7 @@ pub fn collect(home: str, dir: str, score: std.json.Value, rate: u64) -> Result<
         let hash = table_hashes[i].clone()
         let asset = match find_asset(score, hash) {
             .Some(a) => a,
-            .None => return .Err("MISSING: Missing table asset ${hash}"),
+            .None => return .Err("Missing table asset ${hash}"),
         }
         let ahash = text(asset, "hash")
         let mut_present = false
@@ -1506,7 +1512,7 @@ pub fn collect(home: str, dir: str, score: std.json.Value, rate: u64) -> Result<
                 let ref = str_opt(dev, "asset") ?? id
                 let asset = match find_asset_by_id(score, ref) {
                     .Some(a) => a,
-                    .None => return .Err("MISSING: Missing sampler asset: ${id}"),
+                    .None => return .Err("Missing sampler asset: ${id}"),
                 }
                 let hash = text(asset, "hash")
                 let label = asset_label(asset)
@@ -1564,7 +1570,7 @@ pub fn collect(home: str, dir: str, score: std.json.Value, rate: u64) -> Result<
                     .Some(hash) => {
                         let asset = match find_asset(score, hash) {
                             .Some(a) => a,
-                            .None => return .Err("MISSING: Missing convolver asset: ${id} (${hash})"),
+                            .None => return .Err("Missing convolver asset: ${id} (${hash})"),
                         }
                         let ahash = text(asset, "hash")
                         let label = asset_label(asset)

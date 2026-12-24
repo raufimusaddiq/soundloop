@@ -198,9 +198,46 @@ priv fn dedup_roots(roots: Vec<Root>) -> Vec<Root> {
     out
 }
 
+priv fn text_has_root(text: view str, roots: [Root]) -> bool {
+    for i in 0..roots.len() {
+        let r: Root = roots[i]
+        if r.text.len() >= 2 && find_at(text, 0, r.text, r.mode).is_some() { return true }
+    }
+    false
+}
+
+priv fn needs_scrub(v: view std.json.Value, roots: [Root]) -> bool {
+    match v {
+        .Str { value } => text_has_root(value, roots),
+        .List { items } => {
+            for i in 0..items.len() {
+                if needs_scrub(items.slice(i, i + 1)[0], roots) { return true }
+            }
+            false
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if text_has_root(keys.get(i), roots) { return true }
+                if needs_scrub(values.slice(i, i + 1)[0], roots) { return true }
+            }
+            false
+        },
+        .Null | .Bool { .. } | .Number { .. } => false,
+    }
+}
+
 pub fn scrub(value: std.json.Value, roots: Vec<Root>) -> std.json.Value {
     let unique: Vec<Root> = dedup_roots(roots)
     let ordered: Vec<Root> = order_roots(unique)
+    if !needs_scrub(value, ordered.view_of()) { return value.clone() }
+    sanitize_value(value, ordered.view_of())
+}
+
+pub fn scrub_owned(move value: std.json.Value, roots: Vec<Root>) -> std.json.Value {
+    let unique: Vec<Root> = dedup_roots(roots)
+    let ordered: Vec<Root> = order_roots(unique)
+    if !needs_scrub(value, ordered.view_of()) { return value }
     sanitize_value(value, ordered.view_of())
 }
 
@@ -395,10 +432,11 @@ pub fn project_details(reason: str, head: str, details: std.json.Value) -> std.j
     if code == "ENOENT" { message = body.clone() }
     let resolved: std.json.Value = details.clone()
     if resolved.is_null() {
-        if carried.len() > 0u64 && carried.byte(0u64) == 123u8 {
-            resolved = std.json.Value.parse(carried) ?? .Null
-        }
-        if resolved.is_null() && sep_at < reason.len() && code == "BAD_AUDIO_ID" {
+        if sep_at < reason.len() && carried.starts_with("{") {
+            resolved = try { std.json.Value.parse(carried.clone())? } catch {
+                std.json.Bad { .. } => .Null,
+            }
+        } else if sep_at < reason.len() && code == "BAD_AUDIO_ID" {
             resolved = bad_audio_details(carried.clone())
         } else if code == "BAD_INTENT" {
             match bad_intent_details(message.clone()) {

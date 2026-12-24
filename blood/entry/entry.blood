@@ -590,21 +590,17 @@ priv fn closest_name(name: str, options: Vec<str>) -> Option<str> {
     best
 }
 
-priv fn unknown_command_error(command: str, tools: std.json.Value) -> std.json.Value {
+priv fn unknown_command_error(command: str, tools: std.json.Value) -> std.json.Value needs { entry.Operations } {
     let known: Vec<str> = Vec.new<str>()
-    for k in object_keys(tools) { known.push(k.clone()) }
-    let desc: std.json.Value = catalog.describe()
-    match member(desc, "local") {
-        .Some(local) => match local {
-            .List { items } => {
-                for i in 0..items.len() {
-                    let line: str = items.get(i).as_str() ?? ""
-                    known.push(first_word(line))
-                }
-            },
-            _ => {},
+    for k in object_keys(tools) { if entry.Operations.enabled(k.clone()) { known.push(k.clone()) } }
+    match filtered_local() {
+        .List { items } => {
+            for i in 0..items.len() {
+                let line: str = items.get(i).as_str() ?? ""
+                known.push(first_word(line))
+            }
         },
-        .None => {},
+        _ => {},
     }
     let suggestion: str = match closest_name(command, known) {
         .Some(h) => "Did you mean ${h}?",
@@ -648,7 +644,7 @@ priv fn media_command(name: str) -> bool {
 
 priv fn allowed_mode(command: str, mode: str) -> bool {
     if command == "audition" || command == "probe" || command == "contribution" {
-        mode == "--play" || mode == "--stdout"
+        mode == "--stdout"
     } else if command == "sheet" || command == "review" {
         mode == "--stdout"
     } else {
@@ -660,22 +656,6 @@ priv fn text_only_of(args: std.json.Value) -> bool {
     match member(args, "textOnly") {
         .Some(v) => v.as_bool() ?? false,
         .None => false,
-    }
-}
-
-priv fn number_value(text: str) -> Option<std.json.Value> {
-    let t: str = text.trim()
-    if t.len() == 0u64 { return .None }
-    let f: f64 = try {
-        std.num.parse_f64(t)?
-    } catch {
-        std.Malformed { .. } => return .None,
-    }
-    if !std.f64.is_finite(f) { return .None }
-    if std.f64.floor(f) == f && f >= -9007199254740991.0 && f <= 9007199254740991.0 {
-        .Some(std.json.Value.from_i64(std.f64.to_i64(f)))
-    } else {
-        .Some(std.json.Value.from_f64(f))
     }
 }
 
@@ -785,19 +765,6 @@ priv fn dispatch_tool_cli(command: str, valid: std.json.Value, mode: Option<str>
                             .Some("--stdout") => {
                                 if !write_raw(bytes.view_of()) { return 1u8 }
                                 return 0u8
-                            },
-                            .Some("--play") => {
-                                let play_args = std.json.object()
-                                let sess: std.json.Value = member_or(valid, "session")
-                                play_args.push("session", sess)
-                                play_args.push("name", vstr(str_or(v, "name")))
-                                match entry.Operations.call("play", play_args.finish()) {
-                                    .Ok(_) => return 0u8,
-                                    .Err(e) => {
-                                        emit_error(sanitize_error(project_value(e)))
-                                        return 1u8
-                                    },
-                                }
                             },
                             _ => {},
                         }
@@ -1152,37 +1119,6 @@ pub fn run() -> u8 needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.St
             },
             .Err(e) => {
                 emit_error(sanitize_error(project_value(e)))
-                return 1u8
-            },
-        }
-    }
-
-    if command == "monitor" {
-        match (arg, path, end) {
-            (.Some(a), .Some(from_s), .Some(until_s)) => {
-                let ok_nums: bool = true
-                let from_v: std.json.Value = .Null
-                let until_v: std.json.Value = .Null
-                match number_value(from_s) {
-                    .Some(v) => from_v = v,
-                    .None => ok_nums = false,
-                }
-                match number_value(until_s) {
-                    .Some(v) => until_v = v,
-                    .None => ok_nums = false,
-                }
-                if !ok_nums {
-                    emit_error(local_usage_error(command))
-                    return 1u8
-                }
-                let o = std.json.object()
-                o.push("session", vstr(a))
-                o.push("fromBar", from_v)
-                o.push("untilBar", until_v)
-                return run_local_op(command, o.finish())
-            },
-            _ => {
-                emit_error(local_usage_error(command))
                 return 1u8
             },
         }

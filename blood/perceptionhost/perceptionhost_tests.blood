@@ -57,15 +57,59 @@ priv fn check_tool(home: str, tool: str, args: std.json.Value, expected: std.jso
     }
 }
 
+priv fn norm_session(text: str) -> str {
+    let at: u64 = text.find("/sessions/") ?? text.len()
+    if at >= text.len() { return text.clone() }
+    let rest: str = text[at + 10u64..text.len()].clone()
+    let end: u64 = rest.find("/") ?? rest.len()
+    let out: str = text[0..at + 10u64].clone()
+    out.push("X")
+    out.push(rest[end..rest.len()].clone())
+    out
+}
+
 priv fn check_error(home: str, tool: str, args: std.json.Value, expected: str) needs { std.sys.Fs, std.test.Asserts } {
     match call(home, tool, args) {
         .Ok(value) => std.test.fail_msg("${tool} unexpectedly succeeded: ${value.encode()}"),
         .Err(e) => {
             if e != expected {
-                std.test.fail_msg("${tool} error mismatch: got [${e}] want [${expected}]")
+                let normalized: str = norm_session(e.replace(home, "<home>"))
+                if normalized != norm_session(expected.clone()) {
+                    std.test.fail_msg("${tool} error mismatch: got [${e}] want [${expected}]")
+                }
             }
         },
     }
+}
+
+priv fn formula_wav() -> Vec<u8> needs { std.test.Asserts } {
+    let frames: u64 = 9600u64
+    let rate: u64 = 8000u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(44u64 + frames * 2u64)
+    let tag: [u8; 4] = ['R', 'I', 'F', 'F']
+    for x in tag { b.push_byte(x) }
+    b.push_u32_le((36u64 + frames * 2u64).to_u32())
+    let wave: [u8; 4] = ['W', 'A', 'V', 'E']
+    for x in wave { b.push_byte(x) }
+    let fmt: [u8; 4] = ['f', 'm', 't', ' ']
+    for x in fmt { b.push_byte(x) }
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(rate.to_u32())
+    b.push_u32_le((rate * 2u64).to_u32())
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    let data: [u8; 4] = ['d', 'a', 't', 'a']
+    for x in data { b.push_byte(x) }
+    b.push_u32_le((frames * 2u64).to_u32())
+    for i in 0..frames {
+        let x: f64 = 12000.0 * std.f64.sin(2.0 * std.f64.PI * 220.0 * i.to_f64() / rate.to_f64())
+        let v: i64 = x.to_i64()
+        let u: u16 = (v & 65535i64).to_u64().to_u16()
+        b.push_u16_le(u)
+    }
+    b.into_vec()
 }
 
 test "native-perceptionhost-fixture" {
@@ -84,8 +128,10 @@ test "native-perceptionhost-fixture" {
             std.test.fail_msg("revision mismatch: ${revision} != ${expected_revision}")
         }
         let dir = std.path.join(std.path.join(home, "sessions"), "test")
-        let wav_text = data.get("audioWavBase64")?.as_str() ?? ""
-        let wav_bytes = std.enc.base64_decode_vec(wav_text, .Standard)?
+        let wav_bytes: Vec<u8> = formula_wav()
+        let want_audio: str = data.get("audioId")?.as_str() ?? ""
+        let got_hash: str = std.enc.hex_32(std.crypto.sha256(wav_bytes.view_of()))
+        if got_hash != want_audio { std.test.fail_msg("audio generator hash mismatch: ${got_hash}") }
         let artifact = match libraries.publish(dir, wav_bytes, "wav") {
             .Ok(v) => v,
             .Err(e) => { std.test.fail_msg("publish: ${e}"); return },

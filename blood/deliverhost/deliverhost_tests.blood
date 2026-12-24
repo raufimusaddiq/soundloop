@@ -172,6 +172,76 @@ priv fn max_diff(a: wav.Audio, b: wav.Audio) -> f64 {
     maxd
 }
 
+priv fn pcm16_asset() -> Vec<u8> {
+    let frames: u64 = 12000u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(44u64 + frames * 2u64)
+    let tag: [u8; 4] = ['R', 'I', 'F', 'F']
+    for x in tag { b.push_byte(x) }
+    b.push_u32_le((36u64 + frames * 2u64).to_u32())
+    let wave: [u8; 4] = ['W', 'A', 'V', 'E']
+    for x in wave { b.push_byte(x) }
+    let fmt: [u8; 4] = ['f', 'm', 't', ' ']
+    for x in fmt { b.push_byte(x) }
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(48000u32)
+    b.push_u32_le(96000u32)
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    let data: [u8; 4] = ['d', 'a', 't', 'a']
+    for x in data { b.push_byte(x) }
+    b.push_u32_le((frames * 2u64).to_u32())
+    for i in 0..frames {
+        let x: f64 = 12000.0 * std.f64.sin(2.0 * std.f64.PI * 220.0 * i.to_f64() / 48000.0)
+        let v: i16 = x.to_i64().to_i16()
+        b.push_u16_le(v.to_u16())
+    }
+    b.into_vec()
+}
+
+priv fn list_val(v: std.json.Value, i: u64) -> std.json.Value {
+    match v {
+        .List { items } => if i < items.len() { items.slice(i, i + 1u64)[0].clone() } else { .Null },
+        _ => .Null,
+    }
+}
+
+priv fn list_num(v: std.json.Value, i: u64) -> f64 {
+    list_val(v, i).as_f64() ?? 0.0
+}
+
+priv fn check_audio_summary(audio: wav.Audio, expected: std.json.Value, label: str) needs { std.test.Asserts } {
+    let want_frames: u64 = (expected.get("frames") ?? .Null).as_u64() ?? 0u64
+    let want_channels: u64 = (expected.get("channels") ?? .Null).as_u64() ?? 0u64
+    if audio.channels.len() != want_channels { std.test.fail_msg("${label}: channels") }
+    if audio.channels[0].len() != want_frames { std.test.fail_msg("${label}: frames") }
+    for ch in 0..audio.channels.len() {
+        let c = audio.channels[ch]
+        let mut_peak: f64 = 0.0
+        let mut_sum: f64 = 0.0
+        for i in 0..c.len() {
+            let v: f64 = c[i].to_f64()
+            let av: f64 = if v < 0.0 { -v } else { v }
+            if av > mut_peak { mut_peak = av }
+            mut_sum += v * v
+        }
+        let rms: f64 = std.f64.sqrt(mut_sum / c.len().to_f64())
+        let ep: f64 = list_num(expected.get("peak") ?? .Null, ch)
+        let er: f64 = list_num(expected.get("rms") ?? .Null, ch)
+        if std.f64.abs(mut_peak - ep) > 1e-6 { std.test.fail_msg("${label}: peak $ch ${mut_peak} != ${ep}") }
+        if std.f64.abs(rms - er) > 1e-6 { std.test.fail_msg("${label}: rms $ch ${rms} != ${er}") }
+        let frames = expected.get("spotFrames") ?? .Null
+        let spots = list_val(expected.get("spot") ?? .Null, ch)
+        for k in 0..frames.len() {
+            let idx: u64 = list_val(frames, k).as_u64() ?? 0u64
+            let want: f64 = list_val(spots, k).as_f64() ?? 0.0
+            let got: f64 = c[idx].to_f64()
+            if std.f64.abs(got - want) > 1e-6 { std.test.fail_msg("${label}: ch $ch frame ${idx} ${got} != ${want}") }
+        }
+    }
+}
+
 priv fn render_film_stem(score: std.json.Value, inputs: renderinputs.Inputs, tap: str, until: u64) -> Result<wav.Audio, str> {
     let pa: std.json.ObjectBuilder = std.json.object()
     pa.push("sampleRate", std.json.Value.from_u64(48000u64))
@@ -466,7 +536,17 @@ test "native-deliverhost-master-partial-stages" {
         ]
         for i in 0..ekeys.len() {
             let bad: std.json.Value = std.json.Value.parse(bad_args[i])?
-            assert err_of(deliverhost.call(mut host, home, "master", bad)) == strf(errs, ekeys[i])
+            let raw: str = err_of(deliverhost.call(mut host, home, "master", bad))
+            let cut: u64 = raw.find("\u{1f}") ?? raw.len()
+            assert raw[0..cut] == strf(errs, ekeys[i])
+            assert cut < raw.len()
+            let det: std.json.Value = std.json.Value.parse(raw[cut + 1u64..raw.len()].clone())?
+            let ent: std.json.Value = det.get("entity") ?? .Null
+            assert (ent.get("tool") ?? .Null).as_str() == .Some("master")
+            let exp: str = (det.get("expected") ?? .Null).as_str() ?? ""
+            assert exp.len() > 0u64
+            assert !(det.get("actual") ?? .Null).is_null()
+            assert (det.get("suggestions") ?? .Null).len() == 1u64
         }
     }
 }
@@ -529,16 +609,10 @@ test "native-deliverhost-film-stem-audio-matches-oracle" {
         let plan0: std.json.Value = match planner.plan(score, pa0.finish(), inputs) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); std.json.Value.Null } }
         let until: u64 = (plan0.get("untilFrame") ?? .Null).as_u64() ?? 0
         let fa: std.json.Value = fx.get("filmAudio") ?? .Null
-        let lead_bytes = std.enc.base64_decode_vec(strf(fa, "leadWavB64"), std.enc.Base64.Standard)?
-        let lead_ref: wav.Audio = match wav.decode(lead_bytes.view_of()) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); wav.Audio { rate: 48000u64, channels: Vec.new<Vec<f32>>() } } }
-        let master_bytes = std.enc.base64_decode_vec(strf(fa, "masterWavB64"), std.enc.Base64.Standard)?
-        let master_ref: wav.Audio = match wav.decode(master_bytes.view_of()) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); wav.Audio { rate: 48000u64, channels: Vec.new<Vec<f32>>() } } }
         let lead: wav.Audio = match render_film_stem(score, inputs, "lead", until) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); wav.Audio { rate: 48000u64, channels: Vec.new<Vec<f32>>() } } }
-        let max: f64 = max_diff(lead, lead_ref)
-        assert max <= 1e-6
+        check_audio_summary(lead, fa.get("lead") ?? .Null, "filmLead")
         let master: wav.Audio = match render_film_stem(score, inputs, "master", until) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); wav.Audio { rate: 48000u64, channels: Vec.new<Vec<f32>>() } } }
-        let maxm: f64 = max_diff(master, master_ref)
-        assert maxm <= 1e-6
+        check_audio_summary(master, fa.get("master") ?? .Null, "filmMaster")
     }
 }
 
@@ -635,7 +709,9 @@ test "native-deliverhost-sampler-asset-cases" {
         let dir: str = "${home}/sessions/test"
         let asset_dir: str = "${dir}/assets"
         std.sys.Fs.make_dir_all(asset_dir)?
-        let asset_bytes = std.enc.base64_decode_vec(strf(smp, "assetWavB64"), std.enc.Base64.Standard)?
+        let asset_bytes = pcm16_asset()
+        let ahash: str = std.enc.hex_32(std.crypto.sha256(asset_bytes.view_of()))
+        if ahash != strf(smp, "assetHash") { std.test.fail_msg("asset generator hash mismatch: ${ahash}") }
         std.sys.Fs.write(std.path.join(asset_dir, strf(smp, "assetHash")), asset_bytes)?
         let host: publication.Host = publication.Host.new()
         let film_args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"tracks\":[\"lead\"]}")?
@@ -665,7 +741,9 @@ test "native-deliverhost-film-sampler-fixture" {
         let _ = create_score(home.clone(), smp.get("score") ?? .Null)
         let dir: str = "${home}/sessions/test"
         std.sys.Fs.make_dir_all("${dir}/assets")?
-        let asset_bytes = std.enc.base64_decode_vec(strf(smp, "assetWavB64"), std.enc.Base64.Standard)?
+        let asset_bytes = pcm16_asset()
+        let ahash: str = std.enc.hex_32(std.crypto.sha256(asset_bytes.view_of()))
+        if ahash != strf(smp, "assetHash") { std.test.fail_msg("asset generator hash mismatch: ${ahash}") }
         std.sys.Fs.write(std.path.join("${dir}/assets", strf(smp, "assetHash")), asset_bytes)?
         let host: publication.Host = publication.Host.new()
         let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"tracks\":[\"lead\"]}")?

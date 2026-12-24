@@ -196,7 +196,7 @@ priv fn int_req(args: std.json.Value, key: str) -> Result<i64, str> {
 }
 
 priv fn ensure_code(e: str) -> str {
-    let prefixes: [str; 11] = ["BAD_", "ERROR:", "INVALID_", "MISSING_", "UNKNOWN_", "TOO_", "IO_", "NOT_", "SYMLINK", "CORRUPT", "NO_PROJECT"]
+    let prefixes: [str; 12] = ["BAD_", "ERROR:", "INVALID_", "MISSING_", "UNKNOWN_", "TOO_", "IO_", "NOT_", "SYMLINK", "CORRUPT", "NO_PROJECT", "ENOENT"]
     for i in 0..prefixes.len() {
         if e.starts_with(prefixes[i]) { return e.clone() }
     }
@@ -223,7 +223,7 @@ priv fn open_session(home: str, args: std.json.Value) -> Result<(std.json.Value,
         .None => head.clone(),
     }
     if !paths.valid_digest(revision) {
-        return .Err("BAD_REVISION: revision ${revision} is not a digest")
+        return .Err("ERROR: Invalid revision digest")
     }
     let score = store.read(home, session, revision)?
     let dir = paths.session_dir(std.path.join(home, "sessions"), session)?
@@ -245,9 +245,11 @@ priv fn read_audio_arg(dir: str, args: std.json.Value) -> Result<(wav.Audio, str
     let audio = match libraries.read_audio(dir, id) {
         .Ok(a) => a,
         .Err(e) => {
-            if e.starts_with("MISSING:") || e.starts_with("CORRUPT:") {
-                return .Err("ERROR: Audio digest mismatch")
+            if e.starts_with("MISSING") {
+                let path: str = std.path.join(std.path.join(dir, "assets"), id.clone())
+                return .Err("ENOENT: ENOENT: no such file or directory, open '${path}'")
             }
+            if e.starts_with("CORRUPT") { return .Err("ERROR: Audio digest mismatch") }
             return .Err(e)
         },
     }
@@ -437,7 +439,18 @@ priv fn listen_window(chans: Vec<Vec<f32>>, sr: u64, from_frame: u64, until_fram
         if chans[ci].len() != n { return .Err("Listening checks require equal channel lengths") }
     }
     if until_frame <= from_frame || until_frame > n {
-        return .Err("BAD_BAR_RANGE: Requested bars must fit the WAV; use a full, timeline-aligned bounce")
+        let exp = std.json.object()
+        exp.push("untilFrame", .Str { value: "<= ${n}" })
+        let act = std.json.object()
+        act.push("fromFrame", std.json.Value.from_u64(from_frame))
+        act.push("untilFrame", std.json.Value.from_u64(until_frame))
+        let sug: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        sug.push(.Str { value: "Choose earlier bars, set audioStartBar for an excerpt, or bounce the full master." })
+        let det = std.json.object()
+        det.push("expected", exp.finish())
+        det.push("actual", act.finish())
+        det.push("suggestions", .List { items: sug })
+        return .Err("BAD_BAR_RANGE: Requested bars must fit the WAV; use a full, timeline-aligned bounce\u{1f}${det.finish().encode()}")
     }
     if until_frame - from_frame > sr * 32 {
         return .Err("Select at most 32 seconds per check")

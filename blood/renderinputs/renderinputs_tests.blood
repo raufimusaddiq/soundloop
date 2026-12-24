@@ -116,16 +116,16 @@ test "native-renderinputs-missing-inputs-are-typed-errors" {
         let missing = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         let clip_score = parse("{\"version\":1,\"assets\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${missing}\",\"anchor\":{\"frame\":0}}]}]}")
         let clip_err = match collect(dir, dir, clip_score, 48000u64) { .Ok(_) => "", .Err(e) => e }
-        assert clip_err.contains("MISSING: Missing audio asset ${missing} for clip c on track t")
+        assert clip_err.contains("Missing audio asset ${missing} for clip c on track t")
         let sampler_score = parse("{\"version\":1,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"smp\",\"type\":\"stock.sampler\",\"asset\":\"${missing}\",\"params\":{}}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"smp\"]}]}")
         let sampler_err = match collect(dir, dir, sampler_score, 48000u64) { .Ok(_) => "", .Err(e) => e }
-        assert sampler_err.contains("MISSING: Missing sampler asset: smp")
+        assert sampler_err.contains("Missing sampler asset: smp")
         let pack_score = parse("{\"version\":1,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"ms\",\"type\":\"stock.multisampler\",\"pack\":\"missing-pack\",\"params\":{}}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"ms\"]}]}")
         let pack_err = match collect(dir, dir, pack_score, 48000u64) { .Ok(_) => "", .Err(e) => e }
-        assert pack_err.contains("MISSING: Missing package lock for multisampler pack missing-pack: ms")
+        assert pack_err.contains("Missing package lock for multisampler pack missing-pack: ms")
         let conv_score = parse("{\"version\":1,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"conv\",\"type\":\"stock.convolver\",\"asset\":\"${missing}\",\"params\":{}}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"conv\"]}]}")
         let conv_err = match collect(dir, dir, conv_score, 48000u64) { .Ok(_) => "", .Err(e) => e }
-        assert conv_err.contains("MISSING: Missing convolver asset: conv (${missing})")
+        assert conv_err.contains("Missing convolver asset: conv (${missing})")
     }
 }
 
@@ -159,7 +159,7 @@ test "native-renderinputs-builtin-preset-generators" {
         assert kick
         let unknown = match builtin_sample("gen/missing.wav") {
             .Ok(_) => false,
-            .Err(e) => e.contains("UNSUPPORTED: built-in sample"),
+            .Err(e) => e.contains("multisampler: missing sample"),
         }
         assert unknown
         let strings = match preset_sfz("stock.strings") {
@@ -183,12 +183,12 @@ test "native-renderinputs-builtin-preset-generators" {
         assert brass.contains("sample=gen/brass_84_hard.wav")
         let bad_sample = match builtin_sample("gen/strings_99_soft.wav") {
             .Ok(_) => false,
-            .Err(e) => e.contains("UNSUPPORTED: built-in sample"),
+            .Err(e) => e.contains("multisampler: missing sample"),
         }
         assert bad_sample
         let bad_preset = match preset_sfz("stock.nope") {
             .Ok(_) => false,
-            .Err(e) => e.contains("UNSUPPORTED: unknown multisampler preset"),
+            .Err(e) => e.contains("unknown preset"),
         }
         assert bad_preset
     }

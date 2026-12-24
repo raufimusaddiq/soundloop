@@ -321,7 +321,7 @@ test "native-cli-local-operations-and-inputs" {
         assert artifact_bad.0 == 1u8
         assert artifact_bad.2.contains("USAGE")
         let monitor: (u8, str, str) = run_cli(["monitor", "s1", "1", "5"], "")
-        assert monitor.0 == 0u8 && monitor.1 == "{\"session\":\"s1\",\"fromBar\":1,\"untilBar\":5}\n"
+        assert monitor.0 == 1u8 && monitor.2.contains("Unknown command monitor")
         let scan: (u8, str, str) = run_cli(["scan-plugins", "/p1", "/p2"], "")
         assert scan.0 == 0u8 && scan.1 == "{\"dirs\":[\"/p1\",\"/p2\"]}\n"
         let new_inline: (u8, str, str) = run_cli(["new", "function voice() { return 0 }"], "")
@@ -361,7 +361,8 @@ test "native-cli-media-stdout-play-and-modes" {
         let normal: (u8, str, str) = run_cli(["probe", REQ_S1.clone()], "")
         assert normal.0 == 0u8 && normal.1 == "{\"session\":\"s1\"}\n" && normal.2 == ""
         let played: (u8, str, str) = run_cli(["probe", REQ_S1.clone(), "--play"], "")
-        assert played.0 == 0u8 && played.1 == "" && played.2 == ""
+        assert played.0 == 1u8 && played.1 == ""
+        assert played.2 == "{\"code\":\"USAGE\",\"message\":\"Unexpected argument --play\"}\n"
         let bad_mode: (u8, str, str) = run_cli(["sheet", REQ_S1.clone(), "--play"], "")
         assert bad_mode.0 == 1u8
         assert bad_mode.2 == "{\"code\":\"USAGE\",\"message\":\"Unexpected argument --play\"}\n"

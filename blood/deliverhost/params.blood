@@ -71,6 +71,21 @@ priv fn param_error(p: CatalogParam, v: std.json.Value) -> Option<str> {
     }
 }
 
+priv fn stage_error(arg: str, k: str, kind: str, actual: std.json.Value, expected: str) -> str {
+    let ent = std.json.object()
+    ent.push("kind", .Str { value: "argument" })
+    ent.push("id", .Str { value: arg.clone() })
+    ent.push("tool", .Str { value: "master" })
+    let sug: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    sug.push(.Str { value: "Remove ${arg}.${k} or send a valid ${kind} value." })
+    let det = std.json.object()
+    det.push("entity", ent.finish())
+    det.push("expected", .Str { value: expected.clone() })
+    det.push("actual", actual.clone())
+    det.push("suggestions", .List { items: sug })
+    det.finish().encode()
+}
+
 priv fn validate_stage(kind: str, params: std.json.Value, arg: str) -> Result<(), str> {
     let specs: Vec<CatalogParam> = catalog_params(kind)?
     match params {
@@ -81,10 +96,21 @@ priv fn validate_stage(kind: str, params: std.json.Value, arg: str) -> Result<()
                 let v: std.json.Value = values[i].clone()
                 match find_param(specs, k) {
                     .Some(idx) => match param_error(specs[idx].clone(), v) {
-                        .Some(msg) => return .Err("INVALID_ARGUMENT: master: ${arg}.${k}: ${msg}"),
+                        .Some(msg) => {
+                            let p: CatalogParam = specs[idx].clone()
+                            let unit: str = if p.unit.len() > 0u64 { " ${p.unit}" } else { "" }
+                            let expected: str = "${p.name} (${rules.js_number_text(p.min)}..${rules.js_number_text(p.max)}${unit})"
+                            return .Err("INVALID_ARGUMENT: master: ${arg}.${k}: ${msg}\u{1f}${stage_error(arg.clone(), k.clone(), kind.clone(), v, expected)}")
+                        },
                         .None => {}
                     },
-                    .None => return .Err("INVALID_ARGUMENT: master: ${arg}.${k}: ${k} is not a ${kind} parameter"),
+                    .None => {
+                        let names: Vec<str> = Vec.new<str>()
+                        for j in 0..specs.len() { names.push(specs[j].name.clone()) }
+                        let expected: str = std.text.join(names, ", ")
+                        let det: str = stage_error(arg.clone(), k.clone(), kind.clone(), v, expected)
+                        return .Err("INVALID_ARGUMENT: master: ${arg}.${k}: ${k} is not a ${kind} parameter\u{1f}${det}")
+                    },
                 }
             }
         }
