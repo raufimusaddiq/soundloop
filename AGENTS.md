@@ -52,7 +52,7 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 
 ## Tests
 
-- Follow Blood's own testing instructions: run `blood guide testing` before writing tests. Use only `blood test` and Blood's `verify` package. Test names start with `native-`.
+- Follow Blood's own testing instructions: run `blood guide testing` before writing tests. Use only `blood test` and Blood's `verify` package. Test names start with `native-`; seeded `Tape` tests, which cannot run in release builds, start with `generated-` or `timing-generated`.
 - Decide what must always hold for our code, and test that the way Blood's guide describes.
 - Use `verify.property` for rules that hold for any input, `verify.compare` for a fast path beside a simple one, and `verify.spec` for state such as undo, locks and caches.
 - Existing expected values were recorded from the old TypeScript app, at commit `381f247d5531446839d8bae8982cc57468af4630` in git history. Never invent them or edit them to make a test pass.
