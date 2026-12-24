@@ -245,7 +245,10 @@ priv layer Operations: entry.Operations needs { std.sys.Process, std.sys.Fs, std
         let cwd = std.sys.Fs.resolve(".") ?? ""
         if cwd.is_empty() { return .Err(errors.project("IO_ERROR: Cannot resolve the current directory", "")) }
         let home = root(cwd, std.sys.Env.var("SOUNDLOOP_HOME") ?? "")
+        let argv = std.os.args()
+        let serving = argv.len() > 0 && argv[0] == "mcp"
         let outcome = state.with_mutex(|mut current: Studio| -> Result<std.json.Value, std.json.Value> {
+            if !serving { current.jobs.stems = cache.StemCache.new(0) }
             match dispatch(home, name, args.clone(), mut current) {
                 .Ok(result) => {
                     attach_media(home, name, args.clone(), result, mut current)

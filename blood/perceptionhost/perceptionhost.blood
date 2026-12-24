@@ -1741,6 +1741,8 @@ pub fn fingerprint_bars(score: std.json.Value, audio: wav.Audio, section_bars_ra
     let block = audio_block(audio.channels)
     if n >= 4096 {
         let frames_count = (n - 4096) / 1024 + 1
+        spectral.check(block)?
+        let stft = spectral.Stft.new(4096)?
         for fi in 0..frames_count {
             let s = fi * 1024
             let center = s + 2048
@@ -1752,7 +1754,7 @@ pub fn fingerprint_bars(score: std.json.Value, audio: wav.Audio, section_bars_ra
                 },
                 .None => std.num.min<u64>(bar_count - 1, center / bar_samples),
             }
-            let mags = spectral.magnitudes(block, s, 4096)?
+            let mags = stft.frame(block, s)
             let mut_bp: Vec<f64> = bar_band_power[b].clone()
             for k in 0..mags.len() {
                 let p = mags[k] * mags[k]
@@ -1986,6 +1988,26 @@ priv fn add_frame_chroma(mags: [f64], sr: u64, win: u64, mut out: Vec<f64>) {
 priv fn fingerprint_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
     let (score, revision, dir) = open_session(home, args)?
     let (audio, audio_id) = read_audio_arg(dir, args)?
+    fingerprint_output(score, revision, dir, args, audio, audio_id, true)
+}
+
+pub fn fingerprint_decoded(home: str, args: std.json.Value, audio: wav.Audio) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    validate_args("fingerprint", args)?
+    let result: Result<std.json.Value, str> = match open_session(home, args) {
+        .Ok(session) => {
+            let (score, revision, dir) = session
+            let audio_id: str = (args.get("audio") ?? .Null).as_str() ?? ""
+            fingerprint_output(score, revision, dir, args, audio, audio_id, false)
+        },
+        .Err(e) => .Err(e),
+    }
+    match result {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ensure_code(e)),
+    }
+}
+
+priv fn fingerprint_output(score: std.json.Value, revision: str, dir: str, args: std.json.Value, audio: wav.Audio, audio_id: str, record: bool) -> Result<std.json.Value, str> needs { std.sys.Fs } {
     let section_bars_raw: Option<std.json.Value> = match args.get_view("sectionBars") {
         .Some(v) => .Some(v.to_owned()),
         .None => {
@@ -2005,7 +2027,7 @@ priv fn fingerprint_result(home: str, args: std.json.Value) -> Result<std.json.V
     }
     let boundaries = if section_bars_raw is .Some(_) { "provided" } else { "estimated" }
     let grid = fingerprint_bars(score, audio, section_bars_raw)?
-    progress.record(dir, revision, .Some(audio_id), "fingerprint", bv(true))?
+    if record { progress.record(dir, revision, .Some(audio_id.clone()), "fingerprint", bv(true))? }
     let o = std.json.object()
     o.push("revision", sv(revision))
     o.push("bpm", grid.get("bpm") ?? .Null)

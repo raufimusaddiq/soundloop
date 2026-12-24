@@ -13,6 +13,7 @@ priv struct Slot {
     offset_frames: u64,
     dev: rack.Device,
     det_dev: Option<rack.Device>,
+    bank: u64,
     params: std.json.Value,
     key_node: Option<str>,
     key_active: bool,
@@ -52,6 +53,35 @@ priv struct NodeState {
     has_controls: bool,
     audio: Option<audioinput.AudioTrackStreamer>,
     slots: Vec<Slot>,
+    hold_at: u64,
+    held_left: Vec<f32>,
+    held_right: Vec<f32>,
+}
+
+priv struct Banks {
+    keys: Vec<str>,
+    held: Vec<sampler.Bank>,
+}
+
+priv fn new_banks() -> Banks {
+    let held: Vec<sampler.Bank> = [sampler.Bank.empty()]
+    Banks { keys: [""], held }
+}
+
+priv fn share_bank(mut banks: Banks, mut dev: rack.Device, ins: InsertDef, inputs: renderinputs.Inputs) -> u64 {
+    if ins.kind != "stock.multisampler" { return 0 }
+    let si = match find_sample(inputs, ins.id) {
+        .Some(x) => x,
+        .None => return 0,
+    }
+    let key = "${inputs.samples[si].pcm}@${inputs.samples[si].rate}:${inputs.samples[si].name}"
+    let bank = rack.take_bank(mut dev)
+    for i in 0..banks.keys.len() {
+        if banks.keys[i] == key { return i }
+    }
+    banks.keys.push(key)
+    banks.held.push(move bank)
+    banks.held.len() - 1
 }
 
 priv struct InsertDef {
@@ -970,7 +1000,7 @@ priv fn stock_insert(kind: str, params: std.json.Value, id: str) -> InsertDef {
     }
 }
 
-priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, expanded: view std.json.Value, tm: timing.Timing, rate: u64, inputs: renderinputs.Inputs) -> Result<NodeState, str> {
+priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, expanded: view std.json.Value, tm: timing.Timing, rate: u64, inputs: renderinputs.Inputs, mut banks: Banks) -> Result<NodeState, str> {
     let nodes_v = match graph.get_view("nodes") { .Some(x) => x, .None => return .Err("renderer: graph has no nodes") }
     let node = match find_item_by_id(nodes_v, id) {
         .Some(x) => x,
@@ -1019,8 +1049,10 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
     let inserts = parse_inserts(node)?
     let opened: Vec<Option<rack.Device>> = Vec.with_capacity<Option<rack.Device>>(inserts.len())
     let mut_has_instrument = false
+    let shared: Vec<u64> = Vec.with_capacity<u64>(inserts.len())
     for i in 0..inserts.len() {
         let dev = open_device(inserts[i], rate, inputs, score, ms_to_frames(inserts[i].latency_ms, rate))?
+        shared.push(share_bank(mut banks, mut dev, inserts[i], inputs))
         if rack.is_device_instrument(dev) { mut_has_instrument = true }
         opened.push(.Some(dev))
     }
@@ -1029,8 +1061,11 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
     let mut_source_assigned = false
     if runs_source2 && !mut_has_instrument {
         let ikind = default_instrument(id)
-        let dev = open_device(stock_insert(ikind, empty_object(), "${id}:default"), rate, inputs, score, 0)?
+        let fallback = stock_insert(ikind, empty_object(), "${id}:default")
+        let dev = open_device(fallback, rate, inputs, score, 0)?
+        let bank = share_bank(mut banks, mut dev, fallback, inputs)
         slots.push(Slot {
+            bank,
             id: "${id}:default",
             kind: ikind,
             is_source: true,
@@ -1077,6 +1112,7 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
             offset_frames: offset_frames,
             dev: dev,
             det_dev: det_dev,
+            bank: shared[i],
             params: ins.params.clone(),
             key_node: ins_key_node,
             key_active: ins_key_active,
@@ -1096,13 +1132,16 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
         has_controls: has_controls,
         audio: mut_audio,
         slots: slots,
+        hold_at: std.u64.MAX,
+        held_left: [],
+        held_right: [],
     })
 }
 
-priv fn build_nodes(order: Vec<str>, graph: std.json.Value, score: std.json.Value, expanded: std.json.Value, tm: timing.Timing, rate: u64, inputs: renderinputs.Inputs) -> Result<Vec<NodeState>, str> {
+priv fn build_nodes(order: Vec<str>, graph: std.json.Value, score: std.json.Value, expanded: std.json.Value, tm: timing.Timing, rate: u64, inputs: renderinputs.Inputs, mut banks: Banks) -> Result<Vec<NodeState>, str> {
     let out: Vec<NodeState> = Vec.with_capacity<NodeState>(order.len())
     for i in 0..order.len() {
-        let node = build_node(order[i].clone(), graph, score, expanded, tm, rate, inputs)?
+        let node = build_node(order[i].clone(), graph, score, expanded, tm, rate, inputs, mut banks)?
         out.push(node)
     }
     .Ok(out)
@@ -1899,6 +1938,7 @@ priv fn process_slot(
     slot_idx: u64,
     node_id: str,
     mut contain: Contain,
+    bank: sampler.Bank,
 ) -> Result<(), str> {
     let n = block.left.len()
     let meter_from = 0u64
@@ -2049,7 +2089,7 @@ priv fn process_slot(
     if meter_active && kind == "stock.gain" {
         gain_peak = gain_peak_range(block, params, meter_from, meter_until)
     }
-    let outcome = rack.process_faulted(mut dev, mut block, ctx, contain.enabled)?
+    let outcome = rack.process_faulted_banked(mut dev, mut block, ctx, contain.enabled, bank)?
     if outcome.input is .Some(f) {
         handle_fault(mut contain, node_id, "input", f, mc.block_start)?
     }
@@ -2105,7 +2145,7 @@ pub fn render_contained(score_value: std.json.Value, plan: std.json.Value, input
     let (_, findings) = mix_serial(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.windows, ready.end, { w, l, r =>
         append(mut left[w], l)
         append(mut right[w], r)
-    }, mut contain)?
+    }, mut contain, ready.banks.view_of())?
     trim_held(limits, mut left, mut right, rate)?
     let out = audios(mut left, mut right, rate, frames)?
     let audio = match (try out.pop()).ok() {
@@ -2128,9 +2168,12 @@ priv struct Prepared {
     windows: Vec<Window>,
     end: u64,
     graph: std.json.Value,
+    banks: Vec<sampler.Bank>,
+    expanded: std.json.Value,
 }
 
 priv struct Job {
+    skip: bool,
     node: NodeState,
     events: schedule.EventSchedule,
     accs: Vec<TelAcc>,
@@ -2154,6 +2197,7 @@ priv fn node_block(
     mut lim_states: Vec<Option<LimState>>,
     slot_base: u64,
     mut contain: Contain,
+    banks: [sampler.Bank],
 ) -> Result<(), str> {
     let n = block.left.len()
     let rate = mc.rate
@@ -2222,6 +2266,7 @@ priv fn node_block(
         }
     }
     for si in 0..node.slots.len() {
+        if si == node.hold_at { push_block(mut node.held_left, mut node.held_right, block) }
         let slot_idx = slot_base + si
         let slot_id = node.slots[si].id.clone()
         let slot_kind = node.slots[si].kind.clone()
@@ -2265,7 +2310,7 @@ priv fn node_block(
                 events: slot_events,
                 sidechain: clone_option_block(mut_sc),
             }
-            match process_slot(mut node.slots[si].dev, mut block, ctx, slot_id.clone(), slot_kind.clone(), slot_params.clone(), slot_key_node.clone(), slot_key_active, is_source, offset_frames, mc, mut accs, mut lim_states, slot_idx, node_id, mut contain) {
+            match process_slot(mut node.slots[si].dev, mut block, ctx, slot_id.clone(), slot_kind.clone(), slot_params.clone(), slot_key_node.clone(), slot_key_active, is_source, offset_frames, mc, mut accs, mut lim_states, slot_idx, node_id, mut contain, banks[node.slots[si].bank]) {
                 .Ok(_) => {},
                 .Err(e) => return .Err(device_error(e)),
             }
@@ -2280,7 +2325,7 @@ priv fn node_block(
                     events: slot_events,
                     sidechain: clone_option_block(mut_sc),
                 }
-                match rack.process_faulted(mut node.slots[si].dev, mut det_block, ctx, contain.enabled) {
+                match rack.process_faulted_banked(mut node.slots[si].dev, mut det_block, ctx, contain.enabled, banks[node.slots[si].bank]) {
                     .Ok(outcome) => {
                         if outcome.input is .Some(f) {
                             handle_fault(mut contain, node_id, "input", f, block_start)?
@@ -2327,7 +2372,7 @@ priv fn node_block(
                     events: slot_events,
                     sidechain: mut_sc,
                 }
-                match process_slot(mut node.slots[si].dev, mut block, ctx, slot_id.clone(), slot_kind.clone(), slot_params.clone(), slot_key_node.clone(), slot_key_active, is_source, offset_frames, mc, mut accs, mut lim_states, slot_idx, node_id, mut contain) {
+                match process_slot(mut node.slots[si].dev, mut block, ctx, slot_id.clone(), slot_kind.clone(), slot_params.clone(), slot_key_node.clone(), slot_key_active, is_source, offset_frames, mc, mut accs, mut lim_states, slot_idx, node_id, mut contain, banks[node.slots[si].bank]) {
                     .Ok(_) => {},
                     .Err(e) => return .Err(device_error(e)),
                 }
@@ -2403,6 +2448,26 @@ priv fn mix_serial(
     end: u64,
     sink: (u64, [f32], [f32]) -> (),
     mut contain: Contain,
+    banks: [sampler.Bank],
+) -> Result<(Vec<TelAcc>, Vec<NonFinite>), str> {
+    let lanes: Vec<Lane> = []
+    let stems = cache.StemCache.new(0)
+    mix_serial_lanes(mut mixer, mut nodes, mut events, tm, base, windows, end, mut lanes, stems, { w, l, r => sink(w, l, r) }, mut contain, banks)
+}
+
+priv fn mix_serial_lanes(
+    mut mixer: mixgraph.Mixer,
+    mut nodes: Vec<NodeState>,
+    mut events: schedule.EventSchedule,
+    tm: timing.Timing,
+    base: MeterCtx,
+    windows: Vec<Window>,
+    end: u64,
+    mut lanes: Vec<Lane>,
+    stems: cache.StemCache,
+    sink: (u64, [f32], [f32]) -> (),
+    mut contain: Contain,
+    banks: [sampler.Bank],
 ) -> Result<(Vec<TelAcc>, Vec<NonFinite>), str> {
     let frames = base.plan_frames
     let tel_accs: Vec<TelAcc> = Vec.new<TelAcc>()
@@ -2428,8 +2493,13 @@ priv fn mix_serial(
                 .Err(e) => return .Err("MIX: ${e}"),
             }
             let det_block = signal.silence(n)
-            let sidechains = node_sidechains(mut mixer, nodes[ni], n)
-            node_block(mut nodes[ni], mut block, mut det_block, mut events, mut sidechains, tm, mc, mut tel_accs, mut lim_states, slot_linear, mut contain)?
+            if ni < lanes.len() && lanes[ni].hit {
+                if !stems.read(lanes[ni].key, block_start, mut block) { return .Err("renderer: cached stem missing for ${node_id}") }
+            } else {
+                let sidechains = node_sidechains(mut mixer, nodes[ni], n)
+                node_block(mut nodes[ni], mut block, mut det_block, mut events, mut sidechains, tm, mc, mut tel_accs, mut lim_states, slot_linear, mut contain, banks)?
+                if ni < lanes.len() && lanes[ni].capture { lanes[ni].keep(block, end) }
+            }
             slot_linear += nodes[ni].slots.len()
             if nodes[ni].det_src {
                 match mixgraph.detector(mut mixer, node_id, det_block) {
@@ -2475,7 +2545,7 @@ priv fn slice_f32(src: [f32], from: u64, n: u64) -> Vec<f32> {
     out
 }
 
-priv fn run_job(mut job: Job, tm: timing.Timing, base: MeterCtx, start: u64, frames: u64) -> bool {
+priv fn run_job(mut job: Job, tm: timing.Timing, base: MeterCtx, start: u64, frames: u64, banks: [sampler.Bank]) -> bool {
     let pos = 0u64
     while pos < frames {
         let rem = frames - pos
@@ -2494,7 +2564,7 @@ priv fn run_job(mut job: Job, tm: timing.Timing, base: MeterCtx, start: u64, fra
             plan_until: base.plan_until, plan_frames: base.plan_frames, want: base.want,
         }
         let contain = new_contain(false)
-        let res = node_block(mut job.node, mut block, mut det_block, mut job.events, mut sidechains, tm, mc, mut job.accs, mut job.lim_states, 0, mut contain)
+        let res = node_block(mut job.node, mut block, mut det_block, mut job.events, mut sidechains, tm, mc, mut job.accs, mut job.lim_states, 0, mut contain, banks)
         if res.is_err() { return false }
         while job.firsts.len() < job.accs.len() { job.firsts.push(mc.block_start) }
         for i in 0..n {
@@ -2559,6 +2629,27 @@ priv fn mix_parallel(
     end: u64,
     threads: u64,
     sink: (u64, [f32], [f32]) -> (),
+    banks: [sampler.Bank],
+) -> Option<Vec<TelAcc>> needs { std.tasks.Tasks } {
+    let lanes: Vec<Lane> = []
+    let stems = cache.StemCache.new(0)
+    mix_lanes(mut mixer, move nodes, levels, events, tm, base, windows, end, threads, mut lanes, stems, { w, l, r => sink(w, l, r) }, banks)
+}
+
+priv fn mix_lanes(
+    mut mixer: mixgraph.Mixer,
+    move nodes: Vec<NodeState>,
+    levels: Vec<u64>,
+    events: schedule.EventSchedule,
+    tm: timing.Timing,
+    base: MeterCtx,
+    windows: Vec<Window>,
+    end: u64,
+    threads: u64,
+    mut lanes: Vec<Lane>,
+    stems: cache.StemCache,
+    sink: (u64, [f32], [f32]) -> (),
+    banks: [sampler.Bank],
 ) -> Option<Vec<TelAcc>> needs { std.tasks.Tasks } {
     let depth = 0u64
     for i in 0..levels.len() { if levels[i] + 1 > depth { depth = levels[i] + 1 } }
@@ -2591,6 +2682,7 @@ priv fn mix_parallel(
             det: signal.silence(0),
             keys: keys,
             failed: false,
+            skip: ni < lanes.len() && lanes[ni].hit,
         })
         group_nodes[levels[ni]].push(ni)
     }
@@ -2606,6 +2698,11 @@ priv fn mix_parallel(
                     .Err(_) => return .None,
                 }
                 if groups[level][j].node.det_src { groups[level][j].det = signal.silence(count) }
+                if groups[level][j].skip {
+                    let at = group_nodes[level][j]
+                    if !stems.read(lanes[at].key, start, mut groups[level][j].block) { return .None }
+                    continue
+                }
                 let found = node_sidechains(mut mixer, groups[level][j].node, count)
                 for si in 0..found.len() {
                     groups[level][j].keys[si] = match found[si] {
@@ -2618,11 +2715,13 @@ priv fn mix_parallel(
             let chunk = if threads >= jobs { 1u64 } else { (jobs + threads - 1) / threads }
             std.tasks.par_for_chunks_mut(mut groups[level], chunk, { _, part =>
                 for j in 0..part.len() {
-                    if !run_job(mut part[j], tm, base, start, count) { part[j].failed = true }
+                    if !part[j].skip && !run_job(mut part[j], tm, base, start, count, banks) { part[j].failed = true }
                 }
             })
             for j in 0..groups[level].len() {
                 if groups[level][j].failed { return .None }
+                let at = group_nodes[level][j]
+                if at < lanes.len() && lanes[at].capture { lanes[at].keep(groups[level][j].block, end) }
                 let id = groups[level][j].node.id.clone()
                 if groups[level][j].node.det_src {
                     if mixgraph.detector(mut mixer, id, groups[level][j].det).is_err() { return .None }
@@ -2727,7 +2826,8 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], 
     if mem_add(mem_add(output_bytes, inputs.memory_bytes), dsl_bytes) > MAX_OUTPUT_BYTES {
         return .Err(mem_error("dsl devices"))
     }
-    let nodes = build_nodes(order, graph, score_value, expanded, tm, rate, inputs)?
+    let banks = new_banks()
+    let nodes = build_nodes(order, graph, score_value, expanded, tm, rate, inputs, mut banks)?
     let schedule_score = map_device_automation(score_value, nodes)?
     let mut_ev = match schedule.compile_events(tm, schedule_score, rate) {
         .Ok(v) => v,
@@ -2889,6 +2989,8 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], 
         windows: windows,
         end: end,
         graph: graph,
+        banks: std.mem.replace<Vec<sampler.Bank>>(mut banks.held, []),
+        expanded: expanded,
     })
 }
 
@@ -2948,7 +3050,7 @@ priv fn run_serial(mut ready: Prepared, sink: (u64, [f32], [f32]) -> ()) -> Resu
         } else {
             sink(w, l, r)
         }
-    }, mut contain)?
+    }, mut contain, ready.banks.view_of())?
     trim_held(limits, mut left, mut right, rate)?
     for i in 0..limits.len() {
         if limits[i].is_none() { continue }
@@ -2996,42 +3098,60 @@ priv fn audios(mut left: Vec<Vec<f32>>, mut right: Vec<Vec<f32>>, rate: u64, fra
 }
 
 priv fn collect_inner(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool) -> Result<(Vec<wav.Audio>, std.json.Value), str> {
+    let stems = cache.StemCache.new(0)
+    collect_lanes(score_value, plan, taps, inputs, want_tel, mut stems)
+}
+
+priv fn collect_lanes(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, mut stems: cache.StemCache) -> Result<(Vec<wav.Audio>, std.json.Value), str> {
     let ready = prepare_retained(score_value, plan, taps, inputs, want_tel)?
+    collect_ready(score_value, mut ready, taps.len(), mut stems)
+}
+
+priv fn collect_ready(score_value: std.json.Value, mut ready: Prepared, taps: u64, mut stems: cache.StemCache) -> Result<(Vec<wav.Audio>, std.json.Value), str> {
     let frames = ready.base.plan_frames
     let rate = ready.base.rate
     let limits = trims(ready.graph, ready.windows, rate)
-    let left = buffers(taps.len(), frames)
-    let right = buffers(taps.len(), frames)
+    let left = buffers(taps, frames)
+    let right = buffers(taps, frames)
     let contain = new_contain(false)
-    let (accs, _) = mix_serial(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.windows, ready.end, { w, l, r =>
+    let lanes = plan_lanes(score_value, ready, mut stems)
+    let (accs, _) = mix_serial_lanes(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.windows, ready.end, mut lanes, stems, { w, l, r =>
         append(mut left[w], l)
         append(mut right[w], r)
-    }, mut contain)?
+    }, mut contain, ready.banks.view_of())?
     trim_held(limits, mut left, mut right, rate)?
+    store_lanes(mut lanes, mut stems)
     .Ok((audios(mut left, mut right, rate, frames)?, telemetry_json(mut accs)))
 }
 
 priv fn collect_threads(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, threads: u64) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { std.tasks.Tasks } {
+    let stems = cache.StemCache.new(0)
+    collect_lanes_threads(score_value, plan, taps, inputs, want_tel, threads, mut stems)
+}
+
+priv fn collect_lanes_threads(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, threads: u64, mut stems: cache.StemCache) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { std.tasks.Tasks } {
     let ready = prepare_retained(score_value, plan, taps, inputs, want_tel)?
     let levels = mixgraph.levels(ready.mixer)
     let width = if threads == 0 { std.num.min<u64>(std.tasks.Tasks.width(), MAX_THREADS) } else { threads }
     let count = thread_count(width, threads == 0, ready.nodes, levels, ready.end)
-    if count < 2 { return collect_inner(score_value, plan, taps, inputs, want_tel) }
+    if count < 2 { return collect_ready(score_value, mut ready, taps.len(), mut stems) }
+    let lanes = plan_lanes(score_value, ready, mut stems)
     let frames = ready.base.plan_frames
     let rate = ready.base.rate
     let limits = trims(ready.graph, ready.windows, rate)
     let left = buffers(taps.len(), frames)
     let right = buffers(taps.len(), frames)
     let nodes = std.mem.replace<Vec<NodeState>>(mut ready.nodes, [])
-    let mixed = mix_parallel(mut ready.mixer, move nodes, levels, ready.events, ready.tm, ready.base, ready.windows, ready.end, count, { w, l, r =>
+    let mixed = mix_lanes(mut ready.mixer, move nodes, levels, ready.events, ready.tm, ready.base, ready.windows, ready.end, count, mut lanes, stems, { w, l, r =>
         append(mut left[w], l)
         append(mut right[w], r)
-    })
+    }, ready.banks.view_of())
     let accs = match move mixed {
         .Some(found) => found,
         .None => return collect_inner(score_value, plan, taps, inputs, want_tel),
     }
     trim_held(limits, mut left, mut right, rate)?
+    store_lanes(mut lanes, mut stems)
     .Ok((audios(mut left, mut right, rate, frames)?, telemetry_json(mut accs)))
 }
 
@@ -3052,6 +3172,146 @@ pub fn collect_parallel(score_value: std.json.Value, plan: std.json.Value, taps:
     .Ok(out)
 }
 
+pub struct Capture {
+    priv ready: Prepared,
+    priv device: str,
+}
+
+pub struct Captured {
+    pub audio: Vec<wav.Audio>
+    pub telemetry: std.json.Value
+    pub capture: Option<Capture>
+}
+
+priv fn holds(mut ready: Prepared, device: str) -> Option<u64> {
+    let order = mixgraph.order(ready.mixer)
+    if order.len() == 0 || order[order.len() - 1] != "master" { return .None }
+    for ni in 0..ready.nodes.len() {
+        if ready.nodes[ni].id != "master" { continue }
+        let count = ready.nodes[ni].slots.len()
+        if count == 0 || ready.nodes[ni].det_src || ready.nodes[ni].kind == "track" || ready.nodes[ni].has_notes || ready.nodes[ni].probes.len() > 0 { return .None }
+        let last = count - 1
+        if ready.nodes[ni].slots[last].id != device || ready.nodes[ni].slots[last].kind != "stock.limiter" { return .None }
+        if ready.nodes[ni].slots[last].keyed || ready.nodes[ni].slots[last].has_auto || ready.nodes[ni].slots[last].is_source { return .None }
+        return .Some(ni)
+    }
+    .None
+}
+
+pub fn capture(score_value: std.json.Value, plan: std.json.Value, taps: [str], device: str, inputs: renderinputs.Inputs) -> Result<Captured, str> {
+    let ready = prepare_retained(score_value, plan, taps, inputs, true)?
+    let frames = ready.base.plan_frames
+    let rate = ready.base.rate
+    let found = holds(mut ready, device)
+    if found is .Some(ni) {
+        ready.nodes[ni].hold_at = ready.nodes[ni].slots.len() - 1
+        ready.nodes[ni].held_left = Vec.with_capacity<f32>(ready.end)
+        ready.nodes[ni].held_right = Vec.with_capacity<f32>(ready.end)
+    }
+    let limits = trims(ready.graph, ready.windows, rate)
+    let left = buffers(taps.len(), frames)
+    let right = buffers(taps.len(), frames)
+    let contain = new_contain(false)
+    let (accs, _) = mix_serial(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.windows, ready.end, { w, l, r =>
+        append(mut left[w], l)
+        append(mut right[w], r)
+    }, mut contain, ready.banks.view_of())?
+    trim_held(limits, mut left, mut right, rate)?
+    let audio = audios(mut left, mut right, rate, frames)?
+    let telemetry = telemetry_json(mut accs)
+    let kept: Option<Capture> = .None
+    if found is .Some(ni) {
+        let nodes = std.mem.replace<Vec<NodeState>>(mut ready.nodes, [])
+        let master: Vec<NodeState> = []
+        let at = 0u64
+        for node in move nodes {
+            if at == ni { master.push(node) }
+            at += 1
+        }
+        master[0].slots.reverse()
+        master[0].slots.truncate(1)
+        master[0].hold_at = std.u64.MAX
+        ready.nodes = master
+        kept = .Some(Capture { ready: ready, device: device.clone() })
+    }
+    .Ok(Captured { audio: audio, telemetry: telemetry, capture: kept })
+}
+
+pub fn replay(mut capture: Capture, score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs) -> Result<Option<(wav.Audio, std.json.Value)>, str> {
+    let pl = parse_plan(plan)?
+    let rate = pl.rate
+    let base = capture.ready.base
+    if pl.rate != base.rate || pl.from != base.plan_from || pl.until != base.plan_until || pl.frames != base.plan_frames { return .Ok(.None) }
+    validate_score_devices(score_value)?
+    let options = routing.Options { sample_rate: rate.to_f64(), plugins: [], ir_frames: [] }
+    let graph = match routing.graph_with(score_value, options) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("ROUTING: ${e}"),
+    }
+    let mixer = match mixgraph.prepare(graph, score_value, rate) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("MIX: ${e}"),
+    }
+    let order = mixgraph.order(mixer)
+    if order.len() == 0 || order[order.len() - 1] != "master" { return .Ok(.None) }
+    let .Some(listed) = graph.get_view("nodes") else { return .Ok(.None) }
+    let .Some(node) = find_item_by_id(listed, "master") else { return .Ok(.None) }
+    let first_raw = pl.from + ms_to_frames(get_f64(node, "pathMs", 0.0), rate)
+    if first_raw != capture.ready.windows[0].first_raw { return .Ok(.None) }
+    let inserts = parse_inserts(node)?
+    if inserts.len() == 0 { return .Ok(.None) }
+    let last = inserts.len() - 1
+    if inserts[last].id != capture.device || inserts[last].kind != "stock.limiter" || inserts[last].keyed || device_has_automation(score_value, capture.device) { return .Ok(.None) }
+    let dev = open_device(inserts[last], rate, inputs, score_value, ms_to_frames(inserts[last].latency_ms, rate))?
+    if rack.latency(dev) != rack.latency(capture.ready.nodes[0].slots[0].dev) { return .Ok(.None) }
+    capture.ready.nodes[0].slots[0].dev = dev
+    capture.ready.nodes[0].slots[0].params = inserts[last].params.clone()
+    let windows: Vec<Window> = []
+    windows.push(Window { node: "master", probe: false, first_raw: first_raw, frames: pl.frames })
+    let end = first_raw + pl.frames
+    if capture.ready.nodes[0].held_left.len() < end { return .Ok(.None) }
+    let limits = trims(graph, windows, rate)
+    let left = buffers(1, pl.frames)
+    let right = buffers(1, pl.frames)
+    let accs: Vec<TelAcc> = []
+    let lim_states: Vec<Option<LimState>> = []
+    lim_states.push(.None)
+    let contain = new_contain(false)
+    let bank: Vec<sampler.Bank> = [sampler.Bank.empty()]
+    let block_start = 0u64
+    while block_start < end {
+        let n = std.num.min<u64>(end - block_start, BLOCK_FRAMES)
+        let block = signal.Block { left: slice_f32(capture.ready.nodes[0].held_left.view_of(), block_start, n), right: slice_f32(capture.ready.nodes[0].held_right.view_of(), block_start, n) }
+        let det_block = signal.silence(n)
+        let sidechains: Vec<Result<Option<signal.Block>, str>> = []
+        sidechains.push(.Ok(.None))
+        let mc = MeterCtx {
+            rate: rate, block_start: block_start, plan_from: base.plan_from,
+            plan_until: base.plan_until, plan_frames: base.plan_frames, want: true,
+        }
+        node_block(mut capture.ready.nodes[0], mut block, mut det_block, mut capture.ready.events, mut sidechains, capture.ready.tm, mc, mut accs, mut lim_states, 0, mut contain, bank.view_of())?
+        match mixgraph.post(mut mixer, "master", block) {
+            .Ok(_) => {},
+            .Err(e) => return .Err("MIX: ${e}"),
+        }
+        match mixgraph.output(mixer, "master") {
+            .Ok(ob) => deliver(0, ob.left.view_of(), ob.right.view_of(), block_start, windows, { _, l, r =>
+                append(mut left[0], l)
+                append(mut right[0], r)
+            }),
+            .Err(e) => return .Err("MIX: ${e}"),
+        }
+        block_start += n
+    }
+    trim_held(limits, mut left, mut right, rate)?
+    let out = audios(mut left, mut right, rate, pl.frames)?
+    let audio = match (try out.pop()).ok() {
+        .Some(a) => a,
+        .None => return .Err("renderer: output length mismatch"),
+    }
+    .Ok(.Some((audio, telemetry_json(mut accs))))
+}
+
 priv fn single(move found: (Vec<wav.Audio>, std.json.Value)) -> Result<(wav.Audio, std.json.Value), str> {
     let (out, telemetry) = found
     let audio = match (try out.pop()).ok() {
@@ -3069,4 +3329,243 @@ priv fn render_inner(score_value: std.json.Value, plan: std.json.Value, inputs: 
 priv fn render_threads(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, want_tel: bool, threads: u64) -> Result<(wav.Audio, std.json.Value), str> needs { std.tasks.Tasks } {
     let tap = get_str(plan, "tap", "master")
     single(collect_threads(score_value, plan, [tap], inputs, want_tel, threads)?)
+}
+
+priv const STEM_VERSION: str = "stem-1"
+
+priv struct Lane {
+    key: str,
+    hit: bool,
+    capture: bool,
+    split: bool,
+    left: Vec<f32>,
+    right: Vec<f32>,
+}
+
+priv fn field(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? .Null
+}
+
+priv fn row(value: std.json.Value, key: str, id: str) -> std.json.Value {
+    let rows = field(value, key)
+    if rows.is_array() {
+        for i in 0..rows.len() {
+            let item = rows.at(i) ?? .Null
+            if get_str(item, "id", "") == id { return item }
+        }
+    }
+    .Null
+}
+
+priv fn unmixed(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                let name = keys[i].clone()
+                if name == "gainDb" || name == "pan" || name == "sends" || name == "output" || name == "name" { continue }
+                out.push(name, values[i])
+            }
+            out.finish()
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    .List { items: out }
+}
+
+priv fn word(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+priv fn node_material(score_value: std.json.Value, expanded: std.json.Value, node: std.json.Value, id: str) -> std.json.Value {
+    let inserts = field(node, "inserts")
+    let devices: Vec<std.json.Value> = []
+    let ids: Set<str> = Set.new()
+    let _ = ids.insert(id.clone())
+    let _ = ids.insert("$id:default")
+    if inserts.is_array() {
+        for i in 0..inserts.len() {
+            let insert = get_str(inserts.at(i) ?? .Null, "id", "")
+            devices.push(row(score_value, "devices", insert))
+            let _ = ids.insert(insert.clone())
+        }
+    }
+    let lanes: Vec<std.json.Value> = []
+    let automation = field(score_value, "automation")
+    if automation.is_array() {
+        for i in 0..automation.len() {
+            let lane = automation.at(i) ?? .Null
+            if ids.contains(get_str(lane, "device", "")) || ids.contains(get_str(field(lane, "target"), "id", "")) { lanes.push(lane) }
+        }
+    }
+    let parts: Vec<std.json.Value> = []
+    parts.push(unmixed(node))
+    parts.push(unmixed(row(score_value, "tracks", id)))
+    parts.push(unmixed(find_item_by_id(expanded, id) ?? .Null))
+    parts.push(list(devices))
+    parts.push(list(lanes))
+    list(parts)
+}
+
+priv fn cacheable_inserts(node: std.json.Value) -> bool {
+    let inserts = field(node, "inserts")
+    if !inserts.is_array() { return true }
+    for i in 0..inserts.len() {
+        let kind = get_str(inserts.at(i) ?? .Null, "type", "")
+        if kind != "dsl" && !kind.starts_with("stock.") { return false }
+    }
+    true
+}
+
+priv fn sampled(node: std.json.Value) -> bool {
+    let inserts = field(node, "inserts")
+    if inserts.is_array() {
+        for i in 0..inserts.len() {
+            if get_str(inserts.at(i) ?? .Null, "type", "") == "stock.multisampler" { return true }
+        }
+    }
+    false
+}
+
+priv fn soloed(score_value: std.json.Value) -> bool {
+    let tracks = field(score_value, "tracks")
+    if tracks.is_array() {
+        for i in 0..tracks.len() {
+            if get_bool(tracks.at(i) ?? .Null, "solo", false) { return true }
+        }
+    }
+    false
+}
+
+priv fn stem_keys(score_value: std.json.Value, ready: Prepared) -> Vec<str> {
+    let keys: Vec<str> = []
+    for _ in 0..ready.nodes.len() { keys.push("") }
+    if soloed(score_value) { return keys }
+    let edges = field(ready.graph, "edges")
+    let chokes: Vec<std.json.Value> = []
+    for ni in 0..ready.nodes.len() {
+        let id = ready.nodes[ni].id.clone()
+        let node = row(ready.graph, "nodes", id)
+        if sampled(node) { chokes.push(node_material(score_value, ready.expanded, node, id)) }
+    }
+    let choke: str = if chokes.len() > 1 { identity.hash(list(chokes)) } else { "" }
+    let outputs: Map<str, str> = Map.new()
+    for ni in 0..ready.nodes.len() {
+        let id = ready.nodes[ni].id.clone()
+        let node = row(ready.graph, "nodes", id)
+        if !cacheable_inserts(node) { continue }
+        let inputs: Vec<std.json.Value> = []
+        let known = true
+        if edges.is_array() {
+            for i in 0..edges.len() {
+                let edge = edges.at(i) ?? .Null
+                if get_str(edge, "to", "") != id || !get_bool(edge, "active", false) { continue }
+                match outputs.lookup(get_str(edge, "from", "")) {
+                    .Some(source) => {
+                        inputs.push(edge)
+                        inputs.push(word(source))
+                    },
+                    .None => known = false,
+                }
+            }
+        }
+        if !known { continue }
+        let parts: Vec<std.json.Value> = []
+        parts.push(word(STEM_VERSION))
+        parts.push(std.json.Value.from_u64(ready.base.rate))
+        parts.push(std.json.Value.from_u64(ready.end))
+        parts.push(field(score_value, "bpm"))
+        parts.push(field(score_value, "tempoMap"))
+        parts.push(field(score_value, "meterMap"))
+        parts.push(field(score_value, "assets"))
+        parts.push(field(score_value, "packages"))
+        parts.push(word(choke))
+        parts.push(node_material(score_value, ready.expanded, node, id))
+        parts.push(list(inputs))
+        let stem = identity.hash(list(parts))
+        if !ready.nodes[ni].det_src && ready.nodes[ni].kind != "master" { keys[ni] = stem.clone() }
+        let after: Vec<std.json.Value> = []
+        after.push(word(stem))
+        after.push(node)
+        after.push(row(score_value, "tracks", id))
+        after.push(field(score_value, "automation"))
+        outputs.insert(id.clone(), identity.hash(list(after)))
+    }
+    keys
+}
+
+priv fn plan_lanes(score_value: std.json.Value, ready: Prepared, mut stems: cache.StemCache) -> Vec<Lane> {
+    let lanes: Vec<Lane> = []
+    if stems.budget() == 0 { return lanes }
+    let keys = stem_keys(score_value, ready)
+    stems.begin()
+    let hits: Vec<bool> = []
+    for i in 0..keys.len() {
+        hits.push(!keys[i].is_empty() && stems.hold(keys[i], ready.end))
+    }
+    let room = stems.room()
+    let pending: u64 = 0
+    for i in 0..keys.len() {
+        let capture = !keys[i].is_empty() && !hits[i] && pending + ready.end * 4 <= room
+        if capture { pending += ready.end * 4 }
+        lanes.push(Lane {
+            key: keys[i].clone(),
+            hit: hits[i],
+            capture: capture,
+            split: false,
+            left: if capture { Vec.with_capacity<f32>(ready.end) } else { [] },
+            right: [],
+        })
+    }
+    lanes
+}
+
+priv fn Lane.keep(mut lane: Lane, block: signal.Block, end: u64) {
+    let n = block.left.len()
+    if !lane.split {
+        for i in 0..n {
+            if std.f32.to_bits(block.left[i]) != std.f32.to_bits(block.right[i]) {
+                lane.split = true
+                break
+            }
+        }
+        if lane.split {
+            lane.right = Vec.with_capacity<f32>(end)
+            for i in 0..lane.left.len() { lane.right.push(lane.left[i]) }
+        }
+    }
+    for i in 0..n { lane.left.push(block.left[i]) }
+    if lane.split {
+        for i in 0..n { lane.right.push(block.right[i]) }
+    }
+}
+
+priv fn store_lanes(mut lanes: Vec<Lane>, mut stems: cache.StemCache) {
+    for i in 0..lanes.len() {
+        if !lanes[i].capture { continue }
+        let left: Vec<f32> = std.mem.replace<Vec<f32>>(mut lanes[i].left, [])
+        let right: Vec<f32> = std.mem.replace<Vec<f32>>(mut lanes[i].right, [])
+        let _ = stems.put(lanes[i].key, signal.Block { left: left, right: right }, .None)
+    }
+}
+
+pub fn render_cached(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, mut stems: cache.StemCache) -> Result<wav.Audio, str> {
+    let tap = get_str(plan, "tap", "master")
+    let (audio, _) = single(collect_lanes(score_value, plan, [tap], inputs, false, mut stems)?)?
+    .Ok(audio)
+}
+
+pub fn render_parallel_cached(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, mut stems: cache.StemCache) -> Result<wav.Audio, str> needs { std.tasks.Tasks } {
+    render_cached_threads(score_value, plan, inputs, mut stems, 0)
+}
+
+priv fn render_cached_threads(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, mut stems: cache.StemCache, threads: u64) -> Result<wav.Audio, str> needs { std.tasks.Tasks } {
+    let tap = get_str(plan, "tap", "master")
+    let (audio, _) = single(collect_lanes_threads(score_value, plan, [tap], inputs, false, threads, mut stems)?)?
+    .Ok(audio)
 }

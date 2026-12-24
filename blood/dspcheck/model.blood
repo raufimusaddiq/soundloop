@@ -166,18 +166,18 @@ priv fn object_entries(node: std.json.Value, what: str) -> Vec<ObjEntry> fails {
     }
     let out: Vec<ObjEntry> = Vec.new<ObjEntry>()
     let seen: Set<str> = Set.new<str>()
-    let props = jlist(jget(node, "properties"))
+    let props = jlist((node.get_view("properties") ?? std.json.Value.Null))
     for i in 0..props.len() {
         let prop = props[i].clone()
-        if jtype(prop) != "Property" || jbool(jget(prop, "computed")) || jstr(jget(prop, "kind")) != "init" || jbool(jget(prop, "method")) || jbool(jget(prop, "shorthand")) {
+        if jtype(prop) != "Property" || jbool((prop.get_view("computed") ?? std.json.Value.Null)) || jstr((prop.get_view("kind") ?? std.json.Value.Null)) != "init" || jbool((prop.get_view("method") ?? std.json.Value.Null)) || jbool((prop.get_view("shorthand") ?? std.json.Value.Null)) {
             fail err_at(prop, "${what} entries must be plain key: value pairs", "")
         }
-        let key_node = jget(prop, "key")
+        let key_node = (prop.get_view("key") ?? std.json.Value.Null)
         let key: str = ""
         if jtype(key_node) == "Identifier" {
-            key = jstr(jget(key_node, "name"))
+            key = jstr((key_node.get_view("name") ?? std.json.Value.Null))
         } else if jtype(key_node) == "Literal" {
-            match jget(key_node, "value") {
+            match (key_node.get_view("value") ?? std.json.Value.Null) {
                 .Str { value } => { key = value.clone() },
                 _ => { key = "" },
             }
@@ -189,7 +189,7 @@ priv fn object_entries(node: std.json.Value, what: str) -> Vec<ObjEntry> fails {
             fail err_at(key_node, "duplicate key \"${key}\" in ${what}", "each name must be unique")
         }
         seen.insert(key.clone())
-        out.push(ObjEntry { key: key.clone(), key_node: key_node, value: jget(prop, "value") })
+        out.push(ObjEntry { key: key.clone(), key_node: key_node.to_owned(), value: (prop.get_view("value") ?? std.json.Value.Null).to_owned() })
     }
     out
 }
@@ -253,10 +253,10 @@ priv fn check_shape_message(name: str, length: u64, frames: u64) -> str {
 }
 
 priv fn read_ref_node(key: str, node: std.json.Value, builtin_only: bool) -> RefInfo fails { DslError } {
-    if jtype(node) != "Literal" || !is_str_value(jget(node, "value")) {
+    if jtype(node) != "Literal" || !is_str_value((node.get_view("value") ?? std.json.Value.Null)) {
         fail err_at(node, "table \"${key}\" reference must be a string", "e.g. \"builtin:analog_morph\" or \"asset:<sha256>\"")
     }
-    let raw: str = jstr(jget(node, "value"))
+    let raw: str = jstr((node.get_view("value") ?? std.json.Value.Null))
     let text: str = raw.clone()
     if builtin_only && !text.contains(":") {
         text = "builtin:${raw}"
@@ -293,7 +293,7 @@ priv fn read_table(mut c: Checker, e: ObjEntry) fails { DslError } {
             ref_txt = "asset:${r.hash}"
         }
     } else if vt == "ArrayExpression" {
-        let elems = jlist(jget(v, "elements"))
+        let elems = jlist((v.get_view("elements") ?? std.json.Value.Null))
         if elems.len() > MAX_INLINE_SAMPLES {
             fail err_at(v, "table \"${key}\" has ${elems.len()} literal samples, limit is ${MAX_INLINE_SAMPLES}", "use an asset or built-in table for larger data")
         }
@@ -353,7 +353,7 @@ priv fn read_table(mut c: Checker, e: ObjEntry) fails { DslError } {
             if jtype(arr) != "ArrayExpression" {
                 fail err_at(arr, "table \"${key}\" data must be an array of numbers", "")
             }
-            let elems = jlist(jget(arr, "elements"))
+            let elems = jlist((arr.get_view("elements") ?? std.json.Value.Null))
             if elems.len() > MAX_INLINE_SAMPLES {
                 fail err_at(arr, "table \"${key}\" has ${elems.len()} literal samples, limit is ${MAX_INLINE_SAMPLES}", "use an asset or built-in table for larger data")
             }
@@ -397,7 +397,7 @@ priv fn read_table(mut c: Checker, e: ObjEntry) fails { DslError } {
 }
 
 priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError } {
-    let body = jlist(jget(program, "body"))
+    let body = jlist((program.get_view("body") ?? std.json.Value.Null))
     let voice_node: std.json.Value = std.json.Value.Null
     let process_node: std.json.Value = std.json.Value.Null
     let has_voice: bool = false
@@ -413,22 +413,22 @@ priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError
         let st = body[i].clone()
         let stt = jtype(st)
         if stt == "VariableDeclaration" {
-            if jstr(jget(st, "kind")) != "const" {
+            if jstr((st.get_view("kind") ?? std.json.Value.Null)) != "const" {
                 fail err_at(st, "top-level declarations must use const (params, state, delays, tables, polyphony)", "only local variables inside functions may use let")
             }
-            let decls = jlist(jget(st, "declarations"))
+            let decls = jlist((st.get_view("declarations") ?? std.json.Value.Null))
             for j in 0..decls.len() {
                 let d = decls[j].clone()
-                if jtype(jget(d, "id")) != "Identifier" {
+                if jtype((d.get_view("id") ?? std.json.Value.Null)) != "Identifier" {
                     fail err_at(d, "top-level declaration must bind a name", "")
                 }
-                let id = jget(d, "id")
-                let name: str = jstr(jget(id, "name"))
+                let id = (d.get_view("id") ?? std.json.Value.Null)
+                let name: str = jstr((id.get_view("name") ?? std.json.Value.Null))
                 if top_names.contains(name) {
                     fail err_at(id, "duplicate top-level declaration \"${name}\"", "")
                 }
                 top_names.insert(name.clone())
-                let init = jget(d, "init")
+                let init = (d.get_view("init") ?? std.json.Value.Null)
                 if jtype(init) == "" {
                     fail err_at(d, "top-level const \"${name}\" needs a value", "")
                 }
@@ -468,10 +468,10 @@ priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError
                                 mx = const_num(fields[fi].value, "param max")?
                             } else if fk == "unit" {
                                 let u = fields[fi].value.clone()
-                                if jtype(u) != "Literal" || !is_str_value(jget(u, "value")) {
+                                if jtype(u) != "Literal" || !is_str_value((u.get_view("value") ?? std.json.Value.Null)) {
                                     fail err_at(u, "param \"${e.key}\" unit must be a string", "")
                                 }
-                                unit = jstr(jget(u, "value"))
+                                unit = jstr((u.get_view("value") ?? std.json.Value.Null))
                             }
                         }
                         if !has_def || !has_min || !has_max {
@@ -498,7 +498,7 @@ priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError
                             fail err_at(e.key_node, "duplicate state \"${e.key}\"", "")
                         }
                         if jtype(e.value) == "ArrayExpression" {
-                            let elems = jlist(jget(e.value, "elements"))
+                            let elems = jlist((e.value.get_view("elements") ?? std.json.Value.Null))
                             if elems.len() == 0 || elems.len() > 256 {
                                 fail err_at(e.value, "state.${e.key} needs 1..256 finite numeric entries", "")
                             }
@@ -563,18 +563,18 @@ priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError
                 }
             }
         } else if stt == "FunctionDeclaration" {
-            if jbool(jget(st, "async")) || jbool(jget(st, "generator")) {
+            if jbool((st.get_view("async") ?? std.json.Value.Null)) || jbool((st.get_view("generator") ?? std.json.Value.Null)) {
                 fail err_at(st, "async/generator functions are not allowed in DSP code", "")
             }
-            let id = jget(st, "id")
+            let id = (st.get_view("id") ?? std.json.Value.Null)
             if jtype(id) != "Identifier" {
                 fail err_at(id, "function name must be an identifier", "")
             }
-            let name: str = jstr(jget(id, "name"))
+            let name: str = jstr((id.get_view("name") ?? std.json.Value.Null))
             if !same_ident(name) {
                 fail err_at(id, "invalid function name \"${name}\"", "")
             }
-            let params = jlist(jget(st, "params"))
+            let params = jlist((st.get_view("params") ?? std.json.Value.Null))
             if params.len() > 8 {
                 fail err_at(st, "helper \"${name}\" has too many parameters", "helpers take at most 8 numeric arguments")
             }
@@ -584,7 +584,7 @@ priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError
                 if jtype(p) != "Identifier" {
                     fail err_at(p, "function parameters must be plain identifiers", "defaults, destructuring and rest are not allowed")
                 }
-                pnames.push(jstr(jget(p, "name")))
+                pnames.push(jstr((p.get_view("name") ?? std.json.Value.Null)))
             }
             if name == "voice" || name == "process" {
                 let want: u64 = if name == "voice" { 4 } else { 6 }
@@ -595,11 +595,11 @@ priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError
                 if name == "voice" {
                     if has_voice { fail err_at(id, "voice defined twice", "") }
                     has_voice = true
-                    voice_node = st.clone()
+                    voice_node = st.to_owned()
                 } else {
                     if has_process { fail err_at(id, "process defined twice", "") }
                     has_process = true
-                    process_node = st.clone()
+                    process_node = st.to_owned()
                 }
                 c.mode_params = move pnames
             } else {
@@ -611,8 +611,8 @@ priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError
                 }
                 let hi = c.helpers.len()
                 c.helper_idx.insert(name.clone(), hi)
-                c.helpers.push(HelperInfo { name: name.clone(), params: move pnames, body: jget(st, "body"), is_model: false })
-                helper_nodes.push(st)
+                c.helpers.push(HelperInfo { name: name.clone(), params: move pnames, body: (st.get_view("body") ?? std.json.Value.Null).to_owned(), is_model: false })
+                helper_nodes.push(st.to_owned())
             }
         } else {
             fail err_at(st, "unsupported top-level statement (${stt})", "top-level allows only const params/state/delays/tables/polyphony and function declarations")
@@ -623,7 +623,7 @@ priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError
     }
     if !has_voice && !has_process {
         let last: std.json.Value = std.json.Value.Null
-        if body.len() > 0 { last = body[body.len() - 1].clone() }
+        if body.len() > 0 { last = body[body.len() - 1].to_owned() }
         fail err_at(last, "missing entry point", "define function voice(v, p, s, d) for an instrument or function process(inL, inR, p, s, d, ctx) for an effect")
     }
     c.mode = if has_voice { "instrument" } else { "effect" }
@@ -651,9 +651,9 @@ priv fn link_model_helpers(mut c: Checker, program: std.json.Value) fails { DslE
 priv fn link_walk(mut c: Checker, node: std.json.Value) fails { DslError } {
     let t = jtype(node)
     if t == "CallExpression" {
-        let callee = jget(node, "callee")
+        let callee = (node.get_view("callee") ?? std.json.Value.Null)
         if jtype(callee) == "Identifier" {
-            let nm = jstr(jget(callee, "name"))
+            let nm = jstr((callee.get_view("name") ?? std.json.Value.Null))
             if is_model_helper(nm) && !has_u64(c.helper_idx.lookup(nm)) {
                 let hi = c.helpers.len()
                 c.helper_idx.insert(nm.clone(), hi)
@@ -724,7 +724,7 @@ priv fn contains_array(node: std.json.Value) -> bool {
 priv fn has_stereo_return(node: std.json.Value) -> bool {
     let t = jtype(node)
     if t == "ReturnStatement" {
-        let arg = jget(node, "argument")
+        let arg = (node.get_view("argument") ?? std.json.Value.Null)
         if jtype(arg) != "" && contains_array(arg) { return true }
     }
     match node {
@@ -755,9 +755,9 @@ priv fn has_stereo_return(node: std.json.Value) -> bool {
 priv fn collect_helper_calls(c: Checker, node: std.json.Value, mut out: Vec<std.json.Value>) {
     let t = jtype(node)
     if t == "CallExpression" {
-        let callee = jget(node, "callee")
+        let callee = (node.get_view("callee") ?? std.json.Value.Null)
         if jtype(callee) == "Identifier" {
-            let nm = jstr(jget(callee, "name"))
+            let nm = jstr((callee.get_view("name") ?? std.json.Value.Null))
             if has_u64(c.helper_idx.lookup(nm)) {
                 out.push(node.clone())
             }
@@ -795,8 +795,8 @@ priv fn call_graph_visit(mut c: Checker, name: str, mut state: Map<str,u64>) fai
     }
     for i in 0..calls.len() {
         let node = calls[i].clone()
-        let callee = jget(node, "callee")
-        let to = jstr(jget(callee, "name"))
+        let callee = (node.get_view("callee") ?? std.json.Value.Null)
+        let to = jstr((callee.get_view("name") ?? std.json.Value.Null))
         let st_to = or_u64(state.lookup(to), 0)
         if st_to == 1 {
             let msg: str = if to == name { "recursive call to helper \"${to}\"" } else { "cyclic helper call: ${name} -> ${to}" }

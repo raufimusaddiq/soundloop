@@ -655,3 +655,34 @@ test "native-mediahost-inspect-uses-session-bpm-hint" {
         assert rev.len() > 0u64
     }
 }
+
+test "native-mediahost-malformed-revision-says-what-legacy-says" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let .Ok(_) = store.create(home, "s", json("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[]}")) else { assert false; return }
+        let e: std.json.Value = err(mediahost.call(home.clone(), "samples", json("{\"session\":\"s\",\"revision\":\"bad\"}")))
+        assert txt(e, "code") == "ERROR"
+        assert txt(e, "message") == "Invalid revision digest"
+    }
+}
+
+test "native-mediahost-bars-past-the-wav-say-how-far-it-reaches" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let _ = create_session(home, "s1", "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[]}")
+        let wav_a: Vec<u8> = mono_wav(8000u64, [0u16, 16384u16, 49152u16, 16384u16])
+        let id: str = identity.digest(wav_a.view_of())
+        let exports: str = std.path.join(session_dir(home, "s1"), "exports")
+        mkdir(exports.clone())
+        write_bytes(std.path.join(exports, "${id}.wav"), wav_a.view_of())
+        let request: str = "{\"session\":\"s1\",\"audio\":\"${id}\",\"fromBar\":1,\"untilBar\":2}"
+        let e: std.json.Value = err(mediahost.call(home.clone(), "translation", json(request)))
+        assert txt(e, "code") == "BAD_BAR_RANGE"
+        assert field(e, "expected").encode() == "{\"untilFrame\":\"<= 4\"}"
+        assert field(e, "actual").encode() == "{\"fromFrame\":0,\"untilFrame\":16000}"
+    }
+}

@@ -963,3 +963,37 @@ test "native-multisampler-allocates-nothing-after-warm-up" {
     }
     assert std.perf.heap_allocs() == before
 }
+
+test "native-multisampler-shared-bank-renders-the-same-audio" {
+    let params = std.json.Value.parse(r#"{"quality":"sinc","maxVoices":4}"#)?
+    let regs = std.json.Value.parse(r#"[{"sample":"s","lokey":40,"hikey":80,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":6,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0.01}}]"#)?
+    let .Ok(own) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(first) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(second) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let left = [0.0f32, 0.5, -0.5, 0.25, 0.75, -1.0, 0.1, 0.3]
+    let right = [0.2f32, -0.5, 0.5, -0.25, 0.5, 1.0, -0.1, 0.0]
+    let .Ok(_) = sampler.add_sample(mut own, "s", left.to_vec(), right.to_vec(), 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut first, "s", left.to_vec(), right.to_vec(), 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut second, "s", left.to_vec(), right.to_vec(), 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_regions_json(mut own, regs) else { assert false; return }
+    let .Ok(_) = sampler.set_regions_json(mut first, regs) else { assert false; return }
+    let .Ok(_) = sampler.set_regions_json(mut second, regs) else { assert false; return }
+    let bank = sampler.take_bank(mut first)
+    let _ = sampler.take_bank(mut second)
+    for round in 0..3 {
+        let expected = signal.silence(16)
+        let actual = signal.silence(16)
+        let other = signal.silence(16)
+        let ctx = signal.Context { frame: round * 16, notes: [note(0, 67, 127, 9)] }
+        let .Ok(_) = sampler.process(mut own, mut expected, ctx) else { assert false; return }
+        let .Ok(_) = sampler.process_banked(mut first, mut actual, ctx, bank) else { assert false; return }
+        let .Ok(_) = sampler.process_banked(mut second, mut other, ctx, bank) else { assert false; return }
+        assert expected.left.items[3] != 0.0
+        for i in 0..16 {
+            assert actual.left.items[i] == expected.left.items[i]
+            assert actual.right.items[i] == expected.right.items[i]
+            assert other.left.items[i] == expected.left.items[i]
+            assert other.right.items[i] == expected.right.items[i]
+        }
+    }
+}

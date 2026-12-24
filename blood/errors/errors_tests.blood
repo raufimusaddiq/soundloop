@@ -256,3 +256,10 @@ test "native-errors-bad-bar-range-details" {
     let e: std.json.Value = errors.project(reason, "")
     assert e.encode() == "{\"code\":\"BAD_BAR_RANGE\",\"message\":\"Requested bars must fit the WAV; use a full, timeline-aligned bounce\",\"expected\":{\"untilFrame\":\"<= 9600\"},\"actual\":{\"fromFrame\":60800,\"untilFrame\":64000},\"suggestions\":[\"Choose earlier bars, set audioStartBar for an excerpt, or bounce the full master.\"]}"
 }
+
+test "native-errors-midi-track-limit-says-what-to-change" {
+    let out = errors.project("MIDI_TRACK_LIMIT: MIDI export supports at most 16 tracks (one channel each); the score has 26", "")
+    assert (out.get("actual") ?? .Null).encode() == "26"
+    assert (out.get("expected") ?? .Null).encode() == "{\"tracks\":\"1–16\"}"
+    assert (out.get("suggestions") ?? .Null).len() == 1u64
+}

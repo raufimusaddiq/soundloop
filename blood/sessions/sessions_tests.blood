@@ -129,3 +129,25 @@ test "native-sessions-bad-base-matches-legacy-revision-error" {
         assert field(e2, "message") == "revision bad is not a digest"
     }
 }
+
+test "native-sessions-generate-and-restore-with-a-bad-base-are-stale-like-legacy" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let initial = success(call(home, "create", std.json.object().finish()))
+        let session = field(initial, "session")
+        let requests: [str; 2] = ["generate", "restore"]
+        for name in requests {
+            let text: str = "{\"session\":\"$session\",\"base\":\"bad\",\"requestId\":\"r1\",\"name\":\"s1\",\"kind\":\"oneshot\",\"source\":\"return [0]\"}"
+            let args = std.json.Value.parse(text)?
+            match call(home, name, args) {
+                .Err(e) => {
+                    assert field(e, "code") == "STALE_REVISION"
+                    assert field(e, "message").starts_with("base bad is not head ")
+                },
+                .Ok(_) => assert false,
+            }
+        }
+    }
+}

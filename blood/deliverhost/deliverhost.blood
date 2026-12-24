@@ -245,7 +245,10 @@ priv fn clip_count_of(audio: wav.Audio) -> u64 {
 }
 
 priv fn preview_publish(dir: str, channels: Vec<Vec<f32>>) -> Result<std.json.Value, str> needs { std.sys.Fs } {
-    let peak: f64 = true_peak_amp_channels(channels)
+    preview_publish_peak(dir, channels, true_peak_amp_channels(channels))
+}
+
+priv fn preview_publish_peak(dir: str, channels: Vec<Vec<f32>>, peak: f64) -> Result<std.json.Value, str> needs { std.sys.Fs } {
     let gain: f64 = if peak > 0.99 { 0.99 / peak } else { 1.0 }
     let scaled: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
     for k in 0..channels.len() {
@@ -591,27 +594,22 @@ priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> ne
             return .Err("ERROR: Use bounce for sample assets or external sidechain tracks")
         }
     }
+    let source_kind: str = "unknown"
     match source.clone() {
         .Some(src) => {
             match dspcheck.describe(src) {
-                .Ok(desc) => if !(value(desc, "ok").as_bool() ?? false) {
-                    return .Err("ERROR: ${text(value(desc, "error"), "message")}")
+                .Ok(desc) => {
+                    if !(value(desc, "ok").as_bool() ?? false) {
+                        return .Err("ERROR: ${text(value(desc, "error"), "message")}")
+                    }
+                    source_kind = text(desc, "kind")
                 },
                 .Err(e) => return .Err("ERROR: ${e}"),
             }
         }
         .None => {}
     }
-    let first_device: std.json.Value = match source.clone() {
-        .Some(src) => {
-            let fd: std.json.ObjectBuilder = std.json.object()
-            fd.push("type", .Str { value: "dsl" })
-            fd.push("source", .Str { value: src })
-            fd.finish()
-        }
-        .None => chain[0].clone(),
-    }
-    let impulse: bool = device_kind(first_device) == "effect"
+    let impulse: bool = if has_source { source_kind == "effect" } else { device_kind(chain[0]) == "effect" }
     if impulse && args.get_view("notes").is_some() {
         return .Err("ERROR: For custom notes, place an instrument before the effects")
     }
@@ -712,7 +710,11 @@ priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> ne
     let multisampler_opt: Option<std.json.Value> = multisampler_report(home, dir, score_head, temp_score, devices, note_items, bpm)?
     let until: u64 = std.f64.floor(seconds * SAMPLE_RATE.to_f64()).to_u64()
     let audio: wav.Audio = render_window(temp_score, inputs, 0, until, "master")?
-    let info: std.json.Value = analysis.inspect(audio)
+    let (info, measured) = analysis.inspect_probe(audio)
+    let amp: f64 = match measured {
+        .Some(x) => x,
+        .None => true_peak_amp(audio),
+    }
     let he: std.json.Value = hearing.hearing(audio)?
     let ir: std.json.Value = if impulse {
         hearing.impulse_response(audio)?
@@ -724,7 +726,7 @@ priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> ne
     } else {
         perceptionhost.harmonic_profile(temp_score, "probe-track", audio, 8)?
     }
-    let fp: std.json.Value = timbre.fingerprint(audio, std.json.object().finish())?
+    let peaks: std.json.Value = timbre.peaks(audio)?
     let sig: std.json.Value = integrity_view(integrity.inspect(audio)?)
     let warnings: Vec<str> = Vec.new<str>()
     match value(sig, "warnings") {
@@ -755,12 +757,11 @@ priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> ne
             warnings.push("Over 95% of an early window is near the written fundamental. If you need more texture, compare excitation and body levels before EQ.")
         }
     }
-    let tp: Option<f64> = true_peak_dbtp_of(audio)
-    match tp {
+    match levels.dbtp(amp) {
         .Some(x) => if x > 0.0 { warnings.push("Above full scale before playback trim. Check excitation, body-mode buildup and output gain.") },
         .None => {}
     }
-    let preview: std.json.Value = preview_publish(dir, audio.channels)?
+    let preview: std.json.Value = preview_publish_peak(dir, audio.channels, amp)?
     let art: std.json.Value = preview.get("artifact") ?? .Null
     let out: std.json.ObjectBuilder = std.json.object()
     out.push("revision", .Str { value: revision.clone() })
@@ -775,7 +776,7 @@ priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> ne
     out.push("hearing", he)
     out.push("impulseResponse", ir)
     out.push("harmonics", harmonics)
-    out.push("peaks", value(fp, "peaks"))
+    out.push("peaks", peaks)
     out.push("integrity", sig)
     match multisampler_opt {
         .Some(ms) => out.push("multisampler", ms),
@@ -1109,28 +1110,90 @@ priv fn master_score(score: std.json.Value, stage_devices: Vec<std.json.Value>, 
     with_key(next, "chains", .List { items: chains_out })
 }
 
-priv fn measure(score: std.json.Value, inputs: renderinputs.Inputs, stage_devices: Vec<std.json.Value>, lim_id: str, base_params: std.json.Value, gain: f64, ceiling: f64, chain_id: str, order: Vec<str>) -> Result<M, str> {
-    let next_score: std.json.Value = master_score(score, stage_devices, lim_id, base_params, gain, ceiling, chain_id, order)
+priv struct Cached {
+    capture: Option<renderer.Capture>,
+    premaster: Vec<wav.Audio>,
+    telemetry: std.json.Value,
+    last_gain: f64,
+    last: Vec<wav.Audio>,
+}
+
+priv fn merge_telemetry(all: std.json.Value, part: std.json.Value) -> std.json.Value {
+    let out: std.json.ObjectBuilder = std.json.object()
+    match all {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                match part.get_view(keys[i]) {
+                    .Some(v) => out.push(keys[i].clone(), v.to_owned()),
+                    .None => out.push(keys[i].clone(), value(all, keys[i])),
+                }
+            }
+        }
+        _ => {}
+    }
+    out.finish()
+}
+
+priv fn master_plan(score: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> {
     let pa: std.json.ObjectBuilder = std.json.object()
     pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
     pa.push("tap", .Str { value: "master" })
-    let plan: std.json.Value = planner.plan(next_score, pa.finish(), inputs)?
-    let rendered = renderer.render_with_telemetry(next_score, plan, inputs)?
-    let audio: wav.Audio = rendered.0
-    let telemetry: std.json.Value = rendered.1
+    planner.plan(score, pa.finish(), inputs)
+}
+
+priv fn rendered_master(mut cached: Cached, score: std.json.Value, inputs: renderinputs.Inputs, plan: std.json.Value, lim_id: str) -> Result<(wav.Audio, std.json.Value), str> {
+    if cached.premaster.len() == 0 {
+        let first: renderer.Captured = renderer.capture(score, plan, ["master", "premaster"], lim_id, inputs)?
+        let audio: Vec<wav.Audio> = std.mem.take(mut first.audio)
+        audio.reverse()
+        let master_audio: wav.Audio = match (try audio.pop()).ok() {
+            .Some(a) => a,
+            .None => return .Err("ERROR: master: no render"),
+        }
+        cached.premaster = audio
+        cached.telemetry = first.telemetry.clone()
+        cached.capture = std.mem.replace<Option<renderer.Capture>>(mut first.capture, .None)
+        return .Ok((master_audio, std.mem.replace<std.json.Value>(mut first.telemetry, .Null)))
+    }
+    let held: Option<renderer.Capture> = std.mem.replace<Option<renderer.Capture>>(mut cached.capture, .None)
+    if held is .Some(c) {
+        let found: Option<(wav.Audio, std.json.Value)> = renderer.replay(mut c, score, plan, inputs)?
+        cached.capture = .Some(c)
+        if found is .Some(pair) {
+            let telemetry: std.json.Value = merge_telemetry(cached.telemetry, pair.1)
+            return .Ok((pair.0.clone(), telemetry))
+        }
+    }
+    renderer.render_with_telemetry(score, plan, inputs)
+}
+
+priv fn measure(mut cached: Cached, known: Vec<M>, score: std.json.Value, inputs: renderinputs.Inputs, stage_devices: Vec<std.json.Value>, lim_id: str, base_params: std.json.Value, gain: f64, ceiling: f64, chain_id: str, order: Vec<str>) -> Result<M, str> {
+    for i in 0..known.len() {
+        if known[i].gain == gain { return .Ok(known[i].clone()) }
+    }
+    let next_score: std.json.Value = master_score(score, stage_devices, lim_id, base_params, gain, ceiling, chain_id, order)
+    let plan: std.json.Value = master_plan(next_score, inputs)?
+    let (audio, telemetry) = rendered_master(mut cached, next_score, inputs, plan, lim_id)?
     let lufs: f64 = match lufs_of(audio) {
         .Some(x) => x,
         .None => return .Err("ERROR: master: cannot measure LUFS"),
     }
+    let tp: Option<f64> = true_peak_dbtp_of(audio)
+    let peak: Option<f64> = sample_peak_dbfs_of(audio)
+    let lra: f64 = lra_of(audio)
+    let clip: bool = clip_count_of(audio) > 0
+    cached.last.clear()
+    cached.last.push(audio)
+    cached.last_gain = gain
     let frames: u64 = value(plan, "frames").as_u64() ?? 0
     let blocks: u64 = value(plan, "blockCount").as_u64() ?? 0
     .Ok(M {
         gain: gain,
         lufs: lufs,
-        tp: true_peak_dbtp_of(audio),
-        peak: sample_peak_dbfs_of(audio),
-        lra: lra_of(audio),
-        clip: clip_count_of(audio) > 0,
+        tp: tp,
+        peak: peak,
+        lra: lra,
+        clip: clip,
         frames: frames,
         blocks: blocks,
         telemetry: .Some(telemetry),
@@ -1388,6 +1451,7 @@ priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> n
     let initial_gain_raw: f64 = value(base_params, "inputGainDb").as_f64() ?? 0.0
     let initial_gain: f64 = round3(std.num.max<f64>(-24.0, std.num.min<f64>(24.0, initial_gain_raw)))
     let predicted: Vec<M> = Vec.new<M>()
+    let cached: Cached = Cached { capture: .None, premaster: Vec.new<wav.Audio>(), telemetry: .Null, last_gain: 0.0, last: Vec.new<wav.Audio>() }
     let cache_reason: Option<str> = if max_iterations == 1 { .Some("single pass") } else { .None }
     let mut_gain: f64 = initial_gain
     if cache_reason is .None {
@@ -1395,7 +1459,7 @@ priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> n
         let pred_done: bool = false
         for i in 0..max_iterations {
             if !pred_done {
-                let m: M = measure(source_score, inputs, stage_devices, lim_id, base_params, mut_gain, ceiling, chain_id, order)?
+                let m: M = measure(mut cached, predicted, source_score, inputs, stage_devices, lim_id, base_params, mut_gain, ceiling, chain_id, order)?
                 predicted.push(m.clone())
                 if better(m, pred_best, target_lufs, ceiling) { pred_best = .Some(m.clone()) }
                 if compliant(m, target_lufs, ceiling) {
@@ -1419,7 +1483,7 @@ priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> n
     let done: bool = false
     for i in 0..max_iterations {
         if !done {
-            let m: M = measure(source_score, inputs, stage_devices, lim_id, base_params, mut_gain, ceiling, chain_id, order)?
+            let m: M = measure(mut cached, predicted, source_score, inputs, stage_devices, lim_id, base_params, mut_gain, ceiling, chain_id, order)?
             history.push(m.clone())
             if better(m, best, target_lufs, ceiling) { best = .Some(m.clone()) }
             if compliant(m, target_lufs, ceiling) {
@@ -1439,24 +1503,42 @@ priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> n
     }
     let final_gain: f64 = round3(mut_final.gain)
     if final_gain != mut_final.gain {
-        mut_final = measure(source_score, inputs, stage_devices, lim_id, base_params, final_gain, ceiling, chain_id, order)?
+        mut_final = measure(mut cached, predicted, source_score, inputs, stage_devices, lim_id, base_params, final_gain, ceiling, chain_id, order)?
     }
     let final_score: std.json.Value = master_score(source_score, stage_devices, lim_id, base_params, final_gain, ceiling, chain_id, order)
-    let both: Vec<wav.Audio> = render_taps(final_score, inputs, ["master", "premaster"])?
-    both.reverse()
-    let master_audio: wav.Audio = match (try both.pop()).ok() {
-        .Some(a) => a,
-        .None => return .Err("ERROR: master: no render"),
+    let held: Option<renderer.Capture> = std.mem.replace<Option<renderer.Capture>>(mut cached.capture, .None)
+    let replayed: Option<wav.Audio> = .None
+    if cached.last_gain == final_gain {
+        replayed = (try cached.last.pop()).ok()
+    } else if held is .Some(c) {
+        let found: Option<(wav.Audio, std.json.Value)> = renderer.replay(mut c, final_score, master_plan(final_score, inputs)?, inputs)?
+        if found is .Some((audio, _)) { replayed = .Some(audio) }
     }
-    let premaster_audio: wav.Audio = match (try both.pop()).ok() {
-        .Some(a) => a,
-        .None => return .Err("ERROR: master: no render"),
+    let kept: Option<wav.Audio> = (try cached.premaster.pop()).ok()
+    let (master_audio, premaster_audio) = match move replayed {
+        .Some(audio) => match move kept {
+            .Some(pre) => (audio, pre),
+            .None => return .Err("ERROR: master: no render"),
+        },
+        .None => {
+            let both: Vec<wav.Audio> = render_taps(final_score, inputs, ["master", "premaster"])?
+            both.reverse()
+            let first: wav.Audio = match (try both.pop()).ok() {
+                .Some(a) => a,
+                .None => return .Err("ERROR: master: no render"),
+            }
+            let second: wav.Audio = match (try both.pop()).ok() {
+                .Some(a) => a,
+                .None => return .Err("ERROR: master: no render"),
+            }
+            (first, second)
+        }
     }
-    let lufs: Option<f64> = lufs_of(master_audio)
-    let lra: f64 = lra_of(master_audio)
-    let tp: Option<f64> = true_peak_dbtp_of(master_audio)
-    let peak: Option<f64> = sample_peak_dbfs_of(master_audio)
-    let clip: bool = clip_count_of(master_audio) > 0
+    let lufs: Option<f64> = .Some(mut_final.lufs)
+    let lra: f64 = mut_final.lra
+    let tp: Option<f64> = mut_final.tp
+    let peak: Option<f64> = mut_final.peak
+    let clip: bool = mut_final.clip
     let pre_c: Option<f64> = centroid_hz(premaster_audio)
     let post_c: Option<f64> = centroid_hz(master_audio)
     let ratio: Option<f64> = match pre_c {

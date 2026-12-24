@@ -38,7 +38,7 @@ priv fn mk_err(line: u64, col: u64, message: str, hint: str) -> DslError {
 }
 
 priv fn jtype(v: std.json.Value) -> str {
-    let t = jget(v, "type")
+    let t = (v.get_view("type") ?? std.json.Value.Null)
     match t {
         .Str { value } => value.clone(),
         _ => "",
@@ -66,27 +66,21 @@ priv fn jnum(v: std.json.Value) -> f64 {
     }
 }
 
-priv fn jget(v: std.json.Value, key: str) -> std.json.Value {
-    try { std.json.Value.get(v, key)? } catch { std.NotFound { .. } => std.json.Value.Null }
-}
-
-priv fn jlist(v: std.json.Value) -> Vec<std.json.Value> {
-    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
-    match v {
-        .List { items } => {
-            for i in 0..items.len() {
-                out.push(items.get(i).clone())
-            }
-        },
-        _ => {}
+priv fn jlist(v: std.json.Value) -> Vec<view std.json.Value> {
+    let out: Vec<view std.json.Value> = Vec.new<view std.json.Value>()
+    for i in 0..v.len() {
+        match v.at_view(i) {
+            .Some(item) => out.push(move item),
+            .None => {},
+        }
     }
     out
 }
 
 priv fn jloc_line(node: std.json.Value) -> u64 {
-    let loc = jget(node, "loc")
-    let start = jget(loc, "start")
-    let x = jget(start, "line")
+    let loc = (node.get_view("loc") ?? std.json.Value.Null)
+    let start = (loc.get_view("start") ?? std.json.Value.Null)
+    let x = (start.get_view("line") ?? std.json.Value.Null)
     match x {
         .Number { .. } => jnum(x).to_u64(),
         _ => 1,
@@ -94,9 +88,9 @@ priv fn jloc_line(node: std.json.Value) -> u64 {
 }
 
 priv fn jloc_col(node: std.json.Value) -> u64 {
-    let loc = jget(node, "loc")
-    let start = jget(loc, "start")
-    let x = jget(start, "column")
+    let loc = (node.get_view("loc") ?? std.json.Value.Null)
+    let start = (loc.get_view("start") ?? std.json.Value.Null)
+    let x = (start.get_view("column") ?? std.json.Value.Null)
     match x {
         .Number { .. } => jnum(x).to_u64() + 1,
         _ => 1,

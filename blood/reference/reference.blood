@@ -421,8 +421,17 @@ priv fn status_warn(evidence: std.json.Value) -> bool {
     (evidence.get("status") ?? std.json.Value.Null).as_str() == .Some("warn")
 }
 
-priv fn magnitudes_at(block: signal.Block, start: i64, win: u64) -> Result<Vec<f64>, str> {
+priv fn prepared(block: signal.Block, win: u64) -> Option<spectral.Stft> {
+    if spectral.check(block).is_err() { return .None }
+    spectral.Stft.new(win).ok()
+}
+
+priv fn magnitudes_at(block: signal.Block, start: i64, win: u64, fast: Option<spectral.Stft>) -> Result<Vec<f64>, str> {
     if start >= 0 {
+        if fast is .Some(stft) {
+            let at = start.to_u64()
+            if at <= block.left.len() { return .Ok(stft.frame(block, at)) }
+        }
         return spectral.magnitudes(block, start.to_u64(), win)
     }
     let n = block.left.len()
@@ -600,8 +609,9 @@ priv fn hearing_center(block: signal.Block, sr: u64, ch_count: u64) -> Option<f6
     let frames = 0u64
     let at: i64 = 0
     let n_i = n.to_i64()
+    let fast = prepared(block, win)
     while at < n_i {
-        let mag = match magnitudes_at(block, at - hop.to_i64(), win) {
+        let mag = match magnitudes_at(block, at - hop.to_i64(), win, fast) {
             .Ok(v) => v,
             .Err(_) => return .None,
         }
@@ -759,8 +769,9 @@ priv fn third_octaves(block: signal.Block, sr: u64) -> Result<Vec<Option<f64>>, 
     let bin = sr.to_f64() / win.to_f64()
     let avg: Vec<f64> = Vec.filled(win / 2 + 1, 0.0)
     let starts = frame_starts(n, win, 240)
+    let fast = prepared(block, win)
     for s in starts {
-        let mag = match magnitudes_at(block, s, win) {
+        let mag = match magnitudes_at(block, s, win, fast) {
             .Ok(v) => v,
             .Err(e) => return .Err(e),
         }
@@ -819,11 +830,15 @@ priv fn stereo_zones(left_in: [f32], right_in: [f32], sr: u64) -> Vec<Zone> {
     let acc_l: Vec<f64> = Vec.filled(4, 0.0)
     let acc_r: Vec<f64> = Vec.filled(4, 0.0)
     let starts = frame_starts(n, win, 96)
+    let fm = prepared(bm, win)
+    let fs = prepared(bs, win)
+    let fl = prepared(bl, win)
+    let fr = prepared(br, win)
     for start in starts {
-        let pm = match magnitudes_at(bm, start, win) { .Ok(v) => v, .Err(_) => Vec.filled(win / 2 + 1, 0.0) }
-        let ps = match magnitudes_at(bs, start, win) { .Ok(v) => v, .Err(_) => Vec.filled(win / 2 + 1, 0.0) }
-        let pl = match magnitudes_at(bl, start, win) { .Ok(v) => v, .Err(_) => Vec.filled(win / 2 + 1, 0.0) }
-        let pr = match magnitudes_at(br, start, win) { .Ok(v) => v, .Err(_) => Vec.filled(win / 2 + 1, 0.0) }
+        let pm = match magnitudes_at(bm, start, win, fm) { .Ok(v) => v, .Err(_) => Vec.filled(win / 2 + 1, 0.0) }
+        let ps = match magnitudes_at(bs, start, win, fs) { .Ok(v) => v, .Err(_) => Vec.filled(win / 2 + 1, 0.0) }
+        let pl = match magnitudes_at(bl, start, win, fl) { .Ok(v) => v, .Err(_) => Vec.filled(win / 2 + 1, 0.0) }
+        let pr = match magnitudes_at(br, start, win, fr) { .Ok(v) => v, .Err(_) => Vec.filled(win / 2 + 1, 0.0) }
         for z in 0..4u64 {
             let lo = zone_lo(z)
             let hi = zone_hi(z)
@@ -1894,6 +1909,7 @@ priv struct MonoToneMeter {
     powers: Vec<Vec<f64>>
     cumulative: Vec<f64>
     single: SinglePeak
+    stft: Option<spectral.Stft>
 }
 
 priv fn mono_tone_new(sr: u64, origin: u64) -> MonoToneMeter {
@@ -1930,6 +1946,7 @@ priv fn mono_tone_new(sr: u64, origin: u64) -> MonoToneMeter {
         sr, origin, n, history, samples, used: 0, frames: 0, energy: 0.0, count: 0,
         bands, path, pitch, contrast, powers, cumulative,
         single: SinglePeak { power: 0.0, bin: 0, start: 0, prominent: false },
+        stft: spectral.Stft.new(n).ok(),
     }
 }
 
@@ -1980,9 +1997,15 @@ priv fn mono_tone_push(mut meter: MonoToneMeter, left: [f32], right: [f32], ster
         meter.used += 1
         if meter.used < n { continue }
         let block = signal.Block { left: meter.samples.clone(), right: zeros.clone() }
-        let mag = match spectral.magnitudes(block, 0, n) {
-            .Ok(v) => v,
-            .Err(_) => { meter.used = n / 2; continue },
+        let quick = meter.stft is .Some(_) && spectral.check(block).is_ok()
+        let mag = if quick {
+            let .Some(stft) = meter.stft else { continue }
+            stft.frame(block, 0)
+        } else {
+            match spectral.magnitudes(block, 0, n) {
+                .Ok(v) => v,
+                .Err(_) => { meter.used = n / 2; continue },
+            }
         }
         let window_max = 0.0
         for k in 1..mag.len() {

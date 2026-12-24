@@ -174,22 +174,24 @@ priv fn parse_fingerprint_options(args: std.json.Value) -> Result<(u64, u64, f64
     .Ok((frame_size, hop, silent_floor))
 }
 
-priv fn frame_power(channels: [Vec<f32>], start: u64, win: u64, w: [f64]) -> Result<Vec<f64>, str> {
+priv fn frame_power(channels: [Vec<f32>], start: u64, win: u64, w: [f64], plan: spectral.FftPlan, mut re: Vec<f64>, mut im: Vec<f64>) -> Result<Vec<f64>, str> {
     let half = win >> 1
     let out: Vec<f64> = Vec.filled(half + 1, 0.0)
     for c in 0..channels.len() {
         let ch = channels[c]
-        let re: Vec<f64> = Vec.with_capacity(win)
+        re.clear()
+        im.clear()
         for j in 0..win {
             let idx = start + j
             let sample: f64 = if idx < ch.len() { ch[idx].to_f64() } else { 0.0 }
-            re.push(sample * w[j])
+            let weighted: f64 = sample * w[j]
+            if !std.f64.is_finite(weighted) {
+                return .Err("FFT inputs must be finite")
+            }
+            re.push(weighted)
+            im.push(0.0)
         }
-        let im: Vec<f64> = Vec.filled(win, 0.0)
-        match spectral.fft(mut re, mut im, false) {
-            .Ok(_) => (),
-            .Err(e) => return .Err(e),
-        }
+        spectral.fft_exec(mut re, mut im, plan, false)
         for k in 0..=half {
             let p = re[k] * re[k] + im[k] * im[k]
             out[k] = out[k] + p
@@ -451,20 +453,20 @@ priv fn spectral_envelope(avg: [f64], sr: f64, win: u64) -> Vec<f64> {
     out
 }
 
-pub fn fingerprint(audio: wav.Audio, args: std.json.Value) -> Result<std.json.Value, str> {
-    let opts = parse_fingerprint_options(args)?
-    let win = opts.0
-    let hop = opts.1
-    let silent_floor = opts.2
-    let n = validate_audio(audio)?
-    if n == 0u64 {
-        return .Ok(empty_fingerprint())
-    }
-    let sr = audio.rate.to_f64()
+priv struct Frames {
+    all_power: Vec<f64>
+    active: Vec<u64>
+    active_starts: Vec<u64>
+}
+
+priv fn active_frames(audio: wav.Audio, win: u64, hop: u64, silent_floor: f64, n: u64) -> Result<Frames, str> {
     let w: Vec<f64> = match spectral.hann(win) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
+    let plan: spectral.FftPlan = spectral.fft_plan(win)?
+    let re: Vec<f64> = Vec.with_capacity(win)
+    let im: Vec<f64> = Vec.with_capacity(win)
     let bins = (win >> 1) + 1u64
     let starts: Vec<u64> = Vec.with_capacity((n / hop) + 2u64)
     if n >= win {
@@ -480,7 +482,7 @@ pub fn fingerprint(audio: wav.Audio, args: std.json.Value) -> Result<std.json.Va
     let frame_sums: Vec<f64> = Vec.with_capacity(starts.len())
     let max_frame_power: f64 = 0.0
     for si in 0..starts.len() {
-        let p = frame_power(audio.channels, starts[si], win, w)?
+        let p = frame_power(audio.channels, starts[si], win, w, plan, mut re, mut im)?
         let ps: f64 = 0.0
         for k in 0..bins {
             ps = ps + p[k]
@@ -500,7 +502,49 @@ pub fn fingerprint(audio: wav.Audio, args: std.json.Value) -> Result<std.json.Va
             active_starts.push(starts[si])
         }
     }
-    let active_n = active.len()
+    .Ok(Frames { all_power, active, active_starts })
+}
+
+priv fn average_power(frames: Frames, bins: u64) -> Vec<f64> {
+    let avg: Vec<f64> = Vec.filled(bins, 0.0)
+    for ai in 0..frames.active.len() {
+        let base = frames.active[ai] * bins
+        for k in 0..bins {
+            avg[k] = avg[k] + frames.all_power[base + k]
+        }
+    }
+    avg
+}
+
+pub fn peaks(audio: wav.Audio) -> Result<std.json.Value, str> {
+    let n = validate_audio(audio)?
+    let found: Vec<spectral.Peak> = Vec.new<spectral.Peak>()
+    if n != 0u64 {
+        let frames = active_frames(audio, DEFAULT_WIN, DEFAULT_WIN / 4u64, DEFAULT_SILENT_FLOOR, n)?
+        if frames.active.len() != 0u64 {
+            let avg = average_power(frames, (DEFAULT_WIN >> 1) + 1u64)
+            found = match spectral.spectral_peaks(avg, audio.rate, 5u64) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+    .Ok(peaks_value(found))
+}
+
+pub fn fingerprint(audio: wav.Audio, args: std.json.Value) -> Result<std.json.Value, str> {
+    let opts = parse_fingerprint_options(args)?
+    let win = opts.0
+    let hop = opts.1
+    let silent_floor = opts.2
+    let n = validate_audio(audio)?
+    if n == 0u64 {
+        return .Ok(empty_fingerprint())
+    }
+    let sr = audio.rate.to_f64()
+    let bins = (win >> 1) + 1u64
+    let frames = active_frames(audio, win, hop, silent_floor, n)?
+    let active_n = frames.active.len()
     if active_n == 0u64 {
         return .Ok(empty_fingerprint())
     }
@@ -513,15 +557,8 @@ pub fn fingerprint(audio: wav.Audio, args: std.json.Value) -> Result<std.json.Va
             mono[i] = (mono[i].to_f64() + ch[i].to_f64() / nf).to_f32()
         }
     }
-    let harmonicity = estimate_harmonicity(mono, active_starts, win, sr, n)
-    let avg: Vec<f64> = Vec.filled(bins, 0.0)
-    for ai in 0..active_n {
-        let frame_idx = active[ai]
-        let base = frame_idx * bins
-        for k in 0..bins {
-            avg[k] = avg[k] + all_power[base + k]
-        }
-    }
+    let harmonicity = estimate_harmonicity(mono, frames.active_starts.view_of(), win, sr, n)
+    let avg = average_power(frames, bins)
     let half_bins = win >> 1
     let f0: f64 = if harmonicity >= 0.15 {
         let fmax = std.f64.min(sr / 2.0, 4000.0)
@@ -556,11 +593,11 @@ pub fn fingerprint(audio: wav.Audio, args: std.json.Value) -> Result<std.json.Va
     let sums: Vec<f64> = Vec.filled(13, 0.0)
     let sums2: Vec<f64> = Vec.filled(13, 0.0)
     for ai in 0..active_n {
-        let frame_idx = active[ai]
+        let frame_idx = frames.active[ai]
         let base = frame_idx * bins
         let power: Vec<f64> = Vec.with_capacity(bins)
         for k in 0..bins {
-            power.push(all_power[base + k])
+            power.push(frames.all_power[base + k])
         }
         let c = mfcc13(power, f0, sr, win, dct)
         for k in 0..13u64 {
@@ -585,12 +622,12 @@ pub fn fingerprint(audio: wav.Audio, args: std.json.Value) -> Result<std.json.Va
     let bright_sum: f64 = 0.0
     let bright_hz = 4.0 * f0
     for ai in 0..active_n {
-        let frame_idx = active[ai]
+        let frame_idx = frames.active[ai]
         let base = frame_idx * bins
         let total: f64 = 0.0
         let cnum: f64 = 0.0
         for k in 1..=half {
-            let v = all_power[base + k]
+            let v = frames.all_power[base + k]
             if v <= 0.0 {
                 continue
             }
@@ -605,7 +642,7 @@ pub fn fingerprint(audio: wav.Audio, args: std.json.Value) -> Result<std.json.Va
         let cum: f64 = 0.0
         let roll = sr / 2.0
         for k in 1..=half {
-            cum = cum + all_power[base + k]
+            cum = cum + frames.all_power[base + k]
             if cum >= 0.85 * total {
                 roll = (k.to_f64() * sr) / win.to_f64()
                 break
@@ -616,7 +653,7 @@ pub fn fingerprint(audio: wav.Audio, args: std.json.Value) -> Result<std.json.Va
         let arith: f64 = 0.0
         let eps = total * 1e-12
         for k in 1..=half {
-            let v = all_power[base + k] + eps
+            let v = frames.all_power[base + k] + eps
             log_sum = log_sum + std.f64.ln(v)
             arith = arith + v
         }
@@ -630,7 +667,7 @@ pub fn fingerprint(audio: wav.Audio, args: std.json.Value) -> Result<std.json.Va
         let high: f64 = 0.0
         for k in 1..=half {
             if (k.to_f64() * sr) / win.to_f64() >= bright_hz {
-                high = high + all_power[base + k]
+                high = high + frames.all_power[base + k]
             }
         }
         bright_sum = bright_sum + high / total

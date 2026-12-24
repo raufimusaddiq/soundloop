@@ -1402,6 +1402,47 @@ pub fn metadata(home: str, dir: str, score: std.json.Value, rate: u64) -> Result
     .Ok(inputs)
 }
 
+priv fn sample_fields(dev: std.json.Value) -> std.json.Value {
+    let kind = text(dev, "type")
+    if kind == "stock.convolver" || kind == "stock.multisampler" { return dev.clone() }
+    match dev {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                let name = keys[i].clone()
+                if name != "params" { out.push(name, values[i]) }
+            }
+            out.finish()
+        },
+        _ => dev.clone(),
+    }
+}
+
+pub fn material(home: str, dir: str, score: std.json.Value, rate: u64) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    out.push(.Str { value: home.clone() })
+    out.push(.Str { value: dir.clone() })
+    out.push(std.json.Value.from_u64(rate))
+    for name in ["chains", "assets", "packages"] {
+        out.push(key(score, name))
+    }
+    let devices = key(score, "devices")
+    if devices.is_array() {
+        for i in 0..devices.len() {
+            out.push(sample_fields(devices.at(i) ?? .Null))
+        }
+    }
+    let tracks = key(score, "tracks")
+    if tracks.is_array() {
+        for i in 0..tracks.len() {
+            let track = tracks.at(i) ?? .Null
+            out.push(key(track, "id"))
+            out.push(key(track, "audioClips"))
+        }
+    }
+    .List { items: out }
+}
+
 pub fn collect(home: str, dir: str, score: std.json.Value, rate: u64) -> Result<Inputs, str> needs { std.sys.Fs } {
     if rate < 1u64 || rate > 384000u64 {
         return .Err("BAD_RATE: rate must be an integer 1..384000, got ${rate}")

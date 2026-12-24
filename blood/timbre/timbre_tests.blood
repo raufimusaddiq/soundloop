@@ -289,3 +289,13 @@ test "native-palette-threshold-order-and-errors" {
     assert err_text(palette(palette_pair("a", "b", sine), json_of("{\"intentionalPairs\":[{\"a\":\"a\",\"b\":\"a\"}]}"))) == "Each intentional pair needs two different track IDs"
     assert err_text(palette(palette_pair("a", "b", sine), json_of("{\"intentionalPairs\":[{\"a\":\"a\",\"b\":\"zzz\"}]}"))) == "Each intentional pair needs two different track IDs"
 }
+
+test "native-timbre-peaks-equal-fingerprint-peaks" {
+    for samples in [Vec.filled(0, 0.0f32), tone(48000, 440.0, 0.01, 0.5), tone(48000, 220.0, 0.5, 0.8), square(48000, 331.0, 0.3, 0.2), noise(12000), Vec.filled(9000, 0.0f32)] {
+        let audio = mono(48000, samples)
+        let .Ok(full) = timbre.fingerprint(audio, std.json.object().finish()) else { assert false; return }
+        let .Ok(short) = timbre.peaks(audio) else { assert false; return }
+        let .Some(expected) = full.get_view("peaks") else { assert false; return }
+        assert short.encode() == expected.encode()
+    }
+}

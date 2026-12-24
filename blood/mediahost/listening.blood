@@ -1,5 +1,20 @@
 namespace mediahost
 
+priv fn window_past_end(from: u64, until: u64, frames: u64) -> str {
+    let expected = std.json.object()
+    expected.push("untilFrame", .Str { value: "<= ${frames}" })
+    let actual = std.json.object()
+    actual.push("fromFrame", std.json.Value.from_u64(from))
+    actual.push("untilFrame", std.json.Value.from_u64(until))
+    let suggestions: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    suggestions.push(.Str { value: "Choose earlier bars, set audioStartBar for an excerpt, or bounce the full master." })
+    let details = std.json.object()
+    details.push("expected", expected.finish())
+    details.push("actual", actual.finish())
+    details.push("suggestions", .List { items: suggestions })
+    "BAD_BAR_RANGE: Requested bars must fit the WAV; use a full, timeline-aligned bounce\u{1f}${details.finish().encode()}"
+}
+
 priv fn window_for(score: std.json.Value, audio: wav.Audio, args: std.json.Value, allow_whole: bool) -> Result<(u64, u64, u64), str> {
     let grid = timing.parse(score)?
     let first = if args.get_view("audioStartBar").is_none() { 1u64 } else { (args.get("audioStartBar") ?? .Null).as_u64() ?? 0 }
@@ -15,7 +30,7 @@ priv fn window_for(score: std.json.Value, audio: wav.Audio, args: std.json.Value
     if from < 1 || until <= from { return .Err("BAD_BAR_RANGE: Use 1-based bars with untilBar > fromBar (exclusive)") }
     let span = timing.bar_frames(grid, from, until, audio.rate)?
     if span.from_frame < origin { return .Err("BAD_BAR_RANGE: Requested bars precede the start of the WAV") }
-    if span.until_frame - origin > count { return .Err("Requested bars must fit the WAV; use a full, timeline-aligned bounce") }
+    if span.until_frame - origin > count { return .Err(window_past_end(span.from_frame - origin, span.until_frame - origin, count)) }
     .Ok((span.from_frame - origin, span.until_frame - origin, first))
 }
 
@@ -26,7 +41,7 @@ priv fn select_audio(audio: wav.Audio, from: u64, until: u64) -> Result<wav.Audi
     if from >= until { return .Err("Expected a nonempty playback range") }
     let channels: Vec<Vec<f32>> = []
     for channel in audio.channels {
-        if until > channel.len() { return .Err("Requested bars must fit the WAV; use a full, timeline-aligned bounce") }
+        if until > channel.len() { return .Err(window_past_end(from, until, channel.len())) }
         channels.push(channel.slice(from, until))
     }
     .Ok(wav.Audio { rate: audio.rate, channels })
@@ -38,7 +53,7 @@ priv fn tool_listen(home: str, name: str, args: std.json.Value) -> Result<std.js
     check_digest(home, id, "audio")?
     let (dir, head) = session_project(home, session)?
     let revision = opt_str(home, args, "revision")? ?? head
-    if !paths.valid_digest(revision) { return .Err(err_code(home, "BAD_REVISION", "Invalid revision digest")) }
+    if !paths.valid_digest(revision) { return .Err(err_code(home, "ERROR", "Invalid revision digest")) }
     let score = match store.read(home, session, revision) {
         .Ok(score) => score,
         .Err(reason) => return .Err(err_value(home, reason)),

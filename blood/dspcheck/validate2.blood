@@ -1,13 +1,13 @@
 namespace dspcheck
 
-priv fn expect_arity(name: str, args: Vec<std.json.Value>, n: u64, sig: str, node: std.json.Value) fails { DslError } {
+priv fn expect_arity(name: str, args: Vec<view std.json.Value>, n: u64, sig: str, node: std.json.Value) fails { DslError } {
     if args.len() != n {
         let plural: str = if n == 1 { "" } else { "s" }
         fail err_at(node, "${name}() expects ${n} argument${plural}: ${sig}", "")
     }
 }
 
-priv fn validate_math_call(mut c: Checker, name: str, args: Vec<std.json.Value>, node: std.json.Value) fails { DslError } {
+priv fn validate_math_call(mut c: Checker, name: str, args: Vec<view std.json.Value>, node: std.json.Value) fails { DslError } {
     if name == "sin" || name == "cos" || name == "tan" || name == "tanh" || name == "exp" || name == "log" {
         expect_arity("Math.${name}", args, 1, "Math.${name}(x)", node)?
         validate_expr(mut c, args[0])?
@@ -37,15 +37,15 @@ priv fn validate_math_call(mut c: Checker, name: str, args: Vec<std.json.Value>,
 }
 
 priv fn delay_max_of(c: Checker, node: std.json.Value) -> u64 fails { DslError } {
-    if jtype(node) != "MemberExpression" || jbool(jget(node, "computed")) || jtype(jget(node, "object")) != "Identifier" || jtype(jget(node, "property")) != "Identifier" {
+    if jtype(node) != "MemberExpression" || jbool((node.get_view("computed") ?? std.json.Value.Null)) || jtype((node.get_view("object") ?? std.json.Value.Null)) != "Identifier" || jtype((node.get_view("property") ?? std.json.Value.Null)) != "Identifier" {
         fail err_at(node, "delay argument must be d.<delayName>", "example: readDelay(d.echo, 1200)")
     }
-    let obj = jget(node, "object")
-    let prop_node = jget(node, "property")
-    if jstr(jget(obj, "name")) != c.sp.d {
+    let obj = (node.get_view("object") ?? std.json.Value.Null)
+    let prop_node = (node.get_view("property") ?? std.json.Value.Null)
+    if jstr((obj.get_view("name") ?? std.json.Value.Null)) != c.sp.d {
         fail err_at(node, "delay argument must reference the d parameter", "example: readDelay(d.echo, 1200)")
     }
-    let prop = jstr(jget(prop_node, "name"))
+    let prop = jstr((prop_node.get_view("name") ?? std.json.Value.Null))
     for i in 0..c.delays.len() {
         if c.delays[i].name == prop {
             return c.delays[i].max
@@ -60,20 +60,20 @@ priv fn delay_max_of(c: Checker, node: std.json.Value) -> u64 fails { DslError }
     fail err_at(prop_node, "unknown delay \"${prop}\"", "declare it in the top-level delays object")
 }
 
-priv fn validate_read_table(mut c: Checker, name: str, args: Vec<std.json.Value>, node: std.json.Value) fails { DslError } {
+priv fn validate_read_table(mut c: Checker, name: str, args: Vec<view std.json.Value>, node: std.json.Value) fails { DslError } {
     let is2d = name == "readTable2D"
     if c.kind == "helper" {
         fail err_at(node, "${name}() is only available in voice or process mode", "tables are reached through the t parameter; compute the phase in a helper and call readTable in voice/process")
     }
     let tnode = args[0].clone()
     let example: str = if is2d { "example: ${name}(t.wt, morph, phase)" } else { "example: ${name}(t.wt, phase)" }
-    if jtype(tnode) != "MemberExpression" || jbool(jget(tnode, "computed")) || jtype(jget(tnode, "object")) != "Identifier" || jtype(jget(tnode, "property")) != "Identifier" {
+    if jtype(tnode) != "MemberExpression" || jbool((tnode.get_view("computed") ?? std.json.Value.Null)) || jtype((tnode.get_view("object") ?? std.json.Value.Null)) != "Identifier" || jtype((tnode.get_view("property") ?? std.json.Value.Null)) != "Identifier" {
         fail err_at(tnode, "table argument must be t.<tableName>", example)
     }
     if c.sp.t.len() == 0 {
         fail err_at(tnode, "${name}() needs the table parameter", "add t as the last parameter: function voice(v, p, s, d, t) / function process(inL, inR, p, s, d, ctx, t)")
     }
-    if jstr(jget(jget(tnode, "object"), "name")) != c.sp.t {
+    if jstr(((tnode.get_view("object") ?? std.json.Value.Null).get_view("name") ?? std.json.Value.Null)) != c.sp.t {
         fail err_at(tnode, "table argument must reference the t parameter", example)
     }
     let _rf = member_ref(mut c, tnode, false)?
@@ -85,7 +85,7 @@ priv fn validate_read_table(mut c: Checker, name: str, args: Vec<std.json.Value>
     }
 }
 
-priv fn validate_delay_call(mut c: Checker, name: str, args: Vec<std.json.Value>, node: std.json.Value) fails { DslError } {
+priv fn validate_delay_call(mut c: Checker, name: str, args: Vec<view std.json.Value>, node: std.json.Value) fails { DslError } {
     if c.kind == "helper" {
         fail err_at(node, "${name}() is only available in voice or process mode", "pass delay lines through the function arguments")
     }
@@ -93,7 +93,7 @@ priv fn validate_delay_call(mut c: Checker, name: str, args: Vec<std.json.Value>
     validate_expr(mut c, args[1])?
 }
 
-priv fn validate_model_call(mut c: Checker, name: str, args: Vec<std.json.Value>, node: std.json.Value) fails { DslError } {
+priv fn validate_model_call(mut c: Checker, name: str, args: Vec<view std.json.Value>, node: std.json.Value) fails { DslError } {
     if c.kind == "helper" {
         fail err_at(node, "${name} requires voice or process state", "")
     }
@@ -121,25 +121,25 @@ priv fn validate_model_call(mut c: Checker, name: str, args: Vec<std.json.Value>
 }
 
 priv fn validate_call(mut c: Checker, node: std.json.Value) fails { DslError } {
-    if jbool(jget(node, "optional")) {
+    if jbool((node.get_view("optional") ?? std.json.Value.Null)) {
         fail err_at(node, "optional calls are not allowed in DSP code", "")
     }
-    let args = jlist(jget(node, "arguments"))
+    let args = jlist((node.get_view("arguments") ?? std.json.Value.Null))
     for i in 0..args.len() {
         if jtype(args[i]) == "SpreadElement" {
             fail err_at(node, "spread arguments are not allowed in DSP code", "")
         }
     }
-    let callee = jget(node, "callee")
+    let callee = (node.get_view("callee") ?? std.json.Value.Null)
     let ct = jtype(callee)
     if ct == "MemberExpression" {
-        let obj = jget(callee, "object")
-        let propn = jget(callee, "property")
-        if jtype(obj) == "Identifier" && jstr(jget(obj, "name")) == "Math" && !jbool(jget(callee, "computed")) && jtype(propn) == "Identifier" {
-            validate_math_call(mut c, jstr(jget(propn, "name")), args, node)?
+        let obj = (callee.get_view("object") ?? std.json.Value.Null)
+        let propn = (callee.get_view("property") ?? std.json.Value.Null)
+        if jtype(obj) == "Identifier" && jstr((obj.get_view("name") ?? std.json.Value.Null)) == "Math" && !jbool((callee.get_view("computed") ?? std.json.Value.Null)) && jtype(propn) == "Identifier" {
+            validate_math_call(mut c, jstr((propn.get_view("name") ?? std.json.Value.Null)), args, node)?
             return
         }
-        if jtype(obj) == "Identifier" && jstr(jget(obj, "name")) == "console" {
+        if jtype(obj) == "Identifier" && jstr((obj.get_view("name") ?? std.json.Value.Null)) == "console" {
             fail err_at(node, "console is not available in DSP code", "")
         }
         fail err_at(node, "only Math.* and built-in DSP functions can be called with property syntax", "methods on objects are not available")
@@ -147,7 +147,7 @@ priv fn validate_call(mut c: Checker, node: std.json.Value) fails { DslError } {
     if ct != "Identifier" {
         fail err_at(node, "closures are not allowed in DSP code", "closures are not allowed in DSP code — call Math.*, a built-in, or a top-level helper function")
     }
-    let name = jstr(jget(callee, "name"))
+    let name = jstr((callee.get_view("name") ?? std.json.Value.Null))
     if name == "fract" {
         expect_arity(name, args, 1, "fract(x)", node)?
         validate_expr(mut c, args[0])?
@@ -188,7 +188,7 @@ priv fn validate_call(mut c: Checker, node: std.json.Value) fails { DslError } {
         if c.kind != "voice" {
             fail err_at(node, "adsr() is only available in voice mode", "instrument patches use function voice(v, p, s, d)")
         }
-        if jtype(args[0]) != "Identifier" || jstr(jget(args[0], "name")) != c.sp.v {
+        if jtype(args[0]) != "Identifier" || jstr((args[0].get_view("name") ?? std.json.Value.Null)) != c.sp.v {
             fail err_at(args[0], "adsr() first argument must be v", "usage: adsr(v, 0.005, 0.2, 0.6, 0.3)")
         }
         for i in 1..5 { validate_expr(mut c, args[i])? }
@@ -199,7 +199,7 @@ priv fn validate_call(mut c: Checker, node: std.json.Value) fails { DslError } {
         if c.kind != "voice" {
             fail err_at(node, "expAdsr() is only available in voice mode", "instrument patches use function voice(v, p, s, d)")
         }
-        if jtype(args[0]) != "Identifier" || jstr(jget(args[0], "name")) != c.sp.v {
+        if jtype(args[0]) != "Identifier" || jstr((args[0].get_view("name") ?? std.json.Value.Null)) != c.sp.v {
             fail err_at(args[0], "expAdsr() first argument must be v", "usage: expAdsr(v, 0.005, 0.2, 0.6, 0.3)")
         }
         for i in 1..5 { validate_expr(mut c, args[i])? }
@@ -268,14 +268,14 @@ priv fn validate_call(mut c: Checker, node: std.json.Value) fails { DslError } {
 }
 
 priv fn validate_assignment(mut c: Checker, node: std.json.Value) fails { DslError } {
-    let op = jstr(jget(node, "operator"))
+    let op = jstr((node.get_view("operator") ?? std.json.Value.Null))
     if op != "=" && op != "+=" && op != "-=" && op != "*=" && op != "/=" && op != "%=" && op != "**=" {
         fail err_at(node, "unsupported assignment operator ${op}", "allowed: = += -= *= /= %= **=")
     }
-    let left = jget(node, "left")
+    let left = (node.get_view("left") ?? std.json.Value.Null)
     let lt = jtype(left)
     if lt == "Identifier" {
-        let name = jstr(jget(left, "name"))
+        let name = jstr((left.get_view("name") ?? std.json.Value.Null))
         let found = lookup_local(c, name)
         match found {
             .Some(local) => {
@@ -285,7 +285,7 @@ priv fn validate_assignment(mut c: Checker, node: std.json.Value) fails { DslErr
                 if local.loop_counter {
                     fail err_at(left, "for loop counter \"${name}\" cannot be assigned inside the loop body", "")
                 }
-                validate_expr(mut c, jget(node, "right"))?
+                validate_expr(mut c, (node.get_view("right") ?? std.json.Value.Null))?
                 return
             },
             .None => {
@@ -304,7 +304,7 @@ priv fn validate_assignment(mut c: Checker, node: std.json.Value) fails { DslErr
     if lt == "MemberExpression" {
         let rf = member_ref(mut c, left, true)?
         if rf.kind == "state" {
-            validate_expr(mut c, jget(node, "right"))?
+            validate_expr(mut c, (node.get_view("right") ?? std.json.Value.Null))?
             return
         }
         fail err_at(left, "only state properties (s.<name>) and local variables are assignable", "parameters p.*, voice fields v.* and ctx.* are read-only")
@@ -313,10 +313,10 @@ priv fn validate_assignment(mut c: Checker, node: std.json.Value) fails { DslErr
 }
 
 priv fn validate_update(mut c: Checker, node: std.json.Value) fails { DslError } {
-    let arg = jget(node, "argument")
+    let arg = (node.get_view("argument") ?? std.json.Value.Null)
     let at = jtype(arg)
     if at == "Identifier" {
-        let name = jstr(jget(arg, "name"))
+        let name = jstr((arg.get_view("name") ?? std.json.Value.Null))
         let found = lookup_local(c, name)
         match found {
             .Some(local) => {
@@ -344,7 +344,7 @@ priv fn validate_update(mut c: Checker, node: std.json.Value) fails { DslError }
 }
 
 priv fn validate_return(mut c: Checker, node: std.json.Value) fails { DslError } {
-    let arg = jget(node, "argument")
+    let arg = (node.get_view("argument") ?? std.json.Value.Null)
     let at = jtype(arg)
     if c.kind == "helper" || (c.kind == "voice" && !c.stereo_voice) {
         if at == "" {
@@ -358,7 +358,7 @@ priv fn validate_return(mut c: Checker, node: std.json.Value) fails { DslError }
             fail err_at(node, "return needs a numeric expression or [outL, outR]", "")
         }
         if at == "ArrayExpression" {
-            let elems = jlist(jget(arg, "elements"))
+            let elems = jlist((arg.get_view("elements") ?? std.json.Value.Null))
             if elems.len() != 2 {
                 fail err_at(arg, "stereo voice must return [outL, outR]", "example: return [x * 0.8, x * 0.3]")
             }
@@ -380,7 +380,7 @@ priv fn validate_return(mut c: Checker, node: std.json.Value) fails { DslError }
     if at != "ArrayExpression" {
         fail err_at(arg, "process must return [outL, outR]", "example: return [inL, inR]")
     }
-    let elems = jlist(jget(arg, "elements"))
+    let elems = jlist((arg.get_view("elements") ?? std.json.Value.Null))
     if elems.len() != 2 {
         fail err_at(arg, "process must return [outL, outR]", "example: return [inL, inR]")
     }
@@ -398,7 +398,7 @@ priv fn expansion_ops(c: Checker, node: std.json.Value) -> u64 fails { DslError 
     if t == "" { return 0 }
     if t == "ForStatement" {
         let lp = normalize_loop(node)?
-        let body_cost = expansion_ops(c, jget(node, "body"))?
+        let body_cost = expansion_ops(c, (node.get_view("body") ?? std.json.Value.Null))?
         return 1 + lp.iterations * body_cost
     }
     let n: u64 = 1
@@ -460,12 +460,12 @@ priv fn validate_bodies(mut c: Checker) fails { DslError } {
     c.locals.truncate(0)
     c.scope_starts.truncate(0)
     push_scope(mut c)
-    validate_block(mut c, jget(c.mode_fn, "body"), false)?
-    let _ = expansion_ops(c, jget(c.mode_fn, "body"))?
+    validate_block(mut c, (c.mode_fn.get_view("body") ?? std.json.Value.Null), false)?
+    let _ = expansion_ops(c, (c.mode_fn.get_view("body") ?? std.json.Value.Null))?
 }
 
 priv fn validate_entry_returns(c: Checker) fails { DslError } {
-    let missing = missing_return(c, jget(c.mode_fn, "body"))?
+    let missing = missing_return(c, (c.mode_fn.get_view("body") ?? std.json.Value.Null))?
     if !missing.found { return }
     let is_voice = c.mode == "instrument"
     let what: str = if is_voice { "voice()" } else { "process()" }

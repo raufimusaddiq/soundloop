@@ -69,7 +69,7 @@ priv fn validate_block(mut c: Checker, node: std.json.Value, scoped: bool) fails
         fail err_at(node, "expected a block", "")
     }
     if scoped { push_scope(mut c) }
-    let body = jlist(jget(node, "body"))
+    let body = jlist((node.get_view("body") ?? std.json.Value.Null))
     for i in 0..body.len() {
         validate_stmt(mut c, body[i])?
     }
@@ -100,7 +100,7 @@ priv fn validate_stmt(mut c: Checker, node: std.json.Value) fails { DslError } {
         return
     }
     if t == "ExpressionStatement" {
-        let e = jget(node, "expression")
+        let e = (node.get_view("expression") ?? std.json.Value.Null)
         let et = jtype(e)
         if et == "AssignmentExpression" {
             validate_assignment(mut c, e)?
@@ -117,9 +117,9 @@ priv fn validate_stmt(mut c: Checker, node: std.json.Value) fails { DslError } {
         fail err_at(e, "unsupported expression statement (${et})", "statements may be assignments, ++/--, or built-in calls like writeDelay")
     }
     if t == "IfStatement" {
-        validate_expr(mut c, jget(node, "test"))?
-        validate_sub_stmt(mut c, jget(node, "consequent"))?
-        let alt = jget(node, "alternate")
+        validate_expr(mut c, (node.get_view("test") ?? std.json.Value.Null))?
+        validate_sub_stmt(mut c, (node.get_view("consequent") ?? std.json.Value.Null))?
+        let alt = (node.get_view("alternate") ?? std.json.Value.Null)
         if jtype(alt) != "" {
             validate_sub_stmt(mut c, alt)?
         }
@@ -129,7 +129,7 @@ priv fn validate_stmt(mut c: Checker, node: std.json.Value) fails { DslError } {
         let lp = normalize_loop(node)?
         push_scope(mut c)
         c.locals.push(LocalInfo { name: lp.var.clone(), mutable: true, loop_counter: true })
-        validate_sub_stmt(mut c, jget(node, "body"))?
+        validate_sub_stmt(mut c, (node.get_view("body") ?? std.json.Value.Null))?
         pop_scope(mut c)
         return
     }
@@ -157,22 +157,22 @@ priv fn validate_stmt(mut c: Checker, node: std.json.Value) fails { DslError } {
 }
 
 priv fn validate_var_decl(mut c: Checker, node: std.json.Value) fails { DslError } {
-    let kind = jstr(jget(node, "kind"))
+    let kind = jstr((node.get_view("kind") ?? std.json.Value.Null))
     if kind != "const" && kind != "let" {
         fail err_at(node, "only const and let declarations are allowed in DSP code", "")
     }
-    let decls = jlist(jget(node, "declarations"))
+    let decls = jlist((node.get_view("declarations") ?? std.json.Value.Null))
     for i in 0..decls.len() {
         let d = decls[i]
-        let id = jget(d, "id")
+        let id = (d.get_view("id") ?? std.json.Value.Null)
         if jtype(id) != "Identifier" {
             fail err_at(id, "declaration must bind a plain identifier", "destructuring is not allowed")
         }
-        let name = jstr(jget(id, "name"))
+        let name = jstr((id.get_view("name") ?? std.json.Value.Null))
         if is_special_name(c, name) {
             fail err_at(id, "cannot redeclare DSP object name \"${name}\"", "pick another local name")
         }
-        let init = jget(d, "init")
+        let init = (d.get_view("init") ?? std.json.Value.Null)
         if jtype(init) == "" {
             fail err_at(d, "local \"${name}\" needs an initializer", "const/let declarations require a value")
         }
@@ -192,7 +192,7 @@ priv fn validate_expr(mut c: Checker, node: std.json.Value) fails { DslError } {
     bump_op(mut c, node)?
     let t = jtype(node)
     if t == "Literal" {
-        let val = jget(node, "value")
+        let val = (node.get_view("value") ?? std.json.Value.Null)
         match val {
             .Number { .. } => {
                 if !std.f64.is_finite(jnum(val)) {
@@ -208,7 +208,7 @@ priv fn validate_expr(mut c: Checker, node: std.json.Value) fails { DslError } {
         return
     }
     if t == "Identifier" {
-        let name = jstr(jget(node, "name"))
+        let name = jstr((node.get_view("name") ?? std.json.Value.Null))
         if has_local(c, name) { return }
         if c.kind == "effect" && (name == c.sp.in_l || name == c.sp.in_r) { return }
         if is_special_name(c, name) {
@@ -227,18 +227,18 @@ priv fn validate_expr(mut c: Checker, node: std.json.Value) fails { DslError } {
         fail err_at(node, "unknown variable \"${name}\"", h)
     }
     if t == "UnaryExpression" {
-        let op = jstr(jget(node, "operator"))
+        let op = jstr((node.get_view("operator") ?? std.json.Value.Null))
         if op == "-" || op == "+" || op == "!" {
-            validate_expr(mut c, jget(node, "argument"))?
+            validate_expr(mut c, (node.get_view("argument") ?? std.json.Value.Null))?
             return
         }
         fail err_at(node, "unsupported unary operator ${op} in DSP code", "")
     }
     if t == "BinaryExpression" {
-        let op = jstr(jget(node, "operator"))
+        let op = jstr((node.get_view("operator") ?? std.json.Value.Null))
         if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "**" || op == "<" || op == ">" || op == "<=" || op == ">=" || op == "==" || op == "===" || op == "!=" || op == "!==" {
-            validate_expr(mut c, jget(node, "left"))?
-            validate_expr(mut c, jget(node, "right"))?
+            validate_expr(mut c, (node.get_view("left") ?? std.json.Value.Null))?
+            validate_expr(mut c, (node.get_view("right") ?? std.json.Value.Null))?
             return
         }
         if op == "in" || op == "instanceof" {
@@ -247,14 +247,14 @@ priv fn validate_expr(mut c: Checker, node: std.json.Value) fails { DslError } {
         fail err_at(node, "unsupported operator ${op} in DSP code", "")
     }
     if t == "LogicalExpression" {
-        validate_truthy(mut c, jget(node, "left"))?
-        validate_truthy(mut c, jget(node, "right"))?
+        validate_truthy(mut c, (node.get_view("left") ?? std.json.Value.Null))?
+        validate_truthy(mut c, (node.get_view("right") ?? std.json.Value.Null))?
         return
     }
     if t == "ConditionalExpression" {
-        validate_truthy(mut c, jget(node, "test"))?
-        validate_expr(mut c, jget(node, "consequent"))?
-        validate_expr(mut c, jget(node, "alternate"))?
+        validate_truthy(mut c, (node.get_view("test") ?? std.json.Value.Null))?
+        validate_expr(mut c, (node.get_view("consequent") ?? std.json.Value.Null))?
+        validate_expr(mut c, (node.get_view("alternate") ?? std.json.Value.Null))?
         return
     }
     if t == "MemberExpression" {
@@ -308,10 +308,10 @@ priv fn has_local(c: Checker, name: str) -> bool {
 }
 
 priv fn member_ref(mut c: Checker, node: std.json.Value, for_write: bool) -> MemberRef fails { DslError } {
-    let obj = jget(node, "object")
-    if c.sp.s.len() > 0 && jtype(obj) == "MemberExpression" && !jbool(jget(obj, "computed")) && jtype(jget(obj, "object")) == "Identifier" && jstr(jget(jget(obj, "object"), "name")) == c.sp.s {
-        let prop_node = jget(obj, "property")
-        let name = jstr(jget(prop_node, "name"))
+    let obj = (node.get_view("object") ?? std.json.Value.Null)
+    if c.sp.s.len() > 0 && jtype(obj) == "MemberExpression" && !jbool((obj.get_view("computed") ?? std.json.Value.Null)) && jtype((obj.get_view("object") ?? std.json.Value.Null)) == "Identifier" && jstr(((obj.get_view("object") ?? std.json.Value.Null).get_view("name") ?? std.json.Value.Null)) == c.sp.s {
+        let prop_node = (obj.get_view("property") ?? std.json.Value.Null)
+        let name = jstr((prop_node.get_view("name") ?? std.json.Value.Null))
         let found: bool = false
         let arr_len: u64 = 0
         for i in 0..c.arrays.len() {
@@ -320,12 +320,12 @@ priv fn member_ref(mut c: Checker, node: std.json.Value, for_write: bool) -> Mem
                 arr_len = c.arrays[i].length
             }
         }
-        if !found || !jbool(jget(node, "computed")) {
+        if !found || !jbool((node.get_view("computed") ?? std.json.Value.Null)) {
             fail err_at(node, "expected indexed state array s.${name}[i]", "")
         }
-        let prop = jget(node, "property")
+        let prop = (node.get_view("property") ?? std.json.Value.Null)
         if jtype(prop) == "Literal" {
-            let pv = jget(prop, "value")
+            let pv = (prop.get_view("value") ?? std.json.Value.Null)
             match pv {
                 .Number { .. } => {
                     let x = jnum(pv)
@@ -342,18 +342,18 @@ priv fn member_ref(mut c: Checker, node: std.json.Value, for_write: bool) -> Mem
         }
         return MemberRef { kind: "state", prop: name.clone() }
     }
-    if jbool(jget(node, "computed")) {
+    if jbool((node.get_view("computed") ?? std.json.Value.Null)) {
         fail err_at(node, "computed property access is not allowed in DSP code", "use dot access like p.cutoff or s.phase")
     }
     if jtype(obj) != "Identifier" {
         fail err_at(node, "unsupported property access in DSP code", "access fields on p (params), s (state), v (voice), d (delays), ctx (effect context) or Math")
     }
-    let obj_name = jstr(jget(obj, "name"))
-    let prop_node = jget(node, "property")
+    let obj_name = jstr((obj.get_view("name") ?? std.json.Value.Null))
+    let prop_node = (node.get_view("property") ?? std.json.Value.Null)
     if jtype(prop_node) != "Identifier" {
         fail err_at(prop_node, "property name must be an identifier", "")
     }
-    let prop = jstr(jget(prop_node, "name"))
+    let prop = jstr((prop_node.get_view("name") ?? std.json.Value.Null))
     if obj_name == "Math" {
         if prop == "PI" || prop == "E" {
             return MemberRef { kind: "mathconst", prop: prop.clone() }

@@ -1347,14 +1347,14 @@ priv fn build_impacts(score: std.json.Value, audio: wav.Audio, revision: str, au
     .Ok(impacts)
 }
 
-priv fn review_sections(home: str, revision: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+priv fn review_sections(home: str, revision: str, args: std.json.Value, audio: wav.Audio) -> Result<std.json.Value, str> needs { std.sys.Fs } {
     let a = std.json.object()
     a.push("session", sval(jtext(args, "session")))
     a.push("revision", sval(revision))
     a.push("audio", sval(jtext(args, "audio")))
     if has(args, "sectionBars") { a.push("sectionBars", jget(args, "sectionBars")) }
     a.push("summaryOnly", bval(true))
-    let res: std.json.Value = perceptionhost.call(home, "fingerprint", a.finish())?
+    let res: std.json.Value = perceptionhost.fingerprint_decoded(home, a.finish(), audio)?
     let secs: std.json.Value = jget(res, "sections")
     if secs.is_array() { .Ok(secs) } else { .Err("ERROR: fingerprint sections missing") }
 }
@@ -1388,7 +1388,7 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
         .None => analysis.inspect(audio),
     }
     let tm: timing.Timing = timing.parse(score)?
-    let sections_value: std.json.Value = review_sections(home, revision, args)?
+    let sections_value: std.json.Value = review_sections(home, revision, args, audio)?
     let checks_base: std.json.Value = run_critique(dir, revision, score, args)?
     let role_opts = std.json.object()
     let no_lift: buf<std.json.Value> = std.buf.new<std.json.Value>()
@@ -1437,8 +1437,7 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     let sheet_opts = std.json.object()
     sheet_opts.push("sections", sections_value)
     let sheet_args: std.json.Value = sheet_opts.finish()
-    let visual_report: std.json.Value = visual.report(audio, sheet_args)?
-    let (svg, png) = visual.sheet(audio, sheet_args)?
+    let (visual_report, svg, png) = visual.report_and_sheet(audio, sheet_args)?
     let vector: std.json.Value = libraries.publish(dir, svg, "svg")?
     let image: std.json.Value = libraries.publish(dir, png.view_of(), "png")?
     let sheet = std.json.object()

@@ -369,6 +369,26 @@ priv fn bad_audio_details(actual: str) -> std.json.Value {
     details.finish()
 }
 
+priv fn midi_limit_details(message: str) -> Option<std.json.Value> {
+    let marker: str = "; the score has "
+    let at: u64 = message.find(marker) ?? message.len()
+    if at >= message.len() { return .None }
+    let tail: str = message[at + marker.len()..message.len()].clone()
+    let actual: std.json.Value = try { std.json.Value.parse(tail.clone())? } catch {
+        std.json.Bad { .. } => .Null,
+    }
+    if actual.is_null() { return .None }
+    let expected = std.json.object()
+    expected.push("tracks", .Str { value: "1–16" })
+    let sugs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    sugs.push(.Str { value: "Export a copy of the score with at most 16 tracks (merge or drop parts), or bounce audio stems instead." })
+    let details = std.json.object()
+    details.push("expected", expected.finish())
+    details.push("actual", actual)
+    details.push("suggestions", .List { items: sugs })
+    .Some(details.finish())
+}
+
 priv fn bad_intent_details(message: str) -> Option<std.json.Value> {
     let marker: str = "; got "
     let at: u64 = message.find(marker) ?? message.len()
@@ -438,6 +458,11 @@ pub fn project_details(reason: str, head: str, details: std.json.Value) -> std.j
             }
         } else if sep_at < reason.len() && code == "BAD_AUDIO_ID" {
             resolved = bad_audio_details(carried.clone())
+        } else if code == "MIDI_TRACK_LIMIT" {
+            match midi_limit_details(message.clone()) {
+                .Some(d) => resolved = d,
+                .None => {},
+            }
         } else if code == "BAD_INTENT" {
             match bad_intent_details(message.clone()) {
                 .Some(d) => resolved = d,

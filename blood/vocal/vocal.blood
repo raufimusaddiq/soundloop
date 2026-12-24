@@ -1064,7 +1064,7 @@ priv fn judge_rule(id: str, value: Option<f64>, null_triggers: bool, custom: Opt
     }
     let has_note = is_custom
     let note = if is_custom {
-        "caller threshold ${std.json.encode(threshold)} replaces default ${std.json.encode(base.threshold)}"
+        "caller threshold ${rules.js_number_text(threshold)} replaces default ${rules.js_number_text(base.threshold)}"
     } else { "" }
     RuleEvidence {
         rule: base.id, metric: base.metric, value: v, comparison: base.comparison,
@@ -1345,7 +1345,7 @@ priv fn findings_json(p: PitchReport, s: SibReport, intel: Option<Intelligibilit
         let strong = judge_rule("vocal.sibilanceStrong", s.peak_index_db, false, .None)
         let priority = if strong.status == "warn" { "repair" } else { "investigate" }
         let first = s.events[0]
-        let obs = "${s.event_count} sibilant event(s); the strongest 4-10 kHz burst is ${std.json.encode(pk)} dB relative to voiced body, near ${std.json.encode(first.peak_hz)} Hz at ${std.json.encode(first.at_ms)} ms."
+        let obs = "${s.event_count} sibilant event(s); the strongest 4-10 kHz burst is ${rules.js_number_text(pk)} dB relative to voiced body, near ${rules.js_number_text(first.peak_hz)} Hz at ${rules.js_number_text(first.at_ms)} ms."
         let ev: std.json.ObjectBuilder = std.json.object()
         ev.push("threshold", nval(s.threshold_db))
         let ei: buf<std.json.Value> = std.buf.new<std.json.Value>()
@@ -1366,7 +1366,7 @@ priv fn findings_json(p: PitchReport, s: SibReport, intel: Option<Intelligibilit
                 let priority = if share.status == "warn" { "investigate" } else { "context" }
                 let ms_val = match i.masked_share { .Some(v) => v, .None => 0.0 }
                 let worst = i.masked_bands[0]
-                let obs = "${std.json.encode(js_round(ms_val * 100.0))}% of 1-5 kHz vocal energy sits below the bed's masking threshold, worst near ${std.json.encode(worst.center_hz)} Hz."
+                let obs = "${rules.js_number_text(js_round(ms_val * 100.0))}% of 1-5 kHz vocal energy sits below the bed's masking threshold, worst near ${rules.js_number_text(worst.center_hz)} Hz."
                 let ev: std.json.ObjectBuilder = std.json.object()
                 ev.push("vocalToBedDb", oval(i.vocal_to_bed_db))
                 let mb: buf<std.json.Value> = std.buf.new<std.json.Value>()
@@ -1400,7 +1400,7 @@ priv fn findings_json(p: PitchReport, s: SibReport, intel: Option<Intelligibilit
     let drift = judge_rule("vocal.pitchDrift", p.drift_cents_per_second, false, .None)
     let spread = judge_rule("vocal.pitchSpread", p.stability_cents, false, .None)
     if unvoiced.status == "warn" && p.voiced_ratio is .Some(vr) {
-        let obs = "Only ${std.json.encode(js_round(vr * 100.0))}% of active frames are pitched."
+        let obs = "Only ${rules.js_number_text(js_round(vr * 100.0))}% of active frames are pitched."
         let ev: std.json.ObjectBuilder = std.json.object()
         ev.push("voicedRatio", nval(vr))
         ev.push("activeFrames", uval(p.active_frames))

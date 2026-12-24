@@ -64,8 +64,19 @@ pub fn edit(home: str, args: std.json.Value) -> Result<str, std.json.Value> need
     commit(home, args, binder.request_payload(args), next)
 }
 
+pub fn stale_base(home: str, session: str, base: str) -> Result<(), std.json.Value> needs { std.sys.Fs } {
+    if paths.valid_digest(base) { return .Ok(()) }
+    match store.head(home, session) {
+        .Ok(head) => .Err(errors.project("STALE_REVISION: base ${base} is not head ${head}", head)),
+        .Err(reason) => .Err(errors.project(reason, "")),
+    }
+}
+
 pub fn restore(home: str, args: std.json.Value) -> Result<str, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    validate_request(args)?
+    if text(args, "requestId").trim().is_empty() {
+        return .Err(errors.project("BAD_REQUEST_ID: requestId must be non-empty", ""))
+    }
+    stale_base(home, text(args, "session"), text(args, "base"))?
     let session = text(args, "session")
     let name = text(args, "name")
     let base = text(args, "base")

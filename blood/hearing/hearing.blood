@@ -73,13 +73,16 @@ priv fn check_audio(audio: wav.Audio) -> Result<u64, str> {
     .Ok(n)
 }
 
-priv fn frame_power(channels: [Vec<f32>], start: i64, win: u64) -> Result<Vec<f64>, str> {
-    let half = win >> 1
-    let out: Vec<f64> = Vec.filled(half + 1, 0.0)
-    let block: signal.Block = signal.Block {
+priv fn blank_block(win: u64) -> signal.Block {
+    signal.Block {
         left: Vec.filled(win, 0.0f32),
         right: Vec.filled(win, 0.0f32),
     }
+}
+
+priv fn frame_power(channels: [Vec<f32>], start: i64, win: u64, stft: spectral.Stft, mut block: signal.Block) -> Result<Vec<f64>, str> {
+    let half = win >> 1
+    let out: Vec<f64> = Vec.filled(half + 1, 0.0)
     let nc = channels.len()
     let c: u64 = 0
     while c < nc {
@@ -102,7 +105,7 @@ priv fn frame_power(channels: [Vec<f32>], start: i64, win: u64) -> Result<Vec<f6
                 block.right[j] = 0.0f32
             }
         }
-        let mags: Vec<f64> = match spectral.magnitudes(block, 0, win) {
+        let mags: Vec<f64> = match stft.magnitudes(block, 0) {
             .Ok(v) => v,
             .Err(e) => return .Err(e),
         }
@@ -546,6 +549,8 @@ pub fn hearing(audio: wav.Audio) -> Result<std.json.Value, str> {
     }
     let sr_f = audio.rate.to_f64()
     let bank = ear_bank_new(sr_f, WIN)
+    let stft = spectral.Stft.new(WIN)?
+    let block = blank_block(WIN)
     let nch = audio.channels.len()
     let center = 0.0
     let spread = 0.0
@@ -558,7 +563,7 @@ pub fn hearing(audio: wav.Audio) -> Result<std.json.Value, str> {
     let at: u64 = 0
     while at < n {
         let start: i64 = at.to_i64() - HOP.to_i64()
-        let power: Vec<f64> = match frame_power(audio.channels, start, WIN) {
+        let power: Vec<f64> = match frame_power(audio.channels, start, WIN, stft, mut block) {
             .Ok(v) => v,
             .Err(e) => return .Err(e),
         }
@@ -774,6 +779,8 @@ pub fn masking(taps: Vec<wav.Audio>, ids: Vec<str>) -> Result<std.json.Value, st
             })
         }
     }
+    let stft = spectral.Stft.new(WIN)?
+    let block = blank_block(WIN)
     let start: i64 = -(HOP.to_i64())
     let count_i = count.to_i64()
     let win_f = WIN.to_f64()
@@ -783,7 +790,7 @@ pub fn masking(taps: Vec<wav.Audio>, ids: Vec<str>) -> Result<std.json.Value, st
         let spectra_total: Vec<f64> = Vec.with_capacity(taps.len())
         let spectra_active: Vec<bool> = Vec.with_capacity(taps.len())
         for ti in 0..taps.len() {
-            let p: Vec<f64> = match frame_power(taps[ti].channels, start, WIN) {
+            let p: Vec<f64> = match frame_power(taps[ti].channels, start, WIN, stft, mut block) {
                 .Ok(v) => v,
                 .Err(e) => return .Err(e),
             }

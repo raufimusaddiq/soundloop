@@ -525,3 +525,22 @@ test "native-compare-validation-errors" {
     assert list_len(field(norm, "unknown")) == 5
     assert (field(field(norm, "delta"), "lufs")) is .Null
 }
+
+test "native-analysis-probe-inspect-equals-full-inspect" {
+    for n in [0u64, 1, 4095, 4096, 9000, 48000] {
+        let left: Vec<f32> = Vec.with_capacity(n)
+        let right: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n {
+            left.push((0.9 * std.f64.sin(i.to_f64() * 0.0575)).to_f32())
+            right.push((0.4 * std.f64.sin(i.to_f64() * 0.31)).to_f32())
+        }
+        let channels: Vec<Vec<f32>> = [left, right]
+        let audio = wav.Audio { rate: 48000, channels }
+        let full = analysis.inspect(audio)
+        let (short, peak) = analysis.inspect_probe(audio)
+        assert field(short, "levels").encode() == field(full, "levels").encode()
+        assert field(short, "stereo").encode() == field(full, "stereo").encode()
+        assert field(short, "tone").encode() == field(full, "tone").encode()
+        assert peak == .Some(levels.true_peak(audio.channels[0].view_of(), audio.channels[1].view_of()))
+    }
+}

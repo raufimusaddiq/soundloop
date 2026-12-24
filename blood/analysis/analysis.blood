@@ -393,13 +393,16 @@ priv fn true_peak_linear(track: Track) -> f64 {
 }
 
 priv fn compute_levels(track: Track, sr: u64) -> LevelsData {
+    compute_levels_with(track, sr, true_peak_linear(track))
+}
+
+priv fn compute_levels_with(track: Track, sr: u64, tp_lin: f64) -> LevelsData {
     let n = track.n
     let channels = track.chans.len()
     let detail = lufs_detail(track, sr)
     let lufs: Option<f64> = detail.value
     let lufs_reason: str = detail.reason.clone()
     let evidence: u64 = detail.evidence
-    let tp_lin = true_peak_linear(track)
     let tp: Option<f64> = if n == 0 || tp_lin <= 0.0 { .None } else { .Some(r3(20.0 * std.f64.log10(tp_lin))) }
     let acc: f64 = 0.0
     let cnt: u64 = 0
@@ -1242,6 +1245,25 @@ pub fn inspect(audio: wav.Audio) -> std.json.Value {
 pub fn inspect_with_bpm(audio: wav.Audio, bpm: f64) -> std.json.Value {
     let hint: Option<f64> = if std.f64.is_finite(bpm) && bpm > 0.0 { .Some(bpm) } else { .None }
     inspect_value(audio, hint)
+}
+
+pub fn inspect_probe(audio: wav.Audio) -> (std.json.Value, Option<f64>) {
+    let o: std.json.ObjectBuilder = std.json.object()
+    let peak: Option<f64> = .None
+    match make_track(audio) {
+        .Ok(track) => {
+            let sr = track.rate
+            let ad = analyze(track, sr)
+            let tp_lin = true_peak_linear(track)
+            peak = .Some(tp_lin)
+            let lv = compute_levels_with(track, sr, tp_lin)
+            o.push("levels", levels_json(lv, track.n))
+            o.push("stereo", stereo_json(track))
+            o.push("tone", tone_json(ad, sr))
+        },
+        .Err(e) => o.push("error", sval(e)),
+    }
+    (o.finish(), peak)
 }
 
 priv struct LimitsData {

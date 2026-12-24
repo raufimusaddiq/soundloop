@@ -434,3 +434,26 @@ test "native-judgehost-recorded-song-cases" {
         }
     }
 }
+
+test "native-judgehost-review-does-not-mark-fingerprint-as-run" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = setup_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let fx: std.json.Value = fixture()
+        let rev: str = match store.create(home, "s-judge", fx.get("score") ?? .Null) {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.test.fail_msg("store.create failed: ${e}")
+                ""
+            },
+        }
+        let audio_id: str = fx.get("audioId")?.as_str() ?? ""
+        write_audio(home, "s-judge", audio_id)?
+        let request: str = "{\"session\":\"s-judge\",\"audio\":\"${audio_id}\",\"textOnly\":true}"
+        let _ = ok(judgehost.call(home.clone(), "review", std.json.Value.parse(request) ?? .Null))
+        let marks: str = "${home}/sessions/s-judge/production/v1/${rev}/${audio_id}"
+        assert std.sys.Fs.exists("${marks}/review.json")?
+        assert !std.sys.Fs.exists("${marks}/fingerprint.json")?
+    }
+}

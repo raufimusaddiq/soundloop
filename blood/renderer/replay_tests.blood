@@ -1,0 +1,47 @@
+namespace renderer
+
+priv fn rp_score(gain: i64, lookahead: u64, release: u64) -> str {
+    let devices: str = pl_join([
+        pl_stock("i0", "stock.synth", "{}", ""),
+        pl_stock("eq", "stock.eq", "{}", ""),
+        pl_stock("lim", "stock.limiter", "{\"inputGainDb\":${gain},\"ceilingDbtp\":-2,\"lookaheadMs\":${lookahead},\"releaseMs\":${release}}", ""),
+    ])
+    let chains: str = pl_join([pl_chain("t0", "\"i0\""), pl_chain("master", "\"eq\",\"lim\"")])
+    pl_score(pl_track("t0", "premaster", ",\"gainDb\":6"), "", "", "", devices, chains, "")
+}
+
+priv fn rp_differs(first: i64, second: i64, lookahead: u64, release: u64) -> str {
+    let plan: std.json.Value = parse(plan_json(0, 12000))
+    let held: Captured = match capture(parse(rp_score(first, lookahead, release)), plan, ["master"], "lim", renderinputs.empty()) {
+        .Ok(x) => x,
+        .Err(e) => return "capture: ${e}",
+    }
+    let next: std.json.Value = parse(rp_score(second, lookahead, release))
+    let full: (wav.Audio, std.json.Value) = match render_with_telemetry(next, plan, renderinputs.empty()) {
+        .Ok(x) => x,
+        .Err(e) => return "render: ${e}",
+    }
+    let kept: Option<Capture> = std.mem.replace<Option<Capture>>(mut held.capture, .None)
+    let .Some(c) = kept else { return "nothing captured" }
+    let again: (wav.Audio, std.json.Value) = match replay(mut c, next, plan, renderinputs.empty()) {
+        .Ok(found) => match move found {
+            .Some(x) => x,
+            .None => return "replay refused",
+        },
+        .Err(e) => return "replay: ${e}",
+    }
+    let limiter: std.json.Value = std.json.object().finish()
+    let want: str = (full.1.get("lim") ?? limiter).encode()
+    let got: str = (again.1.get("lim") ?? limiter).encode()
+    pl_same((full.0.clone(), .Str { value: want }), (again.0.clone(), .Str { value: got }))
+}
+
+test "native-replayed-limiter-matches-a-full-render" {
+    verify.property(seed: 11, trials: 12) { mut t =>
+        let first: i64 = t.pick(49).to_i64() - 24
+        let second: i64 = t.pick(49).to_i64() - 24
+        let why: str = rp_differs(first, second, t.pick(11), 10 + t.pick(400))
+        if !why.is_empty() { dbg(why.clone()) }
+        why.is_empty()
+    }
+}

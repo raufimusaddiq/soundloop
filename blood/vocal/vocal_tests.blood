@@ -257,3 +257,25 @@ test "native-vocal-errors-and-bounds" {
     let e11 = err_text(space(s48, .Some(sb44), std.json.Value.Null))
     assert e11 == "Vocal and instrumental WAV sample rates must match"
 }
+test "native-vocal-finding-writes-whole-numbers-without-a-fraction" {
+    let sr: u64 = 8000
+    let v = mono_audio(sr, sine(sr, 1200.0, 0.05, 0.5))
+    let b = mono_audio(sr, sine(sr, 1200.0, 0.4, 0.5))
+    let out = ok_json(analyze(v, .Some(b), std.json.Value.Null))
+    let findings = out.get("findings") ?? .Null
+    let seen = false
+    match findings {
+        .List { items } => {
+            for k in 0..items.len() {
+                if (items.get(k).get("id") ?? .Null).as_str() is .Some("vocal-masking") {
+                    let text: str = (items.get(k).get("observation") ?? .Null).as_str() ?? ""
+                    assert !text.contains(".0%")
+                    assert !text.contains(".0 Hz")
+                    seen = true
+                }
+            }
+        }
+        _ => {}
+    }
+    assert seen
+}

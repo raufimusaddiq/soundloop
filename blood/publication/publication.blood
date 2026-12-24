@@ -19,16 +19,19 @@ pub struct Rendered {
 }
 
 pub service Render {
-    fn run(score: std.json.Value, plan: std.json.Value, args: std.json.Value, pass: Pass) -> Result<Rendered, str>
+    fn run(score: std.json.Value, plan: std.json.Value, args: std.json.Value, pass: Pass, mut stems: cache.StemCache) -> Result<Rendered, str>
 }
 
 pub struct Host {
     priv findings: Map<str, Vec<Finding>>
     priv jobs: cache.Jobs
+    pub stems: cache.StemCache
+    pub memo_key: str
+    pub memo: Option<renderinputs.Inputs>
 }
 
 pub fn Host.new() -> Host {
-    Host { findings: Map.new(), jobs: cache.Jobs.with_options(cache.JobsOptions { max_concurrent: .Some(1), max_bytes: .Some(67_108_864) }) }
+    Host { findings: Map.new(), jobs: cache.Jobs.with_options(cache.JobsOptions { max_concurrent: .Some(1), max_bytes: .Some(67_108_864) }), stems: cache.StemCache.default(), memo_key: "", memo: .None }
 }
 
 priv fn text(value: std.json.Value, key: str) -> str {
@@ -40,8 +43,8 @@ priv fn number(value: std.json.Value, key: str) -> Result<u64, str> {
     .Ok(n)
 }
 
-priv fn render(score: std.json.Value, plan: std.json.Value, args: std.json.Value, format: str, pass: Pass) -> Result<(Vec<u8>, Vec<Finding>), str> needs { Render } {
-    let result = Render.run(score, plan, args, pass)?
+priv fn render(score: std.json.Value, plan: std.json.Value, args: std.json.Value, format: str, pass: Pass, mut stems: cache.StemCache) -> Result<(Vec<u8>, Vec<Finding>), str> needs { Render } {
+    let result = Render.run(score, plan, args, pass, mut stems)?
     if !result.non_finite.is_empty() && text(args, "onNonFinite") != "contain" {
         return .Err("NON_FINITE: Render contained invalid samples without authorization")
     }
@@ -69,7 +72,7 @@ priv fn render_job(mut host: Host, key: str, revision: str, score: std.json.Valu
         return .Ok((handle.id, artifact.data, host.findings.lookup(key) ?? []))
     }
     let _ = host.jobs.release(handle)
-    let (bytes, findings) = match render(score, plan, args, format, .Cached) {
+    let (bytes, findings) = match render(score, plan, args, format, .Cached, mut host.stems) {
         .Ok(data) => data,
         .Err(reason) => {
             let _ = host.jobs.fail_job(handle.id)
@@ -140,7 +143,7 @@ pub fn Host.bounce(mut host: Host, project: str, revision: str, score: std.json.
     out.push("frames", std.json.Value.from_u64(frames))
     out.push("kernels", .Str { value: "blood" })
     if (args.get("verifyCache") ?? .Null).as_bool() == .Some(true) {
-        let (cold, cold_findings) = render(score, plan, args, format, .Bypass)?
+        let (cold, cold_findings) = render(score, plan, args, format, .Bypass, mut host.stems)?
         let cold_id = identity.digest(cold.view_of())
         let warm_id = identity.digest(data.view_of())
         if cold_id != warm_id || std.json.encode(findings) != std.json.encode(cold_findings) {

@@ -317,3 +317,57 @@ test "native-renderhost-e2e-renderinputs-cases" {
         }
     }
 }
+
+priv fn edit_score(pitch: u64, preset: str, bell: u64) -> std.json.Value {
+    std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":240,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":96,\"pitch\":$pitch,\"velocity\":100}]},{\"id\":\"q\",\"length\":240,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":96,\"pitch\":67,\"velocity\":90}]}],\"tracks\":[{\"id\":\"a\",\"name\":\"a\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"b\",\"name\":\"b\",\"clips\":[{\"pattern\":\"q\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"da\",\"type\":\"stock.multisampler\",\"preset\":\"$preset\",\"params\":{}},{\"id\":\"db\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"eq\",\"type\":\"stock.eq\",\"params\":{\"bellGainDb\":$bell}}],\"chains\":[{\"id\":\"ca\",\"owner\":\"a\",\"order\":[\"da\"]},{\"id\":\"cb\",\"owner\":\"b\",\"order\":[\"db\"]},{\"id\":\"cm\",\"owner\":\"master\",\"order\":[\"eq\"]}]}") ?? .Null
+}
+
+priv fn bounced(mut host: publication.Host, home: str, session: str, verify_cache: bool) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let args = std.json.object()
+    args.push("session", .Str { value: session.clone() })
+    if verify_cache { args.push("verifyCache", .Bool { value: true }) }
+    match call(mut host, home, "bounce", args.finish(), cache.BlockCache.default()) {
+        .Ok(v) => (v.get("id") ?? .Null).as_str() ?? "",
+        .Err(why) => {
+            std.test.fail_msg(why)
+            ""
+        },
+    }
+}
+
+priv fn warm_matches_fresh(home: str, edits: Vec<std.json.Value>, verify_at: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.test.Asserts } {
+    if store.create(home, "warm", edits[0]) is .Err(why) { std.test.fail_msg(why) }
+    let warm = publication.Host.new()
+    let first = bounced(mut warm, home, "warm", false)
+    assert warm.memo.is_some() && warm.stems.resident_bytes() > 0
+    assert bounced(mut warm, home, "warm", false) == first
+    let previous = first.clone()
+    for i in 1..edits.len() {
+        let head = match store.head(home, "warm") {
+            .Ok(v) => v,
+            .Err(why) => { std.test.fail_msg(why); return },
+        }
+        if store.commit(home, "warm", head, "edit$i", .Null, edits[i]) is .Err(why) { std.test.fail_msg(why) }
+        let after = bounced(mut warm, home, "warm", i == verify_at)
+        let fresh_host = publication.Host.new()
+        assert after == bounced(mut fresh_host, home, "warm", false)
+        assert after != previous
+        previous = after
+    }
+}
+
+test "native-renderhost-warm-bounces-after-note-and-effect-edits-match-fresh-hosts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        warm_matches_fresh(temp.path(), [edit_score(36, "stock.kit", 1), edit_score(38, "stock.kit", 1), edit_score(38, "stock.kit", 4)], 2)
+    }
+}
+
+test "native-renderhost-warm-bounce-after-a-preset-edit-matches-a-fresh-host" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        warm_matches_fresh(temp.path(), [edit_score(60, "stock.kit", 1), edit_score(60, "stock.winds", 1)], 1)
+    }
+}
