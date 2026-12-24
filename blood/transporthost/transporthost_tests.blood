@@ -125,7 +125,7 @@ priv fn commit_on(home: str, id: str, base: str, request: str, score: std.json.V
 }
 
 test "native-transporthost-fixture" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
         let data: std.json.Value = parse_json(std.sys.Fs.read_text("../fixtures/blood/transporthost.json")?)
         let expected: std.json.Value = field(data, "expected")
         let core: std.json.Value = field(expected, "core")
@@ -227,7 +227,7 @@ test "native-transporthost-fixture" {
 }
 
 test "native-transporthost-validation" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
         let session: Session = Session.new()
         assert handles("transport.status") && handles("transport.play") && handles("transport.seek") && handles("transport.loop") && handles("transport.swap")
         assert !handles("transport.nope")
@@ -244,7 +244,7 @@ test "native-transporthost-validation" {
 }
 
 test "native-transporthost-swap-with-audio-clip-and-close" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
         let fixture = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/inputs_e2e.json")?)?
         let cases = fixture.get("cases")?
         let row: std.json.Value = .Null
@@ -288,10 +288,9 @@ test "native-transporthost-swap-with-audio-clip-and-close" {
 }
 
 test "native-transporthost-close-releases-and-caps-entries" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
-        let temp = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close_quiet(move temp)
-        let home = temp.path()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("TMPDIR", "/")
+        let home = "/home"
         let score = parse_json("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")
         match store.create(home, "new", score) {
             .Ok(_) => {},

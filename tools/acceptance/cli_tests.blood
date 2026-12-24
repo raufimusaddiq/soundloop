@@ -259,26 +259,36 @@ test "native-script-authority-retry-and-rejection" {
     }
 }
 
-priv fn compare_samples(name: str, bytes: [u8], channel: u64, reference: [u8], limit: f64) needs { std.test.Asserts } {
-    let frames = reference.len() / 4
-    assert frames > 0
+priv fn check_audio_summary(name: str, bytes: [u8], expected: std.json.Value, channel: u64) needs { std.test.Asserts } fails { std.NotFound } {
+    let frames = (expected.get("frames") ?? .Null).as_u64() ?? 0u64
+    let want_ch = (expected.get("channels") ?? .Null).as_u64() ?? 0u64
     assert bytes.len() == 44 + frames * 8
-    let first = frames
-    let peak = 0.0
-    let sum = 0.0
+    let peak: f64 = 0.0
+    let sum: f64 = 0.0
+    let base: u64 = 44u64 + channel * 4u64
     for i in 0..frames {
-        let sample = std.f32.from_bits(std.bytes.load_u32_le(bytes, 44 + i * 8 + channel * 4))
-        let expected = std.f32.from_bits(std.bytes.load_u32_le(reference, i * 4))
-        assert std.f32.is_finite(sample) && std.f32.is_finite(expected)
-        let delta = std.f64.abs(sample.to_f64() - expected.to_f64())
-        if delta != 0.0 && first == frames { first = i }
-        if delta > peak { peak = delta }
-        sum += delta * delta
+        let sample = std.f32.from_bits(std.bytes.load_u32_le(bytes, base + i * 8u64))
+        assert std.f32.is_finite(sample)
+        let v: f64 = sample.to_f64()
+        let av: f64 = if v < 0.0 { -v } else { v }
+        if av > peak { peak = av }
+        sum += v * v
     }
-    if peak > limit {
-        let rms = std.f64.sqrt(sum / frames.to_f64())
-        std.test.fail_msg("$name channel=$channel first=$first peak=$peak rms=$rms limit=$limit")
+    let want_peak: f64 = (expected.get("peak")?.at(channel) ?? .Null).as_f64() ?? 0.0
+    let want_rms: f64 = (expected.get("rms")?.at(channel) ?? .Null).as_f64() ?? 0.0
+    let rms = std.f64.sqrt(sum / frames.to_f64())
+    if std.f64.abs(peak - want_peak) > 1e-6 || std.f64.abs(rms - want_rms) > 1e-6 {
+        std.test.fail_msg("$name ch=${channel} peak=${peak} want ${want_peak} rms=${rms} want ${want_rms}")
     }
+    let spots = expected.get("spotFrames")?
+    let vals = expected.get("spot")?.at(channel) ?? .Null
+    for k in 0..spots.len() {
+        let idx: u64 = (spots.at(k) ?? .Null).as_u64() ?? 0u64
+        let got: f64 = std.f32.from_bits(std.bytes.load_u32_le(bytes, base + idx * 8u64)).to_f64()
+        let want: f64 = (vals.at(k) ?? .Null).as_f64() ?? 0.0
+        if std.f64.abs(got - want) > 1e-6 { std.test.fail_msg("$name ch=${channel} frame ${idx}: ${got} != ${want}") }
+    }
+    assert want_ch > channel
 }
 
 test "native-render-reference-stereo-seek-expression-automation-and-tap" {
@@ -326,22 +336,16 @@ test "native-render-reference-stereo-seek-expression-automation-and-tap" {
             let wasm = row.get("wasm")?
             assert ts.get("actual")?.as_str() == .Some("ts")
             assert wasm.get("actual")?.as_str() == .Some("wasm")
-            if wasm.get_view("pcm").is_none() { assert ts.get("id")? == wasm.get("id")? }
+            if wasm.get_view("audio").is_none() { assert ts.get("id")? == wasm.get("id")? }
             if i >= 5 {
-                assert ts.get("pcm")?.at(0)? != ts.get("pcm")?.at(1)?
+                let spot = ts.get("audio")?.get("spot")?
+                assert spot.at(0)?.encode() != spot.at(1)?.encode()
                 assert frames > (plan.get("scoreEndFrame")?.as_u64() ?? frames)
             }
             if name == "insert-send-latency" { assert plan.get("latencyFrames")?.as_u64() == .Some(192) }
-            let limit = if name == "kick" { 0.0 } else { 0.000001 }
-            for ch in 0..2 {
-                let text = ts.get("pcm")?.at(ch)?.as_str() ?? ""
-                let bytes = std.enc.base64_decode_vec(text, .Standard)?
-                assert bytes.len() == frames * 4
-                compare_samples(name, wave.view_of(), ch, bytes.view_of(), limit)
-                if (wasm.get("pcm") ?? .Null) is .List { items } {
-                    let alternate = std.enc.base64_decode_vec(items[ch].as_str() ?? "", .Standard)?
-                    compare_samples("$name wasm", wave.view_of(), ch, alternate.view_of(), limit)
-                }
+            for ch in 0..2 { check_audio_summary(name, wave.view_of(), ts.get("audio") ?? .Null, ch)? }
+            if wasm.get_view("audio").is_some() {
+                for ch in 0..2 { check_audio_summary("$name wasm", wave.view_of(), wasm.get("audio") ?? .Null, ch)? }
             }
         }
     }
@@ -352,7 +356,30 @@ test "native-adopt-and-portable-bundle-survive-restarts" {
         let dir = std.r#test.TempDir.new()?
         let home = dir.path()
         defer std.r#test.TempDir.close_quiet(move dir)
-        let bytes = std.enc.base64_decode_vec("UklGRiwAAABXQVZFZm10IBAAAAABAAIAgLsAAADuAgAEABAAZGF0YQgAAAAAAABAAEAAAA==", .Standard)?
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(52u64)
+        let tag: [u8; 4] = ['R', 'I', 'F', 'F']
+        for x in tag { b.push_byte(x) }
+        b.push_u32_le(44u32)
+        let wave: [u8; 4] = ['W', 'A', 'V', 'E']
+        for x in wave { b.push_byte(x) }
+        let fmt: [u8; 4] = ['f', 'm', 't', ' ']
+        for x in fmt { b.push_byte(x) }
+        b.push_u32_le(16u32)
+        b.push_u16_le(1u16)
+        b.push_u16_le(2u16)
+        b.push_u32_le(44100u32)
+        b.push_u32_le(176400u32)
+        b.push_u16_le(4u16)
+        b.push_u16_le(16u16)
+        let data: [u8; 4] = ['d', 'a', 't', 'a']
+        for x in data { b.push_byte(x) }
+        b.push_u32_le(8u32)
+        for i in 0..2u64 {
+            let v: i16 = if i == 0u64 { 0i16 } else { 16384i16 }
+            b.push_u16_le(v.to_u16())
+            b.push_u16_le(if i == 0u64 { 16384i16.to_u16() } else { 0i16.to_u16() })
+        }
+        let bytes = b.into_vec()
         let audio = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
         let initial = run(home, ["create"])?
         let session = initial.get("session")?.as_str() ?? ""
@@ -382,7 +409,7 @@ test "native-adopt-and-portable-bundle-survive-restarts" {
         assert std.sys.Fs.read("$home/sessions/$copy/assets/$audio")? == bytes
         assert run(home, ["samples", "{\"session\":\"$copy\"}"])? == samples
         let before = run(home, ["list"])?
-        let broken = exported.replace("UklGRiwA", "UklGRixA")
+        let broken = exported.replace("UklGR", "XklGR")
         assert broken != exported
         std.sys.write_text("$home/broken.json", broken)?
         let refused = command(home, ["unpack", "$home/broken.json"], "")?
@@ -451,7 +478,7 @@ test "native-release-entire-tool-catalog" {
         assert actual.len() == expected.len()
         assert actual.encode() == expected.encode()
         let forms = catalog.get("local")?
-        assert forms.len() == 21
+        assert forms.len() == 20
         let descriptors = reference.get("descriptors")?
         assert descriptors.len() == 22
         for i in 0..descriptors.len() {

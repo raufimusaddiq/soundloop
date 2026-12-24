@@ -529,6 +529,73 @@ test "native-adopt-reads-export-only-and-returns-score-patch" {
     }
 }
 
+priv struct FlacBits {
+    bytes: std.bytes.Bytes,
+    acc: u64,
+    used: u64,
+}
+
+priv fn fb_new(cap: u64) -> FlacBits {
+    FlacBits { bytes: std.bytes.Bytes.with_capacity(cap), acc: 0u64, used: 0u64 }
+}
+
+priv fn fb_bits(mut w: FlacBits, n: u64, v: u64) {
+    if n == 0u64 { return }
+    w.acc = (w.acc << n) | (v & ((1u64 << n) - 1u64))
+    w.used += n
+    while w.used >= 8u64 {
+        w.used -= 8u64
+        w.bytes.push_byte(((w.acc >> w.used) & 255u64).to_u8())
+    }
+    w.acc = if w.used == 0u64 { 0u64 } else { w.acc & ((1u64 << w.used) - 1u64) }
+}
+
+priv fn fb_signed(mut w: FlacBits, n: u64, v: i64) {
+    fb_bits(mut w, n, (if v < 0i64 { ((1u64 << n) - (0i64 - v).to_u64()) } else { v.to_u64() }) & ((1u64 << n) - 1u64))
+}
+
+priv fn fb_align(mut w: FlacBits) {
+    if w.used != 0u64 { fb_bits(mut w, 8u64 - w.used, 0u64) }
+}
+
+priv fn recipe_flac(which: u64) -> Vec<u8> needs { std.test.Asserts } {
+    let w: FlacBits = fb_new(8192u64)
+    for x in [102u8, 76u8, 97u8, 67u8] { fb_bits(mut w, 8u64, x.to_u64()) }
+    fb_bits(mut w, 8u64, 128u64); fb_bits(mut w, 24u64, 34u64)
+    for _ in 0..10u64 { fb_bits(mut w, 8u64, 0u64) }
+    let rate: u64 = if which == 0u64 { 22050u64 } else { 48000u64 }
+    let ch: u64 = if which == 0u64 { 2u64 } else { 1u64 }
+    let bps: u64 = if which == 0u64 { 16u64 } else { 24u64 }
+    let total: u64 = if which == 0u64 { 600u64 } else { 500u64 }
+    fb_bits(mut w, 20u64, rate)
+    fb_bits(mut w, 3u64, ch - 1u64)
+    fb_bits(mut w, 5u64, bps - 1u64)
+    fb_bits(mut w, 36u64, total)
+    for _ in 0..16u64 { fb_bits(mut w, 8u64, 0u64) }
+    fb_bits(mut w, 14u64, 0x3ffeu64); fb_bits(mut w, 1u64, 0u64); fb_bits(mut w, 1u64, 0u64)
+    fb_bits(mut w, 4u64, 7u64); fb_bits(mut w, 4u64, 0u64); fb_bits(mut w, 4u64, ch - 1u64)
+    fb_bits(mut w, 3u64, 0u64); fb_bits(mut w, 1u64, 0u64); fb_bits(mut w, 8u64, 0u64)
+    fb_bits(mut w, 16u64, total - 1u64); fb_bits(mut w, 8u64, 0u64)
+    if which == 0u64 {
+        for channel in 0..2u64 {
+            fb_bits(mut w, 1u64, 0u64); fb_bits(mut w, 6u64, 1u64); fb_bits(mut w, 1u64, 0u64)
+            for i in 0..600u64 {
+                let v: i64 = if channel == 0u64 { ((i * 53u64) % 4000u64).to_i64() - 2000i64 } else { (3u64 * ((i * 29u64) % 1500u64)).to_i64() - 2250i64 }
+                fb_signed(mut w, 16u64, v)
+            }
+        }
+    } else {
+        fb_bits(mut w, 1u64, 0u64); fb_bits(mut w, 6u64, 1u64); fb_bits(mut w, 1u64, 0u64)
+        for i in 0..500u64 {
+            let v: i64 = (((i * 12345u64) % 1000000u64).to_i64()) - 500000i64
+            fb_signed(mut w, 24u64, v)
+        }
+    }
+    fb_align(mut w)
+    fb_bits(mut w, 16u64, 0u64)
+    w.bytes.into_vec()
+}
+
 test "native-library-flac-preserves-channel-layout-and-sample-identity" {
     let rows = provide { std.sys.SystemFs } {
         std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/media.json")?)?.get("flac")?
@@ -537,7 +604,12 @@ test "native-library-flac-preserves-channel-layout-and-sample-identity" {
         assert rows.len() == 2
         for i in 0..rows.len() {
             let row = rows.at(i)?
-            let data = std.enc.base64_decode_vec(row.get("data")?.as_str() ?? "", .Standard)?
+            let gen_name: str = row.get("generator")?.as_str() ?? ""
+            let data: Vec<u8> = if gen_name == "flac-verbatim-stereo16-v1" { recipe_flac(0u64) } else if gen_name == "flac-verbatim-mono24-v1" { recipe_flac(1u64) } else {
+                std.test.fail_msg("unknown flac generator ${gen_name}")
+                Vec.new<u8>()
+            }
+            assert std.enc.hex_32(std.crypto.sha256(data.view_of())) == (row.get("sha256")?.as_str() ?? "")
             let id = identity.digest(data.view_of())
             seed("/session/assets", id, data.view_of())
             let audio = audio_ok(libraries.read_audio("/session", id))

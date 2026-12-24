@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+excluded=(
+  studio/air.wav
+  studio/bells.wav
+  studio/pulse.wav
+  studio/sub.wav
+  studio/p1-sfz-packs.fixtures.ts
+)
+echo "check-audio exclusions:"
+for e in "${excluded[@]}"; do echo "  $e"; done
+fail=0
+is_excluded() {
+  local f="$1"
+  for e in "${excluded[@]}"; do [[ "$f" == "$e" ]] && return 0; done
+  return 1
+}
+is_audio_sig() {
+  local b="$1"
+  case "$b" in
+    52494646*57415645*) return 0 ;;
+    664c6143*) return 0 ;;
+    4f676753*) return 0 ;;
+    494433*) return 0 ;;
+    464f524d*41494646*|464f524d*4149464324*) return 0 ;;
+  esac
+  if [[ "${b:0:8}" =~ ^(fff[bcdef]|fffa|fffb|fff3|fff2) ]]; then return 0; fi
+  if [[ "${b:0:16}" == *667479704d344120* || "${b:0:16}" == *667479704d3441* || "${b:0:16}" == *66747970697661* ]]; then return 0; fi
+  return 1
+}
+is_non_audio_sig() {
+  local b="$1"
+  case "$b" in
+    504b0304*|504b0506*) return 0 ;;
+    89504e470d0a1a0a*) return 0 ;;
+    474946383761*|474946383961*) return 0 ;;
+    ffd8ff*) return 0 ;;
+    25504446*) return 0 ;;
+  esac
+  return 1
+}
+check_text_encoded() {
+  local f="$1"
+  local bad=0
+  while IFS= read -r s; do
+    [[ ${#s} -le 200 ]] && continue
+    local kind=base64 dec
+    if [[ "$s" =~ ^[0-9A-Fa-f]+$ ]]; then
+      kind=hex
+      dec=$(printf '%s' "${s:0:64}" | xxd -r -p 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)
+    else
+      dec=$(printf '%s' "${s:0:32}" | base64 -d 2>/dev/null | head -c 16 | od -An -tx1 | tr -d ' \n' || true)
+    fi
+    if is_audio_sig "$dec"; then
+      echo "AUDIO encoded $kind: $f"
+      bad=1
+    elif is_non_audio_sig "$dec"; then
+      :
+    else
+      echo "ENC encoded $kind (raw bytes): $f"
+      bad=1
+    fi
+  done < <(LC_ALL=C grep -aoE '[A-Za-z0-9+/]{201,}={0,2}' "$f" 2>/dev/null | sort -u)
+  local m
+  while IFS= read -r -d '' m; do
+    local nums
+    nums=$(printf '%s' "$m" | tr '\n\r\t' '    ' | sed -E 's/^\[\s*//' | awk -F, '{printf "%s,%s,%s,%s,%s,%s,%s,%s,", $1,$2,$3,$4,$5,$6,$7,$8}' | tr -d ' ')
+    if [[ "$nums" == 80,75,3,4,* || "$nums" == 137,80,78,71,13,10,26,10,* ]]; then
+      continue
+    fi
+    echo "SAMPLES long number list: $f"
+    bad=1
+    break
+  done < <(LC_ALL=C grep -Pzo '\[\s*(?:-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\s*,\s*){64,}-?[0-9]+' "$f" 2>/dev/null || true)
+  return "$bad"
+}
+files=()
+if [[ "$#" -gt 0 ]]; then
+  files=("$@")
+else
+  while IFS= read -r f; do files+=("$f"); done < <(git ls-files --cached --others --exclude-standard | LC_ALL=C sort -u)
+fi
+for f in "${files[@]}"; do
+  is_excluded "$f" && continue
+  [[ -f "$f" ]] || continue
+  ext="${f##*.}"; ext=$(printf '%s' "$ext" | tr 'A-Z' 'a-z')
+  case "$ext" in
+    wav|wave|mp3|flac|ogg|oga|aac|m4a|opus|aiff|aif|wma|caf|au|mid|midi)
+      echo "AUDIO extension: $f"; fail=1; continue ;;
+  esac
+  sig=$(LC_ALL=C head -c 16 "$f" | od -An -tx1 | tr -d ' \n')
+  if is_audio_sig "$sig"; then
+    echo "AUDIO signature: $f"; fail=1; continue
+  fi
+  if head -c 4096 "$f" | od -An -tx1 -v | tr ' ' '\n' | grep -qx '00'; then
+    continue
+  fi
+  check_text_encoded "$f" || fail=1
+done
+if [[ "$fail" -ne 0 ]]; then echo "check-audio: FAIL"; exit 1; fi
+echo "check-audio: ok"

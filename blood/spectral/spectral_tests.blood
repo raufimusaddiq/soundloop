@@ -176,3 +176,71 @@ test "native-fingerprint-errors" {
     let mismatch = signal.Block { left: Vec.filled(4, 0.0f32), right: Vec.filled(3, 0.0f32) }
     assert fingerprint(mismatch, 48000).is_err()
 }
+
+priv fn fft_direct(raw: Vec<u64>) -> str {
+    let n: u64 = raw[0]
+    let re: Vec<f64> = Vec.with_capacity(n)
+    let im: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        re.push(std.f64.from_bits(raw[1 + i]))
+        im.push(std.f64.from_bits(raw[1 + n + i]))
+    }
+    let out: str = ""
+    for k in 0..n {
+        let sr: f64 = 0.0
+        let si: f64 = 0.0
+        for j in 0..n {
+            let ang = (-2.0 * std.f64.PI * (k * j).to_f64()) / n.to_f64()
+            let c = std.f64.cos(ang)
+            let s = std.f64.sin(ang)
+            sr += re[j] * c - im[j] * s
+            si += re[j] * s + im[j] * c
+        }
+        if k > 0 { out.push(",") }
+        std.text.push_i64(mut out, std.f64.round(sr * 1_000_000.0).to_i64())
+        out.push(":")
+        std.text.push_i64(mut out, std.f64.round(si * 1_000_000.0).to_i64())
+    }
+    out
+}
+
+priv fn fft_fast(raw: Vec<u64>) -> str {
+    let n: u64 = raw[0]
+    let re: Vec<f64> = Vec.with_capacity(n)
+    let im: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        re.push(std.f64.from_bits(raw[1 + i]))
+        im.push(std.f64.from_bits(raw[1 + n + i]))
+    }
+    match fft(mut re, mut im, false) {
+        .Ok(_) => (),
+        .Err(_) => return "error",
+    }
+    let out: str = ""
+    for k in 0..n {
+        if k > 0 { out.push(",") }
+        std.text.push_i64(mut out, std.f64.round(re[k] * 1_000_000.0).to_i64())
+        out.push(":")
+        std.text.push_i64(mut out, std.f64.round(im[k] * 1_000_000.0).to_i64())
+    }
+    out
+}
+
+test "native-fft-radix2-equals-direct-dft" {
+    verify.compare<Vec<u64>, str>(
+        verify.TrialOptions { seed: 41, trials: 48, name: "spectral_fft_direct" },
+        { mut t: std.Tape =>
+            let sizes: [u64; 6] = [1, 2, 4, 8, 16, 32]
+            let n: u64 = sizes[t.pick(6)]
+            let raw: Vec<u64> = []
+            raw.push(n)
+            for _ in 0..2 * n {
+                let v: i64 = t.int_span(-16, 16)
+                raw.push(std.f64.to_bits(v.to_f64() * 0.125))
+            }
+            raw
+        },
+        { raw => fft_fast(raw) },
+        { raw => fft_direct(raw) },
+    )
+}

@@ -506,6 +506,36 @@ priv fn channel_hash(ch: [f32]) -> str {
     std.enc.hex_32(std.crypto.sha256(b.view_of()))
 }
 
+priv fn recipe_flac(which: u64) -> Vec<u8> needs { std.test.Asserts } {
+    if which == 0u64 {
+        let w: BitOut = file_begin(4096u64, 2u64, 22050u64, 16u64, 600u64)
+        frame_header(mut w, 7u64, 0u64, 1u64, 0u64, 600u64)
+        let l: Vec<i64> = Vec.with_capacity(600u64)
+        let r: Vec<i64> = Vec.with_capacity(600u64)
+        for i in 0..600u64 {
+            l.push(((i * 53u64) % 4000u64).to_i64() - 2000i64)
+            r.push((3u64 * ((i * 29u64) % 1500u64)).to_i64() - 2250i64)
+        }
+        sub_verbatim(mut w, 16u64, l.view_of(), 0u64)
+        sub_verbatim(mut w, 16u64, r.view_of(), 0u64)
+        frame_end(mut w)
+        w.bytes.into_vec()
+    } else if which == 1u64 {
+        let w: BitOut = file_begin(4096u64, 1u64, 48000u64, 24u64, 500u64)
+        frame_header(mut w, 7u64, 0u64, 0u64, 0u64, 500u64)
+        let x: Vec<i64> = Vec.with_capacity(500u64)
+        for i in 0..500u64 {
+            x.push((((i * 12345u64) % 1000000u64).to_i64()) - 500000i64)
+        }
+        sub_verbatim(mut w, 24u64, x.view_of(), 0u64)
+        frame_end(mut w)
+        w.bytes.into_vec()
+    } else {
+        std.test.fail_msg("unknown flac recipe")
+        Vec.new<u8>()
+    }
+}
+
 test "native-flac-fixture-media-decodes-both-entries" {
     provide { std.sys.SystemFs } {
         let text: str = try {
@@ -526,15 +556,13 @@ test "native-flac-fixture-media-decodes-both-entries" {
             let e = entries.get(idx).clone()
             let rate = media_u64(e, "sampleRate")
             let want_frames = media_u64(e, "frames")
-            let enc = std.bytes.of_str(media_str(e, "data"))
-            let raw: Vec<u8> = try {
-                std.enc.base64_decode_vec(enc.view_of(), std.enc.Base64.Standard)?
-            } catch {
-                std.Malformed { .. } => {
-                    assert false
-                    continue
-                }
+            let gen_name = media_str(e, "generator")
+            let raw: Vec<u8> = if gen_name == "flac-verbatim-stereo16-v1" { recipe_flac(0u64) } else if gen_name == "flac-verbatim-mono24-v1" { recipe_flac(1u64) } else {
+                std.test.fail_msg("unknown flac generator ${gen_name}")
+                Vec.new<u8>()
             }
+            let got_sha: str = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+            assert got_sha == media_str(e, "sha256")
             assert val_rate(flacdecode.sample_rate(raw.view_of()))? == rate
             let block = val_block(flacdecode.decode(raw.view_of()))?
             assert block.left.len() == want_frames && block.right.len() == want_frames

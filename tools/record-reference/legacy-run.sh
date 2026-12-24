@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 [[ $(git rev-parse HEAD:studio) == 7c4e5ebf5075a03d9dc3cbffde2935ba048cd443 ]] &&
   [[ $(git rev-parse HEAD:bun.lock) == e04c02e62833d650a55d7a2d3cb7ce211c1a2007 ]] &&
   [[ $(git rev-parse HEAD:package.json) == fb5dca00568e807f90a0dc0a1143286c074d3390 ]] &&

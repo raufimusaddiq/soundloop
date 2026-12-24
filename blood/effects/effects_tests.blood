@@ -761,3 +761,76 @@ test "native-saturation-allocates-nothing-after-warm-up" {
     for _ in 0..8 { must(process(mut d, mut b, quiet)) }
     assert std.perf.heap_allocs() == before
 }
+
+priv fn fx_split_input(n: u64) -> (Vec<f32>, Vec<f32>) {
+    let l: Vec<f32> = Vec.with_capacity<f32>(n)
+    let r: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let x: f64 = std.f64.sin(0.13 * i.to_f64()) * 0.6 + std.f64.sin(0.031 * i.to_f64() * i.to_f64()) * 0.2
+        l.push(x.to_f32())
+        r.push((-x * 0.75).to_f32())
+    }
+    (l, r)
+}
+
+priv fn fx_slice(l: Vec<f32>, r: Vec<f32>, at: u64, n: u64) -> signal.Block {
+    let b: signal.Block = signal.silence(n)
+    for i in 0..n {
+        b.left[i] = l[at + i]
+        b.right[i] = r[at + i]
+    }
+    b
+}
+
+priv fn fx_run_block(mut d: Device, mut b: signal.Block) -> bool {
+    match process(mut d, mut b, signal.Context {}) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn fx_split_ok(kind: str, params: str, mut t: std.Tape) -> bool {
+    let n: u64 = 96u64
+    let pair = fx_split_input(n)
+    let whole = ok_device(kind, params, 48000u64)
+    let split = ok_device(kind, params, 48000u64)
+    let full = fx_slice(pair.0, pair.1, 0u64, n)
+    if !fx_run_block(mut whole, mut full) { return false }
+    let got_l: Vec<f32> = Vec.with_capacity<f32>(n)
+    let got_r: Vec<f32> = Vec.with_capacity<f32>(n)
+    let at: u64 = 0u64
+    while at < n {
+        let remain: u64 = n - at
+        let take: u64 = std.num.min<u64>(remain, 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 17u64)
+        let part = fx_slice(pair.0, pair.1, at, take)
+        if !fx_run_block(mut split, mut part) { return false }
+        for i in 0..take {
+            got_l.push(part.left[i])
+            got_r.push(part.right[i])
+        }
+        at += take
+    }
+    for i in 0..n {
+        if std.f64.abs(full.left[i].to_f64() - got_l[i].to_f64()) > 1e-6 { return false }
+        if std.f64.abs(full.right[i].to_f64() - got_r[i].to_f64()) > 1e-6 { return false }
+    }
+    true
+}
+
+test "native-verify-effects-eq-any-block-size-equals-one-pass" {
+    verify.property(name: "effects_eq_blocks", seed: 501u64, trials: 48u64) { mut t =>
+        fx_split_ok("stock.eq", "{\"band1Type\":\"bell\",\"band1Hz\":1000,\"band1GainDb\":6,\"band1Q\":1}", mut t)
+    }
+}
+
+test "native-verify-effects-filter-any-block-size-equals-one-pass" {
+    verify.property(name: "effects_filter_blocks", seed: 502u64, trials: 48u64) { mut t =>
+        fx_split_ok("stock.filter", "{\"mode\":\"lp\",\"cutoffHz\":1000,\"q\":0.707,\"driveDb\":0,\"mix\":1}", mut t)
+    }
+}
+
+test "native-verify-effects-saturation-any-block-size-equals-one-pass" {
+    verify.property(name: "effects_saturation_blocks", seed: 503u64, trials: 48u64) { mut t =>
+        fx_split_ok("stock.saturation", "{\"mode\":\"tube\",\"driveDb\":6,\"mix\":1,\"oversample\":1}", mut t)
+    }
+}

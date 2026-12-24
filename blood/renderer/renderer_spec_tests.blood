@@ -1,0 +1,176 @@
+namespace renderer
+
+priv fn rs_hex_u64(v: u64) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, v)
+    out
+}
+
+priv fn rs_hash_audio(h_start: std.hash.Xxh64, audio: wav.Audio) -> std.hash.Xxh64 {
+    let h: std.hash.Xxh64 = h_start
+    let mb: std.bytes.Bytes = std.bytes.Bytes.new()
+    mb.push_u64(audio.rate)
+    mb.push_u64(audio.channels.len())
+    h.update(mb.view_of())
+    for ch in 0..audio.channels.len() {
+        let c: Vec<f32> = audio.channels[ch]
+        mb.clear()
+        mb.push_u64(c.len())
+        h.update(mb.view_of())
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(c.len() * 4u64)
+        for i in 0..c.len() {
+            buf.push_u32_le(std.f32.to_bits(c[i]))
+        }
+        h.update(buf.view_of())
+    }
+    h
+}
+
+priv fn rs_audio_digest(audio: wav.Audio, tel: std.json.Value) -> str {
+    let h: std.hash.Xxh64 = rs_hash_audio(std.hash.Xxh64.new(0u64), audio)
+    let t: std.hash.Xxh64 = std.hash.Xxh64.new(1u64)
+    let s: str = tel.encode()
+    let b: Vec<u8> = std.bytes.of_str(s)
+    t.update(b.view_of())
+    "${rs_hex_u64(h.finish())}:${rs_hex_u64(t.finish())}"
+}
+
+priv fn rs_score(choice: u64) -> std.json.Value {
+    if choice == 0u64 { parse(multi_track_score_json()) } else { parse(delay_score_json()) }
+}
+
+priv fn rs_render_threads(seed_plan: Vec<u64>) -> str needs { std.tasks.Tasks } {
+    let choice: u64 = seed_plan[0]
+    let threads: u64 = if seed_plan[1] == 0u64 { 1u64 } else if seed_plan[1] == 1u64 { 3u64 } else { 8u64 }
+    let from: u64 = seed_plan[2]
+    let until: u64 = from + seed_plan[3]
+    let score: std.json.Value = rs_score(choice)
+    let plan: std.json.Value = parse(plan_json(from, until))
+    let inputs: renderinputs.Inputs = args_inputs(parse("{}"), 48000u64)
+    match render_threads(score, plan, inputs, true, threads) {
+        .Ok(pair) => rs_audio_digest(pair.0, pair.1),
+        .Err(e) => "err:${e}",
+    }
+}
+
+test "native-render-threads-1-3-8-equal-one-pass-bits-and-telemetry" {
+    provide { std.tasks.PoolTasks } {
+        verify.compare<Vec<u64>, str>(
+            verify.TrialOptions { seed: 811, trials: 8, name: "render_threads_compare" },
+            { mut t: std.Tape =>
+                let choice: u64 = t.pick(2)
+                let th: u64 = t.pick(3)
+                let from: u64 = t.uint_span(0, 1024)
+                let len: u64 = t.uint_span(256, 768)
+                [choice, th, from, len]
+            },
+            { plan => rs_render_threads(plan) },
+            { plan =>
+                let one: Vec<u64> = [plan[0], 0u64, plan[2], plan[3]]
+                rs_render_threads(one)
+            },
+        )
+    }
+}
+
+priv fn rs_stream_digest(seed_plan: Vec<u64>) -> str {
+    let score: std.json.Value = rs_score(seed_plan[0])
+    let from: u64 = seed_plan[1]
+    let until: u64 = from + seed_plan[2]
+    let plan: std.json.Value = parse(plan_json(from, until))
+    let inputs: renderinputs.Inputs = args_inputs(parse("{}"), 48000u64)
+    let left: Vec<f32> = []
+    let right: Vec<f32> = []
+    let tel: std.json.Value = .Null
+    match stream(score, plan, ["master"], [], inputs, false, { _w, l, r =>
+        for i in 0..l.len() {
+            left.push(l[i])
+            right.push(r[i])
+        }
+    }) {
+        .Ok(t) => tel = t,
+        .Err(e) => return "err:${e}",
+    }
+    let chans: Vec<Vec<f32>> = [left, right]
+    let audio: wav.Audio = wav.Audio { rate: 48000u64, channels: chans }
+    rs_audio_digest(audio, tel)
+}
+
+priv fn rs_one_pass_digest(seed_plan: Vec<u64>) -> str {
+    let score: std.json.Value = rs_score(seed_plan[0])
+    let from: u64 = seed_plan[1]
+    let until: u64 = from + seed_plan[2]
+    let plan: std.json.Value = parse(plan_json(from, until))
+    let inputs: renderinputs.Inputs = args_inputs(parse("{}"), 48000u64)
+    match render_inner(score, plan, inputs, false) {
+        .Ok(pair) => rs_audio_digest(pair.0, pair.1),
+        .Err(e) => "err:${e}",
+    }
+}
+
+test "native-render-stream-in-blocks-equals-render-one-pass-bits" {
+    verify.compare<Vec<u64>, str>(
+        verify.TrialOptions { seed: 812, trials: 8, name: "render_blocks_compare" },
+        { mut t: std.Tape =>
+            let choice: u64 = t.pick(2)
+            let from: u64 = t.uint_span(0, 1024)
+            let len: u64 = t.uint_span(128, 640)
+            [choice, from, len]
+        },
+        { plan => rs_stream_digest(plan) },
+        { plan => rs_one_pass_digest(plan) },
+    )
+}
+
+priv fn rs_collect_all_digest(seed_plan: Vec<u64>) -> str {
+    let score: std.json.Value = parse(multi_track_score_json())
+    let from: u64 = seed_plan[0]
+    let until: u64 = from + seed_plan[1]
+    let plan: std.json.Value = parse(plan_json(from, until))
+    let inputs: renderinputs.Inputs = args_inputs(parse("{}"), 48000u64)
+    let taps: Vec<str> = ["t0", "t1", "t2"]
+    match collect(score, plan, taps, inputs) {
+        .Ok(audios) => {
+            let out: str = ""
+            for i in 0..audios.len() {
+                if i > 0u64 { out.push("|") }
+                out.push(rs_audio_digest(audios[i], .Null))
+            }
+            out
+        },
+        .Err(e) => "err:${e}",
+    }
+}
+
+priv fn rs_per_track_digest(seed_plan: Vec<u64>) -> str {
+    let score: std.json.Value = parse(multi_track_score_json())
+    let from: u64 = seed_plan[0]
+    let until: u64 = from + seed_plan[1]
+    let out: str = ""
+    let ids: [str; 3] = ["t0", "t1", "t2"]
+    for i in 0..3u64 {
+        let inputs: renderinputs.Inputs = args_inputs(parse("{}"), 48000u64)
+        let tap_plan: std.json.Value = parse("{\"sampleRate\":48000,\"bpm\":120,\"fromFrame\":${from},\"untilFrame\":${until},\"frames\":${until - from},\"blockFrames\":256,\"tap\":\"${ids[i]}\"}");
+        match render(score, tap_plan, inputs) {
+            .Ok(audio) => {
+                if i > 0u64 { out.push("|") }
+                out.push(rs_audio_digest(audio, .Null))
+            },
+            .Err(e) => return "err:${e}",
+        }
+    }
+    out
+}
+
+test "native-renderer-collect-all-tracks-equals-one-render-per-track-bits" {
+    verify.compare<Vec<u64>, str>(
+        verify.TrialOptions { seed: 813, trials: 6, name: "render_collect_compare" },
+        { mut t: std.Tape =>
+            let from: u64 = t.uint_span(0, 512)
+            let len: u64 = t.uint_span(128, 512)
+            [from, len]
+        },
+        { plan => rs_collect_all_digest(plan) },
+        { plan => rs_per_track_digest(plan) },
+    )
+}

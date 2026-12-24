@@ -1,0 +1,577 @@
+namespace store
+
+priv fn ss_score(v: u8) -> std.json.Value {
+    let o = std.json.object()
+    o.push("v", std.json.Value.from_u64(v.to_u64()))
+    o.finish()
+}
+
+priv fn ss_commit_payload(base: str, seq: u8, v: u8) -> std.json.Value {
+    let o = std.json.object()
+    o.push("base", .Str { value: base.clone() })
+    o.push("n", std.json.Value.from_u64(seq.to_u64()))
+    o.push("v", std.json.Value.from_u64(v.to_u64()))
+    o.finish()
+}
+
+priv fn ss_conflict_payload(base: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("base", .Str { value: base.clone() })
+    o.push("conflict", .Bool { value: true })
+    o.finish()
+}
+
+@derive(Eq, Hash, Copy)
+priv struct SsState {
+    priv created: bool,
+    priv value: u8,
+    priv snap0: u8,
+    priv snap1: u8,
+    priv seq: u8,
+    priv hist: u8,
+    priv last: bool,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum SsAct {
+    Create { v: u8, ok: bool },
+    Commit { v: u8, kind: u8 },
+    Snapshot { slot: u8, ok: bool },
+    Restore { slot: u8, kind: u8 },
+    Retry { kind: u8 },
+    Conflict { kind: u8 },
+    OldBase { kind: u8 },
+}
+
+@derive(Copy)
+priv struct SsSpec {
+    priv reject_commit: bool,
+}
+
+priv const SS_ABSENT: u8 = 3u8
+
+priv fn ss_snap(s: SsState, slot: u8) -> u8 {
+    if slot == 0u8 { s.snap0 } else { s.snap1 }
+}
+
+impl verify.Model<SsState, SsAct> for SsSpec {
+    fn init(_m: Self, mut out: Vec<SsState>) {
+        out.push(SsState {
+            created: false,
+            value: 0u8,
+            snap0: SS_ABSENT,
+            snap1: SS_ABSENT,
+            seq: 0u8,
+            hist: 0u8,
+            last: false,
+        })
+    }
+    fn actions(_m: Self, _s: SsState, mut _out: Vec<SsAct>) {}
+    fn step(m: Self, s: SsState, a: SsAct) -> Option<SsState> {
+        match a {
+            SsAct.Create { v, ok } => {
+                if s.created || !ok { return .None }
+                .Some(SsState { created: true, value: v, snap0: SS_ABSENT, snap1: SS_ABSENT, seq: 1u8, hist: 1u8, last: false })
+            },
+            SsAct.Commit { v, kind } => {
+                if m.reject_commit || !s.created || s.seq > 3u8 { return .None }
+                let want: u8 = if v != s.value { 1u8 } else { 2u8 }
+                if kind != want { return .None }
+                let h: u8 = if v != s.value && s.hist < 2u8 { s.hist + 1u8 } else { s.hist }
+                .Some(SsState { value: v, seq: s.seq + 1u8, hist: h, last: true, ..s })
+            },
+            SsAct.Snapshot { slot, ok } => {
+                if !s.created || !ok { return .None }
+                if slot == 0u8 {
+                    .Some(SsState { snap0: s.value, ..s })
+                } else {
+                    .Some(SsState { snap1: s.value, ..s })
+                }
+            },
+            SsAct.Restore { slot, kind } => {
+                if !s.created || s.seq > 3u8 { return .None }
+                let sv: u8 = ss_snap(s, slot)
+                if sv == SS_ABSENT { return .None }
+                let want: u8 = if sv != s.value { 1u8 } else { 2u8 }
+                if kind != want { return .None }
+                let h: u8 = if sv != s.value && s.hist < 2u8 { s.hist + 1u8 } else { s.hist }
+                .Some(SsState { value: sv, seq: s.seq + 1u8, hist: h, last: true, ..s })
+            },
+            SsAct.Retry { kind } => {
+                if !s.last || kind != 1u8 { return .None }
+                .Some(s)
+            },
+            SsAct.Conflict { kind } => {
+                if !s.last || kind != 1u8 { return .None }
+                .Some(s)
+            },
+            SsAct.OldBase { kind } => {
+                if s.hist < 2u8 || kind != 1u8 { return .None }
+                .Some(s)
+            },
+        }
+    }
+}
+
+impl verify.Named<SsAct> for SsSpec {
+    fn action_name(_m: Self, a: SsAct) -> str {
+        match a {
+            SsAct.Create { v, .. } => "Create_${v}",
+            SsAct.Commit { v, .. } => "Commit_${v}",
+            SsAct.Snapshot { slot, .. } => "Snapshot_${slot}",
+            SsAct.Restore { slot, .. } => "Restore_${slot}",
+            SsAct.Retry { .. } => "Retry",
+            SsAct.Conflict { .. } => "Conflict",
+            SsAct.OldBase { .. } => "OldBase",
+        }
+    }
+}
+
+priv fn ss_okstr(r: Result<str, str>) -> Option<str> {
+    match r { .Ok(v) => .Some(v.clone()), .Err(_) => .None }
+}
+
+priv fn ss_kind_err(r: Result<str, str>, prefix: str) -> u8 {
+    match r {
+        .Ok(_) => 2u8,
+        .Err(e) => if e.starts_with(prefix) { 1u8 } else { 3u8 },
+    }
+}
+
+test "native-store-model-linearizable-create-commit-old-base-snapshot-restore-undo-retry-same-revision-no-commit-lost-head-readable" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let root: str = "/hist"
+        let calls: Vec<verify.Call<SsAct>> = []
+        let t: u64 = 0u64
+        let r0: Result<str, str> = store.create(root, "s", ss_score(0u8))
+        let ok0: bool = r0.is_ok()
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, SsAct.Create { v: 0u8, ok: ok0 }))
+        t += 2u64
+        let rev0: str = ss_okstr(r0) ?? ""
+        assert rev0.len == 64u64
+        let s0: Result<str, str> = store.snapshot(root, "s", "orig")
+        let ok_s0: bool = match s0 { .Ok(v) => v == rev0, .Err(_) => false }
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, SsAct.Snapshot { slot: 0u8, ok: ok_s0 }))
+        t += 2u64
+        let p1: std.json.Value = ss_commit_payload(rev0.clone(), 1u8, 1u8)
+        let r1: Result<str, str> = store.commit(root, "s", rev0.clone(), "c1", p1.clone(), ss_score(1u8))
+        let k1: u8 = match r1 {
+            .Ok(v) => if v != rev0 { 1u8 } else { 2u8 },
+            .Err(_) => 3u8,
+        }
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, SsAct.Commit { v: 1u8, kind: k1 }))
+        t += 2u64
+        let rev1: str = ss_okstr(r1) ?? ""
+        assert rev1.len == 64u64 && rev1 != rev0
+        let retry1: Result<str, str> = store.commit(root, "s", rev0.clone(), "c1", p1, ss_score(1u8))
+        let k_retry: u8 = match retry1 {
+            .Ok(v) => if v == rev1 { 1u8 } else { 2u8 },
+            .Err(_) => 3u8,
+        }
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, SsAct.Retry { kind: k_retry }))
+        t += 2u64
+        let conflict: Result<str, str> = store.commit(root, "s", rev1.clone(), "c1", ss_conflict_payload(rev1.clone()), ss_score(0u8))
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, SsAct.Conflict { kind: ss_kind_err(conflict, "CONFLICT:") }))
+        t += 2u64
+        let old_payload: std.json.Value = ss_commit_payload(rev0.clone(), 1u8, 0u8)
+        let old: Result<str, str> = store.commit(root, "s", rev0.clone(), "o1", old_payload, ss_score(0u8))
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, SsAct.OldBase { kind: ss_kind_err(old, "STALE_REVISION:") }))
+        t += 2u64
+        let s1: Result<str, str> = store.snapshot(root, "s", "one")
+        let ok_s1: bool = match s1 { .Ok(v) => v == rev1, .Err(_) => false }
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, SsAct.Snapshot { slot: 1u8, ok: ok_s1 }))
+        t += 2u64
+        let res1: Result<str, str> = store.restore(root, "s", rev1.clone(), "u1", "orig")
+        let k_res1: u8 = match res1 {
+            .Ok(v) => if v != rev1 { 1u8 } else { 2u8 },
+            .Err(_) => 3u8,
+        }
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, SsAct.Restore { slot: 0u8, kind: k_res1 }))
+        t += 2u64
+        let rev_u1: str = ss_okstr(res1) ?? ""
+        assert rev_u1.len == 64u64 && rev_u1 != rev1
+        let res2: Result<str, str> = store.restore(root, "s", rev_u1.clone(), "u2", "one")
+        let k_res2: u8 = match res2 {
+            .Ok(v) => if v != rev_u1 { 1u8 } else { 2u8 },
+            .Err(_) => 3u8,
+        }
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, SsAct.Restore { slot: 1u8, kind: k_res2 }))
+        t += 2u64
+        let rev_u2: str = ss_okstr(res2) ?? ""
+        assert rev_u2.len == 64u64 && rev_u2 != rev_u1
+        let retry_u: Result<str, str> = store.restore(root, "s", rev_u1.clone(), "u2", "one")
+        let k_retry_u: u8 = match retry_u {
+            .Ok(v) => if v == rev_u2 { 1u8 } else { 2u8 },
+            .Err(_) => 3u8,
+        }
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, SsAct.Retry { kind: k_retry_u }))
+        let _ = t
+        match store.head(root, "s") {
+            .Ok(h) => assert h == rev_u2,
+            .Err(_) => assert false,
+        }
+        assert store.read(root, "s", rev0.clone()).is_ok()
+        assert store.read(root, "s", rev1.clone()).is_ok()
+        let sp = verify.spec<SsSpec, SsState, SsAct>(SsSpec { reject_commit: false })
+        sp.linearizable(calls, .{ name: "store_history" })
+    }
+}
+
+test "native-store-model-mutant-rejecting-commit-is-caught" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let root: str = "/bug"
+        let calls: Vec<verify.Call<SsAct>> = []
+        let r0: Result<str, str> = store.create(root, "s", ss_score(0u8))
+        calls.push(verify.Call.completed(0u16, 0u64, 1u64, 0u64, SsAct.Create { v: 0u8, ok: r0.is_ok() }))
+        let rev0: str = ss_okstr(r0) ?? ""
+        let p1: std.json.Value = ss_commit_payload(rev0.clone(), 1u8, 1u8)
+        let r1: Result<str, str> = store.commit(root, "s", rev0.clone(), "c1", p1, ss_score(1u8))
+        let k1: u8 = match r1 {
+            .Ok(v) => if v != rev0 { 1u8 } else { 2u8 },
+            .Err(_) => 3u8,
+        }
+        calls.push(verify.Call.completed(0u16, 2u64, 3u64, 0u64, SsAct.Commit { v: 1u8, kind: k1 }))
+        let sp = verify.spec<SsSpec, SsState, SsAct>(SsSpec { reject_commit: true })
+        let proof = sp.try_linearizable(calls, .{ name: "store_history_bug" })
+        verify.breaks("rejects_valid_commit", proof, op: .Some("history"), kind: .Some(verify.FailureKind.Linearizability)).assert_caught()
+    }
+}
+
+@derive(Eq, Hash, Copy)
+priv struct LkState {
+    priv lock: u8,
+    priv stale: bool,
+    priv claims: u8,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum LkAct {
+    HoldDead { ok: bool },
+    HoldEmpty { ok: bool },
+    Age { ok: bool },
+    Claim { kind: u8 },
+    ReleaseCurrent { remained: bool },
+    ReleaseNonOwner { remained: bool },
+}
+
+@derive(Copy)
+priv struct LkSpec {
+    priv reject_claim: bool,
+}
+
+impl verify.Model<LkState, LkAct> for LkSpec {
+    fn init(_m: Self, mut out: Vec<LkState>) {
+        out.push(LkState { lock: 0u8, stale: false, claims: 0u8 })
+    }
+    fn actions(_m: Self, _s: LkState, mut _out: Vec<LkAct>) {}
+    fn step(m: Self, s: LkState, a: LkAct) -> Option<LkState> {
+        match a {
+            LkAct.HoldDead { ok } => if s.lock == 0u8 && ok { .Some(LkState { lock: 2u8, stale: false, claims: s.claims }) } else { .None },
+            LkAct.HoldEmpty { ok } => if s.lock == 0u8 && ok { .Some(LkState { lock: 3u8, stale: false, claims: s.claims }) } else { .None },
+            LkAct.Age { ok } => if s.lock != 0u8 && !s.stale && ok { .Some(LkState { stale: true, ..s }) } else { .None },
+            LkAct.Claim { kind } => {
+                if m.reject_claim && kind == 1u8 { return .None }
+                let success: bool = s.lock == 0u8 || ((s.lock == 2u8 || s.lock == 3u8) && s.stale)
+                if success {
+                    if kind != 1u8 { return .None }
+                    .Some(LkState { lock: 1u8, stale: false, claims: s.claims + 1u8 })
+                } else {
+                    if kind != 2u8 { return .None }
+                    .Some(s)
+                }
+            },
+            LkAct.ReleaseCurrent { remained } => {
+                let want_remained: bool = s.lock != 1u8
+                if remained != want_remained { return .None }
+                if s.lock == 1u8 {
+                    .Some(LkState { lock: 0u8, stale: false, claims: s.claims })
+                } else {
+                    .Some(s)
+                }
+            },
+            LkAct.ReleaseNonOwner { remained } => {
+                if !remained { return .None }
+                .Some(s)
+            },
+        }
+    }
+}
+
+impl verify.Named<LkAct> for LkSpec {
+    fn action_name(_m: Self, a: LkAct) -> str {
+        match a {
+            LkAct.HoldDead { .. } => "HoldDead",
+            LkAct.HoldEmpty { .. } => "HoldEmpty",
+            LkAct.Age { .. } => "Age",
+            LkAct.Claim { .. } => "Claim",
+            LkAct.ReleaseCurrent { .. } => "ReleaseCurrent",
+            LkAct.ReleaseNonOwner { .. } => "ReleaseNonOwner",
+        }
+    }
+}
+
+priv fn lk_path(dir: str) -> str { std.path.join(dir, ".lock") }
+
+priv fn lk_current_token() -> str {
+    let token: str = ""
+    std.text.push_u64(mut token, std.os.current_pid().to_u64())
+    token.push("-store")
+    token
+}
+
+test "native-store-lock-model-linearizable-two-owners-stale-owner-and-non-owner-release-never-steal-live-lock" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let root: str = "/lkh"
+        let dir: str = std.path.join(root, "s")
+        let calls: Vec<verify.Call<LkAct>> = []
+        let t: u64 = 0u64
+        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Clock.Test.reset()
+        std.sys.write_text(lk_path(dir.clone()), "999999999-dead")?
+        let w0: bool = true
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, LkAct.HoldDead { ok: w0 }))
+        t += 2u64
+        let c0: u8 = match claim_lock(dir.clone()) { .Ok(_) => 1u8, .Err(e) => if e.starts_with("LOCKED:") { 2u8 } else { 3u8 } }
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, LkAct.Claim { kind: c0 }))
+        t += 2u64
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        std.sys.Fs.set_times(lk_path(dir.clone()), std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: 0i64 } })?
+        let aged0: bool = true
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, LkAct.Age { ok: aged0 }))
+        t += 2u64
+        let c1: u8 = match claim_lock(dir.clone()) { .Ok(_) => 1u8, .Err(e) => if e.starts_with("LOCKED:") { 2u8 } else { 3u8 } }
+        std.sys.Clock.Test.reset()
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, LkAct.Claim { kind: c1 }))
+        t += 2u64
+        let c2: u8 = match claim_lock(dir.clone()) { .Ok(_) => 1u8, .Err(e) => if e.starts_with("LOCKED:") { 2u8 } else { 3u8 } }
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, LkAct.Claim { kind: c2 }))
+        t += 2u64
+        release_lock(dir.clone(), "other-owner-token")
+        let rem_non: bool = std.sys.Fs.exists(lk_path(dir.clone()))?
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, LkAct.ReleaseNonOwner { remained: rem_non }))
+        t += 2u64
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        std.sys.Fs.set_times(lk_path(dir.clone()), std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: 0i64 } })?
+        let aged1: bool = true
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, LkAct.Age { ok: aged1 }))
+        t += 2u64
+        let c3: u8 = match claim_lock(dir.clone()) { .Ok(_) => 1u8, .Err(e) => if e.starts_with("LOCKED:") { 2u8 } else { 3u8 } }
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, LkAct.Claim { kind: c3 }))
+        t += 2u64
+        release_lock(dir.clone(), lk_current_token())
+        let rem_cur: bool = std.sys.Fs.exists(lk_path(dir.clone()))?
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, LkAct.ReleaseCurrent { remained: rem_cur }))
+        t += 2u64
+        std.sys.Clock.Test.reset()
+        std.sys.write_text(lk_path(dir.clone()), "")?
+        let w1: bool = true
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, LkAct.HoldEmpty { ok: w1 }))
+        t += 2u64
+        let c4: u8 = match claim_lock(dir.clone()) { .Ok(_) => 1u8, .Err(e) => if e.starts_with("LOCKED:") { 2u8 } else { 3u8 } }
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, LkAct.Claim { kind: c4 }))
+        t += 2u64
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        std.sys.Fs.set_times(lk_path(dir.clone()), std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: 0i64 } })?
+        let aged2: bool = true
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, LkAct.Age { ok: aged2 }))
+        t += 2u64
+        let c5: u8 = match claim_lock(dir.clone()) { .Ok(_) => 1u8, .Err(e) => if e.starts_with("LOCKED:") { 2u8 } else { 3u8 } }
+        std.sys.Clock.Test.reset()
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, LkAct.Claim { kind: c5 }))
+        t += 2u64
+        release_lock(dir.clone(), lk_current_token())
+        let rem_cur2: bool = std.sys.Fs.exists(lk_path(dir.clone()))?
+        calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, LkAct.ReleaseCurrent { remained: rem_cur2 }))
+        let _ = t
+        let sp = verify.spec<LkSpec, LkState, LkAct>(LkSpec { reject_claim: false })
+        sp.linearizable(calls, .{ name: "store_lock_history" })
+    }
+}
+
+test "native-store-lock-model-mutant-rejecting-claim-is-caught" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let root: str = "/lkb"
+        let dir: str = std.path.join(root, "s")
+        let calls: Vec<verify.Call<LkAct>> = []
+        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Clock.Test.reset()
+        std.sys.write_text(lk_path(dir.clone()), "999999999-dead")?
+        let w: bool = true
+        calls.push(verify.Call.completed(0u16, 0u64, 1u64, 0u64, LkAct.HoldDead { ok: w }))
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        std.sys.Fs.set_times(lk_path(dir.clone()), std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: 0i64 } })?
+        let aged: bool = true
+        calls.push(verify.Call.completed(0u16, 2u64, 3u64, 0u64, LkAct.Age { ok: aged }))
+        let c: u8 = match claim_lock(dir.clone()) { .Ok(_) => 1u8, .Err(e) => if e.starts_with("LOCKED:") { 2u8 } else { 3u8 } }
+        calls.push(verify.Call.completed(0u16, 4u64, 5u64, 0u64, LkAct.Claim { kind: c }))
+        let sp = verify.spec<LkSpec, LkState, LkAct>(LkSpec { reject_claim: true })
+        let proof = sp.try_linearizable(calls, .{ name: "store_lock_bug" })
+        verify.breaks("rejects_valid_claim", proof, op: .Some("history"), kind: .Some(verify.FailureKind.Linearizability)).assert_caught()
+    }
+}
+
+priv fn read_v(root: str, session: str, rev: str) -> Option<u8> needs { std.sys.Fs } {
+    match store.read(root, session, rev) {
+        .Ok(v) => match (v.get("v") ?? .Null).as_u64() {
+            .Some(x) => if x <= 2u64 { .Some(x.to_u8()) } else { .None },
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn ct_reset() -> bool needs { std.sim.Disk } {
+    try {
+        let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn ct_arm(at: u64, before: bool) -> bool needs { std.sim.Disk } {
+    try {
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: at, before: before })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn ct_state() -> (u64, bool) needs { std.sim.Disk } {
+    let out: (u64, bool) = (0u64, false)
+    try {
+        match std.sim.Disk.run(std.sim.SimOp.CutState)? {
+            std.sim.SimOut.Cut { edges, hit } => out = (edges, hit),
+            _ => out = (0u64, false),
+        }
+    } catch {
+        std.sys.IoError { .. } => out = (0u64, false),
+    }
+    out
+}
+
+priv fn ct_crash(seed: u64) -> bool needs { std.sim.Disk } {
+    try {
+        let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: seed })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn ct_setup() -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    store.create("/crash", "s", ss_score(1u8)).is_ok()
+}
+
+priv fn ct_run() -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match store.head("/crash", "s") {
+        .Ok(rev) => {
+            let payload: std.json.Value = ss_commit_payload(rev.clone(), 1u8, 2u8)
+            store.commit("/crash", "s", rev, "crash-1", payload, ss_score(2u8)).is_ok()
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn ct_verify() -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let head: str = match store.head("/crash", "s") {
+        .Ok(h) => h,
+        .Err(_) => return false,
+    }
+    let v: Option<u8> = read_v("/crash", "s", head.clone())
+    let okv: bool = match v {
+        .Some(x) => x == 1u8 || x == 2u8,
+        .None => false,
+    }
+    if !okv { return false }
+    let old_rev: str = identity.digest(revision_record(.None, identity.digest(identity.canonical(ss_score(1u8)))))
+    match read_v("/crash", "s", old_rev) {
+        .Some(x) => if x != 1u8 { return false } else {},
+        .None => return false,
+    }
+    match v {
+        .Some(x) => if x == 2u8 {
+            match read_v("/crash", "s", head) {
+                .Some(y) => y == 2u8,
+                .None => false,
+            }
+        } else { true },
+        .None => false,
+    }
+}
+
+test "native-store-commit-crash-cut-after-every-write-reopens-with-old-or-new-head-and-old-commit-readable" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        assert ct_reset()
+        assert ct_setup()
+        assert ct_arm(0u64, false)
+        assert ct_run()
+        let baseline_state: (u64, bool) = ct_state()
+        let edges: u64 = baseline_state.0
+        assert edges > 0u64
+        assert ct_crash(0u64)
+        assert ct_verify()
+        let checks: u64 = 0u64
+        for k in 1u64..edges + 1u64 {
+            for before in [true, false] {
+                for seed in 0u64..4u64 {
+                    assert ct_reset()
+                    assert ct_setup()
+                    assert ct_arm(k, before)
+                    let ran: bool = ct_run()
+                    let st: (u64, bool) = ct_state()
+                    assert st.1
+                    assert ct_crash(seed)
+                    assert ct_verify()
+                    if ran {
+                        let kept: Option<u8> = match store.head("/crash", "s") {
+                            .Ok(h) => read_v("/crash", "s", h),
+                            .Err(_) => .None,
+                        }
+                        if kept != .Some(2u8) { std.test.fail_msg("a commit reported as saved was lost: cut ${k} before ${before} seed ${seed}") }
+                    }
+                    checks += 1u64
+                }
+            }
+        }
+        assert checks == edges * 8u64
+    }
+}
+
+test "native-store-commit-under-verify-tape-fault-injection-always-reopens-consistent" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        verify.property(name: "store_fault_injection", seed: 771u64, trials: 24u64) { mut t =>
+            let reset_ok: bool = try { std.sim.Disk.run(std.sim.SimOp.Reset)?; true } catch { std.sys.IoError { .. } => false }
+            if !reset_ok { return false }
+            let clean: std.sim.SimFsFaults = std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 }
+            std.sim.Disk.faults(clean)
+            match store.create("/fault", "s", ss_score(1u8)) {
+                .Ok(_) => (),
+                .Err(_) => return false,
+            }
+            std.sim.Disk.faults_from(mut t, 12u64, 20_000u64)
+            let rev0: str = match store.head("/fault", "s") { .Ok(h) => h, .Err(_) => return false }
+            let payload2: std.json.Value = ss_commit_payload(rev0.clone(), 1u8, 2u8)
+            let committed: bool = store.commit("/fault", "s", rev0.clone(), "fc", payload2, ss_score(2u8)).is_ok()
+            std.sim.Disk.faults(clean)
+            let head: str = match store.head("/fault", "s") { .Ok(h) => h, .Err(_) => return false }
+            let v: Option<u8> = read_v("/fault", "s", head.clone())
+            let got: u8 = match v { .Some(x) => x, .None => return false }
+            if committed {
+                if got != 2u8 { return false }
+            } else {
+                if got != 1u8 && got != 2u8 { return false }
+            }
+            let old_rev: str = identity.digest(revision_record(.None, identity.digest(identity.canonical(ss_score(1u8)))))
+            match read_v("/fault", "s", old_rev) {
+                .Some(x) => x == 1u8,
+                .None => false,
+            }
+        }
+    }
+}

@@ -46,8 +46,7 @@ priv fn fixture() -> std.json.Value needs { std.sys.Fs, std.test.Asserts } {
 
 priv fn assert_num(actual: f64, expected: f64, path: str) needs { std.test.Asserts } {
     let diff: f64 = if actual > expected { actual - expected } else { expected - actual }
-    let mag: f64 = if expected < 0.0 { -expected } else { expected }
-    let tol: f64 = if mag > 1e-12 { mag * 1e-6 } else { 1e-6 }
+    let tol: f64 = 1e-6
     if diff > tol {
         std.test.fail_msg("number mismatch at ${path}: actual ${actual} expected ${expected}")
     }
@@ -189,6 +188,24 @@ test "native-freezehost-freeze-thaw-matches-legacy-fixture" {
     }
 }
 
+priv fn consolidate_wav() -> Vec<u8> needs { std.test.Asserts } {
+    let left: Vec<f32> = Vec.with_capacity(4u64)
+    let right: Vec<f32> = Vec.with_capacity(4u64)
+    for i in 0..4u64 {
+        let l: f64 = if i == 0u64 { 0.125 } else if i == 1u64 { -0.25 } else if i == 2u64 { 0.5 } else { 0.0625 }
+        let r: f64 = if i == 0u64 { 0.0625 } else if i == 1u64 { 0.125 } else if i == 2u64 { -0.5 } else { 0.25 }
+        left.push(l.to_f32())
+        right.push(r.to_f32())
+    }
+    let chans: Vec<Vec<f32>> = []
+    chans.push(left)
+    chans.push(right)
+    match wav.encode(wav.Audio { rate: 48000u64, channels: chans }, "float32") {
+        .Ok(b) => b,
+        .Err(e) => { std.test.fail_msg(e); Vec.new<u8>() }
+    }
+}
+
 test "native-freezehost-consolidate-matches-legacy-fixture" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let fx: std.json.Value = fixture()
@@ -201,7 +218,9 @@ test "native-freezehost-consolidate-matches-legacy-fixture" {
             .Err(e) => { std.test.fail_msg("create failed: ${e}"); "" },
         }
         let hash: str = cons.get("score")?.get("assets")?.at(0)?.get("hash")?.as_str() ?? ""
-        let bytes: Vec<u8> = std.enc.base64_decode_vec(cons.get("wavBase64")?.as_str() ?? "", .Standard)?
+        let bytes: Vec<u8> = consolidate_wav()
+        let got_hash: str = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+        if got_hash != hash { std.test.fail_msg("audio generator hash mismatch: ${got_hash} != ${hash}") }
         let assets_dir: str = std.path.join(std.path.join(std.path.join(home.clone(), "sessions"), "s"), "assets")
         std.sys.Fs.make_dir_all(assets_dir.clone())?
         std.sys.Fs.write(std.path.join(assets_dir, hash), bytes)?

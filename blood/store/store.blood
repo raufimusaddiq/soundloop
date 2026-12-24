@@ -539,20 +539,27 @@ priv fn load_manifest(dir: str) -> Result<Manifest, str> needs { std.sys.Fs } {
     parse_manifest(raw)
 }
 
-priv fn save_manifest_outcome(dir: str, m: Manifest) -> Result<WriteOutcome, str> needs { std.sys.Fs } {
+priv fn confirm_dir(dir: str, label: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: the disk did not confirm the ${label}, so it may not survive a power cut; retry with the same requestId", kind)),
+    };
+    .Ok(())
+}
+
+priv fn save_manifest(dir: str, m: Manifest) -> Result<(), str> needs { std.sys.Fs } {
     let path: str = std.path.join(dir, "project.json")
     let text: str = manifest_text(m)
     if text.len > MAX_MANIFEST_BYTES { return .Err("TOO_LARGE: project manifest exceeds the size limit") }
     let existing: Option<str> = read_regular_text(path, "project manifest", MAX_MANIFEST_BYTES)?
     if existing is .Some(old) {
-        if old == text { return .Ok(WriteOutcome.Synced) }
+        if old == text { return confirm_dir(dir, "project manifest") }
     }
-    write_durable_text(path, text, "project manifest")
-}
-
-priv fn save_manifest(dir: str, m: Manifest) -> Result<(), str> needs { std.sys.Fs } {
-    let _outcome: WriteOutcome = save_manifest_outcome(dir, m)?
-    .Ok(())
+    match write_durable_text(path, text, "project manifest")? {
+        WriteOutcome.Synced => .Ok(()),
+        WriteOutcome.PublishedUnsynced { .. } => confirm_dir(dir, "project manifest"),
+    }
 }
 
 priv fn write_cas(path: str, content: str, label: str, max_bytes: u64) -> Result<CasWrite, str> needs { std.sys.Fs } {
@@ -560,6 +567,7 @@ priv fn write_cas(path: str, content: str, label: str, max_bytes: u64) -> Result
     let existing: Option<str> = read_regular_text(path, label, max_bytes)?
     if existing is .Some(old) {
         if old != content { return .Err("CORRUPT: ${label} does not match its digest") }
+        confirm_dir(std.path.parent(path) ?? ".", label)?
         return .Ok(CasWrite.Existing)
     }
     match write_durable_text(path, content, label)? {
@@ -1003,7 +1011,7 @@ pub fn create(root: str, session: str, score: std.json.Value) -> Result<str, str
         req_hashes: Vec.new<str>(),
         req_revs: Vec.new<str>(),
     };
-    match save_manifest_outcome(dir, initial) {
+    match save_manifest(dir, initial) {
         .Ok(_) => {
             keep = true
             .Ok(revision)
@@ -1167,6 +1175,7 @@ priv fn commit_update(
                 if request_id.len > 256u64 { return .Err("CONFLICT: requestId was used with a different payload") }
                 return .Err("CONFLICT: requestId ${request_id} was used with a different payload")
             }
+            confirm_dir(dir, "project manifest")?
             return .Ok(at_str(m.req_revs, i))
         },
         .None => {},
@@ -1250,7 +1259,7 @@ priv fn commit_update(
     m.head = revision.clone()
     req_set(mut m.req_keys, mut m.req_hashes, mut m.req_revs, request_id, hash, revision)
     prune_requests(mut m)
-    match save_manifest_outcome(dir, m) {
+    match save_manifest(dir, m) {
         .Ok(_) => .Ok(revision),
         .Err(e) => {
             if !manifest_needs_revision(dir, revision) {

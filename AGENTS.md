@@ -39,7 +39,8 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 
 ## Tests
 
-- Test native code only with `blood test` and Blood's `verify` package, never tear. Test names start with `native-`.
+- Follow Blood's own testing instructions: run `blood guide testing` before writing tests. Use only `blood test` and Blood's `verify` package, never tear. Test names start with `native-`.
+- Do not port legacy or tear tests. Decide what must always hold for our code, and test that the way Blood's guide describes.
 - Use `verify.property` for rules that hold for any input, `verify.compare` for a fast path beside a simple one, and `verify.spec` for state such as undo, locks and caches.
 - Record expected values from the legacy app. Never invent them or edit them to make a test pass.
 - Audio must match legacy within 1e-6 per sample. Do not loosen the tolerance.

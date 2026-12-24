@@ -355,3 +355,73 @@ test "native-expand-propagates-validation-error" {
     let bad = expand(parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[],\"bogus\":1}"))
     assert bad.is_err()
 }
+
+priv fn vlen(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        _ => 0u64,
+    }
+}
+
+priv fn vget(score_v: std.json.Value, key: str) -> std.json.Value {
+    score_v.get(key) ?? .Null
+}
+
+test "native-verify-score-json-roundtrip" {
+    verify.property(name: "score_json_roundtrip", seed: 301u64, trials: 64u64) { mut t =>
+        let bpm: u64 = 30u64 + std.Draw.draw<u64>(mut t) % 271u64
+        let count: u64 = 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 5u64
+        let notes: str = ""
+        let cursor: u64 = 0u64
+        for i in 0..count {
+            cursor = cursor + std.Draw.draw<u8>(mut t).to_u64() % 31u64
+            let dur: u64 = 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 64u64
+            let pitch: u64 = std.Draw.draw<u8>(mut t).to_u64() % 128u64
+            let vel: u64 = 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 127u64
+            if i > 0u64 { notes.push(",") }
+            notes.push("{\"id\":\"n${i}\",\"at\":${cursor},\"duration\":${dur},\"pitch\":${pitch},\"velocity\":${vel}}")
+            cursor = cursor + dur
+        }
+        let text: str = "{\"version\":1,\"bpm\":${bpm},\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[${notes}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"
+        let s: std.json.Value = parse(text)
+        if !validate(s).is_ok() { return false }
+        let enc1: str = std.json.encode<std.json.Value>(s)
+        let parsed: std.json.Value = parse(enc1)
+        let enc2: str = std.json.encode<std.json.Value>(parsed)
+        if enc1 != enc2 { return false }
+        if !validate(parsed).is_ok() { return false }
+        match expand(parsed) {
+            .Ok(out) => vlen(vget(out, "notes")) > 0u64 || vlen(out) == 1u64,
+            .Err(_) => false,
+        }
+    }
+}
+
+test "native-verify-score-expand-clip-repeats" {
+    verify.property(name: "score_expand_repeats", seed: 302u64, trials: 48u64) { mut t =>
+        let repeats: u64 = 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 4u64
+        let transpose: u64 = std.Draw.draw<u8>(mut t).to_u64() % 25u64
+        let semis: i64 = transpose.to_i64() - 12i64
+        let pitch: u64 = 60u64
+        let text: str = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":96,\"pitch\":${pitch},\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":${repeats},\"transpose\":${semis}}]}]}"
+        let s: std.json.Value = parse(text)
+        if !validate(s).is_ok() { return false }
+        match expand(s) {
+            .Ok(out) => {
+                if vlen(out) != 1u64 { return false }
+                let track = out.at(0u64) ?? .Null
+                let list = vget(track, "notes")
+                if vlen(list) != repeats { return false }
+                let want_pitch: u64 = (pitch.to_i64() + semis).to_u64()
+                for i in 0..repeats {
+                    let note = list.at(i) ?? .Null
+                    let at: u64 = vget(note, "at").as_u64() ?? 999999u64
+                    let p: u64 = vget(note, "pitch").as_u64() ?? 999u64
+                    if at != i * 960u64 || p != want_pitch { return false }
+                }
+                true
+            },
+            .Err(_) => false,
+        }
+    }
+}

@@ -735,3 +735,145 @@ test "native-jobs-done-cancel-releases-like-release" {
         .None => assert false,
     }
 }
+
+test "native-verify-block-cache-budget-under-random-ops" {
+    verify.property(name: "block_cache_budget", seed: 601u64, trials: 48u64) { mut t =>
+        let budget: f64 = 150.0 + (std.Draw.draw<u64>(mut t) % 900u64).to_f64()
+        let c: cache.BlockCache = cache.BlockCache.new(budget) ?? cache.BlockCache.default()
+        let limit: u64 = budget.to_u64()
+        for _ in 0..24u64 {
+            let key_num: u64 = std.Draw.draw<u8>(mut t).to_u64() % 6u64
+            let key: str = "k${key_num}"
+            let op: u64 = std.Draw.draw<u8>(mut t).to_u64() % 4u64
+            if op == 0u64 {
+                let count: u64 = 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 8u64
+                let _ = c.put_state(key, state_many(count))
+            } else if op == 1u64 {
+                let frames: u64 = 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 12u64
+                let _ = c.put_block(key, cache.BlockOutputEntry { pair: signal.silence(frames), window_key: "w" })
+            } else if op == 2u64 {
+                let _ = c.get_state(key)
+                let _ = c.get_block(key)
+            } else {
+                let _ = c.invalidate(key)
+            }
+            if c.resident_bytes() > limit { return false }
+            let st = c.stats()
+            if st.cached_blocks > 6u64 || st.cached_states > 6u64 { return false }
+        }
+        true
+    }
+}
+
+test "native-verify-block-cache-lru-touch-keeps-recent" {
+    verify.property(name: "block_cache_lru", seed: 602u64, trials: 40u64) { mut t =>
+        let c: cache.BlockCache = cache.BlockCache.new(350.0) ?? cache.BlockCache.default()
+        if !c.put_state("a", state_entry(1.0)) { return false }
+        if !c.put_state("b", state_entry(2.0)) { return false }
+        let first: u64 = 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 2u64
+        if first == 1u64 {
+            let _ = c.get_state("a")
+            if !c.put_state("c", state_entry(3.0)) { return false }
+            if (c.peek_state("a") is .None) || (c.peek_state("c") is .None) || (c.peek_state("b") is .Some(_)) { return false }
+        } else {
+            let _ = c.get_state("b")
+            if !c.put_state("c", state_entry(3.0)) { return false }
+            if (c.peek_state("b") is .None) || (c.peek_state("c") is .None) || (c.peek_state("a") is .Some(_)) { return false }
+        }
+        c.resident_bytes() <= 350u64 && c.stats().evictions == 1u64
+    }
+}
+
+test "native-verify-stem-cache-budget-under-random-puts" {
+    verify.property(name: "stem_cache_budget", seed: 603u64, trials: 48u64) { mut t =>
+        let budget: u64 = 64u64 + std.Draw.draw<u64>(mut t) % 800u64
+        let c: cache.StemCache = cache.StemCache.new(budget)
+        for _ in 0..20u64 {
+            let k: u64 = std.Draw.draw<u8>(mut t).to_u64() % 5u64
+            let key: str = "s${k}"
+            let frames: u64 = 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 32u64
+            let pair: signal.Block = signal.silence(frames)
+            let size: u64 = frames * 8u64
+            let inserted: bool = c.put(key, pair, .None)
+            if size > budget && inserted { return false }
+            if c.resident_bytes() > budget { return false }
+            if std.Draw.draw<bool>(mut t) { let _ = c.get(key) } else { let _ = c.peek(key) }
+            if c.resident_bytes() > budget { return false }
+        }
+        true
+    }
+}
+
+test "native-verify-stem-cache-invalidate-releases-bytes" {
+    verify.property(name: "stem_cache_invalidate", seed: 604u64, trials: 40u64) { mut t =>
+        let c: cache.StemCache = cache.StemCache.new(1000u64)
+        let count: u64 = 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 5u64
+        for i in 0..count {
+            let frames: u64 = 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 10u64
+            if !c.put("k${i}", signal.silence(frames), .None) { return false }
+        }
+        let victim: u64 = std.Draw.draw<u8>(mut t).to_u64() % count
+        let before: u64 = c.resident_bytes()
+        if !c.invalidate("k${victim}") { return false }
+        let after: u64 = c.resident_bytes()
+        after < before && (c.peek("k${victim}") is .None) && !c.invalidate("k${victim}")
+    }
+}
+
+test "native-verify-jobs-history-bound-under-random-ops" {
+    verify.property(name: "jobs_history_bound", seed: 605u64, trials: 32u64) { mut t =>
+        let max_hist: u64 = 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 4u64
+        let jobs: cache.Jobs = cache.Jobs.with_options(cache.JobsOptions {
+            max_concurrent: .None,
+            max_bytes: .None,
+            max_history: max_hist,
+        })
+        let ids: Vec<str> = Vec.new()
+        for i in 0..8u64 {
+            let key: str = "j${i}"
+            match jobs.submit(key, "r${i}", 1u64, false) {
+                .Ok(h) => {
+                    ids.push(h.id.clone())
+                    let _ = jobs.fail_job(h.id)
+                },
+                .Err(_) => return false,
+            }
+        }
+        let live: u64 = jobs.running_count()
+        let mut_terminal: u64 = 0u64
+        for i in 0..ids.len() {
+            if jobs.status(ids[i]) is .Some(_) { mut_terminal += 1u64 }
+        }
+        live == 0u64 && mut_terminal >= 1u64 && mut_terminal <= max_hist
+    }
+}
+
+test "native-verify-jobs-pending-bytes-under-limit" {
+    verify.property(name: "jobs_pending_limit", seed: 606u64, trials: 40u64) { mut t =>
+        let limit: u64 = 4u64 + std.Draw.draw<u8>(mut t).to_u64() % 12u64
+        let jobs: cache.Jobs = cache.Jobs.with_options(cache.JobsOptions {
+            max_concurrent: .None,
+            max_bytes: .Some(256),
+            max_pending_bytes: limit,
+            max_history: 8,
+        })
+        for i in 0..6u64 {
+            let key: str = "p${i}"
+            match jobs.submit(key, "r${i}", 1u64, false) {
+                .Ok(h) => {
+                    let n: u64 = 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 6u64
+                    let data = fbytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8])
+                    let slice = data.slice(0u64, n)
+                    let _ = jobs.complete(h.id, slice)
+                    if jobs.pending_bytes() > limit { return false }
+                    if std.Draw.draw<bool>(mut t) {
+                        let _ = jobs.release(h)
+                        if jobs.pending_bytes() > limit { return false }
+                    }
+                },
+                .Err(_) => return false,
+            }
+        }
+        true
+    }
+}

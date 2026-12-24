@@ -484,3 +484,95 @@ test "native-encode-and-header-validation-errors" {
         .Err(e) => assert e == "WAV RIFF size must fit in 32 bits",
     }
 }
+
+priv fn rand_unit(mut t: std.Tape) -> f32 {
+    let u: u64 = std.Draw.draw<u64>(mut t) % 65536u64
+    (u.to_f64() / 65535.0 * 2.0 - 1.0).to_f32()
+}
+
+test "native-verify-wav-float32-roundtrip" {
+    verify.property(name: "wav_float32_roundtrip", seed: 101u64, trials: 64u64) { mut t =>
+        let rate: u64 = 8000u64 + std.Draw.draw<u64>(mut t) % 87201u64
+        let chans_n: u64 = 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 2u64
+        let frames: u64 = std.Draw.draw<u8>(mut t).to_u64() % 33u64
+        let chans: Vec<Vec<f32>> = Vec.new()
+        for _ in 0..chans_n {
+            let xs: Vec<f32> = Vec.new()
+            for _ in 0..frames { xs.push(rand_unit(mut t)) }
+            chans.push(xs)
+        }
+        let a: wav.Audio = wav.Audio { rate: rate, channels: chans.clone() }
+        match wav.encode(a, "float32") {
+            .Ok(bytes) => match wav.decode(bytes) {
+                .Ok(dec) => {
+                    if dec.rate != rate || dec.channels.len() != chans_n { return false }
+                    for c in 0..chans_n {
+                        if dec.channels[c].len() != frames { return false }
+                        for i in 0..frames {
+                            if std.f32.to_bits(dec.channels[c][i]) != std.f32.to_bits(chans[c][i]) { return false }
+                        }
+                    }
+                    true
+                },
+                .Err(_) => false,
+            },
+            .Err(_) => false,
+        }
+    }
+}
+
+test "native-verify-wav-pcm16-roundtrip-quantization" {
+    verify.property(name: "wav_pcm16_roundtrip", seed: 102u64, trials: 64u64) { mut t =>
+        let rate: u64 = 8000u64 + std.Draw.draw<u64>(mut t) % 87201u64
+        let frames: u64 = std.Draw.draw<u8>(mut t).to_u64() % 33u64
+        let ks: Vec<u64> = Vec.with_capacity<u64>(frames)
+        let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(frames * 2u64)
+        for _ in 0..frames {
+            let k: u64 = std.Draw.draw<u64>(mut t) % 65536u64
+            ks.push(k)
+            data.push_u16_le(k.to_u16())
+        }
+        let bytes: Vec<u8> = wave(1u16, 1u16, rate.to_u32(), 16u16, data.into_vec())
+        match wav.decode(bytes) {
+            .Ok(dec) => {
+                if dec.rate != rate || dec.channels.len() != 1u64 || dec.channels[0].len() != frames { return false }
+                for i in 0..frames {
+                    let raw: i64 = if ks[i] >= 32768u64 { ks[i].to_i64() - 65536i64 } else { ks[i].to_i64() }
+                    let want: f64 = raw.to_f64() / 32768.0
+                    if std.f64.abs(dec.channels[0][i].to_f64() - want) > 1e-6 { return false }
+                }
+                true
+            },
+            .Err(_) => false,
+        }
+    }
+}
+
+test "native-verify-wav-pcm24-roundtrip-quantization" {
+    verify.property(name: "wav_pcm24_roundtrip", seed: 103u64, trials: 64u64) { mut t =>
+        let rate: u64 = 8000u64 + std.Draw.draw<u64>(mut t) % 87201u64
+        let frames: u64 = std.Draw.draw<u8>(mut t).to_u64() % 33u64
+        let xs: Vec<f32> = Vec.new()
+        for _ in 0..frames {
+            let k: u64 = std.Draw.draw<u64>(mut t) % 65536u64
+            let v: f64 = (k.to_f64() - 32768.0) / 32768.0
+            xs.push(v.to_f32())
+        }
+        let chans: Vec<Vec<f32>> = Vec.new()
+        chans.push(xs)
+        let a: wav.Audio = wav.Audio { rate: rate, channels: chans.clone() }
+        match wav.encode(a, "pcm24") {
+            .Ok(bytes) => match wav.decode(bytes) {
+                .Ok(dec) => {
+                    if dec.rate != rate || dec.channels.len() != 1u64 || dec.channels[0].len() != frames { return false }
+                    for i in 0..frames {
+                        if std.f64.abs(dec.channels[0][i].to_f64() - chans[0][i].to_f64()) > 1e-6 { return false }
+                    }
+                    true
+                },
+                .Err(_) => false,
+            },
+            .Err(_) => false,
+        }
+    }
+}

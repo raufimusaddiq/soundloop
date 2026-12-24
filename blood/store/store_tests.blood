@@ -136,7 +136,7 @@ priv layer StoreFaultFs: std.sys.Fs needs { std.sys.Fs, StoreFaultCtrl } {
 }
 
 test "native-fixture-create-snapshot-edit-noop-restore-exact-manifests" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.SystemProcess } {
         let td: std.r#test.TempDir = make_root()?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root: str = td.path()
@@ -192,10 +192,8 @@ priv fn synthetic_score() -> std.json.Value {
 }
 
 test "native-idempotency-before-stale-conflict-and-failure-leaves-disk-unchanged" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
-        let td: std.r#test.TempDir = make_root()?
-        defer { std.r#test.TempDir.close_quiet(move td) }
-        let root: str = td.path()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let root: str = "/root"
         let score: std.json.Value = synthetic_score()
         let rev: str = okstr(store.create(root, "s1", score))
         let payload: std.json.Value = jv("{\"base\":\"${rev}\",\"bpm\":120}")
@@ -231,7 +229,9 @@ priv fn current_token() -> str {
     token
 }
 
-priv fn age_lock(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn age_lock(path: str) -> () needs { std.sys.Fs, std.sys.Clock.TestControl } fails { std.sys.IoError } {
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.seconds(10))
     std.sys.Fs.set_times(path, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: 0i64 } })?
 }
 
@@ -244,7 +244,7 @@ priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
 }
 
 test "native-lock-honors-live-legacy-token-and-reclaims-dead-or-empty-token" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.SystemProcess } {
         let td: std.r#test.TempDir = make_root()?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root: str = td.path()
@@ -292,10 +292,8 @@ test "native-lock-honors-live-legacy-token-and-reclaims-dead-or-empty-token" {
 }
 
 test "native-read-corruption-bad-ids-and-missing-session-are-explicit" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
-        let td: std.r#test.TempDir = make_root()?
-        defer { std.r#test.TempDir.close_quiet(move td) }
-        let root: str = td.path()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let root: str = "/root"
         let score: std.json.Value = synthetic_score()
         let rev: str = okstr(store.create(root, "corrupt", score))
         let bad_rev: str = errval(store.read(root, "corrupt", "abc"))
@@ -329,10 +327,8 @@ test "native-read-corruption-bad-ids-and-missing-session-are-explicit" {
 }
 
 test "native-list-ignores-non-project-directories-and-sorts-ids" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
-        let td: std.r#test.TempDir = make_root()?
-        defer { std.r#test.TempDir.close_quiet(move td) }
-        let root: str = td.path()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let root: str = "/root"
         let score: std.json.Value = synthetic_score()
         let _ = okstr(store.create(root, "zeta", score))
         let _ = okstr(store.create(root, "alpha", score))
@@ -355,10 +351,8 @@ test "native-list-ignores-non-project-directories-and-sorts-ids" {
 }
 
 test "native-request-pruning-preserves-js-integer-like-property-order" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
-        let td: std.r#test.TempDir = make_root()?
-        defer { std.r#test.TempDir.close_quiet(move td) }
-        let root: str = td.path()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let root: str = "/root"
         let score: std.json.Value = synthetic_score()
         let rev: str = okstr(store.create(root, "prune", score))
         let dir: str = session_path(root, "prune")
@@ -394,17 +388,15 @@ test "native-request-pruning-preserves-js-integer-like-property-order" {
 
 
 test "native-create-builds-root-and-rejects-duplicate-or-file-root" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
-        let td: std.r#test.TempDir = make_root()?
-        defer { std.r#test.TempDir.close_quiet(move td) }
-        let root: str = std.path.join(td.path(), "home")
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let root: str = "/home"
         let score: std.json.Value = synthetic_score()
         let rev: str = okstr(store.create(root, "one", score))
         assert rev.len == 64u64
         assert okstr(store.head(root, "one")) == rev
         let again: str = errstr(store.create(root, "one", score))
         assert again.starts_with("EXISTS:")
-        let file_root: str = std.path.join(td.path(), "file-root")
+        let file_root: str = "/file-root"
         std.sys.write_text(file_root, "x")?
         let bad: str = errstr(store.create(file_root, "two", score))
         assert bad.starts_with("INVALID_ROOT:")
@@ -412,10 +404,8 @@ test "native-create-builds-root-and-rejects-duplicate-or-file-root" {
 }
 
 test "native-commit-asset-publishes-cas-and-verifies-next" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
-        let td: std.r#test.TempDir = make_root()?
-        defer { std.r#test.TempDir.close_quiet(move td) }
-        let root: str = td.path()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let root: str = "/root"
         let score: std.json.Value = synthetic_score()
         let rev: str = okstr(store.create(root, "assets", score))
         let data: [u8] = [1u8, 2u8, 3u8, 4u8]
@@ -443,10 +433,8 @@ test "native-commit-asset-publishes-cas-and-verifies-next" {
 }
 
 test "native-commit-asset-failed-cas-and-late-cleanup-preserve-head" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
-        let td: std.r#test.TempDir = make_root()?
-        defer { std.r#test.TempDir.close_quiet(move td) }
-        let root: str = td.path()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let root: str = "/root"
         let score: std.json.Value = synthetic_score()
         let rev: str = okstr(store.create(root, "cas", score))
         let dir: str = session_path(root, "cas")
@@ -483,13 +471,11 @@ test "native-commit-asset-failed-cas-and-late-cleanup-preserve-head" {
 }
 
 test "native-session-symlinks-are-refused" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
-        let td: std.r#test.TempDir = make_root()?
-        defer { std.r#test.TempDir.close_quiet(move td) }
-        let root: str = td.path()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let root: str = "/root"
         let score: std.json.Value = synthetic_score()
         let rev: str = okstr(store.create(root, "real", score))
-        if std.os.linux() {
+        {
             let sessions: str = std.path.join(root, "sessions")
             let link: str = std.path.join(sessions, "alias")
             std.sys.Fs.symlink(std.path.join(sessions, "real"), link)?
@@ -505,21 +491,19 @@ test "native-session-symlinks-are-refused" {
             let data: [u8] = [1u8, 1u8]
             let hash: str = identity.digest(data)
             let assets_link: str = std.path.join(session_path(root, "real"), "assets")
-            std.sys.Fs.symlink(std.path.join(td.path(), "outside"), assets_link)?
+            std.sys.Fs.symlink("/outside", assets_link)?
             let next: std.json.Value = jv("{\"version\":1,\"assets\":[{\"id\":\"${hash}\",\"hash\":\"${hash}\",\"meta\":{}}]}")
             let payload: std.json.Value = jv("{\"base\":\"${rev}\"}")
             let asset_err: str = errstr(store.commit_asset(root, "real", rev, "sym-asset", payload, next, data))
             assert asset_err.starts_with("SYMLINK:")
-            assert !std.sys.Fs.exists(std.path.join(td.path(), "outside"))?
+            assert !std.sys.Fs.exists("/outside")?
         }
     }
 }
 
 test "native-lock-sync-dir-failure-does-not-strand-lock" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, StoreFaultCtrlLive } {
-        let td: std.r#test.TempDir = make_root()?
-        defer { std.r#test.TempDir.close_quiet(move td) }
-        let root: str = td.path()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, StoreFaultCtrlLive } {
+        let root: str = "/root"
         provide { StoreFaultFs } {
             let score: std.json.Value = synthetic_score()
             let rev: str = okstr(store.create(root, "lock-sync", score))
@@ -543,10 +527,8 @@ test "native-lock-sync-dir-failure-does-not-strand-lock" {
 }
 
 test "native-commit-revision-sync-dir-failure-keeps-object-and-revision" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, StoreFaultCtrlLive } {
-        let td: std.r#test.TempDir = make_root()?
-        defer { std.r#test.TempDir.close_quiet(move td) }
-        let root: str = td.path()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, StoreFaultCtrlLive } {
+        let root: str = "/root"
         provide { StoreFaultFs } {
             let score: std.json.Value = synthetic_score()
             let rev0: str = okstr(store.create(root, "rev-sync", score))
@@ -579,11 +561,29 @@ test "native-commit-revision-sync-dir-failure-keeps-object-and-revision" {
     }
 }
 
+test "native-commit-is-not-reported-saved-until-the-disk-confirms-it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, StoreFaultCtrlLive } {
+        let root: str = "/root"
+        provide { StoreFaultFs } {
+            let rev0: str = okstr(store.create(root, "confirm", score_bpm(120u64)))
+            let dir: str = session_path(root, "confirm")
+            let payload: std.json.Value = jv("{\"base\":\"${rev0}\",\"bpm\":121}")
+            StoreFaultCtrl.reset(dir, 1u64, 4u64)
+            let failed: str = errstr(store.commit(root, "confirm", rev0, "edit", payload, score_bpm(121u64)))
+            assert failed.starts_with("IO_ERROR:")
+            StoreFaultCtrl.reset(dir, 1u64, 4u64)
+            assert errstr(store.commit(root, "confirm", rev0, "edit", payload, score_bpm(121u64))).starts_with("IO_ERROR:")
+            StoreFaultCtrl.reset("", 0u64, 0u64)
+            let saved: str = okstr(store.commit(root, "confirm", rev0, "edit", payload, score_bpm(121u64)))
+            assert saved != rev0
+            assert okstr(store.head(root, "confirm")) == saved
+        }
+    }
+}
+
 test "native-create-manifest-sync-dir-failure-keeps-committed-objects" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, StoreFaultCtrlLive } {
-        let td: std.r#test.TempDir = make_root()?
-        defer { std.r#test.TempDir.close_quiet(move td) }
-        let root: str = td.path()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, StoreFaultCtrlLive } {
+        let root: str = "/root"
         provide { StoreFaultFs } {
             let score: std.json.Value = synthetic_score()
             let canonical: str = identity.canonical(score)
@@ -591,9 +591,10 @@ test "native-create-manifest-sync-dir-failure-keeps-committed-objects" {
             let rev_text: str = revision_record(.None, object_hash)
             let revision: str = identity.digest(rev_text)
             let dir: str = session_path(root, "create-sync")
-            StoreFaultCtrl.reset(dir, 1u64, 2u64)
-            let created: str = okstr(store.create(root, "create-sync", score))
-            assert created == revision
+            StoreFaultCtrl.reset(dir, 1u64, 3u64)
+            let failed: str = errstr(store.create(root, "create-sync", score))
+            assert failed.starts_with("IO_ERROR:")
+            assert failed.contains("may not survive a power cut")
             assert okstr(store.head(root, "create-sync")) == revision
             assert std.sys.Fs.exists(std.path.join(std.path.join(dir, "objects"), object_hash))?
             assert std.sys.Fs.exists(std.path.join(std.path.join(dir, "revisions"), "${revision}.json"))?
@@ -603,6 +604,173 @@ test "native-create-manifest-sync-dir-failure-keeps-committed-objects" {
                 .Err(e) => { std.test.fail_msg(e); .Null },
             };
             assert identity.canonical(loaded) == canonical
+        }
+    }
+}
+
+priv fn score_bpm(bpm: u64) -> std.json.Value {
+    let text: str = "{\"bpm\":${bpm},\"patterns\":[],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}]}"
+    jv(text)
+}
+
+test "native-verify-store-create-read-roundtrip" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        verify.property(name: "store_create_read", seed: 701u64, trials: 8u64) { mut t =>
+            let root: str = "/root"
+            let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+            let bpm: u64 = 30u64 + std.Draw.draw<u64>(mut t) % 271u64
+            let score_v: std.json.Value = score_bpm(bpm)
+            let rev: str = match store.create(root, "s", score_v.clone()) {
+                .Ok(v) => v.clone(),
+                .Err(_) => return false,
+            }
+            let ok: bool = rev.len() == 64u64 && !rev.contains(":")
+            if !ok { std.test.fail_msg("create bad rev len=${rev.len()} rev=${rev}") }
+            let head: str = match store.head(root, "s") {
+                .Ok(v) => v.clone(),
+                .Err(_) => "",
+            }
+            let reread: std.json.Value = match store.read(root, "s", rev) {
+                .Ok(v) => v,
+                .Err(_) => .Null,
+            }
+            let bpm_ok: bool = (reread.get("bpm") ?? .Null).as_u64() == .Some(bpm)
+            ok && head == rev && bpm_ok
+        }
+    }
+}
+
+test "native-verify-store-commit-order-and-undo" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        verify.property(name: "store_commit_order", seed: 702u64, trials: 6u64) { mut t =>
+            let root: str = "/root"
+            let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+            let original: std.json.Value = score_bpm(120u64)
+            let head: str = match store.create(root, "s", original.clone()) {
+                .Ok(v) => v.clone(),
+                .Err(_) => return false,
+            }
+            let snap0: str = match store.snapshot(root, "s", "v0") {
+                .Ok(v) => v.clone(),
+                .Err(e) => { std.test.fail_msg("snapshot0 failed: ${e}"); "" },
+            }
+            let steps: u64 = 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 4u64
+            let ok: bool = snap0 == head
+            let prev: str = head.clone()
+            for i in 0..steps {
+                let bpm: u64 = 121u64 + i
+                let next: std.json.Value = score_bpm(bpm)
+                let payload: std.json.Value = jv("{\"base\":\"${prev}\",\"step\":${i}}")
+                let req: str = "edit-${i}"
+                let rev: str = match store.commit(root, "s", prev, req, payload, next.clone()) {
+                    .Ok(v) => v.clone(),
+                    .Err(e) => { std.test.fail_msg("commit failed: ${e}"); "" },
+                }
+                if rev.len() != 64u64 || rev == prev { std.test.fail_msg("bad rev ${rev} prev ${prev}"); ok = false; break }
+                let fixed_path: str = std.path.join(std.path.join(session_path(root, "s"), "revisions"), "${rev}.json")
+                let rec_text: str = try { std.sys.Fs.read_text(fixed_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => { std.test.fail_msg("cannot read ${fixed_path}"); "" } }
+                let rec: std.json.Value = jv(rec_text)
+                let parent: str = txt(getv(rec, "parent"))
+                if parent != prev { std.test.fail_msg("parent ${parent} != prev ${prev} rec ${rec_text}"); ok = false; break }
+                let reread: std.json.Value = match store.read(root, "s", rev) {
+                    .Ok(v) => v,
+                    .Err(_) => .Null,
+                }
+                if (reread.get("bpm") ?? .Null).as_u64() != .Some(121u64 + i) { std.test.fail_msg("bpm mismatch ${reread.encode()}"); ok = false; break }
+                prev = rev
+            }
+            if ok {
+                let top: str = okstr(store.head(root, "s"))
+                let undone: str = match store.restore(root, "s", top, "undo", "v0") {
+                    .Ok(v) => v.clone(),
+                    .Err(_) => "",
+                }
+                let reread: std.json.Value = match store.read(root, "s", undone) {
+                    .Ok(v) => v,
+                    .Err(_) => .Null,
+                }
+                if undone.len() != 64u64 || (reread.get("bpm") ?? .Null).as_u64() != .Some(120u64) || okstr(store.head(root, "s")) != undone { std.test.fail_msg("undo mismatch ${undone} ${reread.encode()}"); ok = false }
+            }
+            ok
+        }
+    }
+}
+
+priv fn run_flock_check(dir: str) -> str needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/flock")
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    std.sys.arg(mut cmd, "-n")
+    std.sys.arg(mut cmd, dir)
+    std.sys.arg(mut cmd, "/bin/true")
+    std.sys.in_dir(mut cmd, "/")
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { kind, .. } => return "ioerror" }
+    match out.status {
+        std.sys.Exit.Code { code } => if code == 0u8 { "free" } else { "busy" },
+        _ => "noncode",
+    }
+}
+
+test "native-verify-store-lock-visible-to-other-process" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let score_v: std.json.Value = synthetic_score()
+        let _ = okstr(store.create(root, "lockproc", score_v))
+        let dir: str = session_path(root, "lockproc")
+        let free_before: str = run_flock_check(dir)
+        let fd: std.os.Fd = match open_dir(dir) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        let locked: bool = match lock_dir_fd(fd) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        let blocked: str = run_flock_check(dir)
+        let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)
+        std.sys.Fs.close_quiet(move fd)
+        let freed: str = run_flock_check(dir)
+        if !locked { std.test.fail_msg("lock_dir_fd failed") }
+        if free_before != "free" { std.test.fail_msg("flock free before locking: ${free_before}") }
+        if blocked != "busy" { std.test.fail_msg("flock did not see held lock: ${blocked}") }
+        if freed != "free" { std.test.fail_msg("flock did not release: ${freed}") }
+        assert locked && free_before == "free" && blocked == "busy" && freed == "free"
+    }
+}
+
+test "native-verify-store-lock-token-fresh-and-aged" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        verify.property(name: "store_lock_token", seed: 703u64, trials: 8u64) { mut t =>
+            std.sys.Clock.Test.reset()
+            let root: str = "/root"
+            let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+            let score_v: std.json.Value = synthetic_score()
+            let ok_setup: bool = store.create(root, "l", score_v).is_ok()
+            let dir: str = session_path(root, "l")
+            let lock_path: str = std.path.join(dir, ".lock")
+            let pid_kind: u64 = std.Draw.draw<u8>(mut t).to_u64() % 2u64
+            let token: str = if pid_kind == 0u64 { current_token() } else { "999999999-dead" }
+            let wrote: bool = try { std.sys.write_text(lock_path, token)?; true } catch { std.sys.IoError { .. } => false }
+            let fresh_err: bool = match claim_lock(dir) {
+                .Err(e) => e.starts_with("LOCKED:"),
+                .Ok(_) => false,
+            }
+            let aged: bool = try { age_lock(lock_path)?; true } catch { std.sys.IoError { .. } => false }
+            let after: bool = if pid_kind == 0u64 {
+                match claim_lock(dir) {
+                    .Err(e) => e.starts_with("LOCKED:"),
+                    .Ok(tok) => { release_lock(dir, tok); false },
+                }
+            } else {
+                match claim_lock(dir) {
+                    .Ok(tok) => { release_lock(dir, tok); true },
+                    .Err(_) => false,
+                }
+            }
+            ok_setup && wrote && fresh_err && aged && after
         }
     }
 }

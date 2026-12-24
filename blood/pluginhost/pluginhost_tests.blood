@@ -65,11 +65,20 @@ priv fn prepare_assets() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Proces
     let out = try {
         std.sys.run_bytes(cmd, 65536u64)?
     } catch {
-        std.sys.IoError { .. } => return false,
+        std.sys.IoError { .. } => {
+            if (std.sys.Env.var("SOUNDLOOP_ALLOW_PLUGIN_SKIP") ?? "") == "1" { return false }
+            std.test.fail_msg("cannot run pluginhost/prepare-assets.sh; set SOUNDLOOP_ALLOW_PLUGIN_SKIP=1 to skip plugin tests without Rust")
+            return false
+        },
     }
     match out.status {
         std.sys.Exit.Code { code } => {
-            if code != 0u8 && code != 3u8 { std.test.fail_msg("building the test plugins failed with exit code ${code}") }
+            if code == 3u8 {
+                if (std.sys.Env.var("SOUNDLOOP_ALLOW_PLUGIN_SKIP") ?? "") == "1" { return false }
+                std.test.fail_msg("no Rust compiler to build test plugins; set SOUNDLOOP_ALLOW_PLUGIN_SKIP=1 to skip")
+                return false
+            }
+            if code != 0u8 { std.test.fail_msg("building the test plugins failed with exit code ${code}") }
             code == 0u8
         },
         _ => {
@@ -93,8 +102,38 @@ priv fn built_digest(recorded: str, path: str) -> str needs { std.sys.Fs, std.sy
             ""
         },
     }
-    let at: u64 = table.find("${recorded} ") ?? table.len()
-    if at + 129u64 > table.len() { return recorded.clone() }
+    let at: u64 = try {
+        table.find("${recorded} ")?
+    } catch {
+        NotFound { .. } => {
+            let fx: str = std.path.join(fix_base(), "corrupt")
+            let files: Vec<std.sys.DirEntry> = try {
+                std.sys.Fs.list(fx.clone())?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.test.fail_msg("missing corrupt fixture directory ${fx}")
+                    return ""
+                },
+            }
+            for i in 0..files.len() {
+                let bytes: Vec<u8> = try {
+                    std.sys.Fs.read(std.path.join(fx, files[i].name))?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.test.fail_msg("failed to read corrupt fixture ${files[i].name}")
+                        Vec.new<u8>()
+                    },
+                }
+                if std.enc.hex_32(std.crypto.sha256(bytes.view_of())) == recorded { return recorded.clone() }
+            }
+            std.test.fail_msg("no built fixture has recorded digest ${recorded} at ${path}")
+            return ""
+        },
+    }
+    if at + 129u64 > table.len() {
+        std.test.fail_msg("truncated built digests table at ${path}")
+        return ""
+    }
     table[at + 65u64..at + 129u64].clone()
 }
 
@@ -414,10 +453,7 @@ test "native-pluginhost-handles" {
 
 test "native-pluginhost-scan-empty-directory" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
-        if !prepare_assets() {
-            dbg("skipping: no Rust compiler to build test plugins")
-            return
-        }
+        if !prepare_assets() { return }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -432,10 +468,7 @@ test "native-pluginhost-scan-empty-directory" {
 }
 test "native-pluginhost-scan-clap-vst3-fixtures" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
-        if !prepare_assets() {
-            dbg("skipping: no Rust compiler to build test plugins")
-            return
-        }
+        if !prepare_assets() { return }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -450,10 +483,7 @@ test "native-pluginhost-scan-clap-vst3-fixtures" {
 
 test "native-pluginhost-list-and-describe-match-legacy" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
-        if !prepare_assets() {
-            dbg("skipping: no Rust compiler to build test plugins")
-            return
-        }
+        if !prepare_assets() { return }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -494,10 +524,7 @@ test "native-pluginhost-list-and-describe-match-legacy" {
 
 test "native-pluginhost-scan-corrupt-file" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
-        if !prepare_assets() {
-            dbg("skipping: no Rust compiler to build test plugins")
-            return
-        }
+        if !prepare_assets() { return }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -525,10 +552,7 @@ test "native-pluginhost-scan-corrupt-file" {
 
 test "native-pluginhost-scan-crashing-plugin" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
-        if !prepare_assets() {
-            dbg("skipping: no Rust compiler to build test plugins")
-            return
-        }
+        if !prepare_assets() { return }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -550,10 +574,7 @@ priv fn create_session(home: str, session: str, score: std.json.Value) needs { s
 
 test "native-pluginhost-state-round-trip" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
-        if !prepare_assets() {
-            dbg("skipping: no Rust compiler to build test plugins")
-            return
-        }
+        if !prepare_assets() { return }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -598,10 +619,7 @@ test "native-pluginhost-state-round-trip" {
 
 test "native-pluginhost-scan-hanging-plugin-timeout" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
-        if !prepare_assets() {
-            dbg("skipping: no Rust compiler to build test plugins")
-            return
-        }
+        if !prepare_assets() { return }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -616,10 +634,7 @@ test "native-pluginhost-scan-hanging-plugin-timeout" {
 
 test "native-pluginhost-env-var-plugin-dirs" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
-        if !prepare_assets() {
-            dbg("skipping: no Rust compiler to build test plugins")
-            return
-        }
+        if !prepare_assets() { return }
         provide { NoSystemPluginsFs } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -640,10 +655,7 @@ test "native-pluginhost-env-var-plugin-dirs" {
 
 test "native-pluginhost-changed-path-readiness" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
-        if !prepare_assets() {
-            dbg("skipping: no Rust compiler to build test plugins")
-            return
-        }
+        if !prepare_assets() { return }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -658,10 +670,7 @@ test "native-pluginhost-changed-path-readiness" {
 
 test "native-pluginhost-missing-host-typed-error" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
-        if !prepare_assets() {
-            dbg("skipping: no Rust compiler to build test plugins")
-            return
-        }
+        if !prepare_assets() { return }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -673,10 +682,7 @@ test "native-pluginhost-missing-host-typed-error" {
 
 test "native-pluginhost-scan-without-vst3-host-matches-legacy" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
-        if !prepare_assets() {
-            dbg("skipping: no Rust compiler to build test plugins")
-            return
-        }
+        if !prepare_assets() { return }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -691,10 +697,7 @@ test "native-pluginhost-scan-without-vst3-host-matches-legacy" {
 
 test "native-pluginhost-no-hosts-is-a-typed-error" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
-        if !prepare_assets() {
-            dbg("skipping: no Rust compiler to build test plugins")
-            return
-        }
+        if !prepare_assets() { return }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", fixture_roots("clap-valid", ""))
@@ -713,10 +716,7 @@ test "native-pluginhost-no-hosts-is-a-typed-error" {
 
 test "native-pluginhost-large-state-file-round-trip" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
-        if !prepare_assets() {
-            dbg("skipping: no Rust compiler to build test plugins")
-            return
-        }
+        if !prepare_assets() { return }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -742,10 +742,7 @@ test "native-pluginhost-large-state-file-round-trip" {
 
 test "native-pluginhost-vst3-state-round-trip" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
-        if !prepare_assets() {
-            dbg("skipping: no Rust compiler to build test plugins")
-            return
-        }
+        if !prepare_assets() { return }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()

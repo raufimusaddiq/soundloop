@@ -239,3 +239,155 @@ test "native-rejects-invalid-timing-fields" {
     assert err_text(score, one_track("T1", "[{\"at\":0,\"duration\":480,\"pitch\":128,\"velocity\":100}]", false)) == "note 0 pitch must be an integer in 0..127"
     assert err_text(score, j("[{\"id\":\"t1\",\"name\":\"T1\",\"notes\":[],\"allowOverlap\":\"yes\"}]")) == "track 0 allowOverlap must be a boolean"
 }
+
+priv struct ParsedNote {
+    on_tick: u64,
+    off_tick: u64,
+    pitch: u64,
+    velocity: u64,
+}
+
+priv fn read_vlq(bytes: Vec<u8>, start: u64) -> (u64, u64) {
+    let value: u64 = 0u64
+    let pos: u64 = start
+    while pos < bytes.len() {
+        let b: u64 = bytes[pos].to_u64()
+        pos += 1u64
+        value = (value << 7u64) | (b & 0x7fu64)
+        if (b & 0x80u64) == 0u64 { break }
+    }
+    (value, pos)
+}
+
+priv fn parse_notes(bytes: Vec<u8>) -> Vec<ParsedNote> {
+    let notes: Vec<ParsedNote> = Vec.new()
+    if bytes.len() < 14u64 { return notes }
+    let tracks: u64 = (bytes[10].to_u64() << 8u64) | bytes[11].to_u64()
+    let pos: u64 = 14u64
+    for _ in 0..tracks {
+        if pos + 8u64 > bytes.len() { break }
+        let body_len: u64 = (bytes[pos + 4].to_u64() << 24u64) | (bytes[pos + 5].to_u64() << 16u64) | (bytes[pos + 6].to_u64() << 8u64) | bytes[pos + 7].to_u64()
+        pos += 8u64
+        let end: u64 = pos + body_len
+        let tick: u64 = 0u64
+        while pos < end && pos < bytes.len() {
+            let delta: (u64, u64) = read_vlq(bytes, pos)
+            tick = tick + delta.0
+            pos = delta.1
+            if pos >= bytes.len() { break }
+            let status: u64 = bytes[pos].to_u64()
+            pos += 1u64
+            if status == 0xffu64 {
+                if pos >= end { break }
+                pos += 1u64
+                let len: (u64, u64) = read_vlq(bytes, pos)
+                pos = len.1 + len.0
+            } else if status == 0xf0u64 || status == 0xf7u64 {
+                let len: (u64, u64) = read_vlq(bytes, pos)
+                pos = len.1 + len.0
+            } else {
+                let hi: u64 = status >> 4u64
+                if hi == 0x9u64 {
+                    if pos + 1u64 >= end { break }
+                    let pitch: u64 = bytes[pos].to_u64()
+                    let vel: u64 = bytes[pos + 1u64].to_u64()
+                    pos += 2u64
+                    if vel > 0u64 {
+                        notes.push(ParsedNote { on_tick: tick, off_tick: 0u64, pitch: pitch, velocity: vel })
+                    } else {
+                        for i in 0..notes.len() {
+                            if notes[i].pitch == pitch && notes[i].off_tick == 0u64 {
+                                notes[i].off_tick = tick
+                                break
+                            }
+                        }
+                    }
+                } else if hi == 0x8u64 {
+                    if pos + 1u64 >= end { break }
+                    let pitch: u64 = bytes[pos].to_u64()
+                    pos += 2u64
+                    for i in 0..notes.len() {
+                        if notes[i].pitch == pitch && notes[i].off_tick == 0u64 {
+                            notes[i].off_tick = tick
+                            break
+                        }
+                    }
+                } else if hi == 0xcu64 || hi == 0xdu64 {
+                    pos += 1u64
+                } else {
+                    pos += 2u64
+                }
+            }
+        }
+        pos = end
+    }
+    notes
+}
+
+test "native-verify-midi-note-events-roundtrip" {
+    verify.property(name: "midi_note_roundtrip", seed: 201u64, trials: 48u64) { mut t =>
+        let bpm: u64 = 30u64 + std.Draw.draw<u64>(mut t) % 271u64
+        let count: u64 = 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 5u64
+        let score_text: str = "{\"version\":1,\"bpm\":${bpm}}"
+        let notes_text: str = ""
+        let wants_on: Vec<u64> = Vec.with_capacity<u64>(count)
+        let wants_off: Vec<u64> = Vec.with_capacity<u64>(count)
+        let wants_pitch: Vec<u64> = Vec.with_capacity<u64>(count)
+        let wants_vel: Vec<u64> = Vec.with_capacity<u64>(count)
+        let tick: u64 = 0u64
+        for i in 0..count {
+            tick = tick + std.Draw.draw<u8>(mut t).to_u64() % 97u64
+            let dur: u64 = 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 240u64
+            let pitch: u64 = std.Draw.draw<u8>(mut t).to_u64() % 128u64
+            let vel: u64 = 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 127u64
+            if i > 0u64 { notes_text.push(",") }
+            notes_text.push("{\"at\":${tick},\"duration\":${dur},\"pitch\":${pitch},\"velocity\":${vel}}")
+            wants_on.push(tick)
+            wants_off.push(tick + dur)
+            wants_pitch.push(pitch)
+            wants_vel.push(vel)
+            tick = tick + dur
+        }
+        let expanded_text: str = "[{\"id\":\"t1\",\"name\":\"T1\",\"notes\":[${notes_text}],\"allowOverlap\":false}]"
+        match encode(j(score_text), j(expanded_text)) {
+            .Ok(bytes) => {
+                if bytes.len() < 22u64 { return false }
+                if bytes[10] != 0x00u8 || bytes[11] != 0x02u8 || bytes[12] != 0x03u8 || bytes[13] != 0xc0u8 { return false }
+                let parsed: Vec<ParsedNote> = parse_notes(bytes)
+                if parsed.len() != count { return false }
+                for i in 0..count {
+                    if parsed[i].on_tick != wants_on[i] || parsed[i].off_tick != wants_off[i] || parsed[i].pitch != wants_pitch[i] || parsed[i].velocity != wants_vel[i] { return false }
+                }
+                match encode(j(score_text), j(expanded_text)) {
+                    .Ok(again) => bytes.len() == again.len() && eq_bytes(again, bytes.view_of()),
+                    .Err(_) => false,
+                }
+            },
+            .Err(_) => false,
+        }
+    }
+}
+
+test "native-verify-midi-tempo-and-meter-header-roundtrip" {
+    verify.property(name: "midi_header_roundtrip", seed: 202u64, trials: 32u64) { mut t =>
+        let bpm: u64 = 30u64 + std.Draw.draw<u64>(mut t) % 271u64
+        let score_text: str = "{\"version\":1,\"bpm\":${bpm}}"
+        match encode(j(score_text), one_track("T1", "[]", false)) {
+            .Ok(bytes) => {
+                if bytes.len() < 26u64 { return false }
+                if bytes[0] != 0x4du8 || bytes[1] != 0x54u8 || bytes[2] != 0x68u8 || bytes[3] != 0x64u8 { return false }
+                if bytes[8] != 0x00u8 || bytes[9] != 0x01u8 || bytes[10] != 0x00u8 || bytes[11] != 0x02u8 || bytes[12] != 0x03u8 || bytes[13] != 0xc0u8 { return false }
+                let us: u64 = std.f64.round(60000000.0 / bpm.to_f64()).to_u64()
+                let want: [u8; 3] = [(us >> 16u64).to_u8(), ((us >> 8u64) & 0xffu64).to_u8(), (us & 0xffu64).to_u8()]
+                let found: bool = false
+                for i in 0..bytes.len() - 3u64 {
+                    if bytes[i] == 0xffu8 && bytes[i + 1u64] == 0x51u8 && bytes[i + 2u64] == 0x03u8 {
+                        if bytes[i + 3u64] == want[0] && bytes[i + 4u64] == want[1] && bytes[i + 5u64] == want[2] { found = true }
+                    }
+                }
+                found
+            },
+            .Err(_) => false,
+        }
+    }
+}

@@ -478,3 +478,61 @@ test "native-routing-validation-errors" {
       "devices":[{"id":"d","type":"stock.eq","params":{},"key":{"track":"a","tap":"postFader"}}]
     }"####) == "keyed device d is not in any chain"
 }
+
+priv fn order_index(g: std.json.Value, id: str) -> u64 {
+    let order = g.get("order") ?? .Null
+    match order {
+        .List { items } => {
+            for i in 0..items.len() {
+                if (items.slice(i, i + 1u64)[0].as_str() ?? "") == id { return i }
+            }
+            999999u64
+        },
+        _ => 999999u64,
+    }
+}
+
+test "native-verify-routing-cycles-rejected" {
+    verify.property(name: "routing_cycles", seed: 401u64, trials: 32u64) { mut t =>
+        let n: u64 = 2u64 + std.Draw.draw<u8>(mut t).to_u64() % 4u64
+        let tracks: str = ""
+        for i in 0..n {
+            if i > 0u64 { tracks.push(",") }
+            let next: u64 = if i + 1u64 < n { i + 1u64 } else { 0u64 }
+            tracks.push("{\"id\":\"t${i}\",\"clips\":[],\"output\":\"t${next}\"}")
+        }
+        let text: str = "{\"bpm\":120,\"tracks\":[${tracks}]}"
+        match routing.graph(parse_json(text)) {
+            .Err(e) => e.starts_with("routing cycle:"),
+            .Ok(_) => false,
+        }
+    }
+}
+
+test "native-verify-routing-acyclic-order" {
+    verify.property(name: "routing_order", seed: 402u64, trials: 48u64) { mut t =>
+        let n: u64 = 2u64 + std.Draw.draw<u8>(mut t).to_u64() % 5u64
+        let tracks: str = ""
+        for i in 0..n {
+            if i > 0u64 { tracks.push(",") }
+            let output: str = if i + 1u64 < n { "t${i + 1u64}" } else { "premaster" }
+            tracks.push("{\"id\":\"t${i}\",\"clips\":[],\"output\":\"${output}\"}")
+        }
+        let text: str = "{\"bpm\":120,\"tracks\":[${tracks}]}"
+        let score_v = parse_json(text)
+        match routing.graph(score_v) {
+            .Ok(g) => {
+                let prev: u64 = 0u64
+                for i in 0..n {
+                    let id: str = "t${i}"
+                    let idx: u64 = order_index(g, id)
+                    if i > 0u64 && idx <= prev { return false }
+                    prev = idx
+                }
+                let master_idx: u64 = order_index(g, "master")
+                order_index(g, "premaster") < master_idx
+            },
+            .Err(_) => false,
+        }
+    }
+}
