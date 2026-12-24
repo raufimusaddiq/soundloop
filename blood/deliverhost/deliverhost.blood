@@ -833,7 +833,10 @@ priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> ne
     if !impulse {
         let meter = faults.Hiss.new(audio.rate)
         faults.Hiss.push(mut meter, audio.channels[0].view_of(), audio.channels[audio.channels.len() - 1].view_of())
-        let hiss = faults.hiss_findings(faults.Hiss.finish(mut meter), [], grid, audio.rate, 0)
+        let noise = faults.Hiss.finish(mut meter)
+        let windows = faults.hiss_count(noise)
+        let hiss = faults.hiss_findings(noise, [], grid, audio.rate, 0)
+        if windows > hiss.len() { out.push("hissWindows", std.json.Value.from_u64(windows)) }
         if !hiss.is_empty() {
             out.push("hiss", json_list(hiss))
             out.push("hissMethod", .Str { value: faults.HISS_METHOD })

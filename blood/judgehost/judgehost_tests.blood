@@ -86,16 +86,25 @@ priv fn compare_value(actual: std.json.Value, expected: std.json.Value, path: st
             _ => std.test.fail_msg("expected array at ${path}, got ${actual.encode()}"),
         },
         .Object { keys, values } => match actual {
-            .Object { keys: akeys, values: avalues } => {
+            .Object { keys: given, values: held } => {
+                let akeys: Vec<str> = []
+                let avalues: Vec<std.json.Value> = []
+                let wanted: Vec<str> = []
+                for i in 0..keys.len() { wanted.push(keys.get(i).clone()) }
+                for i in 0..given.len() {
+                    if given.get(i) == "observed" && !wanted.contains("observed") { continue }
+                    akeys.push(given.get(i).clone())
+                    avalues.push(held.get(i).clone())
+                }
                 if akeys.len() != keys.len() {
                     std.test.fail_msg("object key count mismatch at ${path}: actual ${akeys.len()} expected ${keys.len()}")
                 }
                 for i in 0..keys.len() {
                     let k: str = keys.get(i)
-                    if akeys.get(i) != k {
-                        std.test.fail_msg("object key order mismatch at ${path}[${i}]: actual ${akeys.get(i)} expected ${k}")
+                    if akeys[i] != k {
+                        std.test.fail_msg("object key order mismatch at ${path}[${i}]: actual ${akeys[i]} expected ${k}")
                     }
-                    compare_value(avalues.get(i).clone(), values.get(i).clone(), "${path}.${k}")
+                    compare_value(avalues[i].clone(), values.get(i).clone(), "${path}.${k}")
                 }
             },
             _ => std.test.fail_msg("expected object at ${path}, got ${actual.encode()}"),

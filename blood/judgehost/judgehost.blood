@@ -1329,6 +1329,51 @@ priv fn push_unique_bar(mut bars: Vec<i64>, bar: i64) {
     bars.push(bar)
 }
 
+priv fn mix_arguments(session: str, revision: str, from: u64, until: u64) -> std.json.Value {
+    let call = std.json.object()
+    call.push("session", sval(session.clone()))
+    call.push("revision", sval(revision.clone()))
+    call.push("fromFrame", uval(from))
+    call.push("untilFrame", uval(until))
+    call.finish()
+}
+
+priv fn mix_call(session: str, revision: str, from: u64, until: u64) -> std.json.Value {
+    let named = std.json.object()
+    named.push("tool", sval("mix"))
+    named.push("arguments", mix_arguments(session, revision, from, until))
+    named.finish()
+}
+
+priv fn name_hiss(row: std.json.Value, key: str, value: str) -> std.json.Value {
+    with_key(row.clone(), key, sval(value.clone()))
+}
+
+priv fn lift_observations(res: std.json.Value, session: str, revision: str, tm: timing.Timing, rate: u64, bar: u64, total: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let rows: std.json.Value = jget(res, "rules")
+    for i in 0..rows.len() {
+        let row: std.json.Value = rows.at(i) ?? .Null
+        let rule = jtext(row, "rule")
+        if jtext(row, "status") != "warn" || (rule != "impact.noBarLift" && rule != "impact.noAttackLift" && rule != "impact.noBassAttackLift") { continue }
+        let seen = std.json.object()
+        seen.push("rule", sval(rule.clone()))
+        seen.push("measuredDb", jget(row, "value"))
+        seen.push("warnsAtOrBelowDb", jget(row, "threshold"))
+        let calls: Vec<std.json.Value> = []
+        for which in [bar - 1, bar] {
+            let from: u64 = match timing.bar_to_frame(tm, which, rate) { .Ok(v) => v, .Err(_) => continue }
+            let until: u64 = match timing.bar_to_frame(tm, which + 1, rate) { .Ok(v) => v, .Err(_) => continue }
+            calls.push(mix_arguments(session, revision, from, std.num.min<u64>(until, total)))
+        }
+        seen.push("loudTracks", sval("Not measured per track in review. Compare these two mix calls (the bar before, then this bar) or run contribution."))
+        seen.push("mix", push_value_list(calls))
+        seen.push("note", sval("An observation, not a fault: a planned quiet entry is fine and the music need not change to pass."))
+        out.push(seen.finish())
+    }
+    out
+}
+
 priv fn build_impacts(score: std.json.Value, audio: wav.Audio, revision: str, audio_id: str, args: std.json.Value, tm: timing.Timing, mut warnings: Vec<str>) -> Result<Vec<std.json.Value>, str> {
     let sec_nums: Vec<i64> = section_bars_nums(score, args)
     let roles: Map<i64, str> = section_role_map(args)?
@@ -1348,6 +1393,7 @@ priv fn build_impacts(score: std.json.Value, audio: wav.Audio, revision: str, au
     let total_frames: u64 = if audio.channels.len() > 0u64 { audio.channels[0].len() } else { 0u64 }
     let impacts: Vec<std.json.Value> = Vec.new<std.json.Value>()
     let skipped: Vec<i64> = Vec.new<i64>()
+    let session = jtext(args, "session")
     for bi in 0..bars.len() {
         let bar: i64 = bars[bi]
         let intent_opt: Option<str> = lookup_intent(intents, bar)
@@ -1391,6 +1437,7 @@ priv fn build_impacts(score: std.json.Value, audio: wav.Audio, revision: str, au
                 .None => {},
             }
         }
+        let seen = lift_observations(res, session, revision, tm, audio.rate, bar.to_u64(), total_frames)
         let o = std.json.object()
         o.push("bar", uval(bar.to_u64()))
         match role_opt.clone() {
@@ -1426,6 +1473,7 @@ priv fn build_impacts(score: std.json.Value, audio: wav.Audio, revision: str, au
             if jtext(rr, "status") != "pass" { kept_rules.push(rr) }
         }
         o.push("rules", .List { items: kept_rules })
+        if !seen.is_empty() { o.push("observed", push_value_list(seen)) }
         impacts.push(o.finish())
     }
     if skipped.len() > 0u64 {
@@ -1463,6 +1511,64 @@ priv fn normalize_section_checks(checks: Vec<std.json.Value>) -> Vec<std.json.Va
         } else {
             out.push(c)
         }
+    }
+    out
+}
+
+priv fn rendered_window(dir: str, audio_id: str) -> (str, u64, str) needs { std.sys.Fs } {
+    let path: str = std.path.join(std.path.join(dir, "faults"), "${audio_id}.window.json")
+    let held: std.json.Value = .Null
+    try {
+        if std.sys.Fs.exists(path)? {
+            held = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        }
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { held = .Null } }
+    let tap = jtext(held, "tap")
+    (if tap.is_empty() { "master" } else { tap }, jget(held, "fromFrame").as_u64() ?? 0u64, jtext(held, "revision"))
+}
+
+priv fn audio_revision(dir: str, audio_id: str, head: str, rendered: str) -> str needs { std.sys.Fs } {
+    let root: str = std.path.join(std.path.join(dir, "production"), "v1")
+    let found = if rendered.is_empty() { head.clone() } else { rendered.clone() }
+    try {
+        if std.sys.Fs.exists(std.path.join(std.path.join(std.path.join(root, head), audio_id), "bounce.json"))? { return head.clone() }
+        if rendered.is_empty() && std.sys.Fs.exists(root)? {
+            for name in std.sys.Fs.list(root)? {
+                if std.sys.Fs.exists(std.path.join(std.path.join(std.path.join(root, name.name), audio_id), "bounce.json"))? { return name.name.clone() }
+            }
+        }
+    } catch { std.sys.IoError { .. } => return head.clone() }
+    found
+}
+
+priv fn track_named(score: std.json.Value, id: str) -> bool {
+    let tracks: std.json.Value = jget(score, "tracks")
+    for i in 0..tracks.len() {
+        if jtext(tracks.at(i) ?? .Null, "id") == id { return true }
+    }
+    false
+}
+
+priv fn fault_findings(hiss: [std.json.Value], windows: u64, voices: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if !hiss.is_empty() {
+        let worst = 0u64
+        for i in 1..hiss.len() {
+            if (jget(hiss[i], "value").as_f64() ?? -200.0) > (jget(hiss[worst], "value").as_f64() ?? -200.0) { worst = i }
+        }
+        let seconds = jget(jget(hiss[worst], "from"), "timeS").as_f64() ?? 0.0
+        let level = jget(hiss[worst], "value").as_f64() ?? 0.0
+        let evidence = std.json.object()
+        evidence.push("windows", uval(windows))
+        evidence.push("worstDb", std.json.Value.from_f64(level))
+        out.push(finding_json("hiss", "investigate", "Steady noise between the tones: $windows time window(s), the worst ${level} dB against the music in ${jtext(hiss[worst], "band")} from ${seconds} s.", evidence.finish(), "See hiss for each window and how to name its source. A value just under the threshold is not a goal: fix the source, not the whole mix.", ["mix", "probe"], .None))
+    }
+    if voices.is_array() && voices.len() > 0u64 {
+        let tracks: Vec<str> = []
+        for i in 0..voices.len() { tracks.push(jtext(voices.at(i) ?? .Null, "track")) }
+        let evidence = std.json.object()
+        evidence.push("instruments", uval(voices.len()))
+        out.push(finding_json("stolen-voices", "investigate", "Sounding voices were cut off by the polyphony limit on ${std.text.join(tracks, ", ")}.", evidence.finish(), "See stolenVoices for the polyphony that would be enough.", ["probe", "bounce"], .None))
     }
     out
 }
@@ -1602,7 +1708,33 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     }
     let meter = faults.Hiss.new(audio.rate)
     faults.Hiss.push(mut meter, audio.channels[0].view_of(), audio.channels[audio.channels.len() - 1u64].view_of())
-    let hiss = faults.hiss_findings(faults.Hiss.finish(mut meter), [], tm, audio.rate, 0u64)
+    let noise = faults.Hiss.finish(mut meter)
+    let (tap, origin, rendered) = rendered_window(dir, audio_id)
+    let hiss = faults.hiss_findings(noise, [], tm, audio.rate, origin)
+    let tapped = track_named(score, tap)
+    let asked = jtext(args, "session")
+    for i in 0..hiss.len() {
+        let .Some((from, until)) = faults.hiss_window(noise, i) else { continue }
+        if tapped {
+            hiss[i] = name_hiss(hiss[i], "loudestSource", tap)
+        } else {
+            hiss[i] = with_key(hiss[i].clone(), "nameSource", mix_call(asked, audio_revision(dir, audio_id, revision, rendered), origin + from, origin + std.num.min<u64>(until, audio.channels[0].len())))
+        }
+    }
+    let windows = faults.hiss_count(noise)
+    if !hiss.is_empty() {
+        let noted: Vec<std.json.Value> = Vec.new()
+        for i in 0..warnings_value.len() { noted.push((warnings_value.at(i) ?? .Null).clone()) }
+        noted.push(sval("hiss: $windows time window(s) of steady noise above the mix.hiss threshold, so a warning each; see hiss for where. It is a measurement: leave noise that is intended."))
+        warnings_value = push_value_list(noted)
+    }
+    let faulty = fault_findings(hiss.view_of(), windows, voices.clone())
+    if !faulty.is_empty() {
+        let merged: Vec<std.json.Value> = Vec.new()
+        for i in 0..findings_v.len() { merged.push((findings_v.at(i) ?? .Null).clone()) }
+        for i in 0..faulty.len() { merged.push(faulty[i].clone()) }
+        findings_v = rules.rank_findings_value(push_value_list(merged))?
+    }
     let rargs = std.json.object()
     rargs.push("tool", sval("review"))
     let book: std.json.Value = rules.rules_rubric(rargs.finish())?
@@ -1687,6 +1819,7 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     if !hiss.is_empty() {
         base.push("hiss", push_value_list(hiss))
         base.push("hissMethod", sval(faults.HISS_METHOD))
+        if windows > hiss.len() { base.push("hissWindows", uval(windows)) }
     }
     if has_reference { base.push("reference", reference_v) }
     if has_vocal { base.push("vocal", vocal_v) }

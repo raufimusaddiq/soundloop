@@ -103,7 +103,7 @@ test "native-short-note-is-measured" {
 
 test "native-attack-release-and-decay-times" {
     let slow = measured(Voice { hz: 330.0, partials: [1.0], attack_s: 0.2, release_s: 0.3 }, 1.2, 330.0)
-    assert slow.attack_ms > 130.0 && slow.attack_ms < 190.0
+    assert slow.attack_ms > 80.0 && slow.attack_ms < 130.0
     assert slow.release_ms > 260.0 && slow.release_ms < 310.0
     assert !slow.decaying
     let struck = measured(Voice { hz: 330.0, partials: [1.0], decay_s: 0.5 }, 1.5, 330.0)
@@ -133,3 +133,19 @@ test "native-join-step-finds-a-phase-jump" {
     for i in RATE..broken.len() { broken[i] = 0.0 - smooth[i] + 0.1 }
     assert join_step(broken.view_of(), broken.view_of(), RATE, 0, RATE, RATE * 2) > 4.0
 }
+
+test "native-weak-odd-partials-do-not-read-an-octave-low" {
+    for midi in [64u64, 68, 71, 75] {
+        let hz = midi_hz(midi.to_f64())
+        let partials: Vec<f64> = []
+        for k in 1u64..=28 { partials.push(if k % 2 == 0 { 1.0 - k.to_f64() / 40.0 } else { 0.001 }) }
+        let found = measured(Voice { hz: hz * 0.5, partials }, 1.5, hz)
+        assert std.f64.abs(found.cents ?? 9999.0) < 5.0
+    }
+}
+
+test "native-beating-players-do-not-count-as-attack" {
+    let beating = measured(Voice { hz: 330.0, partials: [1.0, 0.4], detune_right: 3.0, attack_s: 0.05 }, 3.0, 330.0)
+    assert beating.attack_ms < 80.0
+}
+

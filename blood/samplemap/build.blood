@@ -1,6 +1,7 @@
 namespace samplemap
 
 pub const MOST_SAMPLES: u64 = 256
+priv const SLOW_START_S: f64 = 0.3
 
 pub struct Instrument {
     pub sfz: str
@@ -28,6 +29,21 @@ priv fn capped(items: Vec<str>, most: u64) -> std.json.Value {
     for i in 0..std.num.min<u64>(items.len(), most) { out.push(text(items[i])) }
     if items.len() > most { out.push(text("and ${items.len() - most} more")) }
     insttest.listed(out)
+}
+
+priv fn slow_start(rises: [f64], short: bool) -> Option<str> {
+    if rises.is_empty() { return .None }
+    let late = 0u64
+    for i in 0..rises.len() { if rises[i] >= SLOW_START_S { late += 1 } }
+    let middle = insttest.median(rises)
+    if middle < SLOW_START_S && late * 4 < rises.len() { return .None }
+    let worst = insttest.quantile(rises, 1.0)
+    let remedy = if short {
+        "set \"articulation\":\"staccato\" on notes that must speak on time and \"articulation\":\"sustain\" on the next long note (the switch holds)"
+    } else {
+        "add the library's short-note folder to this import and mark such notes \"articulation\":\"staccato\""
+    }
+    .Some("$late of ${rises.len()} long recordings take ${rounded(SLOW_START_S * 1000.0)} ms or more to come within 6 dB of their level (middle ${rounded(middle * 1000.0)} ms, slowest ${rounded(worst * 1000.0)} ms): $remedy, or start long notes that much earlier")
 }
 
 priv fn octave_shift(takes: [Take]) -> Option<i64> {
@@ -618,6 +634,13 @@ pub fn assemble(mut takes: Vec<Take>, mut left_out: Vec<str>) -> Result<Instrume
         let row = std.json.object()
         row.push("name", text(Kind.label(kinds[k])))
         row.push("range", text("${insttest.note_name(low)}..${insttest.note_name(high)}"))
+        if kinds[k] == .Sustain {
+            let rises: Vec<f64> = []
+            for i in 0..placed.len() {
+                if takes[placed[i].take].kind == .Sustain { rises.push(takes[placed[i].take].rise_s) }
+            }
+            if slow_start(rises.view_of(), kinds.contains(.Short)) is .Some(note) { row.push("slowStart", text(note)) }
+        }
         row.push("recordedNotes", whole(keys.len()))
         row.push("files", whole(count))
         row.push("layers", whole(layers))

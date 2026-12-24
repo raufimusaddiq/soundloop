@@ -1648,6 +1648,23 @@ priv fn audio_k_weighted(audio: wav.Audio) -> Option<Vec<Vec<f64>>> {
     }
 }
 
+priv fn sections_within(score: std.json.Value, raw: std.json.Value, bar_count: u64) -> std.json.Value {
+    if !raw.is_array() { return raw.clone() }
+    let authored = score.get("sections") ?? .Null
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..raw.len() {
+        let item = raw.at(i) ?? .Null
+        let bar = (item.get("bar") ?? item.clone()).as_u64() ?? 0
+        let beyond = bar > bar_count
+        let written = false
+        for k in 0..authored.len() {
+            if ((authored.at(k) ?? .Null).get("startBar") ?? .Null).as_u64() == .Some(bar) { written = true }
+        }
+        if !(beyond && written) { items.push(item.clone()) }
+    }
+    .List { items: move items }
+}
+
 pub fn fingerprint_bars(score: std.json.Value, audio: wav.Audio, section_bars_raw: Option<std.json.Value>) -> Result<std.json.Value, str> {
     let sr = audio.rate
     let sr_f = sr.to_f64()
@@ -1837,7 +1854,7 @@ pub fn fingerprint_bars(score: std.json.Value, audio: wav.Audio, section_bars_ra
                 for i in 0..bounds.len() { starts.push(bounds[i]) }
                 .None
             } else {
-                let normalized = rules.normalize_section_bars(raw, bar_count.to_i64())?
+                let normalized = rules.normalize_section_bars(sections_within(score, raw, bar_count), bar_count.to_i64())?
                 let bars_v: Vec<u64> = Vec.with_capacity(normalized.len())
                 for i in 0..normalized.len() { bars_v.push(normalized[i].bar.to_u64() - 1) }
                 starts = bars_v

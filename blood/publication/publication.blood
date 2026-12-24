@@ -109,6 +109,34 @@ priv fn render_job(mut host: Host, key: str, revision: str, score: std.json.Valu
     }
 }
 
+priv fn record_window(project: str, id: str, revision: str, tap: str, start: u64) -> Result<(), str> needs { std.sys.Fs } {
+    let dir = std.path.join(project, "faults")
+    let path = std.path.join(dir, "$id.window.json")
+    try {
+        let held = std.json.object()
+        held.push("revision", .Str { value: revision.clone() })
+        held.push("tap", .Str { value: tap.clone() })
+        held.push("fromFrame", std.json.Value.from_u64(start))
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(path, held.finish().encode())?
+    } catch { std.sys.IoError { .. } => return .Err("IO_ERROR: Cannot record the render window") }
+    .Ok(())
+}
+
+priv fn heard_in(score: std.json.Value, tap: str, move stolen: Vec<faults.Stolen>) -> Vec<faults.Stolen> {
+    let tracks = score.get("tracks") ?? .Null
+    let single = false
+    for i in 0..tracks.len() {
+        if text(tracks.at(i) ?? .Null, "id") == tap { single = true }
+    }
+    if !single { return move stolen }
+    let out: Vec<faults.Stolen> = []
+    for found in stolen {
+        if found.track == tap { out.push(found.clone()) }
+    }
+    out
+}
+
 priv fn report_stolen(project: str, id: str, score: std.json.Value, stolen: Vec<faults.Stolen>, rate: u64, start: u64, end: u64) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     let dir = std.path.join(project, "faults")
     let path = std.path.join(dir, "$id.json")
@@ -207,7 +235,8 @@ pub fn Host.bounce(mut host: Host, project: str, revision: str, score: std.json.
     out.push("tailFrames", std.json.Value.from_u64(tail))
     out.push("tailNote", .Str { value: "Estimated release/effect allowance after the last scheduled note. frames already includes any rendered tail; untilFrame sets an explicit end." })
     if plan.get_view("warning").is_some() { out.push("warning", plan.get("warning") ?? .Null) }
-    let notes = report_stolen(project, id, score, stolen, rate, start, end)?
+    record_window(project, id, revision, tap, start)?
+    let notes = report_stolen(project, id, score, heard_in(score, tap, move stolen), rate, start, end)?
     if !notes.is_empty() {
         let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
         for i in 0..notes.len() { items.push(.Str { value: notes[i].clone() }) }

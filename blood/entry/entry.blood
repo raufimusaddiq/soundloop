@@ -154,6 +154,36 @@ priv fn source_command(command: str) -> bool {
     command == "dsl" || command == "create"
 }
 
+priv fn score_as_source(args: std.json.Value) -> std.json.Value {
+    if has_member(args, "source") || !has_member(args, "tracks") { return args.clone() }
+    let out = std.json.object()
+    out.push("source", vstr("return ${args.encode()}"))
+    out.finish()
+}
+
+priv fn starter_score() -> str {
+    let args = std.json.object()
+    args.push("topic", vstr("starter"))
+    match catalog.query("guide", args.finish()) {
+        .Ok(page) => str_or(page, "score"),
+        .Err(_) => "",
+    }
+}
+
+priv fn with_source(args: std.json.Value, source: str) -> std.json.Value {
+    let out = std.json.object()
+    match args {
+        .Object { keys, values } => {
+            for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+                if keys.get(i).clone() != "source" { out.push(keys.get(i).clone(), values.get(i).clone()) }
+            }
+        },
+        _ => {},
+    }
+    out.push("source", vstr(source))
+    out.finish()
+}
+
 priv fn static_command(name: str) -> bool {
     name == "guide" || name == "device" || name == "schema" || name == "workflow" || name == "patch" || name == "rules" || name == "patches"
 }
@@ -792,15 +822,34 @@ priv fn run_tool(command: str, arg: Option<str>, path: Option<str>, end: Option<
         emit_error(unknown_command_error(command, tools))
         return 1u8
     }
-    let parsed: std.json.Value = match json_input(arg, path, command, tools) {
+    let script: str = match arg {
+        .Some(a) => if command == "probe" && a.ends_with(".js") && !a.starts_with("@") && !a.starts_with("{") && is_file(a) { a.clone() } else { "" },
+        .None => "",
+    }
+    let request: Option<str> = if script.is_empty() { arg.clone() } else { path.clone() }
+    if !script.is_empty() && request.is_none() {
+        emit_error(usage_error("Usage: soundloop probe <voice.js> '{\"session\":\"...\",\"notes\":[...]}' [--stdout]"))
+        return 1u8
+    }
+    let parsed: std.json.Value = match json_input(request, if script.is_empty() { path.clone() } else { end.clone() }, command, tools) {
         .Ok(v) => v,
         .Err(e) => {
             emit_error(e)
             return 1u8
         },
     }
+    if !script.is_empty() {
+        let text = match read_file_text(script) {
+            .Ok(x) => x,
+            .Err(e) => {
+                emit_error(e)
+                return 1u8
+            },
+        }
+        parsed = with_source(parsed, text)
+    }
     let mode: Option<str> = match arg {
-        .Some(a) => if a == "--file" { end.clone() } else { path.clone() },
+        .Some(a) => if a == "--file" || !script.is_empty() { end.clone() } else { path.clone() },
         .None => .None,
     }
     match mode {
@@ -858,7 +907,8 @@ pub fn run() -> u8 needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.St
                         for i in 0..items.len() {
                             let line: str = items.get(i).as_str() ?? ""
                             if first_word(line) == nm {
-                                if write_line("soundloop ${line}") { return 0u8 } else { return 1u8 }
+                                let more = if nm == "new" { "\n\nnew takes a score file, by name, @name, --file name or on stdin. It is either PsychoScript that ends with \"return score\" or the score as plain JSON (tracks, patterns, devices, chains). It starts a new session; revise it with script or edit.\nA complete starter score (also in soundloop guide starter):\n\n${starter_score()}" } else { "" }
+                                if write_line("soundloop ${line}${more}") { return 0u8 } else { return 1u8 }
                             }
                         }
                     },
@@ -993,7 +1043,7 @@ pub fn run() -> u8 needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.St
                 emit_error(e)
                 return 1u8
             },
-            .Ok(v) => v,
+            .Ok(v) => score_as_source(v),
         }
         let src_ok: bool = match member(args, "source") {
             .Some(v) => match v.as_str() {
@@ -1003,7 +1053,7 @@ pub fn run() -> u8 needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.St
             .None => false,
         }
         if !src_ok {
-            emit_error(usage_error("new requires PsychoScript source; use create for an empty session"))
+            emit_error(usage_error(if args.encode() == "{}" { "new requires PsychoScript source; use create for an empty session" } else { "new takes a score: a PsychoScript file that ends with \"return score\", or the score itself as plain JSON with a tracks array. See soundloop help new; use create for an empty session." }))
             return 1u8
         }
         return match protocol.validate("create", args, tools) {

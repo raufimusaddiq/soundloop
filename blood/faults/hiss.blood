@@ -167,6 +167,21 @@ pub fn hiss_runs(found: Vec<Noise>, threshold: f64) -> Vec<Run> {
     runs
 }
 
+pub fn hiss_threshold() -> f64 {
+    match rules.judge("mix.hiss", std.json.Value.from_f64(0.0), false, .Null) {
+        .Ok(row) => (row.get("threshold") ?? .Null).as_f64() ?? 0.0,
+        .Err(_) => 0.0,
+    }
+}
+
+pub fn hiss_count(found: Vec<Noise>) -> u64 { hiss_runs(found, hiss_threshold()).len() }
+
+pub fn hiss_window(found: Vec<Noise>, index: u64) -> Option<(u64, u64)> {
+    let runs = hiss_runs(found, hiss_threshold())
+    if index >= runs.len() { return .None }
+    .Some((runs[index].from * FRAMES * SIZE, runs[index].until * FRAMES * SIZE))
+}
+
 pub struct Source {
     pub track: str
     pub noise: Vec<Noise>
@@ -191,11 +206,7 @@ priv fn loudest_source(sources: Vec<Source>, run: Run) -> Option<(str, f64)> {
 }
 
 pub fn hiss_findings(found: Vec<Noise>, sources: Vec<Source>, grid: timing.Timing, rate: u64, origin: u64) -> Vec<std.json.Value> {
-    let threshold: f64 = match rules.judge("mix.hiss", std.json.Value.from_f64(0.0), false, .Null) {
-        .Ok(row) => (row.get("threshold") ?? .Null).as_f64() ?? 0.0,
-        .Err(_) => 0.0,
-    }
-    let runs = hiss_runs(found, threshold)
+    let runs = hiss_runs(found, hiss_threshold())
     let out: Vec<std.json.Value> = []
     let span = FRAMES * SIZE
     for i in 0..std.num.min<u64>(runs.len(), 4) {

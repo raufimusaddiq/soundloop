@@ -539,8 +539,7 @@ read -107 dBFS on the flute with audible breath.
 
 `probe`, `mix` and `review` report a `hiss` finding (rule `mix.hiss`) only for steady
 noise from 1.5 to 16 kHz that is above -66 dBFS and less than 36 dB under the
-music. No finding does not mean the noise cannot be heard: breath about 33 dB
-under the tone in `formant_wind` gave none, so keep comparing the two probes.
+music. No finding does not mean the noise cannot be heard: with the breath of `formant_wind` raised to about 33 dB under the tone there was still none, so keep comparing the two probes. At its default the example's breath is 41 dB or more under the tone.
 
 ### Wind and brass voices: harmonics with fixed formants
 

@@ -19,6 +19,7 @@ pub struct Take {
     pub vibrato_cents: f64
     pub seconds: f64
     pub onset_s: f64
+    pub rise_s: f64
     pub early_db: f64
     pub loud_db: f64
     pub noise_dbfs: f64
@@ -216,11 +217,18 @@ pub fn take(file: str, tags: Tags, move audio: wav.Audio) -> Result<Take, str> {
         }
     }
     if kind == .Sustain { loud = held_level(cut.view_of(), rate, onset - start, looped) } else { early = loud }
+    let rise = 0.0
+    if kind == .Sustain {
+        let grown = insttest.envelope(cut[0].view_of(), cut[cut.len() - 1].view_of(), rate, 0.05)
+        let from = (onset - start) / grown.hop
+        let reached = insttest.first_at_least(grown.rms.view_of(), from, loud * 0.5) ?? from
+        rise = ((reached - from) * grown.hop).to_f64() / rate.to_f64()
+    }
     let bytes = wav.encode(wav.Audio { rate, channels: cut }, "pcm24")?
     let noise = insttest.db(quietest)
     .Ok(Take {
         file: file.clone(), tags: tags, group: group_of(file, tags), kind, hz, periodic, sure, readings, vibrato_cents: vibrato,
-        seconds: length.to_f64() / rate.to_f64(), onset_s: onset.to_f64() / rate.to_f64(),
+        seconds: length.to_f64() / rate.to_f64(), onset_s: onset.to_f64() / rate.to_f64(), rise_s: rise,
         early_db: insttest.db(early), loud_db: insttest.db(loud), noise_dbfs: noise, snr_db: insttest.db(loud) - noise,
         clipped, looped, bytes,
     })

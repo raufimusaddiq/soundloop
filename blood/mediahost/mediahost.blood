@@ -759,6 +759,11 @@ priv fn tool_inspect_file(home: str, args: std.json.Value) -> Result<std.json.Va
     check_keys(home, args, ["path"])?
     let path: str = need_str(home, args, "path")?
     if path.len() == 0u64 { return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument path")) }
+    for ending in [".mp3", ".m4a", ".aac", ".MP3", ".M4A", ".AAC"] {
+        if path.ends_with(ending) {
+            return .Err(err_code(home, "INVALID_ARGUMENT", "inspect-file reads WAV only. An MP3 or AAC made by encode was checked as it was made: read report in the encode result (decoded peak, loudness, alignment). To measure more, run inspect-file on the WAV it came from."))
+        }
+    }
     let loaded: (wav.Audio, std.json.Value) = load_local_audio(home, path, MAX_ANALYSIS_BYTES)?
     .Ok(inspect_report(loaded.0, loaded.1, .None))
 }

@@ -104,6 +104,13 @@ priv fn query_guide(args: std.json.Value) -> Result<std.json.Value, str> {
         .Some(t) => {
             let canonical: str = if t == "samples" { "instruments" } else { t.clone() }
             let topics = parse_const(GUIDE_TOPICS_JSON)
+            if canonical == "workflow" || canonical == "schema" {
+                let out = std.json.object()
+                out.push("topic", .Str { value: canonical.clone() })
+                out.push("command", .Str { value: canonical.clone() })
+                out.push("run", .Str { value: "${canonical} is a command, not a guide topic: soundloop ${canonical} (MCP tool ${canonical})" })
+                return .Ok(out.finish())
+            }
             match get_member(topics, canonical) {
                 .None => .Err("UNKNOWN_TOPIC: Choose a guide topic: ${object_keys_joined(topics, ", ")}"),
                 .Some(data) => topic_value(canonical, data),

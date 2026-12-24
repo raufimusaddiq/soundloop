@@ -89,10 +89,12 @@ pub fn measure(left: [f32], right: [f32], rate: u64, slot: Slot) -> Note {
     let held_top = highest(env.rms, 0, held_ms + 1)
     let reference = if held_ms > 0 { quantile(env.rms[0..std.num.min<u64>(held_ms, env.rms.len())], 0.97) } else { loudest }
     let onset_ms = onset / per_ms
-    let t10 = first_at_least(env.rms, 0, 0.1 * reference) ?? onset_ms
-    let t90 = first_at_least(env.rms, 0, 0.9 * reference) ?? t10
+    let t90 = first_at_least(env.rms, 0, 0.9 * reference) ?? onset_ms
+    let held_span = env.rms[std.num.min<u64>(onset_ms, env.rms.len())..std.num.min<u64>(held_ms, env.rms.len())]
     let closing = if held_ms > 60 { highest(env.rms, held_ms - 50, held_ms) } else { highest(env.rms, held_ms * 2 / 3, held_ms) }
     let decaying = held_ms > 250 && closing < held_top * 0.18
+    let settled = if decaying || held_span.is_empty() { reference } else { quantile(held_span, 0.5) }
+    let near = first_at_least(env.rms, onset_ms, 0.5 * settled) ?? onset_ms
     let top_at = first_at_least(env.rms, 0, loudest * 0.999) ?? 0
     let decay: Option<f64> = .None
     for i in top_at..env.rms.len() {
@@ -168,7 +170,7 @@ pub fn measure(left: [f32], right: [f32], rate: u64, slot: Slot) -> Note {
         unsteadiness,
         vibrato_cents: vibrato,
         onset_ms: onset.to_f64() * 1000.0 / rate.to_f64(),
-        attack_ms: (t90 - std.num.min<u64>(t10, t90)).to_f64(),
+        attack_ms: (near - std.num.min<u64>(onset_ms, near)).to_f64(),
         decay_s: decay,
         release_ms: (last - held_ms).to_f64(),
         release_cut: last >= env.rms.len(),

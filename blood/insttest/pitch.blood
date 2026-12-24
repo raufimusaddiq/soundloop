@@ -148,6 +148,13 @@ priv fn settled_octave(mono: [f32], rate: u64, hz: f64) -> f64 {
         }
     }
     if which > 1 && most >= sum * 0.98 && strength(found, hz) < most * 0.001 { return hz * which.to_f64() }
+    let odd = 0.0
+    let even = 0.0
+    for k in 1u64..=8 {
+        let here = strength(found, hz * k.to_f64())
+        if k % 2 == 0 { even += here } else { odd += here }
+    }
+    if found.resolution_hz * 4.0 < hz && odd < even * 0.0003 { return hz * 2.0 }
     let strongest = 0.0
     for i in 0..found.power.len() { strongest = std.f64.max(strongest, found.power[i]) }
     if hz > 80.0 && found.resolution_hz * 4.0 < hz && strength(found, hz * 0.5) > strongest * 0.001 && strength(found, hz * 1.5) > strongest * 0.0001 { return hz * 0.5 }
