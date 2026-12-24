@@ -1,0 +1,299 @@
+namespace renderer
+
+priv fn sel_parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn sel_wav(rate: u64, frames: u64, step: u64) -> Vec<u8> {
+    let xs: Vec<f32> = Vec.with_capacity<f32>(frames)
+    for i in 0..frames {
+        let phase = (i * step % 97u64).to_f64() / 97.0
+        xs.push((phase * 0.8 - 0.4).to_f32())
+    }
+    let channels: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+    channels.push(xs)
+    match wav.encode(wav.Audio { rate, channels }, "float32") {
+        .Ok(b) => b,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+priv fn sel_put(dir: str, bytes: [u8]) -> str needs { std.sys.Fs } {
+    let hash = std.enc.hex_32(std.crypto.sha256(bytes))
+    let assets = std.path.join(dir, "assets")
+    let owned: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    for x in bytes { owned.push(x) }
+    try {
+        std.sys.Fs.make_dir_all(assets)?
+        std.sys.Fs.write(std.path.join(assets, hash), owned)?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    hash
+}
+
+priv fn sel_samples(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for k in 0..6u64 {
+        let rate: u64 = if k % 3u64 == 2u64 { 44100u64 } else { 48000u64 }
+        out.push(sel_put(dir, sel_wav(rate, 700u64 + k * 431u64, 3u64 + k * 2u64).view_of()))
+    }
+    out
+}
+
+priv fn sel_score(samples: Vec<str>, tracks: Vec<str>) -> str {
+    let assets: Vec<str> = []
+    for i in 0..samples.len() {
+        assets.push("{\"id\":\"${samples[i]}\",\"hash\":\"${samples[i]}\",\"meta\":{\"role\":\"sample\"}}")
+    }
+    let patterns: Vec<str> = []
+    let rows: Vec<str> = []
+    let devices: Vec<str> = []
+    let chains: Vec<str> = []
+    for i in 0..tracks.len() {
+        let parts = tracks[i].split("|")
+        patterns.push("{\"id\":\"p${i}\",\"length\":3840,\"notes\":[${parts[1]}]}")
+        rows.push("{\"id\":\"t${i}\",\"name\":\"T${i}\",\"allowOverlap\":true,\"mute\":${parts[3]},\"clips\":[{\"pattern\":\"p${i}\",\"at\":0,\"repeats\":1,\"transpose\":${parts[2]}}]}")
+        devices.push("{\"id\":\"ms${i}\",\"type\":\"stock.multisampler\",\"sfz\":\"${parts[0]}\",\"params\":{\"velCurve\":1.7}}")
+        chains.push("{\"id\":\"c${i}\",\"owner\":\"t${i}\",\"order\":[\"ms${i}\"]}")
+    }
+    "{\"version\":1,\"bpm\":120,\"assets\":[${std.text.join(assets, ",")}],\"patterns\":[${std.text.join(patterns, ",")}],\"tracks\":[${std.text.join(rows, ",")}],\"devices\":[${std.text.join(devices, ",")}],\"chains\":[${std.text.join(chains, ",")}]}"
+}
+
+priv fn sel_track(sfz_text: str, notes: str, transpose: str, mute: str) -> str {
+    "${sfz_text}|${notes}|${transpose}|${mute}"
+}
+
+priv fn sel_note(n: u64, at: u64, duration: u64, pitch: u64, velocity: u64, extra: str) -> str {
+    "{\"id\":\"n${n}\",\"at\":${at},\"duration\":${duration},\"pitch\":${pitch},\"velocity\":${velocity}${extra}}"
+}
+
+priv fn sel_render(score: std.json.Value, inputs: renderinputs.Inputs) -> str needs { plugrun.Plugins } {
+    let plan = sel_parse("{\"sampleRate\":48000,\"fromFrame\":0,\"untilFrame\":14000,\"frames\":14000,\"tap\":\"master\"}")
+    match render(score, plan, inputs) {
+        .Ok(audio) => {
+            let bits: Vec<u8> = []
+            for c in 0..audio.channels.len() {
+                for i in 0..audio.channels[c].len() {
+                    let v = std.f32.to_bits(audio.channels[c][i])
+                    for shift in 0..4u32 { bits.push(((v >> (shift * 8u32)) & 0xffu32).to_u8()) }
+                }
+            }
+            std.enc.hex_32(std.crypto.sha256(bits.view_of()))
+        },
+        .Err(e) => "render: ${e}",
+    }
+}
+
+priv fn sel_full(dir: str, text: str) -> str needs { std.sys.Fs, plugrun.Plugins } {
+    let score = sel_parse(text)
+    match renderinputs.collect_all(dir, dir, score, 48000u64) {
+        .Ok(inputs) => sel_render(score, inputs),
+        .Err(e) => "collect: ${e}",
+    }
+}
+
+priv fn sel_selective(dir: str, text: str) -> str needs { std.sys.Fs, plugrun.Plugins } {
+    let score = sel_parse(text)
+    match renderinputs.collect(dir, dir, score, 48000u64) {
+        .Ok(inputs) => sel_render(score, inputs),
+        .Err(e) => "collect: ${e}",
+    }
+}
+
+priv fn sel_opt(mut t: std.Tape, chance: u64, text: str) -> str {
+    if t.uint_span(0, chance) == 0u64 { text.clone() } else { "" }
+}
+
+priv fn sel_region(mut t: std.Tape, samples: Vec<str>) -> str {
+    let out: str = "<region> sample=${samples[t.uint_span(0, 5)]}"
+    let lo = t.uint_span(56, 66)
+    let hi = lo + t.uint_span(0, 6)
+    out.push(" lokey=${lo} hikey=${hi} pitch_keycenter=60")
+    if t.uint_span(0, 1) == 0u64 {
+        let lv = t.uint_span(1, 100)
+        let hv = std.num.min<u64>(127u64, lv + t.uint_span(10, 90))
+        out.push(" lovel=${lv} hivel=${hv}")
+        let top = lv + 8u64
+        let fall = hv - 8u64
+        if t.uint_span(0, 2) == 0u64 { out.push(" xfin_lovel=${lv} xfin_hivel=${top}") }
+        if t.uint_span(0, 2) == 0u64 { out.push(" xfout_lovel=${fall} xfout_hivel=${hv}") }
+    }
+    if t.uint_span(0, 3) == 0u64 {
+        let length = t.uint_span(2, 3)
+        let position = t.uint_span(1, length)
+        out.push(" seq_length=${length} seq_position=${position}")
+    }
+    out.push(sel_opt(mut t, 4, " trigger=release rt_decay=3"))
+    if t.uint_span(0, 3) == 0u64 {
+        let group = t.uint_span(1, 2)
+        let off = t.uint_span(1, 2)
+        out.push(" group=${group} off_by=${off} off_time=0.002")
+    }
+    if t.uint_span(0, 2) == 0u64 {
+        let key = t.uint_span(24, 26)
+        let label: str = if key == 24u64 { "long" } else if key == 25u64 { "short" } else { "mute" }
+        out.push(" sw_lokey=24 sw_hikey=26 sw_last=${key} sw_label=${label}")
+        out.push(sel_opt(mut t, 2, " sw_default=24"))
+    }
+    out.push(sel_opt(mut t, 4, " loop_mode=loop_continuous loop_start=20 loop_end=400"))
+    out.push(sel_opt(mut t, 4, " offset=30 end=600"))
+    out.push(" ampeg_release=0.01")
+    out
+}
+
+priv fn sel_case(mut t: std.Tape, samples: Vec<str>) -> str {
+    let tracks: Vec<str> = []
+    for _ in 0..t.uint_span(1, 2) {
+        let regions: Vec<str> = []
+        for _ in 0..t.uint_span(1, 7) { regions.push(sel_region(mut t, samples)) }
+        let notes: Vec<str> = []
+        for n in 0..t.uint_span(1, 8) {
+            let pitch = if t.uint_span(0, 5) == 0u64 { t.uint_span(24, 26) } else { t.uint_span(56, 68) }
+            let extra: str = ""
+            if t.uint_span(0, 4) == 0u64 {
+                let names: [str; 6] = ["long", "SHORT", "mute", "24", "c1", "nothing"]
+                let name = names[t.uint_span(0, 5)].clone()
+                extra.push(",\"articulation\":\"${name}\"")
+            }
+            extra.push(sel_opt(mut t, 5, ",\"bendCents\":{\"from\":0,\"to\":700,\"ticks\":4}"))
+            let at = t.uint_span(0, 400)
+            let duration = t.uint_span(5, 150)
+            notes.push(sel_note(n, at, duration, pitch, t.uint_span(1, 127), extra))
+        }
+        let transposes: [str; 3] = ["0", "2", "-2"]
+        let mute: str = if t.uint_span(0, 7) == 0u64 { "true" } else { "false" }
+        tracks.push(sel_track(std.text.join(regions, "\\n"), std.text.join(notes, ","), transposes[t.uint_span(0, 2)], mute))
+    }
+    sel_score(samples, tracks)
+}
+
+priv fn sel_unloaded(dir: str, text: str, device: str) -> str needs { std.sys.Fs } {
+    match renderinputs.collect(dir, dir, sel_parse(text), 48000u64) {
+        .Ok(inputs) => {
+            let out: str = ""
+            for i in 0..inputs.samples.len() {
+                if inputs.samples[i].id != device { continue }
+                let regions = inputs.samples[i].regions ?? .Null
+                for r in 0..regions.len() {
+                    out.push(if (regions.at(r) ?? .Null).get_view("unloaded").is_some() { "-" } else { "+" })
+                }
+            }
+            out
+        },
+        .Err(e) => e,
+    }
+}
+
+priv fn sel_one(samples: Vec<str>, regions: str, notes: str, transpose: str, mute: str) -> str {
+    let tracks: Vec<str> = []
+    tracks.push(sel_track(regions, notes, transpose, mute))
+    sel_score(samples, tracks)
+}
+
+priv fn sel_fixed(dir: str, samples: Vec<str>, regions: str, notes: str, transpose: str, expected: str) needs { std.sys.Fs, plugrun.Plugins, std.test.Asserts } {
+    let text = sel_one(samples, regions, notes, transpose, "false")
+    let got = sel_unloaded(dir, text, "ms0")
+    if got != expected { std.test.fail_msg("${got} for ${expected}: ${regions} ${notes}") }
+    let full = sel_full(dir, text)
+    assert !full.starts_with("render:") && !full.starts_with("collect:")
+    assert sel_selective(dir, text) == full
+}
+
+test "native-selective-loading-renders-the-same-as-loading-everything" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, plugrun.Unavailable } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let samples = sel_samples(dir)
+        verify.compare<str, str>(
+            .{ name: "selective-load", seed: 41u64, trials: 250u64 },
+            |mut t: std.Tape| -> str { sel_case(mut t, samples) },
+            |text: str| -> str {
+                let got = sel_selective(dir, text)
+                if got.starts_with("render:") || got.starts_with("collect:") { std.test.fail_msg(got) }
+                got
+            },
+            |text: str| -> str { sel_full(dir, text) },
+        )
+    }
+}
+
+test "native-selective-loading-follows-each-trigger-rule" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, plugrun.Unavailable } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let s = sel_samples(dir)
+        let a = s[0].clone()
+        let b = s[1].clone()
+        let c = s[2].clone()
+        let at60 = sel_note(0, 0, 100, 60, 100, "")
+        sel_fixed(dir, s, "<region> sample=${a} key=60\\n<region> sample=${b} key=62", at60, "2", "-+")
+        let layers = "<region> sample=${a} lovel=1 hivel=80 xfout_lovel=60 xfout_hivel=80\\n<region> sample=${b} lovel=60 hivel=127 xfin_lovel=60 xfin_hivel=80"
+        sel_fixed(dir, s, layers, at60, "0", "-+")
+        sel_fixed(dir, s, layers, sel_note(0, 0, 100, 60, 70, ""), "0", "++")
+        sel_fixed(dir, s, layers, sel_note(0, 0, 100, 60, 80, ""), "0", "-+")
+        let switches = "<region> sample=${a} key=60 sw_lokey=24 sw_hikey=25 sw_last=24 sw_default=24 sw_label=long\\n<region> sample=${b} key=60 sw_lokey=24 sw_hikey=25 sw_last=25 sw_label=short"
+        sel_fixed(dir, s, switches, at60, "0", "+-")
+        let keyed = "${sel_note(1, 0, 20, 25, 100, "")},${sel_note(0, 40, 100, 60, 100, "")}"
+        sel_fixed(dir, s, switches, keyed, "0", "++")
+        sel_fixed(dir, s, switches, sel_note(0, 0, 100, 60, 100, ",\"articulation\":\"Short\""), "0", "++")
+        let turns = "<region> sample=${a} key=60 seq_length=3 seq_position=1\\n<region> sample=${b} key=60 seq_length=3 seq_position=2\\n<region> sample=${c} key=60 seq_length=3 seq_position=3"
+        sel_fixed(dir, s, turns, at60, "0", "+++")
+        let release = "<region> sample=${a} key=60\\n<region> sample=${b} key=60 trigger=release\\n<region> sample=${c} key=64 trigger=release"
+        sel_fixed(dir, s, release, at60, "0", "++-")
+        sel_fixed(dir, s, "<region> sample=${a} key=40\\n<region> sample=${b} key=41", at60, "0", "--")
+        let bent = sel_note(0, 0, 100, 60, 100, ",\"bendCents\":{\"from\":0,\"to\":700,\"ticks\":50}")
+        sel_fixed(dir, s, "<region> sample=${a} key=60\\n<region> sample=${b} key=67", bent, "0", "+-")
+        let two: Vec<str> = []
+        two.push(sel_track("<region> sample=${a} key=60 group=1 off_by=2\\n<region> sample=${b} key=61", sel_note(0, 0, 300, 60, 100, ""), "0", "false"))
+        two.push(sel_track("<region> sample=${c} key=50 group=2 off_time=0.001\\n<region> sample=${b} key=51", sel_note(0, 100, 100, 50, 100, ""), "0", "false"))
+        let choked = sel_score(s, two)
+        assert sel_unloaded(dir, choked, "ms0") == "+-"
+        assert sel_unloaded(dir, choked, "ms1") == "+-"
+        assert sel_selective(dir, choked) == sel_full(dir, choked)
+        let quiet = sel_one(s, "<region> sample=${a} key=60\\n<region> sample=${b} key=61", at60, "0", "true")
+        assert sel_unloaded(dir, quiet, "ms0") == "+-"
+        assert sel_selective(dir, quiet) == sel_full(dir, quiet)
+    }
+}
+
+test "native-selective-loading-stays-strict-and-follows-edits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, plugrun.Unavailable } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let s = sel_samples(dir)
+        let regions = "<region> sample=${s[0]} key=60\\n<region> sample=${s[1]} key=62"
+        let first = sel_note(0, 0, 100, 60, 100, "")
+        let added = sel_note(1, 200, 100, 62, 100, "")
+        let before = sel_one(s, regions, first, "0", "false")
+        let after = sel_one(s, regions, "${first},${added}", "0", "false")
+        assert sel_unloaded(dir, before, "ms0") == "+-"
+        assert sel_unloaded(dir, after, "ms0") == "++"
+        assert renderinputs.material(dir, dir, sel_parse(before), 48000u64) != renderinputs.material(dir, dir, sel_parse(after), 48000u64)
+        match renderinputs.collect(dir, dir, sel_parse(before), 48000u64) {
+            .Ok(stale) => {
+                assert stale.memory_bytes == 700u64 * 8u64
+                assert sel_render(sel_parse(after), stale) == "render: DEVICE: MISSING_INPUT: stock.multisampler region sample ${s[1]} is needed but was not loaded"
+            },
+            .Err(e) => std.test.fail_msg(e),
+        }
+        let gone = std.enc.hex_32(std.crypto.sha256(sel_wav(48000u64, 9u64, 1u64).view_of()))
+        let broken = sel_put(dir, sel_wav(48000u64, 50u64, 1u64).view_of())
+        let junk_bytes: Vec<u8> = Vec.filled<u8>(40u64, 7u8)
+        let junk = sel_put(dir, junk_bytes.view_of())
+        try { std.sys.Fs.write(std.path.join(std.path.join(dir, "assets"), broken), sel_wav(48000u64, 51u64, 1u64))? } catch {
+            std.sys.IoError { .. } => std.test.fail_msg("write"),
+        }
+        let listed: Vec<str> = [s[0].clone(), gone.clone(), broken.clone(), junk.clone()]
+        let bads: Vec<str> = [gone.clone(), broken.clone(), junk.clone(), "no-such-sample", "gen/nothing.wav"]
+        for i in 0..bads.len() {
+            let text = sel_one(listed, "<region> sample=${s[0]} key=60\\n<region> sample=${bads[i]} key=90", first, "0", "false")
+            let full = sel_full(dir, text)
+            assert full.starts_with("collect:")
+            assert sel_selective(dir, text) == full
+        }
+    }
+}

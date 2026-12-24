@@ -141,11 +141,11 @@ priv fn add_pcm(mut inputs: Inputs, key: str, move left: Vec<f32>, move right: V
     .Ok(idx)
 }
 
-priv fn add_bank(mut inputs: Inputs, key: str, move left: Vec<f32>, move right: Vec<f32>, rate: u64, name: str, move regions: std.json.Value) -> Result<u64, str> {
+priv fn add_bank(mut inputs: Inputs, key: str, move left: Vec<f32>, move right: Vec<f32>, full: u64, rate: u64, name: str, move regions: std.json.Value) -> Result<u64, str> {
     let frames = left.len()
     charge(mut inputs, (frames + right.len()) * 4u64)?
     let idx: u64 = inputs.pcms.len()
-    inputs.pcms.push(Pcm { key: key.clone(), left: [], right: [], rate: rate, source_rate: rate, source_frames: frames, name: name.clone(), regions: .Some(regions) })
+    inputs.pcms.push(Pcm { key: key.clone(), left: [], right: [], rate: rate, source_rate: rate, source_frames: full, name: name.clone(), regions: .Some(regions) })
     inputs.banks.push(sampler.Bank.single(left, right))
     inputs.bank_pcms.push(idx)
     .Ok(idx)
@@ -210,6 +210,7 @@ priv struct LoadedSample {
 }
 
 priv struct Placement {
+    unloaded: bool,
     name: str,
     base: u64,
     frames: u64,
@@ -855,6 +856,177 @@ priv fn load_sample(dir: str, score: std.json.Value, source: SfzSource, name: st
     .Ok(LoadedSample { name: name.clone(), source_rate: res.0, left: res.2, right: res.3 })
 }
 
+priv struct Reach {
+    device: str,
+    keys: Vec<str>,
+    notes: Vec<sampler.PlanNote>,
+}
+
+priv struct Opened {
+    device: str,
+    source: SfzSource,
+}
+
+priv struct Need {
+    key: str,
+    notes: Vec<sampler.PlanNote>,
+}
+
+priv fn multisamplers(score: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let live: Set<str> = live_device_ids(score)
+    let devices = key(score, "devices", NIL)
+    if devices.is_array() {
+        for i in 0..devices.len() {
+            let dev = row(devices, i, NIL)
+            let id = text(dev, "id")
+            if live.contains(id) && text(dev, "type") == "stock.multisampler" { out.push(id) }
+        }
+    }
+    out
+}
+
+priv fn chain_owners(score: std.json.Value, device: str) -> Set<str> {
+    let owners: Set<str> = Set.new<str>()
+    let chains = key(score, "chains", NIL)
+    if chains.is_array() {
+        for i in 0..chains.len() {
+            let chain = row(chains, i, NIL)
+            let order = key(chain, "order", NIL)
+            if !order.is_array() { continue }
+            for j in 0..order.len() {
+                if row(order, j, NIL).as_str() == .Some(device.clone()) { let _ = owners.insert(text(chain, "owner")) }
+            }
+        }
+    }
+    owners
+}
+
+priv fn expanded_tracks(value: std.json.Value) -> Option<std.json.Value> {
+    match score.expand(value) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn reach_of(score: std.json.Value) -> Option<Vec<Reach>> {
+    let devices = multisamplers(score)
+    let out: Vec<Reach> = Vec.new<Reach>()
+    if devices.len() == 0 { return .Some(out) }
+    let expanded = match expanded_tracks(score) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    for d in 0..devices.len() {
+        let owners = chain_owners(score, devices[d])
+        let seen: Set<str> = Set.new<str>()
+        let keys: Vec<str> = Vec.new<str>()
+        let notes: Vec<sampler.PlanNote> = Vec.new<sampler.PlanNote>()
+        for t in 0..expanded.len() {
+            let track = row(expanded, t, NIL)
+            if !owners.contains(text(track, "id")) { continue }
+            let items = key(track, "notes", NIL)
+            for i in 0..items.len() {
+                let note = row(items, i, NIL)
+                let pitch = key(note, "pitch", NIL).as_u64() ?? 128u64
+                let velocity = key(note, "velocity", NIL).as_u64() ?? 128u64
+                if pitch > 127u64 || velocity > 127u64 { return .None }
+                let articulation = text(note, "articulation")
+                let id: str = "${pitch}:${velocity}:${articulation}"
+                if seen.contains(id) { continue }
+                let _ = seen.insert(id.clone())
+                keys.push(id)
+                notes.push(sampler.PlanNote { start: 0u64, end: 0u64, pitch: pitch.to_u8(), velocity: std.num.max<u64>(velocity, 1u64).to_u8(), articulation })
+            }
+        }
+        keys.sort()
+        out.push(Reach { device: devices[d].clone(), keys, notes })
+    }
+    .Some(out)
+}
+
+priv fn region_list(inspected: std.json.Value) -> std.json.Value {
+    let regions = key(inspected, "regions", NIL)
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..regions.len() {
+        let entry = std.json.object()
+        match row(regions, i, NIL) {
+            .Object { keys, values } => {
+                for k in 0..keys.len() {
+                    if !values[k].is_null() { entry.push(keys[k].clone(), values[k].clone()) }
+                }
+            },
+            _ => {},
+        }
+        out.push(entry.finish())
+    }
+    .List { items: out }
+}
+
+priv fn every(count: u64, value: bool) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity<bool>(count)
+    for _ in 0..count { out.push(value) }
+    out
+}
+
+priv fn needed_names(source: SfzSource, names: Vec<str>, notes: [sampler.PlanNote]) -> Vec<bool> {
+    let inspected = match sfz.inspect(source.sfz) {
+        .Ok(v) => v,
+        .Err(_) => return every(names.len(), true),
+    }
+    let regions = region_list(inspected)
+    let device = match sampler.open("stock.multisampler", std.json.object().finish(), 48000u64) {
+        .Ok(v) => v,
+        .Err(_) => return every(names.len(), true),
+    }
+    match sampler.set_regions_json(mut device, regions) {
+        .Ok(_) => {},
+        .Err(_) => return every(names.len(), true),
+    }
+    let hits = sampler.reachable_regions(mut device, notes)
+    if hits.len() != regions.len() { return every(names.len(), true) }
+    let at: Map<str, u64> = Map.new()
+    for i in 0..names.len() { at.insert(names[i].clone(), i) }
+    let out = every(names.len(), false)
+    for i in 0..hits.len() {
+        if !hits[i] { continue }
+        match at.lookup(text(row(regions, i, NIL), "sample")) {
+            .Some(n) => out[n] = true,
+            .None => return every(names.len(), true),
+        }
+    }
+    out
+}
+
+priv fn probe_sample(dir: str, score: std.json.Value, source: SfzSource, name: str, rate: u64) -> Result<u64, str> needs { std.sys.Fs } {
+    if name.starts_with("gen/") {
+        return .Ok(resampled_frames(builtin_sample_frames(name)?, GEN_RATE, rate))
+    }
+    if source.pack_files.is_object() {
+        let bytes = pack_bytes(source.pack_files, name)?
+        return probe_bytes(bytes.view_of(), name, rate)
+    }
+    let hash = match hash_of(score, name, source.skip_hash) {
+        .Some(h) => h,
+        .None => return .Err("multisampler: missing sample ${name}"),
+    }
+    let bytes = read_hash(dir, hash, MAX_INPUT_BYTES)?
+    probe_bytes(bytes.view_of(), name, rate)
+}
+
+priv fn probe_bytes(bytes: [u8], name: str, rate: u64) -> Result<u64, str> {
+    match audio_header(bytes) {
+        .Ok(pair) => {
+            if pair.0 > 0u64 && pair.0 <= libraries.MAX_MEDIA_BYTES / 8u64 && pair.1 >= 1u64 && pair.1 <= 384000u64 {
+                return .Ok(resampled_frames(pair.0, pair.1, rate))
+            }
+        },
+        .Err(_) => {},
+    }
+    let decoded = decode_and_resample(bytes, name, rate)?
+    .Ok(decoded.2.len())
+}
+
 priv fn find_placement(placements: Vec<Placement>, name: str) -> Option<u64> {
     for i in 0..placements.len() {
         if placements[i].name == name { return .Some(i) }
@@ -869,7 +1041,7 @@ priv fn list_has(xs: Vec<str>, name: str) -> bool {
     false
 }
 
-priv fn load_multisampler(mut inputs: Inputs, dir: str, score: std.json.Value, source: SfzSource, rate: u64) -> Result<u64, str> needs { std.sys.Fs } {
+priv fn load_multisampler(mut inputs: Inputs, dir: str, score: std.json.Value, source: SfzSource, rate: u64, all: bool, notes: [sampler.PlanNote]) -> Result<u64, str> needs { std.sys.Fs } {
     let combined_key: str = "multisampler:${source.identity}@${rate}"
     match pcm_index(inputs, combined_key) {
         .Some(idx) => return .Ok(idx),
@@ -889,14 +1061,24 @@ priv fn load_multisampler(mut inputs: Inputs, dir: str, score: std.json.Value, s
             names.push(name)
         }
     }
+    let wanted = if all { every(names.len(), true) } else { needed_names(source, names, notes) }
     let loaded: Vec<LoadedSample> = Vec.new<LoadedSample>()
     let placements: Vec<Placement> = Vec.new<Placement>()
     let total: u64 = 0u64
+    let full: u64 = 0u64
     for i in 0..names.len() {
+        if i > 0u64 { full += 16u64 }
+        if !wanted[i] {
+            let frames = probe_sample(dir, score, source, names[i], rate)?
+            full += frames
+            placements.push(Placement { unloaded: true, name: names[i].clone(), base: 0u64, frames: std.num.max<u64>(frames, 1u64), scale: 1.0 })
+            continue
+        }
         let sample = load_sample(dir, score, source, names[i].clone(), rate)?
-        let base = if i == 0u64 { 0u64 } else { total + 16u64 }
+        let base = if loaded.len() == 0u64 { 0u64 } else { total + 16u64 }
         let n = sample.left.len()
-        placements.push(Placement { name: sample.name.clone(), base: base, frames: n, scale: rate.to_f64() / sample.source_rate.to_f64() })
+        full += n
+        placements.push(Placement { unloaded: false, name: sample.name.clone(), base: base, frames: n, scale: rate.to_f64() / sample.source_rate.to_f64() })
         total = base + n
         if total > MAX_INPUT_BYTES / 8u64 || inputs.memory_bytes > MAX_INPUT_BYTES - total * 8u64 {
             return .Err(budget_error())
@@ -918,6 +1100,10 @@ priv fn load_multisampler(mut inputs: Inputs, dir: str, score: std.json.Value, s
         let LoadedSample { name, source_rate, left, right } = move sample
         std.Vec.append_move(mut comb_l, move left)
         std.Vec.append_move(mut comb_r, move right)
+    }
+    if comb_l.len() == 0u64 {
+        comb_l.push(0.0f32)
+        comb_r.push(0.0f32)
     }
     let inspected = match sfz.inspect(source.sfz) {
         .Ok(v) => v,
@@ -995,9 +1181,12 @@ priv fn load_multisampler(mut inputs: Inputs, dir: str, score: std.json.Value, s
         if pl.base > 0u64 {
             out_r.push("base", std.json.Value.from_u64(pl.base))
         }
+        if pl.unloaded {
+            out_r.push("unloaded", .Str { value: sname.clone() })
+        }
         regions_out.push(out_r.finish())
     }
-    add_bank(mut inputs, combined_key, comb_l, comb_r, rate, common_name, move .List { items: regions_out })
+    add_bank(mut inputs, combined_key, comb_l, comb_r, full, rate, common_name, move .List { items: regions_out })
 }
 
 priv struct IrSpec {
@@ -1579,6 +1768,15 @@ pub fn material(home: str, dir: str, score: std.json.Value, rate: u64) -> std.js
             out.push(key(track, "audioClips", NIL).to_owned())
         }
     }
+    match reach_of(score) {
+        .Some(found) => {
+            for i in 0..found.len() {
+                out.push(.Str { value: found[i].device.clone() })
+                for k in 0..found[i].keys.len() { out.push(.Str { value: found[i].keys[k].clone() }) }
+            }
+        },
+        .None => out.push(.Str { value: "every recording" }),
+    }
     .List { items: out }
 }
 
@@ -1613,6 +1811,14 @@ pub fn stamps(home: str, dir: str, score: std.json.Value) -> std.json.Value need
 }
 
 pub fn collect(home: str, dir: str, score: std.json.Value, rate: u64) -> Result<Inputs, str> needs { std.sys.Fs } {
+    collect_reaching(home, dir, score, rate, reach_of(score))
+}
+
+pub fn collect_all(home: str, dir: str, score: std.json.Value, rate: u64) -> Result<Inputs, str> needs { std.sys.Fs } {
+    collect_reaching(home, dir, score, rate, .None)
+}
+
+priv fn collect_reaching(home: str, dir: str, score: std.json.Value, rate: u64, reach: Option<Vec<Reach>>) -> Result<Inputs, str> needs { std.sys.Fs } {
     if rate < 1u64 || rate > 384000u64 {
         return .Err("BAD_RATE: rate must be an integer 1..384000, got ${rate}")
     }
@@ -1712,6 +1918,35 @@ pub fn collect(home: str, dir: str, score: std.json.Value, rate: u64) -> Result<
         add_table(mut inputs, ahash, pidx)?
     }
     let devices = key(score, "devices", NIL)
+    let opened: Vec<Opened> = Vec.new<Opened>()
+    let needs_of: Vec<Need> = Vec.new<Need>()
+    let all = reach is .None
+    if devices.is_array() {
+        for i in 0..devices.len() {
+            let dev = row(devices, i, NIL)
+            let id = text(dev, "id")
+            if !live.contains(id) || text(dev, "type") != "stock.multisampler" { continue }
+            let source = match source_of(home, dir, score, dev) {
+                .Ok(v) => v,
+                .Err(_) => continue,
+            }
+            let wanted_key: str = "multisampler:${source.identity}@${rate}"
+            let at: u64 = needs_of.len()
+            for k in 0..needs_of.len() {
+                if needs_of[k].key == wanted_key { at = k }
+            }
+            if at == needs_of.len() { needs_of.push(Need { key: wanted_key, notes: Vec.new<sampler.PlanNote>() }) }
+            if reach is .Some(found) {
+                for r in 0..found.len() {
+                    if found[r].device != id { continue }
+                    for n in 0..found[r].notes.len() {
+                        needs_of[at].notes.push(sampler.PlanNote { start: 0u64, end: 0u64, pitch: found[r].notes[n].pitch, velocity: found[r].notes[n].velocity, articulation: found[r].notes[n].articulation.clone() })
+                    }
+                }
+            }
+            opened.push(Opened { device: id, source })
+        }
+    }
     if devices.is_array() {
         for i in 0..devices.len() {
             let dev = row(devices, i, NIL)
@@ -1765,15 +2000,27 @@ pub fn collect(home: str, dir: str, score: std.json.Value, rate: u64) -> Result<
                 inputs.samples.push(Sample { id: id.clone(), pcm: pidx, bank: 0, name: "", rate: rate, regions: .None })
                 add_sample_meta(mut inputs, id, "", rate, s_frames)
             } else if typ == "stock.multisampler" {
-                let source = source_of(home, dir, score, dev)?
-                let pidx = load_multisampler(mut inputs, dir, score, source, rate)?
+                let found: u64 = opened.len()
+                for k in 0..opened.len() {
+                    if opened[k].device == id { found = k }
+                }
+                if found == opened.len() {
+                    opened.push(Opened { device: id.clone(), source: source_of(home, dir, score, dev)? })
+                }
+                let wanted_key: str = "multisampler:${opened[found].source.identity}@${rate}"
+                let at: u64 = needs_of.len()
+                for k in 0..needs_of.len() {
+                    if needs_of[k].key == wanted_key { at = k }
+                }
+                if at == needs_of.len() { needs_of.push(Need { key: wanted_key, notes: Vec.new<sampler.PlanNote>() }) }
+                let pidx = load_multisampler(mut inputs, dir, score, opened[found].source, rate, all, needs_of[at].notes.view_of())?
                 let name: str = inputs.pcms[pidx].name.clone()
                 let regions: Option<std.json.Value> = match inputs.pcms[pidx].regions {
                     .Some(v) => .Some(v.clone()),
                     .None => .None,
                 }
                 let bank = pcm_bank(inputs, pidx)
-                let s_frames: u64 = sampler.Bank.frames(inputs.banks[bank])
+                let s_frames: u64 = inputs.pcms[pidx].source_frames
                 inputs.samples.push(Sample { id: id.clone(), pcm: pidx, bank, name: name.clone(), rate: rate, regions: regions })
                 add_sample_meta(mut inputs, id, name, rate, s_frames)
             } else if typ == "stock.convolver" {

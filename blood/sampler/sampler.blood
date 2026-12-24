@@ -316,6 +316,8 @@ pub struct Device {
     regions: Vec<Reg>,
     region_sample_names: Vec<str>,
     region_labels: Vec<str>,
+    unloaded: Vec<str>,
+    missing: u64,
     sample_names: Vec<str>,
     sample_metas: Vec<SampleMeta>,
     samples_l: Vec<Vec<f32>>,
@@ -675,7 +677,12 @@ priv fn load_regions_view(mut d: Device, value: view std.json.Value) -> Result<(
                 let rv = items.get(i)
                 out.push(parse_region(rv)?)
             }
-            set_regions(mut d, move out)
+            set_regions(mut d, move out)?
+            for i in 0..items.len() {
+                let name = v_str_opt(items.get(i), "unloaded")? ?? ""
+                d.unloaded.push(name)
+            }
+            .Ok(())
         },
         _ => .Err("sampler.regions: expected a region array or object with regions"),
     }
@@ -809,6 +816,8 @@ pub fn set_regions(mut d: Device, move regions: Vec<Region>) -> Result<(), str> 
     d.regions = new_regs
     d.region_sample_names = names
     d.region_labels = labels
+    d.unloaded = []
+    d.missing = 0
     d.counters = Vec.with_capacity<SeqCounter>(d.regions.len() * 128)
     d.m_voices.clear()
     d.pending.clear()
@@ -1208,6 +1217,8 @@ pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str>
         regions: [],
         region_sample_names: [],
         region_labels: [],
+        unloaded: [],
+        missing: 0,
         sample_names: [],
         sample_metas: [],
         samples_l: [],
@@ -1307,6 +1318,7 @@ pub fn reset(mut d: Device) {
     d.counters.clear()
     d.has_sw_last = false
     d.sw_last = 0
+    d.missing = 0
     for i in 0..d.regions.len() {
         let r = d.regions.items[i]
         if r.has_sw_default {
@@ -1786,6 +1798,51 @@ priv fn xf_at(x: f64, has_a: bool, a: f64, has_b: bool, b: f64, is_in: bool, gai
     if gain_curve { u } else { std.f64.sqrt(u) }
 }
 
+priv fn region_gain(r: Reg, pitch: u8, vel: u8) -> f64 {
+    let pf = pitch.to_f64()
+    let vf = vel.to_f64()
+    let gain: f64 = 1.0
+    gain *= xf_at(vf, r.has_xfin_lovel, r.xfin_lovel, r.has_xfin_hivel, r.xfin_hivel, true, r.xf_gain)
+    gain *= xf_at(vf, r.has_xfout_lovel, r.xfout_lovel, r.has_xfout_hivel, r.xfout_hivel, false, r.xf_gain)
+    gain *= xf_at(pf, r.has_xfin_lokey, r.xfin_lokey.to_f64(), r.has_xfin_hikey, r.xfin_hikey.to_f64(), true, r.xf_gain)
+    gain *= xf_at(pf, r.has_xfout_lokey, r.xfout_lokey.to_f64(), r.has_xfout_hikey, r.xfout_hikey.to_f64(), false, r.xf_gain)
+    gain
+}
+
+pub fn reachable_regions(mut d: Device, notes: [PlanNote]) -> Vec<bool> {
+    reset_selector(mut d)
+    let switches: [bool; 128] = [false; 128]
+    if d.has_sw_last && d.sw_last < 128 { switches[d.sw_last.to_u64()] = true }
+    for i in 0..notes.len() {
+        if notes[i].articulation.len() > 0 {
+            d.has_sw_last = false
+            articulate(mut d, notes[i].articulation)
+            if d.has_sw_last && d.sw_last < 128 { switches[d.sw_last.to_u64()] = true }
+        }
+        d.has_sw_last = false
+        apply_keyswitch(mut d, notes[i].pitch)
+        if d.has_sw_last && d.sw_last < 128 { switches[d.sw_last.to_u64()] = true }
+    }
+    reset_selector(mut d)
+    let out: Vec<bool> = Vec.with_capacity<bool>(d.regions.len())
+    for ri in 0..d.regions.len() {
+        let r = d.regions.items[ri]
+        let hit = false
+        if !r.has_sw_last || r.sw_last >= 128 || switches[r.sw_last.to_u64()] {
+            for i in 0..notes.len() {
+                let pitch = notes[i].pitch
+                let vel = notes[i].velocity
+                if pitch < r.lokey || pitch > r.hikey || vel < r.lovel || vel > r.hivel { continue }
+                if region_gain(r, pitch, vel) <= 0.0 { continue }
+                hit = true
+                break
+            }
+        }
+        out.push(hit)
+    }
+    out
+}
+
 priv fn find_sample(d: Device, name: str) -> i64 {
     for i in 0..d.sample_names.len() {
         if d.sample_names.items[i] == name { return i.to_i64() }
@@ -1852,6 +1909,10 @@ priv fn remove_m_voice(mut d: Device, idx: u64) {
 }
 
 priv fn start_mvoice(mut d: Device, reg_idx: u64, note_id: u64, pitch: u8, vel: u8, gain: f64, at_frame: u64, release_trigger: bool, expr: Ramp, bend: Ramp, detune: f64, pan: f64) {
+    if reg_idx < d.unloaded.len() && d.unloaded.items[reg_idx].len() > 0 {
+        d.missing = reg_idx + 1
+        return
+    }
     let r = d.regions.items[reg_idx]
     let name = d.region_sample_names.items[reg_idx]
     let si_i = find_sample(d, name)
@@ -1985,8 +2046,6 @@ priv struct SelectedRegion {
 priv fn select_regions(mut d: Device, release_trigger: bool, pitch: u8, vel: u8) -> Vec<SelectedRegion> {
     let hits: Vec<SelectedRegion> = Vec.new<SelectedRegion>()
     let nreg = d.regions.len()
-    let pf = pitch.to_f64()
-    let vf = vel.to_f64()
     for ri in 0..nreg {
         let r = d.regions.items[ri]
         if r.release_trigger != release_trigger { continue }
@@ -1998,11 +2057,7 @@ priv fn select_regions(mut d: Device, release_trigger: bool, pitch: u8, vel: u8)
             let cnt = touch_counter(mut d, r, release_trigger, pitch)
             if (cnt % r.seq_length) + 1 != r.seq_position { continue }
         }
-        let gain: f64 = 1.0
-        gain *= xf_at(vf, r.has_xfin_lovel, r.xfin_lovel, r.has_xfin_hivel, r.xfin_hivel, true, r.xf_gain)
-        gain *= xf_at(vf, r.has_xfout_lovel, r.xfout_lovel, r.has_xfout_hivel, r.xfout_hivel, false, r.xf_gain)
-        gain *= xf_at(pf, r.has_xfin_lokey, r.xfin_lokey.to_f64(), r.has_xfin_hikey, r.xfin_hikey.to_f64(), true, r.xf_gain)
-        gain *= xf_at(pf, r.has_xfout_lokey, r.xfout_lokey.to_f64(), r.has_xfout_hikey, r.xfout_hikey.to_f64(), false, r.xf_gain)
+        let gain: f64 = region_gain(r, pitch, vel)
         if gain <= 0.0 { continue }
         hits.push(SelectedRegion { reg_idx: ri, gain: gain })
     }
@@ -2696,6 +2751,11 @@ priv fn process_multisampler(mut d: Device, mut block: signal.Block, ctx: signal
     }
     d.m_voices.truncate(w)
     d.frame += n
+    if d.missing > 0 {
+        let name = d.unloaded.items[d.missing - 1].clone()
+        d.missing = 0
+        return .Err("MISSING_INPUT: stock.multisampler region sample ${name} is needed but was not loaded")
+    }
     .Ok(())
 }
 pub struct Bank {
