@@ -45,7 +45,14 @@ priv fn fixture() -> std.json.Value needs { std.sys.Fs, std.test.Asserts } {
         std.test.fail_msg("invalid deliverhost fixture")
         return std.json.Value.Null
     }
-    parsed
+    try {
+        contractlist.advised(std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/contract_changes.json")?)?, parsed)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+            std.test.fail_msg("failed to read contract_changes.json")
+            std.json.Value.Null
+        },
+    }
 }
 
 priv fn create_score(home: str, score: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts } {

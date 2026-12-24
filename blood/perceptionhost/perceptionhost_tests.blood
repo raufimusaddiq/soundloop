@@ -112,6 +112,10 @@ priv fn formula_wav() -> Vec<u8> needs { std.test.Asserts } {
     b.into_vec()
 }
 
+priv fn advised(recorded: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    contractlist.advised(std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/contract_changes.json")?)?, recorded)
+}
+
 test "native-perceptionhost-fixture" {
     provide { std.tasks.PoolTasks } {
     provide { plugrun.Unavailable } {
@@ -119,7 +123,7 @@ test "native-perceptionhost-fixture" {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home = temp.path()
-        let data = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/perceptionhost.json")?)?
+        let data = advised(std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/perceptionhost.json")?)?)?
         let score = data.get("score")?
         let revision = match store.create(home, "test", score) {
             .Ok(r) => r,

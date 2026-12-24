@@ -537,6 +537,11 @@ tone raised no complaint. Cymbals are noise by nature: check them in the quietes
 passage they ring into. `diagnose.noiseFloor` does not find this kind of noise; it
 read -107 dBFS on the flute with audible breath.
 
+`probe`, `mix` and `review` report a `hiss` finding (rule `mix.hiss`) only for steady
+noise from 1.5 to 16 kHz that is above -66 dBFS and less than 36 dB under the
+music. No finding does not mean the noise cannot be heard: breath about 33 dB
+under the tone in `formant_wind` gave none, so keep comparing the two probes.
+
 ### Wind and brass voices: harmonics with fixed formants
 
 This recipe gave the most even wind and brass instruments:

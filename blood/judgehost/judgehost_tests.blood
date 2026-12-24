@@ -1,5 +1,18 @@
 namespace judgehost.tests
 
+priv fn advised(recorded: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    contractlist.advised(std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/contract_changes.json")?)?, recorded)
+}
+
+priv fn advised_or_fail(parsed: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.test.Asserts } {
+    try { advised(parsed)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+            std.test.fail_msg("failed to read contract_changes.json")
+            .Null
+        },
+    }
+}
+
 priv fn fixture() -> std.json.Value needs { std.sys.Fs, std.test.Asserts } {
     let text: str = try {
         std.sys.Fs.read_text("../fixtures/blood/judgehost.json")?
@@ -9,10 +22,9 @@ priv fn fixture() -> std.json.Value needs { std.sys.Fs, std.test.Asserts } {
             "{}"
         },
     }
-    match (try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { std.test.fail_msg("invalid fixture JSON")
-            .Null } }) {
-        v => v,
-    }
+    let parsed = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { std.test.fail_msg("invalid fixture JSON")
+        .Null } }
+    advised_or_fail(parsed)
 }
 
 priv fn ok(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
@@ -332,7 +344,7 @@ priv fn cases_fixture() -> std.json.Value needs { std.sys.Fs, std.test.Asserts }
             ""
         },
     }
-    try {
+    let parsed = try {
         std.json.Value.parse(text)?
     } catch {
         std.json.Bad { .. } => {
@@ -340,6 +352,7 @@ priv fn cases_fixture() -> std.json.Value needs { std.sys.Fs, std.test.Asserts }
             .Null
         },
     }
+    advised_or_fail(parsed)
 }
 
 priv fn added_after_recording(name: str) -> bool {
@@ -421,7 +434,7 @@ priv fn song_cases_fixture() -> std.json.Value needs { std.sys.Fs, std.test.Asse
             ""
         },
     }
-    try {
+    let parsed = try {
         std.json.Value.parse(text)?
     } catch {
         std.json.Bad { .. } => {
@@ -429,6 +442,7 @@ priv fn song_cases_fixture() -> std.json.Value needs { std.sys.Fs, std.test.Asse
             .Null
         },
     }
+    advised_or_fail(parsed)
 }
 
 @timeout(secs: 600)

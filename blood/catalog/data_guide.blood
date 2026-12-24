@@ -52,7 +52,7 @@ priv const GUIDE_TOPICS_JSON: str = r####"{
     "question": "Is there unwanted noise in a recording, and what would cleanup remove?",
     "actions": [
       "Run diagnose on the source WAV ID. Compare quiet and active passages. Evidence, thresholds and Welch metadata are included; raw psdDbfs bins require includeSpectrum:true. A harmonic series can be an instrument; do not automatically notch it.",
-      "Try denoise at low strength. Its diagnosis fields describe the INPUT and processing reports changes; run diagnose on the new output for after diagnostics. Compare the new WAV ID against the source at matched level and listen for damaged attacks, quiet words and room tails.",
+      "Try denoise at low strength. Its diagnosis fields describe the INPUT and processing reports changes; run diagnose on the new output for after diagnostics. Compare the new WAV ID against the source at matched level and listen for damaged attacks, quiet words and room tails. Without audio input, run transients and inspect before and after on the same bars and report these as unheard.",
       "If you prefer the result, asset.adopt adds the exported WAV to the library. Point only the intended clips to the new asset with edit."
     ],
     "evidence": "Use the original and processed IDs, measurements and listening observations. A lower noise estimate alone does not show an improvement. Raw spectrum bins are opt-in with includeSpectrum:true.",
@@ -223,7 +223,7 @@ priv const GUIDE_TOPICS_JSON: str = r####"{
     "question": "What competes with the foreground in the same place and time?",
     "actions": [
       "Inspect mix over the specific passage. Band leaders show strong taps, not additive shares of the master. Check overlapping tracks with masking.",
-      "Compare aMaskedByB against bMaskedByA. For simultaneous risk test register or balance; for forward-only risk test spacing and decay. Listen to the same window when possible.",
+      "Compare aMaskedByB against bMaskedByA. For simultaneous risk test register or balance; for forward-only risk test spacing and decay. Listen to the same window when possible. Without audio input, keep to the masking and contribution numbers and report audibility as not proven.",
       "For speaker breakup, run translation with detailed:true on the same passage. Compare per-channel tones and true peaks with the mono fold-down. Use mix with monoTones:true on that range. Compare the same note across taps and master.mastering.monoTones; confirm candidates with contribution. A playback filter cannot predict hardware distortion.",
       "For a narrow peak compare nearby notes, then adjust excitation or resonance upstream. Check tuning, phase and timing before applying broad EQ.",
       "Recheck after dynamics processing. If the limiter needs extreme input trim, fix upstream gain first. master.mastering reports crest and transient loss, sustained limiting and the premaster/master alignment it measured.",
@@ -326,11 +326,11 @@ priv const GUIDE_TOPICS_JSON: str = r####"{
   "acoustic": {
     "question": "Should a real instrument be a recording or PsychoScript, and how do I build one that is believable?",
     "actions": [
-      "Choose the source first and offer the choice to the user. For realistic acoustic instruments prefer recordings when external material is allowed: in a listening comparison of one orchestral score made both ways, the recordings were preferred. Check the licence, ask before a large download, then import the SFZ with its WAV or FLAC files and probe it.",
+      "Choose the source first and offer the choice to the user. For realistic acoustic instruments prefer recordings when external material is allowed: in a listening comparison of one orchestral score made both ways, the recordings were preferred. Check the licence, ask before a large download, then import the SFZ with its WAV or FLAC files and probe it. A folder of single-note recordings without an SFZ: the command line soundloop import-instrument SESSION FOLDER... builds one. It places only recordings whose note it is certain of and lists the rest in needsNote; give their notes with --note from the library's documentation. Then run the range test before arranging: probe with test:{\"from\":\"C3\",\"to\":\"C6\",\"velocities\":[40,80,120]} on the track or the stock.multisampler asset, and act on its findings.",
       "Use PsychoScript for synths, textures, effects and special colours, or when recordings are not allowed. Never ship an untouched default preset either way.",
       "Winds and brass in PsychoScript: add 24 to 40 harmonics, multiply them by formants that stay at fixed Hz for every pitch, and let the treble roll-off open with dynamics. The formant_wind example does this for 1230 operations per voice.",
       "Breath, bow and cymbal noise is easily heard as hiss in solo passages. Probe twice, once with the tone at 0 and once with the noise at 0, and compare levels.rmsDbfs. Noise 30 dB below the tone was heard as hiss on a flute; 41 dB below was not a problem in the measurements. Start 40 to 50 dB below, louder only in the first 30 ms.",
-      "Do not rely on diagnose.noiseFloor for this: it read -107 dBFS on the flute with audible breath, because it looks at the quietest part of the spectrum."
+      "Do not rely on diagnose.noiseFloor for this: it read -107 dBFS on the flute with audible breath, because it looks at the quietest part of the spectrum. probe, mix and review report a hiss finding (rule mix.hiss) only for steady noise from 1.5 to 16 kHz that is above -66 dBFS and less than 36 dB under the music. No finding does not mean the noise cannot be heard: breath about 33 dB under the tone in formant_wind gave none, so keep comparing the two probes."
     ],
     "evidence": "Compare harmonics in probe at three pitches and two velocities: the formant peak should stay at the same Hz, and louder notes should be brighter. Realism needs a listener.",
     "tools": [
@@ -425,7 +425,8 @@ priv const GUIDE_TOPICS_JSON: str = r####"{
       "A loop costs its body times its count, a helper costs its body at every call, and both sides of an if count. Players multiply with voices: 8 saw players with tuning and vibrato cost 2448 per voice, 19992 at polyphony 8.",
       "Cheaper harmonics: one sine and one cosine, then next = 2*cos*now - before. 16 harmonics cost 637 this way and 1397 with a Math.sin each.",
       "Helpers take at most 8 arguments and cannot use p, s, v or d. Split the helper or compute values in voice first.",
-      "Too little polyphony cuts the oldest note with a click, even when it is only in its release. Use notes held at once + notes still ringing: chord size * 2 when chords follow each other within the release, or notes per second * release seconds + 1. Four-note chords with a 0.3 s release clicked at polyphony 4 to 7 and were clean at 8. Eight notes per second with a 1 s release needed 9."
+      "Too little polyphony cuts the oldest note with a click, even when it is only in its release. Use notes held at once + notes still ringing: chord size * 2 when chords follow each other within the release, or notes per second * release seconds + 1. Four-note chords with a 0.3 s release clicked at polyphony 4 to 7 and were clean at 8. Eight notes per second with a 1 s release needed 9.",
+      "After composing, probe, mix, review and bounce report stolenVoices with the polyphony that would be enough when a still audible voice was cut off. Raise const polyphony to that value or shorten the release."
     ],
     "costs": {
       "number, name, v.x, s.x, each operator": 1,
