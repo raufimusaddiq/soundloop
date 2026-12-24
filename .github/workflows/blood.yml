@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RUSTUP_TOOLCHAIN: "1.93.1"
+
 jobs:
   lint:
     runs-on: ubuntu-24.04
@@ -18,11 +21,27 @@ jobs:
           persist-credentials: false
       - name: Preserve shipped guidance and check temporary plans at cutover
         run: tools/check-guidance
-      - name: Install Blood 0.0.19
+      - name: Check the version pins match package.json and workspace.blood
+        run: tools/release-versions --check
+      - name: Install pinned Rust compiler for plugin tests
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version --verbose
+      - name: Download pinned legacy release binary for the rollback drill
         working-directory: ${{ runner.temp }}
         run: |
-          curl -fsSL --retry 3 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz
-          echo '1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  blood.tar.gz' | sha256sum -c -
+          curl -fsSL --retry 3 -o legacy.tar.gz https://github.com/raufimusaddiq/soundloop/releases/download/v0.1.0/soundloop-0.1.0-linux-x64.tar.gz
+          echo '84ac605d3fa21b92e8f69eee2cd3da49f6a0b90ebe9ca7329108a450db39e695  legacy.tar.gz' | sha256sum -c -
+          mkdir legacy
+          tar -xzf legacy.tar.gz -C legacy
+          echo "SOUNDLOOP_PEER=$RUNNER_TEMP/legacy/soundloop-0.1.0-linux-x64/soundloop" >> "$GITHUB_ENV"
+      - name: Install pinned Blood compiler
+        working-directory: ${{ runner.temp }}
+        run: |
+          version="$($GITHUB_WORKSPACE/tools/release-versions blood)"
+          echo "blood version $version"
+          curl -fsSL --retry 3 -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-linux-x86_64.tar.gz"
+          echo "$($GITHUB_WORKSPACE/tools/release-versions blood-sha256)  blood.tar.gz" | sha256sum -c -
           mkdir blood
           tar -xzf blood.tar.gz -C blood
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
@@ -41,7 +60,7 @@ jobs:
       - name: Test and lint first-party Blood packages
         run: |
           mkdir "$RUNNER_TEMP/native-path"
-          for tool in bash sh env git tar diff grep mkdir rm mktemp dirname find tr paste xargs chmod cat sort head sed ln file mv sha256sum ld as ar gcc realpath pwd clang ld.lld; do
+          for tool in bash sh env git tar diff grep mkdir rm mktemp dirname find tr paste xargs chmod cat sort head sed ln file mv sha256sum ld as ar gcc realpath pwd clang ld.lld rustc rustup cp strip sleep; do
             ln -s "$(type -P "$tool")" "$RUNNER_TEMP/native-path/$tool"
           done
           export PATH="$RUNNER_TEMP/blood:$RUNNER_TEMP/native-path"
@@ -50,3 +69,12 @@ jobs:
         run: |
           export PATH="$RUNNER_TEMP/blood:$RUNNER_TEMP/native-path"
           tools/check-candidate
+
+      - name: Stage the native release archive and run the offline smoke check
+        run: |
+          tools/release-stage --out "$RUNNER_TEMP/release" artifacts
+          tools/release-test-plugins "$RUNNER_TEMP/test-plugins"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap python3
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          tools/release-smoke "$RUNNER_TEMP/release/soundloop-$(tools/release-versions app)-linux-x64.tar.gz" --plugins "$RUNNER_TEMP/test-plugins"

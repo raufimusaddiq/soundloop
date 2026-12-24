@@ -90,6 +90,17 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## Blood compiler runtime and standard library
+
+The native `soundloop` binary embeds the Blood 0.0.19 compiler runtime and standard
+library from [anomalyco/blood](https://github.com/anomalyco/blood/tree/v0.0.19)
+(commit `2d107f137191b2c89b36998034017627a48fbf34`, MIT License, Copyright (c)
+2026 Anomaly). Its notices are kept unmodified in `tools/notices/` and staged under
+`notices/` in the archive: `blood-LICENSE.txt`,
+`blood-THIRD-PARTY-NOTICES.md` and `blood-UNICODE-LICENSE.txt`. The vendored
+PsychoScript package is covered by the PsychoScript MIT notice in
+`tools/notices/psychoscript-LICENSE.txt`.
+
 ## Vendored Blood sources
 
 `tools/blood-deps` stages the native rewrite's third-party Blood packages into

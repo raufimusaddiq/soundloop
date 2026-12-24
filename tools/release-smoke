@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+usage() { echo "Usage: tools/release-smoke ARCHIVE --plugins DIR" >&2; exit 2; }
+archive=""
+plugins=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --plugins) [[ $# -ge 2 ]] || usage; plugins="$2"; shift 2 ;;
+    -h|--help) echo "Usage: tools/release-smoke ARCHIVE --plugins DIR"; exit 0 ;;
+    -*) usage ;;
+    *) if [[ -z $archive ]]; then archive="$1"; shift; else usage; fi ;;
+  esac
+done
+[[ -n $archive && -f $archive ]] || usage
+[[ -n $plugins && -d $plugins ]] || { echo "release-smoke: --plugins must name the test plugin directory" >&2; exit 2; }
+plugins="$(cd "$plugins" && pwd)"
+command -v python3 >/dev/null || { echo "release-smoke: python3 is required to check JSON" >&2; exit 1; }
+command -v bwrap >/dev/null || { echo "release-smoke: bubblewrap (bwrap) is required to prove no network" >&2; exit 1; }
+if [[ -f "$(dirname "$archive")/SHA256SUMS.txt" ]]; then
+  ( cd "$(dirname "$archive")" && sha256sum -c --ignore-missing SHA256SUMS.txt )
+fi
+root="$(mktemp -d "${TMPDIR:-/tmp}/soundloop-smoke.XXXXXX")"
+trap 'chmod -R u+w "$root" 2>/dev/null || true; rm -rf -- "$root"' EXIT
+tar -xzf "$archive" -C "$root"
+bundle="$(find "$root" -mindepth 1 -maxdepth 1 -type d -name 'soundloop-*-linux-x64' | head -n1)"
+[[ -n $bundle ]] || { echo "release-smoke: archive has no soundloop-*-linux-x64 bundle" >&2; exit 1; }
+( cd "$bundle" && sha256sum -c --quiet CHECKSUMS.sha256 )
+bin="$bundle/soundloop"
+for f in "$bin" "$bundle/clap-host" "$bundle/vst3-host" "$bundle/LICENSE" "$bundle/THIRD_PARTY.md" "$bundle/notices/blood-LICENSE.txt" "$bundle/notices/blood-THIRD-PARTY-NOTICES.md" "$bundle/notices/blood-UNICODE-LICENSE.txt" "$bundle/skills/soundloop/SKILL.md" "$bundle/skills/soundloop/references/sound-design.md"; do
+  [[ -x $f || -s $f ]] || { echo "release-smoke: missing $f" >&2; exit 1; }
+  [[ -x $f ]] || [[ -s $f ]] || { echo "release-smoke: empty $f" >&2; exit 1; }
+done
+run_dir="$root/run"
+home_dir="$root/home"
+mkdir -p "$run_dir" "$home_dir" "$root/tmp"
+
+run_app() {
+  local outfile="$1"; shift
+  env -i HOME="$home_dir" TMPDIR="$root/tmp" SOUNDLOOP_HOME="$home_dir/.soundloop" PATH= SOUNDLOOP_PLUGIN_PATH="$plugins" \
+    "$(command -v bwrap)" --unshare-net --dev-bind / / --chdir "$run_dir" "$bin" "$@" >"$outfile"
+}
+json_check() {
+  python3 - "$@" <<'PY'
+import json, sys
+path, *expr = sys.argv[1:]
+value = json.load(open(path))
+for key in expr:
+    value = value[key]
+print(value)
+PY
+}
+run_app "$root/help.txt" help
+grep -q 'soundloop <command>' "$root/help.txt" || { echo "release-smoke: help failed" >&2; exit 1; }
+run_app "$root/guide.json" guide
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d["topics"], list) and d["topics"]' "$root/guide.json"
+run_app "$root/workflow.json" workflow
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert any(s["tool"]=="bounce" for s in d["stages"])' "$root/workflow.json"
+
+score='return {version:1,bpm:120,patterns:[{id:"p",length:960,notes:[{id:"n",at:0,duration:48,pitch:60,velocity:100}]}],tracks:[{id:"lead",name:"lead",clips:[{pattern:"p",at:0,repeats:1,transpose:0}]}]}'
+run_app "$root/create.json" create "$score"
+session="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["session"] and d["revision"]; print(d["session"])' "$root/create.json")"
+run_app "$root/plan.json" plan "{\"session\":\"${session}\"}"
+frames="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["frames"] > 0; print(d["frames"])' "$root/plan.json")"
+run_app "$root/bounce.json" bounce "{\"session\":\"${session}\"}"
+audio="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert len(d["id"])==64 and d["frames"]==int(sys.argv[2]); print(d["id"])' "$root/bounce.json" "$frames")"
+[[ -s "$home_dir/.soundloop/sessions/$session/exports/$audio.wav" ]] || { echo "release-smoke: bounce did not write WAV" >&2; exit 1; }
+run_app "$root/sheet.json" sheet "{\"session\":\"${session}\",\"audio\":\"${audio}\",\"textOnly\":true}"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["waveform"]["frames"]==int(sys.argv[2])' "$root/sheet.json" "$frames"
+run_app "$root/verify.json" verify "{\"session\":\"${session}\",\"audio\":\"${audio}\",\"limits\":{\"maxTruePeakDbtp\":0}}"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d, list) and d and d[0]["status"] in ("pass","fail")' "$root/verify.json"
+run_app "$root/deliver.json" deliver "{\"session\":\"${session}\",\"audio\":\"${audio}\"}"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["revision"] and d["audio"]==sys.argv[2] and "ready" in d' "$root/deliver.json" "$audio"
+
+run_app "$root/scan.json" plugins.scan '{}'
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("total",0) >= 3 and any("testgain" in p["id"] for p in d["plugins"])' "$root/scan.json"
+run_app "$root/list.json" plugins.list '{}'
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["total"] >= 3' "$root/list.json"
+
+printf '%s\n%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"capabilities","arguments":{}}}' > "$root/mcp-in.jsonl"
+env -i HOME="$home_dir" TMPDIR="$root/tmp" SOUNDLOOP_HOME="$home_dir/.soundloop" PATH= SOUNDLOOP_PLUGIN_PATH="$plugins" \
+  "$(command -v bwrap)" --unshare-net --dev-bind / / --chdir "$run_dir" "$bin" mcp <"$root/mcp-in.jsonl" >"$root/mcp-out.jsonl"
+python3 -c 'import json,sys
+lines=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+assert len(lines)==2
+assert lines[0]["id"]==1 and lines[0]["result"]["serverInfo"]["name"]=="soundloop"
+assert lines[1]["id"]==2 and "content" in lines[1]["result"]
+' "$root/mcp-out.jsonl"
+echo "smoke ok: help guide workflow create plan bounce sheet verify deliver plugins mcp"
