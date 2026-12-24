@@ -173,24 +173,51 @@ pub fn principal_hz(found: Spectrum, low_hz: f64, high_hz: f64) -> Option<f64> {
     .None
 }
 
-pub fn struck_without_fundamental(mono: [f32], rate: u64, pitch: Pitch) -> bool {
-    pitch.unsteadiness > 0.04 && missing_fundamental(mono, rate, pitch)
+pub const SURE: f64 = 0.9
+
+pub fn harmonic_fit(mono: [f32], rate: u64, hz: f64, struck: bool, swing_cents: f64) -> f64 {
+    let .Some(found) = spectrum(mono, mono, rate) else { return 0.0 }
+    if hz < found.resolution_hz * 4.0 { return 0.0 }
+    let lowest = std.num.max<u64>(2, std.f64.floor(25.0 / found.bin_hz).to_u64())
+    let strongest = 0.0
+    for i in lowest..found.power.len() { strongest = std.f64.max(strongest, found.power[i]) }
+    if strongest <= 0.0 { return 0.0 }
+    if struck && strength(found, hz) < strongest * 0.01 { return 0.0 }
+    let drift = if struck { 0.0 } else { std.f64.pow(2.0, swing_cents / 2400.0) - 1.0 }
+    let relative = std.f64.min(0.04, 0.015 + drift)
+    let reach = std.num.max<u64>(1, std.f64.floor(found.resolution_hz * 4.0 / found.bin_hz).to_u64())
+    let all = 0.0
+    let fitting = 0.0
+    let i = lowest
+    while i + 1 < found.power.len() {
+        let here = found.power[i]
+        if here >= strongest * 0.00316 && here >= found.power[i - 1] && here >= found.power[i + 1] {
+            let top = true
+            for j in (if i > reach { i - reach } else { 0 })..=std.num.min<u64>(found.power.len() - 1, i + reach) {
+                if found.power[j] > here { top = false }
+            }
+            if top {
+                let at = i.to_f64() * found.bin_hz
+                let times = std.f64.floor(at / hz + 0.5)
+                let slack = std.f64.max(std.f64.min(relative * times * hz, hz * 0.2), found.resolution_hz)
+                all += here
+                if times >= 1.0 && std.f64.abs(at - times * hz) <= slack { fitting += here }
+            }
+        }
+        i += 1
+    }
+    if all > 0.0 { fitting / all } else { 0.0 }
 }
 
-pub fn missing_fundamental(mono: [f32], rate: u64, pitch: Pitch) -> bool {
-    let .Some(found) = spectrum(mono, mono, rate) else { return false }
+priv fn peak_refined(mono: [f32], rate: u64, hz: f64) -> f64 {
+    let .Some(found) = spectrum(mono, mono, rate) else { return hz }
+    if found.resolution_hz * 10.0 > hz { return hz }
     let strongest = 0.0
     for i in 0..found.power.len() { strongest = std.f64.max(strongest, found.power[i]) }
-    strength(found, pitch.hz) < strongest * 0.001
-}
-
-pub fn explains_strong_peak(mono: [f32], rate: u64, pitch: Pitch) -> bool {
-    let .Some(found) = spectrum(mono, mono, rate) else { return true }
-    let .Some(low) = principal_hz(found, 30.0, 2000.0) else { return true }
-    let times = low / pitch.hz
-    let whole = std.f64.floor(times + 0.5)
-    if whole == 1.0 { return std.f64.abs(times - 1.0) < 0.06 }
-    whole >= 2.0 && whole <= 4.0 && std.f64.abs(times - whole) < 0.015 * whole && !missing_fundamental(mono, rate, pitch)
+    if strength(found, hz) < strongest * 0.1 { return hz }
+    let .Some(near) = strongest_hz(found, hz * 0.98, hz * 1.02) else { return hz }
+    if std.f64.abs(cents(near, hz)) > 30.0 { return hz }
+    near
 }
 
 pub fn detect(mono: [f32], rate: u64, expected: Option<f64>) -> Option<Pitch> {
@@ -238,7 +265,8 @@ pub fn detect(mono: [f32], rate: u64, expected: Option<f64>) -> Option<Pitch> {
     if kept == 0 { return .None }
     let hz = settled_octave(mono, rate, middle * std.f64.pow(2.0, sum / kept.to_f64() / 1200.0))
     let spread = quantile(offsets, 0.9) - quantile(offsets, 0.1)
-    .Some(Pitch { hz, unsteadiness: median(dips), vibrato_cents: spread })
+    let exact = if spread < 6.0 { peak_refined(mono, rate, hz) } else { hz }
+    .Some(Pitch { hz: exact, unsteadiness: median(dips), vibrato_cents: spread })
 }
 
 pub fn quantile(values: [f64], share: f64) -> f64 {

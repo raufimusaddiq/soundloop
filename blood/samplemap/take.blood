@@ -1,5 +1,12 @@
 namespace samplemap
 
+@derive(Copy)
+pub struct Reading {
+    pub hz: f64
+    pub confidence: f64
+    pub steady: bool
+}
+
 pub struct Take {
     pub file: str
     pub tags: Tags
@@ -7,9 +14,12 @@ pub struct Take {
     pub kind: Kind
     pub hz: Option<f64>
     pub periodic: bool
+    pub sure: bool
+    pub readings: Vec<Reading>
     pub vibrato_cents: f64
     pub seconds: f64
     pub onset_s: f64
+    pub early_db: f64
     pub loud_db: f64
     pub noise_dbfs: f64
     pub snr_db: f64
@@ -43,6 +53,41 @@ priv fn clipped_runs(audio: wav.Audio) -> u64 {
         }
     }
     runs
+}
+
+priv fn readings_of(mono: [f32], rate: u64, pitch: Option<insttest.Pitch>, struck: bool) -> Vec<Reading> {
+    let out: Vec<Reading> = []
+    if pitch is .Some(p) {
+        let fit = insttest.harmonic_fit(mono, rate, p.hz, struck, p.vibrato_cents)
+        out.push(Reading { hz: p.hz, confidence: if p.unsteadiness <= insttest.PERIODIC { fit } else { fit * 0.5 }, steady: true })
+    }
+    if insttest.spectrum(mono, mono, rate) is .Some(s) && insttest.principal_hz(s, 30.0, 2000.0) is .Some(low) {
+        if out.is_empty() || std.f64.abs(insttest.hz_midi(low) - insttest.hz_midi(out[0].hz)) > 0.5 {
+            let fit = insttest.harmonic_fit(mono, rate, low, struck, 0.0)
+            out.push(Reading { hz: low, confidence: std.f64.min(0.5, fit), steady: false })
+        }
+    }
+    out
+}
+
+priv fn held_level(channels: [Vec<f32>], rate: u64, onset: u64, looped: Option<Loop>) -> f64 {
+    let frames = channels[0].len()
+    let last = channels.len() - 1
+    let from = std.num.min<u64>(onset + rate * 3 / 20, frames - 1)
+    let until = from + rate * 4
+    let sum = 0.0
+    let count = 0u64
+    let at = from
+    for _ in from..until {
+        if looped is .Some(found) && at >= found.end { at = found.start }
+        if at >= frames { break }
+        let l = channels[0][at].to_f64()
+        let r = channels[last][at].to_f64()
+        sum += (l * l + r * r) * 0.5
+        count += 1
+        at += 1
+    }
+    if count == 0 { 0.0 } else { std.f64.sqrt(sum / count.to_f64()) }
 }
 
 pub fn take(file: str, tags: Tags, move audio: wav.Audio) -> Result<Take, str> {
@@ -96,25 +141,36 @@ pub fn take(file: str, tags: Tags, move audio: wav.Audio) -> Result<Take, str> {
     }
     let hz: Option<f64> = .None
     let periodic = false
+    let sure = false
     let vibrato = 0.0
-    if insttest.detect(mono[from..until], rate, named) is .Some(p) {
-        if p.unsteadiness <= insttest.PERIODIC && !(kind == .Struck && named.is_none() && !insttest.explains_strong_peak(mono[from..until], rate, p)) && !(kind != .Sustain && insttest.struck_without_fundamental(mono[from..until], rate, p)) {
-            hz = .Some(p.hz)
-            periodic = true
+    let pitch = insttest.detect(mono[from..until], rate, named)
+    let steady: Option<f64> = .None
+    if pitch is .Some(p) {
+        if p.unsteadiness <= insttest.PERIODIC {
+            steady = .Some(p.hz)
             vibrato = p.vibrato_cents
         }
     }
-    if !periodic && insttest.spectrum(mono[from..until], mono[from..until], rate) is .Some(s) {
-        let near: Option<f64> = match named {
-            .Some(n) => .Some(n),
-            .None => insttest.principal_hz(s, 30.0, 2000.0),
+    let readings = readings_of(mono[from..until], rate, pitch, kind != .Sustain)
+    if steady is .Some(found) {
+        sure = !readings.is_empty() && readings[0].confidence >= insttest.SURE
+        let agrees = match named {
+            .Some(n) => std.f64.abs(insttest.hz_midi(found) - insttest.hz_midi(n)) <= 0.6,
+            .None => false,
         }
-        if near is .Some(n) { hz = insttest.strongest_hz(s, n * 0.95, n * 1.05) }
+        if sure || agrees {
+            hz = steady
+            periodic = true
+        }
+    }
+    if !periodic && named is .Some(n) && insttest.spectrum(mono[from..until], mono[from..until], rate) is .Some(s) {
+        hz = insttest.strongest_hz(s, n * 0.95, n * 1.05)
     }
     let loud = 0.0
+    let early = 0.0
     if kind == .Sustain {
         let low = std.num.min<u64>(onset + rate * 3 / 20, stop - 1)
-        loud = insttest.rms(audio.channels[0].view_of(), audio.channels[last].view_of(), low, std.num.min<u64>(stop, onset + rate * 2))
+        early = insttest.rms(audio.channels[0].view_of(), audio.channels[last].view_of(), low, std.num.min<u64>(stop, onset + rate * 2))
     } else {
         let step = rate / 100
         let width = rate / 20
@@ -159,12 +215,13 @@ pub fn take(file: str, tags: Tags, move audio: wav.Audio) -> Result<Take, str> {
             }
         }
     }
+    if kind == .Sustain { loud = held_level(cut.view_of(), rate, onset - start, looped) } else { early = loud }
     let bytes = wav.encode(wav.Audio { rate, channels: cut }, "pcm24")?
     let noise = insttest.db(quietest)
     .Ok(Take {
-        file: file.clone(), tags: tags, group: group_of(file, tags), kind, hz, periodic, vibrato_cents: vibrato,
+        file: file.clone(), tags: tags, group: group_of(file, tags), kind, hz, periodic, sure, readings, vibrato_cents: vibrato,
         seconds: length.to_f64() / rate.to_f64(), onset_s: onset.to_f64() / rate.to_f64(),
-        loud_db: insttest.db(loud), noise_dbfs: noise, snr_db: insttest.db(loud) - noise,
+        early_db: insttest.db(early), loud_db: insttest.db(loud), noise_dbfs: noise, snr_db: insttest.db(loud) - noise,
         clipped, looped, bytes,
     })
 }

@@ -1071,8 +1071,21 @@ pub fn run() -> u8 needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.St
     if command == "import-instrument" {
         let folders: Vec<str> = Vec.new<str>()
         let pattern = ""
+        let notes = std.json.object()
         let i = 2u64
         while i < argv.len() {
+            if argv[i] == "--note" {
+                let pair = if i + 1u64 < argv.len() { argv[i + 1u64].clone() } else { "" }
+                let at = pair.len()
+                while at > 0 && pair.byte(at - 1) != '=' { at -= 1 }
+                if at < 2 || at == pair.len() {
+                    emit_error(local_usage_error(command))
+                    return 1u8
+                }
+                notes.push(pair[0..at - 1].clone(), vstr(pair[at..pair.len()].clone()))
+                i += 2u64
+                continue
+            }
             if argv[i] == "--pattern" && i + 1u64 < argv.len() {
                 pattern = argv[i + 1u64].clone()
                 i += 2u64
@@ -1089,6 +1102,7 @@ pub fn run() -> u8 needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.St
         o.push("session", vstr(arg ?? ""))
         o.push("folders", str_list(folders))
         if !pattern.is_empty() { o.push("pattern", vstr(pattern)) }
+        o.push("notes", notes.finish())
         return run_local_op(command, o.finish())
     }
 

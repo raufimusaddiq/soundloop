@@ -17,7 +17,7 @@ pub struct Join {
 
 pub const COLUMNS: str = "note vel expr rmsDb peakDb cents attackMs moveDb decayS releaseMs centroidHz noiseDb vibratoCents partialsDb flags"
 
-pub const METHOD: str = "cents against the written pitch from periodicity (strongest partial when flagged unclear); attack 10 to 90 percent of the held level; moveDb is the level swing of a held note, decayS the time to fall 20 dB; releaseMs from note-off to 40 dB below the loudest; partialsDb are partials 1-8 against the strongest; noiseDb is energy between partials against energy at them; click ratios compare the largest sample step at an edge with the largest in the steady part"
+pub const METHOD: str = "cents against the written pitch, only when the waveform repeats steadily and the partials fit its harmonic series, else null; attack 10 to 90 percent of the held level; moveDb is the level swing of a held note, decayS the time to fall 20 dB; releaseMs from note-off to 40 dB below the loudest; partialsDb are partials 1-8 against the strongest; noiseDb is energy between partials against energy at them; click ratios compare the largest sample step at an edge with the largest in the steady part"
 
 priv fn text(value: str) -> std.json.Value { .Str { value: value.clone() } }
 priv fn whole(value: u64) -> std.json.Value { std.json.Value.from_u64(value) }
@@ -72,7 +72,7 @@ priv fn row(case: Case, note: Note) -> std.json.Value {
     out.push(text(partials))
     let flags: Vec<str> = []
     if note.decaying { flags.push("decays") }
-    if note.unsteadiness > PERIODIC { flags.push("pitchUnclear") }
+    if !note.doubt.is_empty() { flags.push("pitchUncertain") }
     if note.release_cut { flags.push("stillSoundingAtEnd") }
     out.push(text(std.text.join(flags, " ")))
     listed(out)
@@ -203,7 +203,7 @@ pub fn summarise(cases: [Case], notes: [Note]) -> Summary {
     let silent: Vec<Hit> = []
     let clicks: Vec<Hit> = []
     let tails: Vec<Hit> = []
-    let unclear = 0u64
+    let doubts: Vec<str> = []
     let held = 0u64
     let still = 0u64
     for i in 0..cases.len() {
@@ -214,11 +214,11 @@ pub fn summarise(cases: [Case], notes: [Note]) -> Summary {
             silent.push(Hit { label: label(case), value: 1.0 })
             continue
         }
-        if note.unsteadiness > PERIODIC { unclear += 1 }
+        if !note.doubt.is_empty() { doubts.push(note.doubt.clone()) }
         if note.cents is .Some(off) {
             if std.f64.abs(off) >= threshold("inst.otherPitch") {
-                if note.unsteadiness <= PERIODIC { other.push(Hit { label: label(case), value: off }) }
-            } else if note.unsteadiness <= PERIODIC && std.f64.abs(off) >= threshold("inst.tuning") {
+                other.push(Hit { label: label(case), value: off })
+            } else if std.f64.abs(off) >= threshold("inst.tuning") {
                 tuning.push(Hit { label: label(case), value: off })
             }
         }
@@ -253,8 +253,14 @@ pub fn summarise(cases: [Case], notes: [Note]) -> Summary {
     if held > 0 && still == held {
         observations.push("All $held held notes have no level or pitch movement and left equals right. If this instrument stands for a section, this measurement shows no difference between players; for a solo or electronic sound that is expected.")
     }
-    if unclear > 0 {
-        observations.push("$unclear notes are not periodic enough to judge tuning (flag pitchUnclear): their cents come from the strongest partial near the written note.")
+    let told: Vec<str> = []
+    for i in 0..doubts.len() {
+        if told.contains(doubts[i]) { continue }
+        let why = doubts[i].clone()
+        let count = 0u64
+        for j in 0..doubts.len() { if doubts[j] == why { count += 1 } }
+        observations.push("$count notes report no pitch (cents null, flag pitchUncertain): $why. Their tuning is not judged.")
+        told.push(why)
     }
     Summary { rows: listed(rows), across: across.finish(), findings, observations }
 }

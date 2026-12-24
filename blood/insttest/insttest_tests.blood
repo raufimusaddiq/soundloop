@@ -69,6 +69,31 @@ test "native-a-pure-tone-has-no-noise-and-one-partial" {
     assert found.levels_db.len() == 8 && found.levels_db[0] == 0.0 && found.levels_db[1] < -60.0
 }
 
+test "native-inharmonic-struck-sound-reports-no-pitch-rather-than-an-octave-low" {
+    let frames = RATE * 3 / 2
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    for i in 0..frames {
+        let t = i.to_f64() / RATE.to_f64()
+        let turn = 2.0 * std.f64.PI * 140.0 * t
+        let sum = std.f64.sin(turn) + 0.9 * std.f64.sin(1.5 * turn) + 0.6 * std.f64.sin(2.0 * turn) + 0.4 * std.f64.sin(2.44 * turn)
+        out.push((0.2 * sum * std.f64.pow(10.0, -t / 0.6)).to_f32())
+    }
+    let found = measure(out.view_of(), out.view_of(), RATE, Slot { start: 0, off: RATE, end: frames, expected_hz: 140.0 })
+    assert found.cents is .None && !found.doubt.is_empty()
+}
+
+test "native-sample-and-hold-images-do-not-move-the-reading" {
+    let frames = RATE * 2
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let held = 0.0
+    for i in 0..frames {
+        if i % 5 == 0 { held = 0.3 * std.f64.sin(2.0 * std.f64.PI * 440.0 * i.to_f64() / RATE.to_f64()) }
+        out.push(held.to_f32())
+    }
+    let found = measure(out.view_of(), out.view_of(), RATE, Slot { start: 0, off: RATE * 3 / 2, end: frames, expected_hz: 440.0 })
+    assert std.f64.abs(found.cents ?? 999.0) < 1.0
+}
+
 test "native-short-note-is-measured" {
     let found = measured(Voice { hz: 220.0, partials: [1.0, 0.4], attack_s: 0.002, release_s: 0.02 }, 0.06, 220.0)
     assert !found.silent

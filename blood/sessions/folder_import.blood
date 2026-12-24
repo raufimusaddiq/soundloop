@@ -60,7 +60,25 @@ priv fn retake(mut found: FolderRead, path: str, label: str, tags: samplemap.Tag
     if samplemap.take(label, tags, move audio) is .Ok(again) { found.takes[at] = again }
 }
 
-priv fn read_folder(mut found: FolderRead, path: str, pattern: str) -> Result<(), str> needs { std.sys.Fs } {
+priv struct Given {
+    pattern: str
+    note: u64
+    used: u64
+}
+
+priv fn given_notes(value: std.json.Value) -> Result<Vec<Given>, str> {
+    let out: Vec<Given> = []
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let written = values[i].as_str() ?? values[i].encode()
+            let .Some(note) = samplemap.note_value(written) else { return .Err("--note ${keys[i]}=$written: a note is a name such as F#2 or a MIDI number 0..127") }
+            out.push(Given { pattern: keys[i].clone(), note, used: 0 })
+        }
+    }
+    .Ok(out)
+}
+
+priv fn read_folder(mut found: FolderRead, path: str, pattern: str, mut given: Vec<Given>) -> Result<(), str> needs { std.sys.Fs } {
     let .Some(real) = existing_path(path) else { return .Err("NOT_FOUND: cannot resolve folder ${leaf_of(path)}") }
     let folder = leaf_of(real)
     let names = audio_names(real, folder)?
@@ -81,6 +99,12 @@ priv fn read_folder(mut found: FolderRead, path: str, pattern: str) -> Result<()
                     continue
                 },
             }
+        }
+        for g in 0..given.len() {
+            if !samplemap.wildcard(given[g].pattern, name) && !samplemap.wildcard(given[g].pattern, label) { continue }
+            tags.note = .Some(given[g].note)
+            tags.given = true
+            given[g].used += 1
         }
         let data = match read_limited(std.path.join(real, name), SFZ_SAMPLE_BYTES, "recording $label") {
             .Ok(bytes) => bytes,
@@ -157,11 +181,18 @@ priv fn import_folder(home: str, args: std.json.Value) -> Result<std.json.Value,
     let folders = args.get("folders") ?? .Null
     let pattern = field(args, "pattern")
     let found = FolderRead { takes: [], left_out: [], seen: 0 }
+    let given = match given_notes(args.get("notes") ?? .Null) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(sfz_refusal(reason)),
+    }
     let count: u64 = if folders.is_array() { folders.len() } else { 0 }
     if count == 0 { return .Err(errors.project("name at least one folder of recordings", "")) }
     for i in 0..count {
         let path = (folders.at(i) ?? .Null).as_str() ?? ""
-        if read_folder(mut found, path, pattern) is .Err(reason) { return .Err(sfz_refusal(reason)) }
+        if read_folder(mut found, path, pattern, mut given) is .Err(reason) { return .Err(sfz_refusal(reason)) }
+    }
+    for g in 0..given.len() {
+        if given[g].used == 0 { return .Err(sfz_refusal("--note ${given[g].pattern} matches no recording; use a file name, FOLDER/FILE or a * pattern")) }
     }
     let FolderRead { takes, left_out, seen } = move found
     let takes_owned = takes
@@ -209,6 +240,11 @@ priv fn import_folder(home: str, args: std.json.Value) -> Result<std.json.Value,
     result.push("projectAssets", std.json.Value.from_u64(existing + files_kept))
     if report is .Object { keys, values } {
         for i in 0..keys.len() { result.push(keys[i], values[i]) }
+    }
+    let wanted = report.get("needsNote") ?? .Null
+    if wanted.is_array() && wanted.len() > 0 {
+        let first = field(wanted.at(0) ?? .Null, "match")
+        result.push("noteCall", .Str { value: "recordings listed in needsNote were left out. Repeat this import with --note 'MATCH=NOTE' for each, for example --note '$first=<note>'. ${samplemap.NOTE_ADVICE}" })
     }
     result.push("next", .Str { value: "test it: probe {session, test:{from, to, step, velocities}, chain:[device]}; put device on a track with edit" })
     .Ok(result.finish())

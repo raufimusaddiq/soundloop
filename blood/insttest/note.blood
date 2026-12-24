@@ -30,12 +30,13 @@ pub struct Note {
     pub centroid_hz: f64
     pub between_db: Option<f64>
     pub levels_db: Vec<f64>
+    pub doubt: str
     pub start_step: f64
     pub end_step: f64
 }
 
 priv fn quiet() -> Note {
-    Note { silent: true, decaying: false, rms_db: -180.0, peak_db: -180.0, hz: .None, cents: .None, unsteadiness: 1.0, vibrato_cents: 0.0, onset_ms: 0.0, attack_ms: 0.0, decay_s: .None, release_ms: 0.0, release_cut: false, movement_db: .None, side_db: -120.0, centroid_hz: 0.0, between_db: .None, levels_db: [], start_step: 0.0, end_step: 0.0 }
+    Note { silent: true, decaying: false, rms_db: -180.0, peak_db: -180.0, hz: .None, cents: .None, unsteadiness: 1.0, vibrato_cents: 0.0, onset_ms: 0.0, attack_ms: 0.0, decay_s: .None, release_ms: 0.0, release_cut: false, movement_db: .None, side_db: -120.0, centroid_hz: 0.0, between_db: .None, levels_db: [], doubt: "", start_step: 0.0, end_step: 0.0 }
 }
 
 priv fn mix_down(left: [f32], right: [f32]) -> Vec<f32> {
@@ -119,25 +120,21 @@ pub fn measure(left: [f32], right: [f32], rate: u64, slot: Slot) -> Note {
     let found_cents: Option<f64> = .None
     let unsteadiness = 1.0
     let vibrato = 0.0
+    let doubt = "no repeating period"
     if pitch is .Some(p) {
-        found_hz = .Some(p.hz)
         unsteadiness = p.unsteadiness
         vibrato = p.vibrato_cents
+        doubt = if p.unsteadiness > PERIODIC {
+            "the waveform does not repeat steadily"
+        } else if harmonic_fit(mono.view_of(), rate, p.hz, decaying, p.vibrato_cents) < SURE {
+            "the partials are not one harmonic series with this period"
+        } else {
+            ""
+        }
+        if doubt.is_empty() { found_hz = .Some(p.hz) }
     }
-    if decaying && pitch is .Some(p) && struck_without_fundamental(mono.view_of(), rate, p) { unsteadiness = 1.0 }
     if spectrum(l[from..until], r[from..until], rate) is .Some(s) {
-        let basis = match found_hz {
-            .Some(hz) => hz,
-            .None => strongest_hz(s, slot.expected_hz * 0.94, slot.expected_hz * 1.06) ?? slot.expected_hz,
-        }
-        if unsteadiness > PERIODIC || found_hz.is_none() {
-            if strongest_hz(s, slot.expected_hz * 0.94, slot.expected_hz * 1.06) is .Some(near) {
-                found_hz = .Some(near)
-            }
-        }
-        let anchor = found_hz ?? basis
-        let off_by = cents(anchor, slot.expected_hz)
-        let spelled = if unsteadiness <= PERIODIC || std.f64.abs(off_by) < 80.0 { anchor } else { slot.expected_hz }
+        let spelled = found_hz ?? (strongest_hz(s, slot.expected_hz * 0.94, slot.expected_hz * 1.06) ?? slot.expected_hz)
         let p = partials(s, spelled, PARTIALS)
         levels = p.levels_db.clone()
         centroid = p.centroid_hz
@@ -180,6 +177,7 @@ pub fn measure(left: [f32], right: [f32], rate: u64, slot: Slot) -> Note {
         centroid_hz: centroid,
         between_db: between,
         levels_db: levels,
+        doubt,
         start_step: if start_step > 0.02 * top { start_step / reference_step } else { 0.0 },
         end_step: if end_step > 0.02 * top { end_step / reference_step } else { 0.0 },
     }

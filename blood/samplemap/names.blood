@@ -21,6 +21,7 @@ pub struct Tags {
     pub layer: Option<u64> = .None
     pub rr: Option<u64> = .None
     pub kind: Option<Kind> = .None
+    pub given: bool = false
 }
 
 priv fn lower(text: str) -> str { std.text.lower(text) }
@@ -99,6 +100,37 @@ pub fn stem(name: str) -> str {
     let at = name.len()
     while at > 0 && name.byte(at - 1) != '.' { at -= 1 }
     if at > 1 { name[0..at - 1].clone() } else { name.clone() }
+}
+
+pub fn wildcard(pattern: str, text: str) -> bool {
+    let p = 0u64
+    let t = 0u64
+    let star = pattern.len()
+    let after = 0u64
+    while t < text.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            star = p
+            after = t
+            p += 1
+        } else if p < pattern.len() && pattern.byte(p) == text.byte(t) {
+            p += 1
+            t += 1
+        } else if star < pattern.len() {
+            p = star + 1
+            after += 1
+            t = after
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
+
+pub fn note_value(text: str) -> Option<u64> {
+    if note_token(text) is .Some(n) { return .Some(n) }
+    if number(text) is .Some(n) && n <= 127 { return .Some(n) }
+    .None
 }
 
 pub fn group_of(file: str, tags: Tags) -> str {

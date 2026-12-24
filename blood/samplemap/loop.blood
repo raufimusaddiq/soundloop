@@ -6,6 +6,7 @@ pub struct Loop {
     pub end: u64
     pub seam_ratio: f64
     pub swing_db: f64
+    pub swing_was_db: f64
 }
 
 priv fn mono_at(channels: [Vec<f32>], i: u64) -> f64 {
@@ -37,6 +38,54 @@ priv fn level(mono: [f32], from: u64, until: u64) -> f64 {
     std.f64.sqrt(sum / (until - from).to_f64())
 }
 
+priv fn swing_of(mono: [f32], rate: u64, a: u64, b: u64) -> f64 {
+    let block = rate / 4
+    let levels: Vec<f64> = []
+    let at = a
+    while at + block <= b {
+        levels.push(insttest.db(level(mono, at, at + block)))
+        at += block / 2
+    }
+    if levels.is_empty() { 0.0 } else { insttest.quantile(levels.view_of(), 0.95) - insttest.quantile(levels.view_of(), 0.05) }
+}
+
+priv fn mono_of_channels(channels: [Vec<f32>]) -> Vec<f32> {
+    let frames = channels[0].len()
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    for i in 0..frames { out.push(mono_at(channels, i).to_f32()) }
+    out
+}
+
+priv fn hold_level(mut channels: Vec<Vec<f32>>, rate: u64, from: u64, start: u64, end: u64, lead: u64) {
+    let width = std.num.min<u64>(rate * 7 / 20, end - start)
+    if width < rate / 10 { return }
+    let half = width / 2
+    let first = if start > lead { std.num.max<u64>(from, start - lead) } else { from }
+    let sums: Vec<f64> = Vec.with_capacity<f64>(end - first + 1)
+    let sum = 0.0
+    sums.push(0.0)
+    for i in first..end {
+        let energy = 0.0
+        for c in 0..channels.len() {
+            let x = channels[c][i].to_f64()
+            energy += x * x
+        }
+        sum += energy
+        sums.push(sum)
+    }
+    let total = sums[end - first] - sums[start - first]
+    let target = std.f64.sqrt(total / (end - start).to_f64())
+    if target <= 0.0 { return }
+    for i in first..end {
+        let centre = std.num.max<u64>(first + half, std.num.min<u64>(i, end - (width - half)))
+        let here = std.f64.sqrt(std.f64.max(sums[centre - first + width - half] - sums[centre - first - half], 0.0) / width.to_f64())
+        let wanted = if here > 0.0 { std.f64.max(0.35, std.f64.min(2.8, target / here)) } else { 1.0 }
+        let share = if i >= start { 1.0 } else { (i - first).to_f64() / (start - first).to_f64() }
+        let gain = 1.0 + (wanted - 1.0) * share
+        for channel in mut channels { channel[i] = (channel[i].to_f64() * gain).to_f32() }
+    }
+}
+
 pub fn make_loop(mut channels: Vec<Vec<f32>>, rate: u64, onset: u64, body_end: u64) -> Option<Loop> {
     let frames = channels[0].len()
     if body_end <= onset + rate || body_end > frames { return .None }
@@ -44,14 +93,12 @@ pub fn make_loop(mut channels: Vec<Vec<f32>>, rate: u64, onset: u64, body_end: u
     let a = onset + std.num.max<u64>(rate / 5, std.num.min<u64>(rate / 2, body / 5))
     let target = std.num.min<u64>(body_end - rate / 20, a + rate * 5)
     if target < a + rate * 2 / 5 { return .None }
-    let cross = std.num.min<u64>(std.num.min<u64>(rate / 2, (target - a) * 2 / 5), a)
+    let cross = std.num.min<u64>(std.num.min<u64>(rate / 2, (target - a) * 2 / 5), (a - onset) * 2 / 3)
     let width = std.num.min<u64>(2048, a)
     let mono: Vec<f32> = Vec.with_capacity<f32>(frames)
     for i in 0..frames { mono.push(mono_at(channels.view_of(), i).to_f32()) }
     let low = std.num.max<u64>(a + cross + rate / 10, if target > rate * 2 / 5 { target - rate * 2 / 5 } else { 0 })
     if low > target { return .None }
-    let around = std.num.min<u64>(rate / 5, a)
-    let level_a = level(mono.view_of(), a - around, a)
     let best = target
     let score = -10.0
     for b in low..=target {
@@ -62,29 +109,26 @@ pub fn make_loop(mut channels: Vec<Vec<f32>>, rate: u64, onset: u64, body_end: u
         }
     }
     let b = best
-    let level_b = level(mono.view_of(), b - cross - around, b - cross)
-    let change = if level_b > 0.0 { std.f64.max(0.63, std.f64.min(1.6, level_a / level_b)) } else { 1.0 }
-    let span = (b - a).to_f64()
+    let was = swing_of(mono.view_of(), rate, a, b)
+    hold_level(mut channels, rate, onset, a - cross, b, rate / 5)
+    let level_mono = mono_of_channels(channels.view_of())
     let tail = std.num.min<u64>(rate / 20, frames - a)
     let fit = 0.0
     let one = 0.0
     let two = 0.0
     for i in 0..cross {
-        let x = mono[b - cross + i].to_f64()
-        let y = mono[a - cross + i].to_f64()
+        let x = level_mono[b - cross + i].to_f64()
+        let y = level_mono[a - cross + i].to_f64()
         fit += x * y
         one += x * x
         two += y * y
     }
     let alike = if one > 0.0 && two > 0.0 { std.f64.max(0.0, std.f64.min(1.0, fit / std.f64.sqrt(one * two))) } else { 0.0 }
-    let ramp: Vec<f64> = Vec.with_capacity<f64>(b - a)
-    for i in a..b { ramp.push(std.f64.pow(change, (i - a).to_f64() / span)) }
     for channel in mut channels {
         let kept: Vec<f32> = Vec.with_capacity<f32>(cross)
         for i in 0..cross { kept.push(channel[a - cross + i]) }
         let head: Vec<f32> = Vec.with_capacity<f32>(tail)
         for i in 0..tail { head.push(channel[a + i]) }
-        for i in a..b { channel[i] = (channel[i].to_f64() * ramp[i - a]).to_f32() }
         for i in 0..cross {
             let angle = std.f64.PI * 0.5 * (i + 1).to_f64() / cross.to_f64()
             let out = std.f64.cos(angle)
@@ -104,15 +148,7 @@ pub fn make_loop(mut channels: Vec<Vec<f32>>, rate: u64, onset: u64, body_end: u
             usual = std.f64.max(usual, std.f64.abs(channels[c][i].to_f64() - channels[c][i - 1].to_f64()))
         }
     }
-    let block = rate / 4
-    let levels: Vec<f64> = []
-    let after: Vec<f32> = Vec.with_capacity<f32>(channels[0].len())
-    for i in 0..channels[0].len() { after.push(mono_at(channels.view_of(), i).to_f32()) }
-    let at = a
-    while at + block <= b {
-        levels.push(insttest.db(level(after.view_of(), at, at + block)))
-        at += block / 2
-    }
-    let swing = if levels.is_empty() { 0.0 } else { insttest.quantile(levels.view_of(), 0.95) - insttest.quantile(levels.view_of(), 0.05) }
-    .Some(Loop { start: a, end: b, seam_ratio: if usual > 0.0 { seam / usual } else { 0.0 }, swing_db: swing })
+    let after = mono_of_channels(channels.view_of())
+    let swing = swing_of(after.view_of(), rate, a, b)
+    .Some(Loop { start: a, end: b, seam_ratio: if usual > 0.0 { seam / usual } else { 0.0 }, swing_db: swing, swing_was_db: was })
 }

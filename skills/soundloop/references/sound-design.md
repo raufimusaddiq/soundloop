@@ -195,4 +195,10 @@ and keep the mix headroom intact.
 soundloop import-instrument SESSION path/to/sustains path/to/short --pattern "{*}_{note}_{layer}"
 ```
 
-The pattern is optional; common names are recognised. Read `gaps`, `problems` and `leftOut`, then test the returned device as above.
+The pattern is optional; common names are recognised. A recording is only placed on a note the importer is certain of. Others are left out and listed in `needsNote`; give their notes from the library's documentation or SFZ and import again:
+
+```sh
+soundloop import-instrument SESSION path/to/drums --note 'Drum1_*=F#2' --note 'Drum2_*=A#2'
+```
+
+Read `gaps`, `problems`, `leftOut` and `needsNote`, then test the returned device as above.
