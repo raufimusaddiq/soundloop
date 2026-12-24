@@ -1479,120 +1479,157 @@ priv fn spawn_sampler(mut d: Device, at: u64, pitch: u8, velocity: u8, dur_raw: 
     d.s_voices.push(nv)
 }
 
-priv fn render_sampler_frame(mut d: Device, mut block: signal.Block, i: u64) {
-    let buf_len = d.sample_l.len()
-    let vi: u64 = 0
-    while vi < d.s_voices.len() {
-        let v = d.s_voices.items[vi]
-        if !v.alive {
-            d.s_voices.items.set(vi, v)
-            vi += 1
-            continue
+priv fn run_voice(mut v: SVoice, sample_l: [f32], sample_r: [f32], stereo: bool, mut out_l: [f32], mut out_r: [f32]) {
+    let n = out_l.len()
+    let buf_len = sample_l.len()
+    let lenf = v.loop_end.to_f64() - v.loop_start.to_f64()
+    let active_loop = v.looped && lenf > 1.0
+    let loop_start = v.loop_start.to_f64()
+    let loop_end = v.loop_end.to_f64()
+    let start_frame = v.start_frame.to_f64()
+    let start_i = v.start_frame.to_i64()
+    let end_i = v.end_frame.to_i64()
+    let dur = v.dur
+    let durf = dur.to_f64()
+    let life = v.life
+    let pos = v.pos
+    let age = v.age
+    let entered = v.entered_loop
+    let alive = true
+    let last_g = 0.0
+    let last_l = v.last_l
+    let last_r = v.last_r
+    let rendered: u64 = 0
+    let bend_moves = v.bend.active && v.bend.is_ramp
+    let fixed_tuning = std.f64.pow(2.0, v.bend.constant / 1200.0)
+    let expr_moves = v.expr.active && v.expr.is_ramp
+    let step = v.dir.to_f64() * v.speed
+    while rendered < n {
+        let agef = age.to_f64()
+        if agef >= life {
+            alive = false
+            break
         }
-        let age = v.age
-        if age.to_f64() >= v.life {
-            v.alive = false
-            d.s_voices.items.set(vi, v)
-            vi += 1
-            continue
-        }
-        let lenf = v.loop_end.to_f64() - v.loop_start.to_f64()
-        let active_loop = v.looped && lenf > 1.0
         if active_loop {
             if v.dir > 0 {
-                if v.pos >= v.loop_end.to_f64() {
-                    v.pos = v.loop_start.to_f64() + js_mod(v.pos - v.loop_end.to_f64(), lenf)
-                    v.entered_loop = true
+                if pos >= loop_end {
+                    pos = loop_start + js_mod(pos - loop_end, lenf)
+                    entered = true
                 }
-            } else if !v.entered_loop {
-                if v.pos < v.start_frame.to_f64() {
-                    let wrapped = v.loop_end.to_f64() + (v.pos - v.start_frame.to_f64())
-                    v.pos = v.loop_start.to_f64() + js_mod(wrapped - v.loop_start.to_f64(), lenf)
-                    v.entered_loop = true
+            } else if !entered {
+                if pos < start_frame {
+                    let wrapped = loop_end + (pos - start_frame)
+                    pos = loop_start + js_mod(wrapped - loop_start, lenf)
+                    entered = true
                 }
-            } else if v.pos < v.loop_start.to_f64() {
-                v.pos = v.loop_start.to_f64() + js_mod(v.pos - v.loop_start.to_f64(), lenf)
+            } else if pos < loop_start {
+                pos = loop_start + js_mod(pos - loop_start, lenf)
             }
         }
-        let idx: i64 = std.f64.floor(v.pos).to_i64()
-        let exhausted = false
+        let idx: i64 = std.f64.floor(pos).to_i64()
         if !v.looped {
-            if v.dir > 0 {
-                if idx >= v.end_frame.to_i64() {
-                    v.life = age.to_f64()
-                    exhausted = true
-                }
-            } else if idx < v.start_frame.to_i64() {
-                v.life = age.to_f64()
-                exhausted = true
+            if (v.dir > 0 && idx >= end_i) || (v.dir <= 0 && idx < start_i) {
+                life = agef
+                alive = false
+                break
             }
         } else if idx < 0 || idx >= (buf_len - 1).to_i64() {
             if buf_len <= 1 {
-                exhausted = true
-            } else {
-                idx = clamp(idx.to_f64(), 0.0, (buf_len - 2).to_f64()).to_i64()
+                alive = false
+                break
             }
+            idx = clamp(idx.to_f64(), 0.0, (buf_len - 2).to_f64()).to_i64()
         }
-        if exhausted || idx < 0 || idx > (buf_len - 1).to_i64() {
-            v.alive = false
-            d.s_voices.items.set(vi, v)
-            vi += 1
-            continue
+        if idx < 0 || idx > (buf_len - 1).to_i64() {
+            alive = false
+            break
         }
         let ui = idx.to_u64()
-        let next = std.num.min<u64>(buf_len - 1, ui + 1)
-        let frac = v.pos - idx.to_f64()
-        let agef = age.to_f64()
-        let durf = v.dur.to_f64()
-        let attack = if v.a_f > 0.0 { std.num.min<f64>(1.0, std.num.min<f64>(agef, durf) / v.a_f) } else { 1.0 }
+        let next = if ui + 1 < buf_len { ui + 1 } else { buf_len - 1 }
+        let frac = pos - idx.to_f64()
+        let attack = if v.a_f > 0.0 {
+            let ramp = (if agef < durf { agef } else { durf }) / v.a_f
+            if ramp < 1.0 { ramp } else { 1.0 }
+        } else { 1.0 }
         let release = if agef < durf { 1.0 } else if v.r_f > 0.0 { 1.0 - (agef - durf) / v.r_f } else { 0.0 }
-        let bend_c = ramp_at(v.bend, agef)
-        let expr_g = ramp_at(v.expr, agef)
+        let expr_g = if expr_moves { ramp_at(v.expr, agef) } else { v.expr.constant }
         let g = v.amp * attack * release * v.gain * expr_g
-        let sl = d.sample_l.items[ui].to_f64() * (1.0 - frac) + d.sample_l.items[next].to_f64() * frac
-        let sr = if d.stereo {
-            d.sample_r.items[ui].to_f64() * (1.0 - frac) + d.sample_r.items[next].to_f64() * frac
+        let sl = sample_l[ui].to_f64() * (1.0 - frac) + sample_l[next].to_f64() * frac
+        let sr = if stereo {
+            sample_r[ui].to_f64() * (1.0 - frac) + sample_r[next].to_f64() * frac
         } else { sl }
-        let out_l = sl * g
-        let out_r = sr * g
-        v.releasing = agef >= durf
-        v.level = std.f64.abs(g)
-        v.last_l = out_l
-        v.last_r = out_r
-        block.left.items.set(i, (block.left.items[i].to_f64() + out_l).to_f32())
-        block.right.items.set(i, (block.right.items[i].to_f64() + out_r).to_f32())
-        let tuning = std.f64.pow(2.0, bend_c / 1200.0)
-        v.pos += v.dir.to_f64() * v.speed * tuning
-        let nage = age + 1
-        v.age = nage
-        d.s_voices.items.set(vi, v)
-        vi += 1
+        let ol = sl * g
+        let or = sr * g
+        last_g = g
+        last_l = ol
+        last_r = or
+        out_l[rendered] = (out_l[rendered].to_f64() + ol).to_f32()
+        out_r[rendered] = (out_r[rendered].to_f64() + or).to_f32()
+        let tuning = if bend_moves { std.f64.pow(2.0, ramp_at(v.bend, agef) / 1200.0) } else { fixed_tuning }
+        pos += step * tuning
+        age += 1
+        rendered += 1
     }
-    if d.declick_active {
-        let abs = d.frame + i
-        if abs >= d.declick_from {
-            d.declick_l *= d.declick_decay
-            d.declick_r *= d.declick_decay
-            block.left.items.set(i, (block.left.items[i].to_f64() + d.declick_l).to_f32())
-            block.right.items.set(i, (block.right.items[i].to_f64() + d.declick_r).to_f32())
-            if std.f64.abs(d.declick_l) < 1e-7 && std.f64.abs(d.declick_r) < 1e-7 {
-                d.declick_l = 0.0
-                d.declick_r = 0.0
-                d.declick_active = false
-            }
-        }
+    if rendered > 0 {
+        v.releasing = (age - 1).to_f64() >= durf
+        v.level = std.f64.abs(last_g)
+        v.last_l = last_l
+        v.last_r = last_r
     }
+    v.pos = pos
+    v.age = age
+    v.entered_loop = entered
+    v.life = life
+    v.alive = alive
+}
+
+priv fn render_sampler_run(mut d: Device, mut block: signal.Block, from: u64, to: u64) {
+    let out_l = block.left.items.slice_mut(from, to)
+    let out_r = block.right.items.slice_mut(from, to)
+    let sample_l: [f32] = d.sample_l.view_of()
+    let sample_r: [f32] = d.sample_r.view_of()
     let w: u64 = 0
     for r in 0..d.s_voices.len() {
         let v = d.s_voices.items[r]
+        if !v.alive { continue }
+        run_voice(mut v, sample_l, sample_r, d.stereo, mut out_l, mut out_r)
         if v.alive && v.age.to_f64() < v.life {
-            if w != r {
-                d.s_voices.items.set(w, v)
-            }
+            d.s_voices.items.set(w, v)
             w += 1
         }
     }
     d.s_voices.truncate(w)
+    if d.declick_active {
+        let first = d.frame + from
+        for j in 0..(to - from) {
+            if first + j >= d.declick_from {
+                d.declick_l *= d.declick_decay
+                d.declick_r *= d.declick_decay
+                out_l[j] = (out_l[j].to_f64() + d.declick_l).to_f32()
+                out_r[j] = (out_r[j].to_f64() + d.declick_r).to_f32()
+                if std.f64.abs(d.declick_l) < 1e-7 && std.f64.abs(d.declick_r) < 1e-7 {
+                    d.declick_l = 0.0
+                    d.declick_r = 0.0
+                    d.declick_active = false
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn next_change(ctx: signal.Context, i: u64, n: u64) -> u64 {
+    let next = n
+    for k in 0..ctx.notes.len() {
+        let .Some(nt) = ctx.notes.get_view(k) else { continue }
+        if nt.offset > i && nt.offset < next { next = nt.offset }
+    }
+    for k in 0..ctx.events.len() {
+        let .Some(e) = ctx.events.get_view(k) else { continue }
+        let off = if e.offset >= n { n - 1 } else { e.offset }
+        if off > i && off < next { next = off }
+    }
+    next
 }
 
 priv fn choke_by(mut d: Device, group: u64, at_frame: u64) {
@@ -2248,7 +2285,8 @@ priv fn process_sampler(mut d: Device, mut block: signal.Block, ctx: signal.Cont
     }
     let n = block.left.len()
     if n == 0 { return .Ok(()) }
-    for i in 0..n {
+    let i: u64 = 0
+    while i < n {
         apply_param_events_at(mut d, ctx, i, n)
         for k in 0..ctx.notes.len() {
             let nopt = ctx.notes.get_view(k)
@@ -2259,7 +2297,9 @@ priv fn process_sampler(mut d: Device, mut block: signal.Block, ctx: signal.Cont
             spawn_sampler(mut d, i, nt.pitch, nt.velocity, nt.duration, expr, bend, nt.detune, nt.pan)
         }
         apply_events_at(mut d, ctx, i, n)
-        render_sampler_frame(mut d, mut block, i)
+        let end = next_change(ctx, i, n)
+        render_sampler_run(mut d, mut block, i, end)
+        i = end
     }
     d.frame += n
     .Ok(())

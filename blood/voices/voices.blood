@@ -493,7 +493,7 @@ priv fn parse_ramp(v: std.json.Value, label: str) -> Result<Ramp, str> {
     }
 }
 
-priv fn sm_snap(mut st: Vec<f64>, o: u64, v: f64) {
+priv fn sm_snap(mut st: [f64], o: u64, v: f64) {
     st[o] = v
     st[o + 1] = v
     st[o + 2] = 0.0
@@ -501,7 +501,7 @@ priv fn sm_snap(mut st: Vec<f64>, o: u64, v: f64) {
 }
 
 @inline(always)
-priv fn sm_set_target(mut st: Vec<f64>, o: u64, v: f64, frames: u64) {
+priv fn sm_set_target(mut st: [f64], o: u64, v: f64, frames: u64) {
     if frames == 0 {
         sm_snap(mut st, o, v)
         return
@@ -518,7 +518,7 @@ priv fn sm_set_target(mut st: Vec<f64>, o: u64, v: f64, frames: u64) {
 }
 
 @inline(always)
-priv fn sm_next(mut st: Vec<f64>, o: u64) -> f64 {
+priv fn sm_next(mut st: [f64], o: u64) -> f64 {
     let rem = st[o + 3]
     if rem > 0.0 {
         let next = st[o] + st[o + 2]
@@ -542,7 +542,7 @@ priv fn smooth_frames(rate: u64) -> u64 {
     if n < 1.0 { 1 } else { n.to_u64() }
 }
 
-priv fn biq_design(typ: u64, hz: f64, q: f64, gain_db: f64, sr: f64, mut out: Vec<f64>, o: u64) {
+priv fn biq_design(typ: u64, hz: f64, q: f64, gain_db: f64, sr: f64, mut out: [f64], o: u64) {
     let w = TWO_PI * clampf(hz, 10.0, sr * 0.49) / sr
     let c = std.f64.cos(w)
     let al = std.f64.sin(w) / (2.0 * std.f64.max(q, 0.05))
@@ -630,11 +630,11 @@ priv fn biq_design(typ: u64, hz: f64, q: f64, gain_db: f64, sr: f64, mut out: Ve
     out[o + 4] = (1.0 - al / A) / a0
 }
 
-priv fn biq_set(mut st: Vec<f64>, o: u64, typ: u64, hz: f64, q: f64, gain_db: f64, sr: f64) {
+priv fn biq_set(mut st: [f64], o: u64, typ: u64, hz: f64, q: f64, gain_db: f64, sr: f64) {
     biq_design(typ, hz, q, gain_db, sr, mut st, o)
 }
 
-priv fn biq_copy_coeffs(mut st: Vec<f64>, dst: u64, src: u64) {
+priv fn biq_copy_coeffs(mut st: [f64], dst: u64, src: u64) {
     st[dst] = st[src]
     st[dst + 1] = st[src + 1]
     st[dst + 2] = st[src + 2]
@@ -643,7 +643,7 @@ priv fn biq_copy_coeffs(mut st: Vec<f64>, dst: u64, src: u64) {
 }
 
 @inline(always)
-priv fn biq_run(mut st: Vec<f64>, o: u64, x: f64) -> f64 {
+priv fn biq_run(mut st: [f64], o: u64, x: f64) -> f64 {
     let y = st[o] * x + st[o + 1] * st[o + 5] + st[o + 2] * st[o + 6] - st[o + 3] * st[o + 7] - st[o + 4] * st[o + 8]
     st[o + 6] = st[o + 5]
     st[o + 5] = x
@@ -652,7 +652,7 @@ priv fn biq_run(mut st: Vec<f64>, o: u64, x: f64) -> f64 {
     y
 }
 
-priv fn biq_flush(mut st: Vec<f64>, o: u64) {
+priv fn biq_flush(mut st: [f64], o: u64) {
     st[o + 5] = flushv(st[o + 5])
     st[o + 6] = flushv(st[o + 6])
     st[o + 7] = flushv(st[o + 7])
@@ -703,7 +703,7 @@ priv fn hb_make_coeffs() -> Vec<f64> {
     c
 }
 
-priv fn hb_up_push(mut st: Vec<f64>, h_off: u64, w_off: u64, x: f64, coeff: Vec<f64>) -> (f64, f64) {
+priv fn hb_up_push(mut st: [f64], h_off: u64, w_off: u64, x: f64, coeff: Vec<f64>) -> (f64, f64) {
     let w = (st[w_off].to_u64() + 1) & 63
     st[w_off] = w.to_f64()
     st[h_off + w] = x
@@ -719,7 +719,7 @@ priv fn hb_up_push(mut st: Vec<f64>, h_off: u64, w_off: u64, x: f64, coeff: Vec<
     (o0, 2.0 * acc)
 }
 
-priv fn hb_down_push(mut st: Vec<f64>, h_off: u64, w_off: u64, a: f64, b: f64, coeff: Vec<f64>) -> f64 {
+priv fn hb_down_push(mut st: [f64], h_off: u64, w_off: u64, a: f64, b: f64, coeff: Vec<f64>) -> f64 {
     let w = (st[w_off].to_u64() + 1) & 127
     st[w_off] = w.to_f64()
     st[h_off + w] = a
@@ -1061,7 +1061,7 @@ priv fn synth_env_at(age: f64, dur: f64, aF: f64, dF: f64, sus: f64, rF: f64) ->
     if v < 1e-6 { 0.0 } else { v }
 }
 
-priv fn voice_bend_factor(st: Vec<f64>, b: u64, age: f64, acts: u64, from: u64) -> f64 {
+priv fn voice_bend_factor(st: [f64], b: u64, age: f64, acts: u64, from: u64) -> f64 {
     if st[b + acts] == 0.0 { return 1.0 }
     let x = (age - st[b + from + 2]) / st[b + from + 3]
     let t = clampf(x, 0.0, 1.0)
@@ -1069,7 +1069,7 @@ priv fn voice_bend_factor(st: Vec<f64>, b: u64, age: f64, acts: u64, from: u64) 
     std.f64.pow(2.0, cents / 1200.0)
 }
 
-priv fn voice_expr_factor(st: Vec<f64>, b: u64, age: f64, acts: u64, from: u64) -> f64 {
+priv fn voice_expr_factor(st: [f64], b: u64, age: f64, acts: u64, from: u64) -> f64 {
     if st[b + acts] == 0.0 { return 1.0 }
     let x = (age - st[b + from + 2]) / st[b + from + 3]
     let t = clampf(x, 0.0, 1.0)
@@ -1456,57 +1456,58 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
     let vi: u64 = 0
     while vi < count {
         let vb = vi * V_STRIDE
-        let age = d.v[vb + V_AGE]
-        let i = std.f64.max(a.to_f64(), d.v[vb + V_START]).to_u64()
-        let life_start = d.v[vb + V_LIFE]
+        let vs = d.v.items.slice_mut(vb, vb + V_STRIDE)
+        let age = vs[V_AGE]
+        let i = std.f64.max(a.to_f64(), vs[V_START]).to_u64()
+        let life_start = vs[V_LIFE]
         if age < life_start {
             while i < b_end {
-                if d.su[i] != 0.0 && age + 1.0 >= d.v[vb + V_DUR] && age <= d.v[vb + V_DUR] + 1.0 {
-                    d.v[vb + V_DUR] = age + 2.0
-                    d.v[vb + V_LIFE] = d.v[vb + V_DUR] + std.f64.max(d.v[vb + V_RF], if filter_env_amount != 0.0 { d.v[vb + V_FR] } else { 0.0 })
+                if d.su[i] != 0.0 && age + 1.0 >= vs[V_DUR] && age <= vs[V_DUR] + 1.0 {
+                    vs[V_DUR] = age + 2.0
+                    vs[V_LIFE] = vs[V_DUR] + std.f64.max(vs[V_RF], if filter_env_amount != 0.0 { vs[V_FR] } else { 0.0 })
                 }
-                let pressure = d.v[vb + V_NOTE_PRESSURE]
-                let brightness = d.v[vb + V_NOTE_BRIGHTNESS]
-                sm_set_target(mut d.v, vb + V_PRES_SM, if pressure >= 0.0 { pressure } else { d.pr[i] }, pres_frames)
-                sm_set_target(mut d.v, vb + V_BRIGHT_SM, if brightness >= 0.0 { brightness } else { d.br[i] }, pres_frames)
-                let pres_v = sm_next(mut d.v, vb + V_PRES_SM)
-                let bright_v = sm_next(mut d.v, vb + V_BRIGHT_SM)
-                if age >= d.v[vb + V_LIFE] { break }
+                let pressure = vs[V_NOTE_PRESSURE]
+                let brightness = vs[V_NOTE_BRIGHTNESS]
+                sm_set_target(mut vs, V_PRES_SM, if pressure >= 0.0 { pressure } else { d.pr[i] }, pres_frames)
+                sm_set_target(mut vs, V_BRIGHT_SM, if brightness >= 0.0 { brightness } else { d.br[i] }, pres_frames)
+                let pres_v = sm_next(mut vs, V_PRES_SM)
+                let bright_v = sm_next(mut vs, V_BRIGHT_SM)
+                if age >= vs[V_LIFE] { break }
                 let bmp = if tempo_ramp { bpm0 + (bpm1 - bpm0) * ((i.to_f64() + 0.5) / frames_total.to_f64()) } else { bpm0 }
                 let r1 = if tempo_ramp && lfo_div { bmp / (60.0 * lfo_val) } else { lfo_rate0 }
                 let r2 = if tempo_ramp && lfo2_div { bmp / (60.0 * lfo2_val) } else { lfo2_rate0 }
-                let base_f = if d.v[vb + V_TAU] > 0.0 {
-                    d.v[vb + V_F0] + (d.v[vb + V_FG] - d.v[vb + V_F0]) * std.f64.exp(-age / d.v[vb + V_TAU])
-                } else { d.v[vb + V_F0] }
-                base_f *= voice_bend_factor(d.v, vb, age, V_BEND_ACT, V_BEND_FROM)
+                let base_f = if vs[V_TAU] > 0.0 {
+                    vs[V_F0] + (vs[V_FG] - vs[V_F0]) * std.f64.exp(-age / vs[V_TAU])
+                } else { vs[V_F0] }
+                base_f *= voice_bend_factor(vs, 0, age, V_BEND_ACT, V_BEND_FROM)
                 if pitch_env_amount != 0.0 {
                     base_f *= std.f64.pow(2.0, (pitch_env_amount * std.f64.exp(-age / pitch_env_decay_f)) / 12.0)
                 }
                 let lfo = 0.0
                 if lfo1_active {
-                    let nph = d.v[vb + V_LFO_PH] + r1 / sr
+                    let nph = vs[V_LFO_PH] + r1 / sr
                     if nph >= 1.0 {
-                        d.v[vb + V_LFO_PH] = nph - std.f64.floor(nph)
-                        let ns = lcg_step(d.v[vb + V_LFO_SEED])
-                        d.v[vb + V_LFO_SEED] = ns
-                        d.v[vb + V_LFO_HOLD] = ns / 2147483648.0 - 1.0
+                        vs[V_LFO_PH] = nph - std.f64.floor(nph)
+                        let ns = lcg_step(vs[V_LFO_SEED])
+                        vs[V_LFO_SEED] = ns
+                        vs[V_LFO_HOLD] = ns / 2147483648.0 - 1.0
                     } else {
-                        d.v[vb + V_LFO_PH] = nph
+                        vs[V_LFO_PH] = nph
                     }
-                    lfo = lfo_value(lfo_shape, d.v[vb + V_LFO_PH], d.v[vb + V_LFO_HOLD])
+                    lfo = lfo_value(lfo_shape, vs[V_LFO_PH], vs[V_LFO_HOLD])
                 }
                 let lfo2 = 0.0
                 if lfo2_active {
-                    let nph2 = d.v[vb + V_LFO2_PH] + r2 / sr
+                    let nph2 = vs[V_LFO2_PH] + r2 / sr
                     if nph2 >= 1.0 {
-                        d.v[vb + V_LFO2_PH] = nph2 - std.f64.floor(nph2)
-                        let ns2 = lcg_step(d.v[vb + V_LFO2_SEED])
-                        d.v[vb + V_LFO2_SEED] = ns2
-                        d.v[vb + V_LFO2_HOLD] = ns2 / 2147483648.0 - 1.0
+                        vs[V_LFO2_PH] = nph2 - std.f64.floor(nph2)
+                        let ns2 = lcg_step(vs[V_LFO2_SEED])
+                        vs[V_LFO2_SEED] = ns2
+                        vs[V_LFO2_HOLD] = ns2 / 2147483648.0 - 1.0
                     } else {
-                        d.v[vb + V_LFO2_PH] = nph2
+                        vs[V_LFO2_PH] = nph2
                     }
-                    lfo2 = lfo_value(lfo2_shape, d.v[vb + V_LFO2_PH], d.v[vb + V_LFO2_HOLD])
+                    lfo2 = lfo_value(lfo2_shape, vs[V_LFO2_PH], vs[V_LFO2_HOLD])
                 }
                 let m_cut = 0.0
                 let m_res = 0.0
@@ -1516,7 +1517,7 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                 let m_pw = 0.0
                 let m_lfo1 = 0.0
                 if any_mod {
-                    let menv = synth_env_at(age, d.v[vb + V_DUR], d.v[vb + V_AF], d.v[vb + V_DF], d.v[vb + V_SUS], d.v[vb + V_RF])
+                    let menv = synth_env_at(age, vs[V_DUR], vs[V_AF], vs[V_DF], vs[V_SUS], vs[V_RF])
                     for m in 0..4 {
                         let mb = PS_MOD + m * 3
                         let amt = d.p[mb + 2]
@@ -1528,7 +1529,7 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                             if src == 1 { sv = lfo }
                             else if src == 2 { sv = lfo2 }
                             else if src == 3 { sv = menv }
-                            else if src == 4 { sv = d.v[vb + V_VELNOR] }
+                            else if src == 4 { sv = vs[V_VELNOR] }
                             else if src == 5 { sv = pres_v }
                             else if src == 6 { sv = bright_v }
                             else if src == 7 { sv = d.mo[i] }
@@ -1545,11 +1546,11 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                 }
                 let eff_lfo_amount = lfo_amount * (1.0 + m_lfo1)
                 let pitch_mul = 1.0
-                let semis = d.be[i] + d.v[vb + V_TUNE]
+                let semis = d.be[i] + vs[V_TUNE]
                 if semis != 0.0 { pitch_mul *= std.f64.pow(2.0, semis / 12.0) }
                 if d.mo[i] > 0.0 {
-                    d.v[vb + V_MOD_PH] = fract(d.v[vb + V_MOD_PH] + r1 / sr)
-                    pitch_mul *= std.f64.pow(2.0, (std.f64.sin(TWO_PI * d.v[vb + V_MOD_PH]) * d.mo[i] * 50.0) / 1200.0)
+                    vs[V_MOD_PH] = fract(vs[V_MOD_PH] + r1 / sr)
+                    pitch_mul *= std.f64.pow(2.0, (std.f64.sin(TWO_PI * vs[V_MOD_PH]) * d.mo[i] * 50.0) / 1200.0)
                 }
                 if m_pitch != 0.0 { pitch_mul *= std.f64.pow(2.0, (m_pitch * 4800.0) / 1200.0) }
                 if lfo_dest == 1 && lfo_amount != 0.0 { pitch_mul *= std.f64.pow(2.0, (lfo * eff_lfo_amount) / 1200.0) }
@@ -1579,73 +1580,73 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                     pgl = a1
                     pgr = a2
                 }
-                let cut_t = clampf(cutoff_base * d.v[vb + V_VEL_FACTOR], 20.0, sr * 0.49)
+                let cut_t = clampf(cutoff_base * vs[V_VEL_FACTOR], 20.0, sr * 0.49)
                 if lfo_dest == 2 && lfo_amount != 0.0 { cut_t *= std.f64.pow(2.0, (lfo * eff_lfo_amount) / 1200.0) }
                 if lfo2_dest == 2 && lfo2_depth != 0.0 { cut_t *= std.f64.pow(2.0, (lfo2 * lfo2_depth) / 1200.0) }
                 if m_cut != 0.0 { cut_t *= std.f64.pow(2.0, (m_cut * 4800.0) / 1200.0) }
                 if filter_env_amount != 0.0 {
-                    let fenv = synth_env_at(age, d.v[vb + V_DUR], d.v[vb + V_FA], d.v[vb + V_FD], d.v[vb + V_FSUS], d.v[vb + V_FR])
+                    let fenv = synth_env_at(age, vs[V_DUR], vs[V_FA], vs[V_FD], vs[V_FSUS], vs[V_FR])
                     cut_t += filter_env_amount * fenv
                 }
                 cut_t = clampf(cut_t, 20.0, sr * 0.49)
                 let q_mul = if m_res != 0.0 { std.f64.pow(2.0, (m_res * 4800.0) / 1200.0) } else { 1.0 }
                 let q_t = clampf(q_raw * q_mul, 0.05, 40.0)
-                if cut_t != d.v[vb + V_CUT_IN] {
-                    d.v[vb + V_CUT_IN] = cut_t
-                    d.v[vb + V_CUT_LOG] = std.f64.log2(cut_t)
+                if cut_t != vs[V_CUT_IN] {
+                    vs[V_CUT_IN] = cut_t
+                    vs[V_CUT_LOG] = std.f64.log2(cut_t)
                 }
-                if q_t != d.v[vb + V_Q_IN] {
-                    d.v[vb + V_Q_IN] = q_t
-                    d.v[vb + V_Q_LOG] = std.f64.log2(q_t)
+                if q_t != vs[V_Q_IN] {
+                    vs[V_Q_IN] = q_t
+                    vs[V_Q_LOG] = std.f64.log2(q_t)
                 }
-                sm_set_target(mut d.v, vb + V_CUT_SM, d.v[vb + V_CUT_LOG], cut_frames)
-                sm_set_target(mut d.v, vb + V_Q_SM, d.v[vb + V_Q_LOG], q_frames)
-                let cut_sm = sm_next(mut d.v, vb + V_CUT_SM)
-                if cut_sm != d.v[vb + V_CUT_EXP_IN] {
-                    d.v[vb + V_CUT_EXP_IN] = cut_sm
-                    d.v[vb + V_CUT_EXP] = std.f64.pow(2.0, cut_sm)
+                sm_set_target(mut vs, V_CUT_SM, vs[V_CUT_LOG], cut_frames)
+                sm_set_target(mut vs, V_Q_SM, vs[V_Q_LOG], q_frames)
+                let cut_sm = sm_next(mut vs, V_CUT_SM)
+                if cut_sm != vs[V_CUT_EXP_IN] {
+                    vs[V_CUT_EXP_IN] = cut_sm
+                    vs[V_CUT_EXP] = std.f64.pow(2.0, cut_sm)
                 }
-                let q_sm = sm_next(mut d.v, vb + V_Q_SM)
-                if q_sm != d.v[vb + V_Q_EXP_IN] {
-                    d.v[vb + V_Q_EXP_IN] = q_sm
-                    d.v[vb + V_Q_EXP] = std.f64.pow(2.0, q_sm)
+                let q_sm = sm_next(mut vs, V_Q_SM)
+                if q_sm != vs[V_Q_EXP_IN] {
+                    vs[V_Q_EXP_IN] = q_sm
+                    vs[V_Q_EXP] = std.f64.pow(2.0, q_sm)
                 }
-                let cut_cur = d.v[vb + V_CUT_EXP]
-                let q_cur = d.v[vb + V_Q_EXP]
+                let cut_cur = vs[V_CUT_EXP]
+                let q_cur = vs[V_Q_EXP]
                 let stage_f = stage_type.to_f64()
                 let lp_f = if lp24 { 1.0 } else { 0.0 }
-                if cut_cur != d.v[vb + V_LAST_CUT] || q_cur != d.v[vb + V_LAST_Q] ||
-                    stage_f != d.v[vb + V_LAST_STAGE] || lp_f != d.v[vb + V_LAST_LP24] {
-                    d.v[vb + V_LAST_CUT] = cut_cur
-                    d.v[vb + V_LAST_Q] = q_cur
-                    d.v[vb + V_LAST_STAGE] = stage_f
-                    d.v[vb + V_LAST_LP24] = lp_f
-                    biq_design(stage_type, cut_cur, q_cur, 0.0, sr, mut d.v, vb + V_FILT_L)
-                    biq_copy_coeffs(mut d.v, vb + V_FILT_R, vb + V_FILT_L)
+                if cut_cur != vs[V_LAST_CUT] || q_cur != vs[V_LAST_Q] ||
+                    stage_f != vs[V_LAST_STAGE] || lp_f != vs[V_LAST_LP24] {
+                    vs[V_LAST_CUT] = cut_cur
+                    vs[V_LAST_Q] = q_cur
+                    vs[V_LAST_STAGE] = stage_f
+                    vs[V_LAST_LP24] = lp_f
+                    biq_design(stage_type, cut_cur, q_cur, 0.0, sr, mut vs, V_FILT_L)
+                    biq_copy_coeffs(mut vs, V_FILT_R, V_FILT_L)
                     if lp24 {
-                        biq_design(0u64, cut_cur, q_cur, 0.0, sr, mut d.v, vb + V_FILT2_L)
-                        biq_copy_coeffs(mut d.v, vb + V_FILT2_R, vb + V_FILT2_L)
+                        biq_design(0u64, cut_cur, q_cur, 0.0, sr, mut vs, V_FILT2_L)
+                        biq_copy_coeffs(mut vs, V_FILT2_R, V_FILT2_L)
                     }
                 }
                 let raw_l = 0.0
                 let raw_r = 0.0
-                let unison_n = d.v[vb + V_UNISON].to_u64()
+                let unison_n = vs[V_UNISON].to_u64()
                 let sub_inc = (base_f * 0.5 * pitch_mul) / sr
-                d.v[vb + V_PHSUB] = fract(d.v[vb + V_PHSUB] + sub_inc)
-                let sub_sig = if sub_level != 0.0 { std.f64.sin(TWO_PI * d.v[vb + V_PHSUB]) * sub_level } else { 0.0 }
+                vs[V_PHSUB] = fract(vs[V_PHSUB] + sub_inc)
+                let sub_sig = if sub_level != 0.0 { std.f64.sin(TWO_PI * vs[V_PHSUB]) * sub_level } else { 0.0 }
                 let u: u64 = 0
                 while u < unison_n {
-                    let freq = base_f * pitch_mul * d.v[vb + V_DET + u]
+                    let freq = base_f * pitch_mul * vs[V_DET + u]
                     let dt = clampf(freq / sr, 1e-9, 0.4999)
-                    d.v[vb + V_PH1 + u] = fract(d.v[vb + V_PH1 + u] + dt)
-                    let sig = osc_wave(wave, d.v[vb + V_PH1 + u], dt, pw)
+                    vs[V_PH1 + u] = fract(vs[V_PH1 + u] + dt)
+                    let sig = osc_wave(wave, vs[V_PH1 + u], dt, pw)
                     if osc2_wave != 0 {
                         let dt2 = clampf((freq * osc2_ratio) / sr, 1e-9, 0.4999)
-                        d.v[vb + V_PH2 + u] = fract(d.v[vb + V_PH2 + u] + dt2)
-                        sig += osc_wave(osc2_wave - 1, d.v[vb + V_PH2 + u], dt2, pw) * osc2_level
+                        vs[V_PH2 + u] = fract(vs[V_PH2 + u] + dt2)
+                        sig += osc_wave(osc2_wave - 1, vs[V_PH2 + u], dt2, pw) * osc2_level
                     }
-                    raw_l += sig * d.v[vb + V_PANL + u]
-                    raw_r += sig * d.v[vb + V_PANR + u]
+                    raw_l += sig * vs[V_PANL + u]
+                    raw_r += sig * vs[V_PANR + u]
                     u += 1
                 }
                 if sub_level != 0.0 {
@@ -1663,67 +1664,67 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                 raw_l *= unorm
                 raw_r *= unorm
                 if os_enabled {
-                    let hw = d.v[vb + V_HB_HW].to_u64()
-                    d.v[vb + V_HIST_L + hw] = raw_l
-                    d.v[vb + V_HIST_R + hw] = raw_r
-                    d.v[vb + V_HB_HW] = ((hw + 1) & 63).to_f64()
-                    let hn = d.v[vb + V_HB_HN].to_u64()
-                    d.v[vb + V_HB_HN] = if hn < 64 { (hn + 1).to_f64() } else { 64.0 }
+                    let hw = vs[V_HB_HW].to_u64()
+                    vs[V_HIST_L + hw] = raw_l
+                    vs[V_HIST_R + hw] = raw_r
+                    vs[V_HB_HW] = ((hw + 1) & 63).to_f64()
+                    let hn = vs[V_HB_HN].to_u64()
+                    vs[V_HB_HN] = if hn < 64 { (hn + 1).to_f64() } else { 64.0 }
                 }
-                let hb_on = os_enabled && (drive_os2 || d.v[vb + V_HB_ACTIVE] != 0.0)
+                let hb_on = os_enabled && (drive_os2 || vs[V_HB_ACTIVE] != 0.0)
                 if hb_on {
-                    d.v[vb + V_HB_ACTIVE] = 1.0
+                    vs[V_HB_ACTIVE] = 1.0
                     let dry_l = raw_l
                     let dry_r = raw_r
-                    if d.v[vb + V_HB_WARM] == 0.0 {
-                        d.v[vb + V_HB_WARM] = 1.0
-                        let hn = d.v[vb + V_HB_HN].to_u64()
-                        let hw = d.v[vb + V_HB_HW].to_u64()
+                    if vs[V_HB_WARM] == 0.0 {
+                        vs[V_HB_WARM] = 1.0
+                        let hn = vs[V_HB_HN].to_u64()
+                        let hw = vs[V_HB_HW].to_u64()
                         let hk = if hn >= 1 { std.num.min<u64>(hn - 1, 32) } else { 0 }
                         let kk = hk
                         while kk > 0 {
                             let idx = (hw + 63 - kk) & 63
-                            let hxl = d.v[vb + V_HIST_L + idx]
-                            let hxr = d.v[vb + V_HIST_R + idx]
-                            let (a0, a1) = hb_up_push(mut d.v, vb + V_UP_L, vb + V_UP_L_W, hxl, d.hb)
-                            let _dl = hb_down_push(mut d.v, vb + V_DN_L, vb + V_DN_L_W, drive_sat(a0, drive, drive_norm, drive_db), drive_sat(a1, drive, drive_norm, drive_db), d.hb)
+                            let hxl = vs[V_HIST_L + idx]
+                            let hxr = vs[V_HIST_R + idx]
+                            let (a0, a1) = hb_up_push(mut vs, V_UP_L, V_UP_L_W, hxl, d.hb)
+                            let _dl = hb_down_push(mut vs, V_DN_L, V_DN_L_W, drive_sat(a0, drive, drive_norm, drive_db), drive_sat(a1, drive, drive_norm, drive_db), d.hb)
                             if unison_n > 1 {
-                                let (c0, c1) = hb_up_push(mut d.v, vb + V_UP_R, vb + V_UP_R_W, hxr, d.hb)
-                                let _dr = hb_down_push(mut d.v, vb + V_DN_R, vb + V_DN_R_W, drive_sat(c0, drive, drive_norm, drive_db), drive_sat(c1, drive, drive_norm, drive_db), d.hb)
+                                let (c0, c1) = hb_up_push(mut vs, V_UP_R, V_UP_R_W, hxr, d.hb)
+                                let _dr = hb_down_push(mut vs, V_DN_R, V_DN_R_W, drive_sat(c0, drive, drive_norm, drive_db), drive_sat(c1, drive, drive_norm, drive_db), d.hb)
                             }
                             kk -= 1
                         }
                     }
-                    let (a0, a1) = hb_up_push(mut d.v, vb + V_UP_L, vb + V_UP_L_W, raw_l, d.hb)
-                    raw_l = hb_down_push(mut d.v, vb + V_DN_L, vb + V_DN_L_W, drive_sat(a0, drive, drive_norm, drive_db), drive_sat(a1, drive, drive_norm, drive_db), d.hb)
+                    let (a0, a1) = hb_up_push(mut vs, V_UP_L, V_UP_L_W, raw_l, d.hb)
+                    raw_l = hb_down_push(mut vs, V_DN_L, V_DN_L_W, drive_sat(a0, drive, drive_norm, drive_db), drive_sat(a1, drive, drive_norm, drive_db), d.hb)
                     if unison_n == 1 {
                         raw_r = raw_l
                     } else {
-                        let (c0, c1) = hb_up_push(mut d.v, vb + V_UP_R, vb + V_UP_R_W, raw_r, d.hb)
-                        raw_r = hb_down_push(mut d.v, vb + V_DN_R, vb + V_DN_R_W, drive_sat(c0, drive, drive_norm, drive_db), drive_sat(c1, drive, drive_norm, drive_db), d.hb)
+                        let (c0, c1) = hb_up_push(mut vs, V_UP_R, V_UP_R_W, raw_r, d.hb)
+                        raw_r = hb_down_push(mut vs, V_DN_R, V_DN_R_W, drive_sat(c0, drive, drive_norm, drive_db), drive_sat(c1, drive, drive_norm, drive_db), d.hb)
                     }
-                    let fade = d.v[vb + V_HB_FADE]
+                    let fade = vs[V_HB_FADE]
                     if fade < hb_fade_max {
                         let s = std.f64.min(1.0, (fade + 1.0) / hb_fade_max)
                         let tt = s * s * (3.0 - 2.0 * s)
                         raw_l = dry_l + (raw_l - dry_l) * tt
                         raw_r = dry_r + (raw_r - dry_r) * tt
-                        d.v[vb + V_HB_FADE] = fade + 1.0
+                        vs[V_HB_FADE] = fade + 1.0
                     }
                 } else if drive_db > 0.0 {
                     raw_l = drive_sat(raw_l, drive, drive_norm, drive_db)
                     raw_r = drive_sat(raw_r, drive, drive_norm, drive_db)
                 }
-                let fl = biq_run(mut d.v, vb + V_FILT_L, raw_l)
-                let fr = biq_run(mut d.v, vb + V_FILT_R, raw_r)
-                d.v[vb + V_RELEASING] = if age >= d.v[vb + V_DUR] { 1.0 } else { 0.0 }
-                let env = synth_env_at(age, d.v[vb + V_DUR], d.v[vb + V_AF], d.v[vb + V_DF], d.v[vb + V_SUS], d.v[vb + V_RF]) *
-                    d.v[vb + V_AMP] * amp_mod * d.ex[i] * voice_expr_factor(d.v, vb, age, V_EXPR_ACT, V_EXPR_FROM)
-                let out_l = (if lp24 { biq_run(mut d.v, vb + V_FILT2_L, fl) } else { fl }) * env * d.v[vb + V_GL] * pgl
-                let out_r = (if lp24 { biq_run(mut d.v, vb + V_FILT2_R, fr) } else { fr }) * env * d.v[vb + V_GR] * pgr
-                d.v[vb + V_LEVEL] = env
-                d.v[vb + V_LAST_L] = out_l
-                d.v[vb + V_LAST_R] = out_r
+                let fl = biq_run(mut vs, V_FILT_L, raw_l)
+                let fr = biq_run(mut vs, V_FILT_R, raw_r)
+                vs[V_RELEASING] = if age >= vs[V_DUR] { 1.0 } else { 0.0 }
+                let env = synth_env_at(age, vs[V_DUR], vs[V_AF], vs[V_DF], vs[V_SUS], vs[V_RF]) *
+                    vs[V_AMP] * amp_mod * d.ex[i] * voice_expr_factor(vs, 0, age, V_EXPR_ACT, V_EXPR_FROM)
+                let out_l = (if lp24 { biq_run(mut vs, V_FILT2_L, fl) } else { fl }) * env * vs[V_GL] * pgl
+                let out_r = (if lp24 { biq_run(mut vs, V_FILT2_R, fr) } else { fr }) * env * vs[V_GR] * pgr
+                vs[V_LEVEL] = env
+                vs[V_LAST_L] = out_l
+                vs[V_LAST_R] = out_r
                 let ol = block.left[i].to_f64()
                 let or = block.right[i].to_f64()
                 block.left[i] = (ol + out_l).to_f32()
@@ -1732,8 +1733,8 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                 i += 1
             }
         }
-        d.v[vb + V_AGE] = age
-        d.v[vb + V_START] = 0.0
+        vs[V_AGE] = age
+        vs[V_START] = 0.0
         vi += 1
     }
     for i in a..b_end {
