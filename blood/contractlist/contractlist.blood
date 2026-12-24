@@ -323,7 +323,7 @@ pub fn check(discovery: std.json.Value, list: std.json.Value, app_tools: std.jso
     for entry in entries {
         let kind = text_of(entry, "kind")
         let name = text_of(entry, "name")
-        if kind == "server" || kind == "advice" { continue }
+        if kind == "server" || kind == "advice" || kind == "local" { continue }
         let path: Vec<str> = []
         for part in items_of(or_null(field(entry, "path"))) { path.push(part.as_str() ?? "") }
         let dotted = std.text.join(path, ".")
@@ -516,5 +516,32 @@ pub fn stale_advice(list: std.json.Value, recordings: Vec<std.json.Value>) -> Ve
         if !hashes.contains(recorded) { problems.push("advice $name: no longer matches any recorded value") }
         if value_hash(or_null(field(entry, "value"))) == recorded { problems.push("advice $name: lists no change") }
     }
+    problems
+}
+
+pub fn check_local(list: std.json.Value, recorded_count: u64, forms: std.json.Value) -> Vec<str> {
+    let problems: Vec<str> = []
+    let shipped = items_of(forms)
+    let added: Vec<str> = []
+    for entry in items_of(or_null(field(list, "changes"))) {
+        if text_of(entry, "kind") != "local" { continue }
+        let name = text_of(entry, "name")
+        let value = text_of(entry, "value")
+        if name.is_empty() || !value.starts_with("$name ") || text_of(entry, "recorded") != "absent" || text_of(entry, "reason").is_empty() {
+            problems.push("local $name: only a new command with its usage line and a reason is accepted")
+            continue
+        }
+        if added.contains(value) {
+            problems.push("local $name: is listed twice")
+            continue
+        }
+        let present = false
+        for form in shipped {
+            if (form.as_str() ?? "") == value { present = true }
+        }
+        if !present { problems.push("local $name: the listed change is not in the app") }
+        added.push(value)
+    }
+    if shipped.len() != recorded_count + added.len() { problems.push("local: the app has commands that are neither recorded nor listed, or one is missing") }
     problems
 }

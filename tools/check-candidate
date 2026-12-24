@@ -18,7 +18,16 @@ trap 'rm -rf -- "$empty_home" "$empty_roots"' EXIT
 [[ $(SOUNDLOOP_HOME="$empty_home" SOUNDLOOP_PLUGIN_PATH="$empty_roots" PATH= "$SOUNDLOOP_BIN" plugins.scan '{}' | grep -c '"total":0') == 1 ]]
 rm -rf -- "$empty_home" "$empty_roots"
 trap - EXIT
-(cd tools/acceptance && blood test --engine native && blood check && blood lint)
+acceptance=$(mktemp -d "$PWD/artifacts/acceptance.XXXXXXXX")
+trap 'rm -rf -- "$acceptance"' EXIT
+mkdir -p "$acceptance/tools" "$acceptance/blood"
+cp -a tools/acceptance "$acceptance/tools/"
+cp -a blood/contractlist "$acceptance/blood/"
+cp -a fixtures "$acceptance/"
+printf 'Workspace { members: ["tools/acceptance", "blood/contractlist"] }\n' > "$acceptance/workspace.blood"
+(cd "$acceptance/tools/acceptance" && blood test --engine native && blood check && blood lint)
+rm -rf -- "$acceptance"
+trap - EXIT
 if [[ -n ${SOUNDLOOP_PEER:-} ]]; then
   export SOUNDLOOP_PEER
   SOUNDLOOP_PEER=$(realpath "$SOUNDLOOP_PEER")

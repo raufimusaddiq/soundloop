@@ -952,3 +952,13 @@ test "native-conformance-contract-list-advice-is-current" {
         check_eq("advised", contractlist.advised(one, old).encode(), "{\"a\":[\"new\",\"other\"]}")
     }
 }
+
+test "native-conformance-contract-list-guards-local-commands" {
+    provide { std.sys.SystemFs } {
+        let list = fixture("contract_changes")?
+        let forms = jget(catalog.describe(), "local")
+        check_eq("local commands", std.text.join(contractlist.check_local(list, 20, forms), "\n"), "")
+        refused("unlisted command", contractlist.check_local(change_list(""), 20, forms), "neither recorded nor listed")
+        refused("command not in the app", contractlist.check_local(list, 20, json_text("[]")), "the listed change is not in the app")
+    }
+}
