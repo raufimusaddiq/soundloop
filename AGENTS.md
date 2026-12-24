@@ -9,6 +9,20 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 - Report what was measured and what it cannot prove. Never present a measurement as a judgement of taste.
 - Keep answers small, consistent and repeatable: the same input gives the same output, and errors say how to fix the call.
 
+## Where things are
+
+- `blood/application` holds the commands and MCP server, `blood/catalog` the tool descriptions and schemas, `blood/renderer` the renderer. Every other folder in `blood/` is one package.
+- `blood/claphost` and `blood/vsthost` are the plugin hosts. They are separate programs that the app looks for beside itself.
+- `fixtures/blood` holds recorded expected values, `skills/soundloop` the playbooks for agents who make music, and `docs/dsp.md` the PsychoScript sound guide.
+
+## Commands
+
+- `tools/blood-deps --fetch` stages the pinned packages in `blood/pkg`. Run it once.
+- `tools/build-blood` builds the app and both plugin hosts into `artifacts/`. Rebuild them together: an old host beside a new app gives misleading results.
+- `tools/check-blood` runs every test, check and lint. While working, run `blood test PACKAGE/` from `blood/`.
+- `tools/check-candidate` tests the finished program. Set `SOUNDLOOP_PEER` to a v0.1.0 binary to add the rollback tests.
+- The Blood version is set in `blood/workspace.blood`. After changing it, run `tools/release-versions --check` and update `THIRD_PARTY.md`.
+
 ## Before writing Blood
 
 1. Load the `blood` skill and read its language, traps and errors references.
@@ -18,16 +32,15 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 ## Use Blood first
 
 - Before writing code, look for it in Blood: the language, `std`, then the upstream packages at our pinned version. Search with `blood map --sig` and the package sources. Use what is there; write new code only for what is missing, and say what you searched.
-- The legacy TypeScript app (commit `381f247d5531446839d8bae8982cc57468af4630` in git history) defined the results the fixtures record. Do not translate its code line by line. Design for Blood: typed data, ownership and borrowing, reused buffers, whole-block processing, tasks and SIMD, with no JSON inside the engine.
+- Design for Blood: typed data, ownership and borrowing, reused buffers, whole-block processing, tasks and SIMD, with no JSON inside the engine.
 - Use an upstream part only when results stay within the audio tolerance and it is no slower. Otherwise keep ours and record the measured reason.
-- Take upstream code only from its default branch, unmodified. Improvements go in our packages.
+- Take upstream code only from a release tag or the default branch, pinned to one commit in `tools/blood-deps` and unmodified. Improvements go in our packages.
 
 ## The product is native Blood
 
 - Everything the app ships or starts is written in Blood, including the CLAP and VST3 hosts. It never calls Bun, Node, TypeScript, Rust or Wasm. Rust builds only the test plugins in `blood/pluginhost/testdata`.
 - PsychoScript is Blood too: scripts run on `blood/pkg/psychoscript`, and custom instruments and effects run on `blood/dspvm`.
 - Do not modify `blood/pkg`; it holds pinned upstream packages.
-- The legacy app was removed. Read its behaviour from git history when needed; do not restore it to the tree.
 
 ## Code
 
@@ -39,15 +52,16 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 
 ## Tests
 
-- Follow Blood's own testing instructions: run `blood guide testing` before writing tests. Use only `blood test` and Blood's `verify` package, never tear. Test names start with `native-`.
+- Follow Blood's own testing instructions: run `blood guide testing` before writing tests. Use only `blood test` and Blood's `verify` package. Test names start with `native-`.
 - Decide what must always hold for our code, and test that the way Blood's guide describes.
 - Use `verify.property` for rules that hold for any input, `verify.compare` for a fast path beside a simple one, and `verify.spec` for state such as undo, locks and caches.
-- Existing expected values were recorded from the legacy app. Never invent them or edit them to make a test pass.
-- Audio must match the recorded legacy values within 1e-6 per sample. Do not loosen the tolerance.
+- Existing expected values were recorded from the old TypeScript app, at commit `381f247d5531446839d8bae8982cc57468af4630` in git history. Never invent them or edit them to make a test pass.
+- Audio must match the recorded values within 1e-6 per sample. Do not loosen the tolerance.
 - Compare images as pixels and audio as samples. A different file id is never accepted without comparing the content.
 - Test the hard case: audible audio, real note details, and the path a user takes through the tool, not only the inner function.
 - Measure time and peak memory beside the previous release when you change rendering or loading, and name every case that got worse.
 - Never commit audio: no audio files, and no samples or encoded audio (base64, hex, number arrays) inside fixtures or source. Generate test audio in the test from a score or formula, and record only hashes, lengths, measurements and short spot values.
+- Tests write only to a temporary folder they create, never to a fixed path outside the repository.
 - Keep test audio short and synthetic. Never play sound, and never load plugins installed on the machine.
 - Finish with `blood test`, `blood check` and `blood lint`, with no lint warnings.
 
