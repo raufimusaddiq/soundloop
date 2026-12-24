@@ -1,0 +1,44 @@
+namespace dspvm
+
+@budget(max_heap_allocs: 0)
+priv fn voice_without_allocating(mut inst: Instance, src: Sources, len: u64, left: Vec<f64>, right: Vec<f64>) fails { Error } {
+    for vi in 0..inst.voices.len() {
+        if inst.voices[vi].active {
+            column_voice(inst.program, mut inst.voices[vi], mut inst.columns, src, inst.params, len, left, right)?
+        }
+    }
+}
+
+test "native-dspvm-columns-do-not-allocate-per-block" {
+    provide { std.sys.SystemFs } {
+        let zero: Vec<f64> = Vec.filled<f64>(BLOCK, 0.0)
+        for name in ["bowed_string", "nylon_guitar", "morph_wavetable", "blown_flute", "formant_vox", "supersaw_pad"] {
+            let source = catalog.patch_source(name) ?? ""
+            let prog = match compile(source) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    assert Error.text(e) == ""
+                    return
+                },
+            }
+            let inst = match Program.instantiate(prog, .Null) {
+                .Ok(i) => i,
+                .Err(e) => {
+                    assert Error.text(e) == ""
+                    return
+                },
+            }
+            assert Instance.uses_columns(inst)
+            let warm = Instance.process(mut inst, zero, zero, [Event.note(0, 48.0, 100.0, 96000), Event.note(0, 60.0, 100.0, 96000)])
+            assert warm.is_ok()
+            for block in 0..8 {
+                let src = Sources { sr: inst.sample_rate, bpm: inst.bpm, controls: inst.controls, start: 0 }
+                let done: bool = try {
+                    voice_without_allocating(mut inst, src, BLOCK, zero, zero)?
+                    true
+                } catch { Error { .. } => false }
+                assert done
+            }
+        }
+    }
+}

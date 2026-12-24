@@ -1,0 +1,352 @@
+namespace claphost
+
+@c_fn("claphost_host_get_extension")
+priv fn host_get_extension(_h: u64, _id: u64) -> u64 { 0u64 }
+
+@c_fn("claphost_host_request_restart")
+priv fn host_request_restart(_h: u64) {}
+
+@c_fn("claphost_host_request_process")
+priv fn host_request_process(_h: u64) {}
+
+@c_fn("claphost_host_request_callback")
+priv fn host_request_callback(_h: u64) {}
+
+priv fn evlist_size_impl(l: u64) -> u32 needs { std.Unsafe } {
+    if l == 0u64 { return 0u32 }
+    let list: EvList = std.ffi.Ptr.from_raw<EvList>(l).read()
+    list.count
+}
+
+priv fn evlist_get_impl(l: u64, i: u32) -> u64 needs { std.Unsafe } {
+    if l == 0u64 { return 0u64 }
+    let list: EvList = std.ffi.Ptr.from_raw<EvList>(l).read()
+    if i >= list.count || list.evs == 0u64 { return 0u64 }
+    std.ffi.Ptr.from_raw<ClapEvent>(list.evs).add(i.to_u64()).raw()
+}
+
+@c_fn("claphost_evlist_size")
+priv fn evlist_size(l: u64) -> u32 { provide { std.Unsafe } { evlist_size_impl(l) } }
+
+@c_fn("claphost_evlist_get")
+priv fn evlist_get(l: u64, i: u32) -> u64 { provide { std.Unsafe } { evlist_get_impl(l, i) } }
+
+@c_fn("claphost_outlist_push")
+priv fn outlist_push(l: u64, _ev: u64) -> u8 {
+    if l == 0u64 { return 0u8 }
+    provide { std.Unsafe } {
+        let p = std.ffi.MutPtr.from_raw<OutList>(l)
+        let list: OutList = p.read()
+        if list.count < std.u32.MAX { p.write(OutList { iface: list.iface, count: list.count + 1u32 }) }
+    }
+    1u8
+}
+
+@c_fn("claphost_ostream_write")
+priv fn ostream_write(s: u64, data: u64, size: u64) -> i64 {
+    if s == 0u64 { return -1i64 }
+    provide { std.Unsafe, ClapSys } {
+        let stream_addr: u64 = std.ffi.Ptr.from_raw<ClapOStream>(s).read().ctx
+        if stream_addr == 0u64 { return -1i64 }
+        let mp = std.ffi.MutPtr.from_raw<ClapMemStream>(stream_addr)
+        let m: ClapMemStream = mp.read()
+        if size > MAX_STATE || m.len > MAX_STATE - size {
+            mp.write(ClapMemStream { buf: m.buf, len: m.len, pos: m.pos, cap: m.cap, err: 1u32, too_big: 1u32 })
+            return -1i64
+        }
+        if size > 0u64 {
+            if data == 0u64 {
+                mp.write(ClapMemStream { buf: m.buf, len: m.len, pos: m.pos, cap: m.cap, err: 1u32, too_big: m.too_big })
+                return -1i64
+            }
+            let need: u64 = m.len + size
+            let nb: u64 = m.buf
+            let ncap: u64 = m.cap
+            if need > ncap {
+                let want: u64 = if ncap < 65536u64 { 65536u64 } else { ncap }
+                while want < need && want < MAX_STATE {
+                    want = if want > MAX_STATE / 2u64 { MAX_STATE } else { want * 2u64 }
+                }
+                if want > MAX_STATE { want = MAX_STATE }
+                let grown: u64 = ClapSys.realloc(nb, want)
+                if grown == 0u64 {
+                    mp.write(ClapMemStream { buf: nb, len: m.len, pos: m.pos, cap: ncap, err: 1u32, too_big: 0u32 })
+                    return -1i64
+                }
+                nb = grown
+                ncap = want
+            }
+            let _ = ClapSys.memcpy(nb + m.len, data, size)
+            mp.write(ClapMemStream { buf: nb, len: need, pos: m.pos, cap: ncap, err: m.err, too_big: m.too_big })
+        }
+        size.to_i64()
+    }
+}
+
+@c_fn("claphost_istream_read")
+priv fn istream_read(s: u64, data: u64, size: u64) -> i64 {
+    if s == 0u64 { return -1i64 }
+    provide { std.Unsafe, ClapSys } {
+        let stream_addr: u64 = std.ffi.Ptr.from_raw<ClapIStream>(s).read().ctx
+        if stream_addr == 0u64 { return -1i64 }
+        let mp = std.ffi.MutPtr.from_raw<ClapMemStream>(stream_addr)
+        let m: ClapMemStream = mp.read()
+        let avail: u64 = if m.pos >= m.len { 0u64 } else { m.len - m.pos }
+        let k: u64 = if size > avail { avail } else { size }
+        if k > 0u64 {
+            if data == 0u64 || m.buf == 0u64 { return -1i64 }
+            let _ = ClapSys.memcpy(data, m.buf + m.pos, k)
+            mp.write(ClapMemStream { buf: m.buf, len: m.len, pos: m.pos + k, cap: m.cap, err: m.err, too_big: m.too_big })
+        }
+        k.to_i64()
+    }
+}
+
+priv shareable extern service ClapCall {
+    @indirect priv fn v_0(fp: u64);
+    @indirect priv fn v_1(fp: u64, a: u64);
+    @indirect priv fn v_3(fp: u64, a: u64, b: u64, c: u64);
+    @indirect priv fn u8_1(fp: u64, a: u64) -> u8;
+    @indirect priv fn u8_2(fp: u64, a: u64, b: u64) -> u8;
+    @indirect priv fn u8_u32_u64(fp: u64, a: u64, b: u32, c: u64) -> u8;
+    @indirect priv fn u8_u32_u64_u64(fp: u64, a: u64, b: u32, c: u64, d: u64) -> u8;
+    @indirect priv fn u8_u32_f64_u64_u32(fp: u64, a: u64, b: u32, v: f64, c: u64, d: u32) -> u8;
+    @indirect priv fn u64_idx(fp: u64, a: u64, b: u32) -> u64;
+    @indirect priv fn u8_u32_u8_u64(fp: u64, a: u64, b: u32, c: u8, d: u64) -> u8;
+    @indirect priv fn u8_act(fp: u64, a: u64, rate: f64, b: u32, c: u32) -> u8;
+    @indirect priv fn u32_1(fp: u64, a: u64) -> u32;
+    @indirect priv fn u32_seek(fp: u64, a: u64, b: u64) -> u32;
+    @indirect priv fn u32_u8(fp: u64, a: u64, b: u8) -> u32;
+    @indirect priv fn u64_1(fp: u64, a: u64) -> u64;
+    @indirect priv fn u64_2(fp: u64, a: u64, b: u64) -> u64;
+    @indirect priv fn u64_3(fp: u64, a: u64, b: u64, c: u64) -> u64;
+    @indirect priv fn i32_2(fp: u64, a: u64, b: u64) -> i32;
+}
+
+priv shareable extern service ClapSys {
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn dlclose(handle: u64) -> i32 = "dlclose"
+    fn malloc(size: u64) -> u64 = "malloc"
+    fn calloc(count: u64, size: u64) -> u64 = "calloc"
+    fn realloc(p: u64, size: u64) -> u64 = "realloc"
+    fn free(p: u64) = "free"
+    fn memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy"
+    fn setrlimit(resource: i32, limits: u64) -> i32 = "setrlimit"
+    @c_symbol("claphost_host_get_extension") fn host_get_extension_fn() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("claphost_host_request_restart") fn host_request_restart_fn() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("claphost_host_request_process") fn host_request_process_fn() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("claphost_host_request_callback") fn host_request_callback_fn() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("claphost_evlist_size") fn evlist_size_fn() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("claphost_evlist_get") fn evlist_get_fn() -> std.ffi.CFn<fn(u64, u32) -> u64>
+    @c_symbol("claphost_outlist_push") fn outlist_push_fn() -> std.ffi.CFn<fn(u64, u64) -> u8>
+    @c_symbol("claphost_ostream_write") fn ostream_write_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i64>
+    @c_symbol("claphost_istream_read") fn istream_read_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i64>
+    @c_symbol("claphost_ix_declare_filetype") fn ix_declare_filetype_fn() -> std.ffi.CFn<fn(u64, u64) -> u8>
+    @c_symbol("claphost_ix_declare_location") fn ix_declare_location_fn() -> std.ffi.CFn<fn(u64, u64) -> u8>
+    @c_symbol("claphost_ix_declare_soundpack") fn ix_declare_soundpack_fn() -> std.ffi.CFn<fn(u64, u64) -> u8>
+    @c_symbol("claphost_ix_get_extension") fn ix_get_extension_fn() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("claphost_rec_on_error") fn rec_on_error_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("claphost_rec_begin_preset") fn rec_begin_preset_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> u8>
+    @c_symbol("claphost_rec_add_plugin_id") fn rec_add_plugin_id_fn() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("claphost_rec_set_soundpack_id") fn rec_set_soundpack_id_fn() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("claphost_rec_set_flags") fn rec_set_flags_fn() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("claphost_rec_add_creator") fn rec_add_creator_fn() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("claphost_rec_set_description") fn rec_set_description_fn() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("claphost_rec_set_timestamps") fn rec_set_timestamps_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("claphost_rec_add_feature") fn rec_add_feature_fn() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("claphost_rec_add_extra_info") fn rec_add_extra_info_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+}
+
+priv fn dlopen_probe(path: str) -> u64 needs { ClapSys } {
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return 0u64 }
+        ClapSys.dlopen(c, 2i32)
+    }
+}
+
+priv fn callback_probe() -> u64 needs { ClapSys } {
+    ClapSys.host_get_extension_fn().raw()
+}
+
+priv fn alloc_probe() -> (u64, u64, u64) needs { ClapSys, std.Unsafe } {
+    let p: u64 = ClapSys.malloc(std.mem.size_of<ClapHost>())
+    if p == 0u64 { return (0u64, 0u64, 0u64) }
+    let host: ClapHost = ClapHost {
+        clap_version: ClapVersion.init(),
+        host_data: 0x1234u64,
+        name: 0u64,
+        vendor: 0u64,
+        url: 0u64,
+        version: 0u64,
+        get_extension: ClapSys.host_get_extension_fn().raw(),
+        request_restart: ClapSys.host_request_restart_fn().raw(),
+        request_process: ClapSys.host_request_process_fn().raw(),
+        request_callback: ClapSys.host_request_callback_fn().raw(),
+    }
+    std.ffi.MutPtr.from_raw<ClapHost>(p).write(host)
+    let rd: ClapHost = std.ffi.Ptr.from_raw<ClapHost>(p).read()
+    ClapSys.free(p)
+    (rd.host_data, rd.get_extension, rd.clap_version.revision.to_u64())
+}
+
+priv fn callback_evlist_probe() -> (u32, u64) needs { ClapSys, std.Unsafe } {
+    let ev: ClapEvent = ClapEvent {
+        param: ClapEventParamValue {
+            header: ClapEventHeader { size: 56u32, time: 3u32, space_id: 0u16, kind: 5u16, flags: 0u32 },
+            param_id: 7u32,
+            cookie: 0u64,
+            note_id: -1i32,
+            port_index: -1i16,
+            channel: -1i16,
+            key: -1i16,
+            value: 1.5f64,
+        },
+    }
+    let evs_addr: u64 = ClapSys.malloc(std.mem.size_of<ClapEvent>())
+    if evs_addr == 0u64 { return (0u32, 0u64) }
+    std.ffi.MutPtr.from_raw<ClapEvent>(evs_addr).write(ev)
+    let list_addr: u64 = ClapSys.malloc(std.mem.size_of<EvList>())
+    if list_addr == 0u64 { ClapSys.free(evs_addr); return (0u32, 0u64) }
+    let list: EvList = EvList {
+        iface: ClapInputEvents { ctx: list_addr, size: ClapSys.evlist_size_fn().raw(), get: ClapSys.evlist_get_fn().raw() },
+        evs: evs_addr,
+        count: 1u32,
+    }
+    std.ffi.MutPtr.from_raw<EvList>(list_addr).write(list)
+    let n: u32 = evlist_size_impl(list_addr)
+    let at: u64 = evlist_get_impl(list_addr, 0u32)
+    let hdr: ClapEventHeader = std.ffi.Ptr.from_raw<ClapEventHeader>(at).read()
+    ClapSys.free(list_addr)
+    ClapSys.free(evs_addr)
+    (n, hdr.size.to_u64())
+}
+
+priv fn raw_ld_u32(addr: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(addr).read() }
+priv fn raw_ld_u64(addr: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(addr).read() }
+priv fn raw_st_u32(addr: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(addr).write(v) }
+priv fn raw_st_u64(addr: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(addr).write(v) }
+
+priv const PRESET_STATE_LOCS: u64 = 16u64
+priv const PRESET_STATE_ITEMS: u64 = 144u64
+priv const PRESET_STATE_STRPOS: u64 = 8336u64
+priv const PRESET_STATE_STREND: u64 = 131072u64
+priv const PRESET_ITEM_SIZE: u64 = 32u64
+priv const PRESET_LOC_SIZE: u64 = 16u64
+
+priv fn copy_cstr_to_state(state: u64, src: u64) -> u64 needs { std.Unsafe } {
+    if src == 0u64 { return 0u64 }
+    let pos: u64 = raw_ld_u64(state + PRESET_STATE_STRPOS)
+    let mut_at: u64 = if pos < 8344u64 { 8344u64 } else { pos }
+    let start: u64 = mut_at
+    let sp = std.ffi.Ptr.from_raw<u8>(src)
+    let dp = std.ffi.MutPtr.from_raw<u8>(state + mut_at)
+    let i: u64 = 0u64
+    while mut_at + 1u64 < PRESET_STATE_STREND {
+        let b: u8 = sp.read_at(i)
+        dp.write_at(mut_at - start, b)
+        mut_at += 1u64
+        if b == 0u8 { break }
+        i += 1u64
+    }
+    raw_st_u64(state + PRESET_STATE_STRPOS, mut_at)
+    state + start
+}
+
+@c_fn("claphost_ix_declare_filetype")
+priv fn cb_ix_declare_filetype(_i: u64, _f: u64) -> u8 { 1u8 }
+
+@c_fn("claphost_ix_declare_soundpack")
+priv fn cb_ix_declare_soundpack(_i: u64, _s: u64) -> u8 { 1u8 }
+
+@c_fn("claphost_ix_get_extension")
+priv fn cb_ix_get_extension(_i: u64, _id: u64) -> u64 { 0u64 }
+
+@c_fn("claphost_ix_declare_location")
+priv fn cb_ix_declare_location(i: u64, loc: u64) -> u8 {
+    provide { std.Unsafe } {
+        if i == 0u64 || loc == 0u64 { return 0u8 }
+        let state: u64 = raw_ld_u64(i + 48u64)
+        if state == 0u64 { return 0u8 }
+        let count: u64 = raw_ld_u64(state)
+        if count >= 8u64 { return 0u8 }
+        let kind: u32 = raw_ld_u32(loc + 16u64)
+        let loc_in: u64 = raw_ld_u64(loc + 24u64)
+        let loc_out: u64 = copy_cstr_to_state(state, loc_in)
+        let at: u64 = state + PRESET_STATE_LOCS + count * PRESET_LOC_SIZE
+        raw_st_u32(at, kind)
+        raw_st_u32(at + 4u64, 0u32)
+        raw_st_u64(at + 8u64, loc_out)
+        raw_st_u64(state, count + 1u64)
+        return 1u8
+    }
+}
+
+@c_fn("claphost_rec_on_error")
+priv fn cb_rec_on_error(_r: u64, _e: u64, _m: u64) {}
+
+@c_fn("claphost_rec_begin_preset")
+priv fn cb_rec_begin_preset(r: u64, name: u64, load_key: u64) -> u8 {
+    provide { std.Unsafe } {
+        if r == 0u64 { return 0u8 }
+        let state: u64 = raw_ld_u64(r)
+        if state == 0u64 { return 0u8 }
+        let count: u64 = raw_ld_u64(state + 8u64)
+        if count >= 256u64 { return 0u8 }
+        let name_out: u64 = copy_cstr_to_state(state, name)
+        let key_out: u64 = copy_cstr_to_state(state, load_key)
+        let at: u64 = state + PRESET_STATE_ITEMS + count * PRESET_ITEM_SIZE
+        raw_st_u64(at, name_out)
+        raw_st_u64(at + 8u64, key_out)
+        raw_st_u64(at + 16u64, 0u64)
+        raw_st_u32(at + 24u64, 0u32)
+        raw_st_u64(state + 8u64, count + 1u64)
+        return 1u8
+    }
+}
+
+@c_fn("claphost_rec_add_plugin_id")
+priv fn cb_rec_add_plugin_id(r: u64, pid: u64) {
+    provide { std.Unsafe } {
+        if r == 0u64 || pid == 0u64 { return }
+        let state: u64 = raw_ld_u64(r)
+        if state == 0u64 { return }
+        let count: u64 = raw_ld_u64(state + 8u64)
+        if count == 0u64 { return }
+        let id: u64 = raw_ld_u64(pid)
+        if id != 0u64 {
+            let id_out: u64 = copy_cstr_to_state(state, id)
+            raw_st_u64(state + PRESET_STATE_ITEMS + (count - 1u64) * PRESET_ITEM_SIZE + 16u64, id_out)
+        }
+    }
+}
+
+@c_fn("claphost_rec_set_soundpack_id")
+priv fn cb_rec_set_soundpack_id(_r: u64, _s: u64) {}
+
+@c_fn("claphost_rec_set_flags")
+priv fn cb_rec_set_flags(r: u64, flags: u64) {
+    provide { std.Unsafe } {
+        if r == 0u64 { return }
+        let state: u64 = raw_ld_u64(r)
+        if state == 0u64 { return }
+        let count: u64 = raw_ld_u64(state + 8u64)
+        if count == 0u64 { return }
+        raw_st_u32(state + PRESET_STATE_ITEMS + (count - 1u64) * PRESET_ITEM_SIZE + 24u64, flags.to_u32())
+    }
+}
+
+@c_fn("claphost_rec_add_creator")
+priv fn cb_rec_add_creator(_r: u64, _s: u64) {}
+
+@c_fn("claphost_rec_set_description")
+priv fn cb_rec_set_description(_r: u64, _s: u64) {}
+
+@c_fn("claphost_rec_set_timestamps")
+priv fn cb_rec_set_timestamps(_r: u64, _c: u64, _m: u64) {}
+
+@c_fn("claphost_rec_add_feature")
+priv fn cb_rec_add_feature(_r: u64, _s: u64) {}
+
+@c_fn("claphost_rec_add_extra_info")
+priv fn cb_rec_add_extra_info(_r: u64, _k: u64, _v: u64) {}

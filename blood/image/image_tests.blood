@@ -1,0 +1,206 @@
+namespace image_tests
+
+priv fn bytes_ok(move r: Result<Vec<u8>, str>) -> Vec<u8> fails { NotFound } {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => fail NotFound {},
+    }
+}
+
+priv fn raster_ok(move r: Result<image.Raster, str>) -> image.Raster fails { NotFound } {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => fail NotFound {},
+    }
+}
+
+priv fn err_text(move r: Result<Vec<u8>, str>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e,
+    }
+}
+
+priv fn u32be(b: [u8], o: u64) -> u32 {
+    (b[o].to_u32() << 24) | (b[o + 1u64].to_u32() << 16) | (b[o + 2u64].to_u32() << 8) | b[o + 3u64].to_u32()
+}
+
+test "native-png-1x1-rgba-structure-and-determinism" {
+    let px: [u8; 4] = [255, 0, 0, 255]
+    let bytes: Vec<u8> = bytes_ok(image.encode(1, 1, px))?
+    let again: Vec<u8> = bytes_ok(image.encode(1, 1, px))?
+    assert bytes.len() == again.len()
+    for i in 0..bytes.len() { assert bytes[i] == again[i] }
+    let sig: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    for i in 0..8u64 { assert bytes[i] == sig[i] }
+    assert u32be(bytes, 8u64) == 13u32
+    assert bytes[12] == 'I' && bytes[13] == 'H' && bytes[14] == 'D' && bytes[15] == 'R'
+    assert u32be(bytes, 16u64) == 1u32
+    assert u32be(bytes, 20u64) == 1u32
+    assert bytes[24] == 8u8 && bytes[25] == 6u8 && bytes[26] == 0u8 && bytes[27] == 0u8 && bytes[28] == 0u8
+    let ihdr_crc: u32 = std.hash.crc32(bytes.view_of()[12u64..29u64])
+    assert u32be(bytes, 29u64) == ihdr_crc
+    let idat_len: u64 = u32be(bytes, 33u64).to_u64()
+    assert bytes[37] == 'I' && bytes[38] == 'D' && bytes[39] == 'A' && bytes[40] == 'T'
+    assert bytes[41] == 0x78u8 && bytes[42] == 0x01u8
+    let idat_end: u64 = 41u64 + idat_len
+    let adler: u32 = u32be(bytes, idat_end - 4u64)
+    assert adler == 0x0500_01ffu32
+    let idat_crc: u32 = std.hash.crc32(bytes.view_of()[37u64..idat_end])
+    assert u32be(bytes, idat_end) == idat_crc
+    let iend: u64 = idat_end + 4u64
+    assert u32be(bytes, iend) == 0u32
+    assert bytes[iend + 4u64] == 'I' && bytes[iend + 5u64] == 'E' && bytes[iend + 6u64] == 'N' && bytes[iend + 7u64] == 'D'
+    assert u32be(bytes, iend + 8u64) == 0xae42_6082u32
+    assert bytes.len() == iend + 12u64
+    let want: [u8; 70] = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+        0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196,
+        137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 1, 99, 248, 207, 192, 240,
+        31, 0, 5, 0, 1, 255, 123, 233, 190, 239, 0, 0, 0, 0, 73, 69,
+        78, 68, 174, 66, 96, 130,
+    ]
+    assert bytes.len() == 70u64
+    for i in 0..70u64 { assert bytes[i] == want[i] }
+}
+
+test "native-png-rejects-invalid-input" {
+    assert err_text(image.encode(0, 1, [0u8; 4])) == "PNG dimensions must be positive"
+    assert err_text(image.encode(1, 0, [0u8; 4])) == "PNG dimensions must be positive"
+    assert err_text(image.encode(2, 2, [0u8; 15])) == "PNG RGBA length mismatch"
+    assert err_text(image.encode(20000, 1, [0u8; 4])) == "PNG dimensions exceed limit"
+    assert err_text(image.encode(16384, 16384, [0u8; 4])) == "PNG pixel count exceeds limit"
+}
+
+test "native-raster-rect-zoom-alpha-and-clipping" {
+    let svg: str = "<svg width=\"4\" height=\"4\"><rect x=\"1\" y=\"1\" width=\"1\" height=\"1\" fill=\"#ff0000\"/></svg>"
+    let r: image.Raster = raster_ok(image.rasterize(svg))?
+    assert r.width == 8u64 && r.height == 8u64 && r.rgba.len() == 256u64
+    let inside: u64 = (2u64 * 8u64 + 2u64) * 4u64
+    assert r.rgba[inside] == 255u8 && r.rgba[inside + 1u64] == 0u8 && r.rgba[inside + 2u64] == 0u8 && r.rgba[inside + 3u64] == 255u8
+    let outside: u64 = (1u64 * 8u64 + 2u64) * 4u64
+    assert r.rgba[outside] == 255u8 && r.rgba[outside + 1u64] == 255u8 && r.rgba[outside + 2u64] == 255u8
+    let svg_alpha: str = "<svg width=\"2\" height=\"2\"><rect x=\"-5\" y=\"-5\" width=\"20\" height=\"20\" fill=\"#0000ff\" opacity=\"0.5\"/></svg>"
+    let ra: image.Raster = raster_ok(image.rasterize(svg_alpha))?
+    assert ra.width == 4u64 && ra.height == 4u64
+    assert ra.rgba[0] == 128u8 && ra.rgba[1] == 128u8 && ra.rgba[2] == 255u8 && ra.rgba[3] == 255u8
+    let svg_clip: str = "<svg width=\"2\" height=\"2\"><rect x=\"10\" y=\"10\" width=\"5\" height=\"5\" fill=\"#000\"/><rect x=\"-20\" y=\"-20\" width=\"5\" height=\"5\" fill=\"#000\"/></svg>"
+    let rc: image.Raster = raster_ok(image.rasterize(svg_clip))?
+    for i in 0..rc.rgba.len() { assert rc.rgba[i] == 255u8 }
+}
+
+test "native-raster-transform-path-polyline-and-text" {
+    let svg: str = "<svg width=\"8\" height=\"4\"><g transform=\"translate(2 1) scale(2 1)\"><rect x=\"0\" y=\"0\" width=\"1\" height=\"1\" fill=\"#0f0\"/></g></svg>"
+    let r: image.Raster = raster_ok(image.rasterize(svg))?
+    assert r.width == 16u64 && r.height == 8u64
+    let on: u64 = (2u64 * 16u64 + 4u64) * 4u64
+    assert r.rgba[on] == 0u8 && r.rgba[on + 1u64] == 255u8 && r.rgba[on + 2u64] == 0u8
+    let off: u64 = (2u64 * 16u64 + 3u64) * 4u64
+    assert r.rgba[off] == 255u8 && r.rgba[off + 1u64] == 255u8 && r.rgba[off + 2u64] == 255u8
+    let svg_path: str = "<svg width=\"4\" height=\"4\"><path d=\"M0 0h2v2h-2Z\" fill=\"#00ff00\"/><polyline points=\"0 4 4 4\" fill=\"none\" stroke=\"#000\" stroke-width=\"1\"/><text x=\"0\" y=\"7\" fill=\"#333\">A</text></svg>"
+    let rp: image.Raster = raster_ok(image.rasterize(svg_path))?
+    assert rp.width == 8u64 && rp.height == 8u64
+    assert rp.rgba[0] == 0u8 && rp.rgba[1] == 255u8 && rp.rgba[2] == 0u8
+    assert rp.rgba[(3u64 * 8u64 + 3u64) * 4u64 + 1u64] == 255u8
+    let png: Vec<u8> = bytes_ok(image.renderSvg(svg_path))?
+    let want: Vec<u8> = bytes_ok(image.encode(rp.width, rp.height, rp.rgba.view_of()))?
+    assert png.len() == want.len()
+    for i in 0..png.len() { assert png[i] == want[i] }
+}
+
+test "native-raster-rejects-invalid-svg" {
+    let bad: Result<image.Raster, str> = image.rasterize("<div></div>")
+    let msg: str = match bad { .Ok(_) => "", .Err(e) => e }
+    assert msg == "SVG missing root"
+    let bad2: Result<image.Raster, str> = image.rasterize("<svg width=\"0\" height=\"2\"></svg>")
+    let msg2: str = match bad2 { .Ok(_) => "", .Err(e) => e }
+    assert msg2 == "SVG dimensions invalid"
+    let bad3: Result<image.Raster, str> = image.rasterize("<svg width=\"20000\" height=\"2\"></svg>")
+    let msg3: str = match bad3 { .Ok(_) => "", .Err(e) => e }
+    assert msg3 == "SVG dimensions exceed limit"
+}
+
+test "native-sheet-png-decodes-to-the-raster-including-repeated-rows" {
+    let svg = r##"<svg width="32" height="16"><rect x="1" y="1" width="23" height="12" fill="#0366ff"/></svg>"##
+    let pixels = raster_ok(image.rasterize(svg))?
+    let bytes = bytes_ok(image.renderSvg(svg))?
+    assert u32be(bytes, 16).to_u64() == pixels.width
+    assert u32be(bytes, 20).to_u64() == pixels.height
+    let end = 41 + u32be(bytes, 33).to_u64()
+    let stride = pixels.width * 4 + 1
+    let limit = pixels.height * stride
+    let raw = std.compress.deflate.inflate_zlib(bytes.view_of()[41..end], std.compress.deflate.Options { max_out: limit })?
+    assert raw.len() == limit
+    for y in 0..pixels.height {
+        assert raw[y * stride] == 0
+        for x in 0..stride - 1 {
+            assert raw[y * stride + x + 1] == pixels.rgba[y * (stride - 1) + x]
+        }
+    }
+}
+
+
+test "native-media-fixture-images-rgba-hash" {
+    provide { std.sys.SystemFs } {
+        let text: str = std.sys.Fs.read_text("../fixtures/blood/media.json")?
+        let root: std.json.Value = std.json.Value.parse(text) ?? .Null
+        let imgs: std.json.Value = root.get("images") ?? .Null
+        let n: u64 = match imgs {
+            .List { items } => items.len(),
+            _ => 0u64,
+        }
+        assert n == 2u64
+        for i in 0..n {
+            let item: std.json.Value = imgs.at(i) ?? .Null
+            let svg: str = (item.get("svg") ?? .Null).as_str() ?? ""
+            let want_w: u64 = (item.get("width") ?? .Null).as_u64() ?? 0u64
+            let want_h: u64 = (item.get("height") ?? .Null).as_u64() ?? 0u64
+            let want_hash: str = (item.get("rgba") ?? .Null).as_str() ?? ""
+            let raster: image.Raster = raster_ok(image.rasterize(svg))?
+            assert raster.width == want_w && raster.height == want_h
+            let got: str = std.enc.hex_32(std.crypto.sha256(raster.rgba.view_of()))
+            assert got == want_hash
+            let png: Vec<u8> = bytes_ok(image.renderSvg(svg))?
+            let again: Vec<u8> = bytes_ok(image.encode(raster.width, raster.height, raster.rgba.view_of()))?
+            assert png.len() == again.len()
+            for k in 0..png.len() { assert png[k] == again[k] }
+            let end: u64 = 41u64 + u32be(png, 33u64).to_u64()
+            let raw: Vec<u8> = std.compress.deflate.inflate_zlib(png.view_of()[41u64..end], std.compress.deflate.Options { max_out: raster.height * (raster.width * 4u64 + 1u64) })?
+            let stride: u64 = raster.width * 4u64 + 1u64
+            assert raw.len() == raster.height * stride
+            for y in 0..raster.height {
+                assert raw[y * stride] == 0u8
+                for x in 0..raster.width * 4u64 {
+                    assert raw[y * stride + 1u64 + x] == raster.rgba[y * raster.width * 4u64 + x]
+                }
+            }
+        }
+    }
+}
+
+priv fn same_raster(a: str, b: str) -> bool fails { NotFound } {
+    let ra: image.Raster = raster_ok(image.rasterize(a))?
+    let rb: image.Raster = raster_ok(image.rasterize(b))?
+    if ra.width != rb.width || ra.height != rb.height || ra.rgba.len() != rb.rgba.len() { return false }
+    for i in 0..ra.rgba.len() { if ra.rgba[i] != rb.rgba[i] { return false } }
+    true
+}
+
+test "native-text-unicode-astral-and-entities" {
+    let base: str = "<svg width=\"16\" height=\"8\">"
+    let end: str = "</svg>"
+    let e1: str = "${base}<text x=\"0\" y=\"7\" fill=\"#000\">\u{e9}1</text>${end}"
+    let ref_shift: str = "${base}<text x=\"0\" y=\"7\" fill=\"#000\"> 1</text>${end}"
+    assert same_raster(e1, ref_shift)?
+    let astral: str = "${base}<text x=\"0\" y=\"7\" fill=\"#000\">\u{1f600}A</text>${end}"
+    let ref_astral: str = "${base}<text x=\"0\" y=\"7\" fill=\"#000\"> A</text>${end}"
+    assert same_raster(astral, ref_astral)?
+    let ent: str = "${base}<text x=\"0\" y=\"7\" fill=\"#000\">1&lt;2&amp;3&gt;4&quot;5</text>${end}"
+    let ref_ent: str = "${base}<text x=\"0\" y=\"7\" fill=\"#000\">1 2 3 4 5</text>${end}"
+    assert same_raster(ent, ref_ent)?
+    let mixed: str = "${base}<text x=\"0\" y=\"7\" fill=\"#000\">\u{e9}\u{1f600}&amp;1</text>${end}"
+    let ref_mixed: str = "${base}<text x=\"0\" y=\"7\" fill=\"#000\">    1</text>${end}"
+    assert same_raster(mixed, ref_mixed)?
+    let png: Vec<u8> = bytes_ok(image.renderSvg(e1))?
+    assert png.len() > 70u64
+}

@@ -1,0 +1,142 @@
+namespace transaction
+
+priv fn request(value: std.json.Value) -> std.json.Value {
+    let body = std.json.object()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() { body.push(keys[i], values[i]) }
+    }
+    body.push("session", .Str { value: "source" })
+    body.finish()
+}
+
+test "native-transaction-replays-and-retains-byte-exact-manifests" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/storage.json")?)?
+        let versions = fixture.get("versions")?
+        let path = std.path.join(home, "sessions/source/project.json")
+        for i in 0..versions.len() {
+            let row = versions.at(i)?
+            let input = row.get("request")?
+            let outcome = match text(row, "op") {
+                "create" => create(home, "source", input),
+                "edit" => edit(home, request(input)),
+                "restore" => restore(home, request(input)),
+                "snapshot" => checked(store.snapshot(home, "source", input.as_str() ?? "")),
+                _ => { assert false; return },
+            }
+            match outcome {
+                .Ok(rev) => assert rev == text(row, "revision"),
+                .Err(e) => std.test.fail_msg(e.encode()),
+            }
+            assert std.sys.Fs.read_text(path)? == text(row, "manifest")
+        }
+        let stable = std.sys.Fs.read_text(path)?
+        let rejected = fixture.get("rejected")?
+        assert rejected.len() == 10
+        for i in 0..rejected.len() {
+            let row = rejected.at(i)?
+            let name = text(row, "name")
+            let outcome = edit(home, request(row.get("input")?))
+            match outcome {
+                .Ok(_) => std.test.fail_msg("unexpected commit: $name"),
+                .Err(e) => {
+                    std.test.assert_eq(name, text(e, "code"), text(row.get("error")?, "code"))
+                    if name == "invalidGrid" || name == "unknownField" || name == "invalidMix" { assert e == row.get("error")? }
+                    if name == "stale" || name == "conflict" {
+                        assert text(e, "head") == text(versions.at(5)?, "revision")
+                    }
+                },
+            }
+            assert std.sys.Fs.read_text(path)? == stable
+        }
+    }
+}
+
+test "native-transaction-all-patch-references-are-pinned" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/storage.json")?)?
+        let base = fixture.get("versions")?.at(0)?.get("request")?
+        let pins = fixture.get("pin")?
+        for i in 0..pins.len() {
+            let row = pins.at(i)?
+            let device = row.get("device")?.encode()
+            let raw = base.encode()
+            let input = std.json.Value.parse("{\"devices\":[$device],${raw[1..raw.len()]}")?
+            let .Ok(created) = create(home, "score-$i", input) else { assert false; return }
+            assert created == text(row, "created")
+            let .Ok(start) = create(home, "edit-$i", base) else { assert false; return }
+            let args = std.json.Value.parse("{\"session\":\"edit-$i\",\"base\":\"$start\",\"requestId\":\"pin\",\"replace\":[{\"kind\":\"device\",${device[1..device.len()]}]}")?
+            let .Ok(revision) = edit(home, args) else { assert false; return }
+            assert revision == text(row, "edited")
+        }
+    }
+}
+
+test "native-snapshot-restore-preserves-historical-notation-and-retry-identity" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let old = std.json.Value.parse(r#"{"version":1,"bpm":120,"patterns":[],"tracks":[{"id":"main","name":"Main","clips":[]}],"meterMap":[{"atTick":3841,"numerator":3,"denominator":4}]}"#)?
+        let .Ok(initial) = store.create(home, "session", old) else { assert false; return }
+        assert validate(old).is_err()
+        assert store.snapshot(home, "session", "original").is_ok()
+        let update = std.json.Value.parse("{\"session\":\"session\",\"base\":\"$initial\",\"requestId\":\"align\",\"meterMap\":[]}")?
+        let .Ok(aligned) = edit(home, update) else { assert false; return }
+        assert aligned != initial
+        assert store.snapshot(home, "session", "aligned").is_ok()
+        let restore_args = std.json.Value.parse("{\"session\":\"session\",\"base\":\"$aligned\",\"requestId\":\"return\",\"name\":\"original\"}")?
+        let .Ok(saved) = restore(home, restore_args) else { assert false; return }
+        let .Ok(reopened) = store.read(home, "session", saved) else { assert false; return }
+        assert validate(reopened).is_err()
+        let .Ok(original) = store.read(home, "session", initial) else { assert false; return }
+        assert reopened == original
+        let second = std.json.Value.parse("{\"session\":\"session\",\"base\":\"$saved\",\"requestId\":\"align-again\",\"name\":\"aligned\"}")?
+        let .Ok(latest) = restore(home, second) else { assert false; return }
+        assert store.snapshot(home, "session", "original").is_ok()
+        let .Ok(replay) = restore(home, restore_args) else { assert false; return }
+        assert replay == saved
+        let .Ok(head) = store.head(home, "session") else { assert false; return }
+        assert head == latest
+    }
+}
+
+test "native-transaction-rejects-unresolved-patch-and-invalid-parameters-before-create" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for device in [r#"{"id":"d","type":"dsl","patch":"typo","params":{}}"#, r#"{"id":"d","type":"stock.gain","params":{"trimDb":100}}"#] {
+            let score = std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[$device]}")?
+            let .Err(reason) = create(home, "rejected", score) else { assert false; return }
+            assert text(reason, "code") == "INVALID_MIX"
+            assert !std.sys.Fs.exists("$home/sessions/rejected")?
+        }
+    }
+}
+
+test "native-transaction-bad-base-matches-legacy-revision-error" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let score = std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")?
+        let .Ok(head) = create(home, "bad-base", score) else { assert false; return }
+        let args = std.json.Value.parse("{\"session\":\"bad-base\",\"base\":\"bad\",\"requestId\":\"r1\"}")?
+        let .Err(error) = edit(home, args) else { assert false; return }
+        assert text(error, "code") == "BAD_REVISION"
+        assert text(error, "message") == "revision bad is not a digest"
+        let .Ok(after) = store.head(home, "bad-base") else { assert false; return }
+        assert after == head
+        let empty = std.json.Value.parse("{\"session\":\"bad-base\",\"base\":\"\",\"requestId\":\"r2\"}")?
+        let .Err(blank) = edit(home, empty) else { assert false; return }
+        assert text(blank, "code") == "BAD_REVISION"
+        assert text(blank, "message") == "revision  is not a digest"
+    }
+}

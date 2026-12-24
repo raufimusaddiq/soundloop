@@ -1,0 +1,590 @@
+namespace plugrun
+
+priv fn t_assets_root() -> str needs { std.sys.Env } {
+    std.path.join(std.sys.temp_dir(), "soundloop-pluginhost-test-assets")
+}
+
+priv fn t_prepare() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let root: str = t_assets_root()
+    let cmd = std.sys.command("/bin/bash")
+    std.sys.arg(mut cmd, "pluginhost/prepare-assets.sh")
+    std.sys.arg(mut cmd, root)
+    let out = try {
+        std.sys.run_bytes(cmd, 65536u64)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    match out.status {
+        std.sys.Exit.Code { code } => {
+            if code == 3u8 { return false }
+            code == 0u8
+        },
+        _ => false,
+    }
+}
+
+priv fn t_copy(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.copy_file(src.clone(), dst.clone())?
+    } catch {
+        std.sys.IoError { .. } => return .Err("copy ${src} -> ${dst}"),
+    }
+    .Ok(())
+}
+
+priv fn t_digest_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("read plugin"),
+    }
+    .Ok(identity.digest(bytes.view_of()))
+}
+
+priv fn t_inventory(home: str, root: str, clap_dir: str, vst3_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let dg: str = t_digest_file(std.path.join(clap_dir.clone(), "testgain.clap"))?
+    let ds: str = t_digest_file(std.path.join(clap_dir.clone(), "testsynth.clap"))?
+    let gain = std.json.object()
+    gain.push("id", .Str { value: "clap:soundloop.testgain" })
+    gain.push("format", .Str { value: "clap" })
+    gain.push("status", .Str { value: "ok" })
+    gain.push("name", .Str { value: "Soundloop Test Gain" })
+    gain.push("vendor", .Str { value: "Soundloop" })
+    gain.push("version", .Str { value: "1.0.0" })
+    gain.push("path", .Str { value: std.path.join(clap_dir.clone(), "testgain.clap") })
+    gain.push("kind", .Str { value: "effect" })
+    gain.push("binaryDigest", .Str { value: dg })
+    gain.push("latency", std.json.Value.from_u64(64u64))
+    let gp = std.json.object()
+    let gib = std.json.object()
+    gib.push("count", std.json.Value.from_u64(1u64))
+    gib.push("hasSidechain", .Bool { value: false })
+    gp.push("audioInBuses", gib.finish())
+    let gob = std.json.object()
+    gob.push("count", std.json.Value.from_u64(1u64))
+    gp.push("audioOutBuses", gob.finish())
+    gain.push("ports", gp.finish())
+    let synth = std.json.object()
+    synth.push("id", .Str { value: "clap:soundloop.testsynth" })
+    synth.push("format", .Str { value: "clap" })
+    synth.push("status", .Str { value: "ok" })
+    synth.push("name", .Str { value: "Soundloop Test Synth" })
+    synth.push("vendor", .Str { value: "Soundloop" })
+    synth.push("version", .Str { value: "1.0.0" })
+    synth.push("path", .Str { value: std.path.join(clap_dir.clone(), "testsynth.clap") })
+    synth.push("kind", .Str { value: "instrument" })
+    synth.push("binaryDigest", .Str { value: ds })
+    synth.push("latency", std.json.Value.from_u64(0u64))
+    let sp = std.json.object()
+    let sib = std.json.object()
+    sib.push("count", std.json.Value.from_u64(0u64))
+    sib.push("hasSidechain", .Bool { value: false })
+    sp.push("audioInBuses", sib.finish())
+    let sob = std.json.object()
+    sob.push("count", std.json.Value.from_u64(1u64))
+    sp.push("audioOutBuses", sob.finish())
+    synth.push("ports", sp.finish())
+    let clap_multi_dir: str = std.path.join(std.path.join(root.clone(), "fixtures"), "clap-multi-valid")
+    let multi_path: str = std.path.join(clap_multi_dir.clone(), "testmulti.clap")
+    let dm: str = match t_digest_file(multi_path.clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let multi = std.json.object()
+    multi.push("id", .Str { value: "clap:soundloop.testmulti" })
+    multi.push("format", .Str { value: "clap" })
+    multi.push("status", .Str { value: "ok" })
+    multi.push("name", .Str { value: "Soundloop Test Multi" })
+    multi.push("vendor", .Str { value: "Soundloop" })
+    multi.push("version", .Str { value: "1.0.0" })
+    multi.push("path", .Str { value: multi_path })
+    multi.push("kind", .Str { value: "instrument" })
+    multi.push("binaryDigest", .Str { value: dm })
+    multi.push("latency", std.json.Value.from_u64(0u64))
+    let mp = std.json.object()
+    let mib = std.json.object()
+    mib.push("count", std.json.Value.from_u64(2u64))
+    mib.push("hasSidechain", .Bool { value: true })
+    mp.push("audioInBuses", mib.finish())
+    let mob = std.json.object()
+    mob.push("count", std.json.Value.from_u64(3u64))
+    mp.push("audioOutBuses", mob.finish())
+    multi.push("ports", mp.finish())
+    let vst_path: str = std.path.join(std.path.join(std.path.join(std.path.join(vst3_dir.clone(), "testgain.vst3"), "Contents"), "x86_64-linux"), "testgain.so")
+    let dv: str = match t_digest_file(vst_path.clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let vst = std.json.object()
+    vst.push("id", .Str { value: "vst3:534c5333544741494e00000100000001" })
+    vst.push("format", .Str { value: "vst3" })
+    vst.push("status", .Str { value: "ok" })
+    vst.push("name", .Str { value: "Soundloop VST3 Test Gain" })
+    vst.push("vendor", .Str { value: "Soundloop" })
+    vst.push("version", .Str { value: "1.0.0" })
+    vst.push("path", .Str { value: vst_path })
+    vst.push("kind", .Str { value: "effect" })
+    vst.push("binaryDigest", .Str { value: dv })
+    vst.push("latency", std.json.Value.from_u64(0u64))
+    let vp = std.json.object()
+    let vib = std.json.object()
+    vib.push("count", std.json.Value.from_u64(1u64))
+    vib.push("hasSidechain", .Bool { value: false })
+    vp.push("audioInBuses", vib.finish())
+    let vob = std.json.object()
+    vob.push("count", std.json.Value.from_u64(1u64))
+    vp.push("audioOutBuses", vob.finish())
+    vst.push("ports", vp.finish())
+    let vst_multi_dir: str = std.path.join(std.path.join(root.clone(), "fixtures"), "vst3-multi-valid")
+    let vst_multi_path: str = std.path.join(std.path.join(std.path.join(std.path.join(vst_multi_dir.clone(), "testmulti.vst3"), "Contents"), "x86_64-linux"), "testmulti.so")
+    let dvm: str = match t_digest_file(vst_multi_path.clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let vm = std.json.object()
+    vm.push("id", .Str { value: "vst3:534c53344d554c544900000100000003" })
+    vm.push("format", .Str { value: "vst3" })
+    vm.push("status", .Str { value: "ok" })
+    vm.push("name", .Str { value: "Soundloop VST3 Test Multi" })
+    vm.push("vendor", .Str { value: "Soundloop" })
+    vm.push("version", .Str { value: "1.0.0" })
+    vm.push("path", .Str { value: vst_multi_path })
+    vm.push("kind", .Str { value: "effect" })
+    vm.push("binaryDigest", .Str { value: dvm })
+    vm.push("latency", std.json.Value.from_u64(0u64))
+    let vmp = std.json.object()
+    let vmib = std.json.object()
+    vmib.push("count", std.json.Value.from_u64(2u64))
+    vmib.push("hasSidechain", .Bool { value: true })
+    vmp.push("audioInBuses", vmib.finish())
+    let vmob = std.json.object()
+    vmob.push("count", std.json.Value.from_u64(3u64))
+    vmp.push("audioOutBuses", vmob.finish())
+    vm.push("ports", vmp.finish())
+    let plugins: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    plugins.push(gain.finish())
+    plugins.push(synth.finish())
+    plugins.push(multi.finish())
+    plugins.push(vst.finish())
+    plugins.push(vm.finish())
+    let roots: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    roots.push(.Str { value: clap_dir.clone() })
+    roots.push(.Str { value: clap_multi_dir.clone() })
+    roots.push(.Str { value: vst3_dir.clone() })
+    roots.push(.Str { value: vst_multi_dir.clone() })
+    let inv = std.json.object()
+    inv.push("version", std.json.Value.from_u64(1u64))
+    inv.push("trustedRoots", .List { items: roots })
+    inv.push("plugins", .List { items: plugins })
+    let path: str = std.path.join(std.path.join(home.clone(), "plugins"), "inventory.json")
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(inv.finish().encode()))?
+    } catch {
+        std.sys.IoError { .. } => return .Err("write inventory"),
+    }
+    .Ok(())
+}
+
+priv fn t_home_setup(temp: std.r#test.TempDir, root: str) -> Result<str, str> needs { std.sys.Fs } {
+    let home: str = temp.path()
+    try { std.sys.Fs.make_dir_all(std.path.join(home.clone(), "plugins"))? } catch { std.sys.IoError { .. } => return .Err("mkdir") }
+    try { std.sys.Fs.make_dir_all(std.path.join(home.clone(), "plugins-build"))? } catch { std.sys.IoError { .. } => return .Err("mkdir") }
+    let hd: str = std.path.join(root.clone(), "build")
+    t_copy(std.path.join(hd.clone(), "clap-host"), std.path.join(std.path.join(home.clone(), "plugins-build"), "clap-host"))?
+    t_copy(std.path.join(hd.clone(), "vst3-host"), std.path.join(std.path.join(home.clone(), "plugins-build"), "vst3-host"))?
+    let clap_dir: str = std.path.join(std.path.join(root.clone(), "fixtures"), "clap-valid")
+    let vst3_dir: str = std.path.join(std.path.join(root.clone(), "fixtures"), "vst3-valid")
+    t_inventory(home.clone(), root.clone(), clap_dir, vst3_dir)?
+    .Ok(home)
+}
+
+test "native-plugrun-live-open-process-close" {
+    provide { plugrun.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !t_prepare() { std.test.fail_msg("prepare assets failed"); return }
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = match t_home_setup(temp, t_assets_root()) {
+            .Ok(h) => h,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let params: Vec<ParamValue> = Vec.new<ParamValue>()
+        params.push(ParamValue { id: "1", value: 6.0 })
+        let spec: OpenSpec = OpenSpec {
+            home: home.clone(), objects_dir: "", device: "d", plugin: "clap:soundloop.testgain",
+            binary_digest: "", state: "", sample_rate: 48000u64, max_frames: 4096u64, params: params,
+        }
+        let id: u64 = match Plugins.open(spec) { .Ok(x) => x, .Err(e) => { std.test.fail_msg(e); return } }
+        let info: Info = match Plugins.info(id) { .Ok(x) => x, .Err(e) => { std.test.fail_msg(e); Plugins.close(id); return } }
+        assert info.kind == "effect"
+        assert info.latency == 64u64
+        assert info.sidechain == false
+        let n: u64 = 256u64
+        let left: Vec<f32> = Vec.filled(n, 0.25f32)
+        let right: Vec<f32> = Vec.filled(n, -0.125f32)
+        let block: signal.Block = signal.Block { left: left, right: right }
+        let out: signal.Block = signal.Block { left: Vec.filled(n, 0.0f32), right: Vec.filled(n, 0.0f32) }
+        let evs: Vec<Event> = Vec.new<Event>()
+        let tr: Transport = Transport { bpm: 120.0, song_pos_beats: 0.0, song_pos_seconds: 0.0, bar_start_beats: 0.0, bar_number: 0i64, tsig_num: 4u64, tsig_denom: 4u64, playing: true }
+        let no_aux: Vec<signal.Block> = Vec.new()
+        match Plugins.process(id, block, .None, evs, tr, mut out, mut no_aux) {
+            .Ok(_) => {},
+            .Err(e) => { std.test.fail_msg(e); Plugins.close(id); return },
+        }
+        let gain: f64 = std.f64.pow(10.0, 6.0 / 20.0)
+        let expect_l: f64 = 0.25 * gain
+        let expect_r: f64 = -0.125 * gain
+        for i in 0..64u64 {
+            assert out.left[i] == 0.0f32 && out.right[i] == 0.0f32
+        }
+        for i in 64..n {
+            assert std.f64.abs(out.left[i].to_f64() - expect_l) < 1.0e-5
+            assert std.f64.abs(out.right[i].to_f64() - expect_r) < 1.0e-5
+        }
+        Plugins.close(id)
+    }
+}
+
+priv fn t_case_inputs(home: str, name: str, score: std.json.Value, state_hash: str) -> Result<renderinputs.Inputs, str> needs { std.sys.Fs, plugrun.Plugins } {
+    let dir: str = std.path.join(home.clone(), "case_${name}")
+    try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { .. } => return .Err("mkdir case dir") }
+    if state_hash.len() > 0u64 {
+        let params: Vec<ParamValue> = Vec.new<ParamValue>()
+        params.push(ParamValue { id: "1", value: 5000.0 })
+        params.push(ParamValue { id: "2", value: 0.6 })
+        params.push(ParamValue { id: "3", value: 0.01 })
+        params.push(ParamValue { id: "4", value: 0.25 })
+        let spec: OpenSpec = OpenSpec {
+            home: home.clone(), objects_dir: "", device: "stategen", plugin: "clap:soundloop.testsynth",
+            binary_digest: "", state: "", sample_rate: 48000u64, max_frames: 4096u64, params: params,
+        }
+        let hid: u64 = match Plugins.open(spec) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let st: str = match Plugins.save_state(hid) { .Ok(x) => x, .Err(e) => { Plugins.close(hid); return .Err(e) } }
+        Plugins.close(hid)
+        let bytes: Vec<u8> = try {
+            std.enc.base64_decode_vec(st, .Standard)?
+        } catch {
+            std.Malformed { .. } => return .Err("bad state base64"),
+        }
+        match identity.digest(bytes.view_of()) == state_hash.clone() {
+            true => {},
+            false => return .Err("fixture state digest mismatch"),
+        }
+        let objs: str = std.path.join(dir.clone(), "objects")
+        try { std.sys.Fs.make_dir_all(objs.clone())? } catch { std.sys.IoError { .. } => return .Err("mkdir objects") }
+        try { std.sys.Fs.write(std.path.join(objs, state_hash.clone()), bytes)? } catch { std.sys.IoError { .. } => return .Err("write state object") }
+    }
+    renderinputs.metadata(home.clone(), dir, score, 48000u64)
+}
+
+priv fn t_audio_digest(audio: wav.Audio, frames: u64) -> Result<str, str> {
+    if audio.rate != 48000u64 || audio.channels.len() != 2u64 { return .Err("format mismatch") }
+    if audio.channels[0].len() != frames || audio.channels[1].len() != frames { return .Err("length mismatch") }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(frames * 8u64)
+    for i in 0..frames {
+        out.push_u32_le(audio.channels[0][i].to_bits())
+        out.push_u32_le(audio.channels[1][i].to_bits())
+    }
+    .Ok(identity.digest(out.view_of()))
+}
+
+test "native-plugrun-renderer-matches-recorded-legacy" {
+    provide { plugrun.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !t_prepare() { std.test.fail_msg("prepare assets failed"); return }
+        let fixture: std.json.Value = std.json.Value.parse(std.sys.Fs.read_text("plugrunlive/testdata/pluginrender.json")?)?
+        let cases = fixture.get("cases")?
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = match t_home_setup(temp, t_assets_root()) {
+            .Ok(h) => h,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let errors: Vec<str> = Vec.new<str>()
+        let mut_failures: u64 = 0u64
+        for ci in 0..cases.len() {
+            let row = cases.at(ci)?
+            let name = row.get("name")?.as_str() ?? ""
+            let score = row.get("score")?
+            let state_hash = (row.get("state_hash") ?? .Null).as_str() ?? ""
+            let inputs: renderinputs.Inputs = match t_case_inputs(home, name, score, state_hash) {
+                .Ok(x) => x,
+                .Err(e) => { errors.push("${name}: inputs: ${e}"); mut_failures += 1u64; continue },
+            }
+            let pa = std.json.object()
+            pa.push("tap", .Str { value: "master" })
+            let plan: std.json.Value = match planner.plan(score.clone(), pa.finish(), inputs) {
+                .Ok(p) => p,
+                .Err(e) => { errors.push("${name}: plan: ${e}"); mut_failures += 1u64; continue },
+            }
+            let exp_frames: u64 = row.get("frames")?.as_u64() ?? 0u64
+            let exp_until: u64 = row.get("plan_until")?.as_u64() ?? 0u64
+            let exp_lat: u64 = row.get("plan_latency")?.as_u64() ?? 0u64
+            if plan.get("frames")?.as_u64() != .Some(exp_frames) || plan.get("untilFrame")?.as_u64() != .Some(exp_until) || plan.get("latencyFrames")?.as_u64() != .Some(exp_lat) {
+                errors.push("${name}: plan mismatch"); mut_failures += 1u64; continue
+            }
+            let audio: wav.Audio = match renderer.render(score.clone(), plan, inputs) {
+                .Ok(a) => a,
+                .Err(e) => { errors.push("${name}: render: ${e}"); mut_failures += 1u64; continue },
+            }
+            let exp_peak: f64 = row.get("peak")?.as_f64() ?? 0.0
+            let exp_rms: f64 = row.get("rms")?.as_f64() ?? 0.0
+            let peak: f64 = 0.0
+            let sumsq: f64 = 0.0
+            for i in 0..exp_frames {
+                let lv: f64 = audio.channels[0][i].to_f64()
+                let rv: f64 = audio.channels[1][i].to_f64()
+                if std.f64.abs(lv) > peak { peak = std.f64.abs(lv) }
+                if std.f64.abs(rv) > peak { peak = std.f64.abs(rv) }
+                sumsq += lv * lv + rv * rv
+            }
+            let rms: f64 = std.f64.sqrt(sumsq / (exp_frames.to_f64() * 2.0))
+            if std.f64.abs(peak - exp_peak) > 0.000001 || std.f64.abs(rms - exp_rms) > 0.000001 {
+                errors.push("${name}: level mismatch peak=${peak}/${exp_peak} rms=${rms}/${exp_rms}"); mut_failures += 1u64; continue
+            }
+            let spots = row.get("spots")?
+            for si in 0..spots.len() {
+                let sp = spots.at(si)?
+                let idx = sp.at(0)?.as_u64() ?? 0u64
+                let el = sp.at(1)?.as_f64() ?? 0.0
+                let er = sp.at(2)?.as_f64() ?? 0.0
+                if idx >= exp_frames || std.f64.abs(audio.channels[0][idx].to_f64() - el) > 0.000001 || std.f64.abs(audio.channels[1][idx].to_f64() - er) > 0.000001 {
+                    errors.push("${name}: spot ${idx} differs"); mut_failures += 1u64; break
+                }
+            }
+        }
+        if !errors.is_empty() { for f in errors { std.test.fail_msg(f) } }
+        assert mut_failures == 0u64
+    }
+}
+
+priv fn t_host_request(mut host: pluginio.PluginHost, move o: std.json.ObjectBuilder, move audio: Option<Vec<pluginio.StereoFrames>>) -> Result<pluginio.CallResult, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let raw: Vec<u8> = pluginio.str_to_vec(o.finish().encode())
+    match pluginio.PluginHost.request_timeout(mut host, raw.view_of(), move audio, 0u64) {
+        .Ok(r) => .Ok(r),
+        .Err(e) => .Err("${e.code}: ${e.message}"),
+    }
+}
+
+priv fn t_multi_audio(n: u64) -> Vec<pluginio.StereoFrames> {
+    let out: Vec<pluginio.StereoFrames> = Vec.new<pluginio.StereoFrames>()
+    out.push(pluginio.StereoFrames { left: Vec.filled(n, 0.25f32), right: Vec.filled(n, -0.125f32) })
+    out.push(pluginio.StereoFrames { left: Vec.filled(n, 0.5f32), right: Vec.filled(n, 0.25f32) })
+    out
+}
+
+priv fn t_multi_process_line(n: u64, gain: Option<f64>) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    o.push("op", .Str { value: "process" })
+    o.push("frames", std.json.Value.from_u64(n))
+    o.push("events", .List { items: std.buf.new<std.json.Value>() })
+    o.push("params", .List { items: std.buf.new<std.json.Value>() })
+    let pe: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match gain {
+        .Some(v) => {
+            let p = std.json.object()
+            p.push("offset", std.json.Value.from_u64(0u64))
+            p.push("id", std.json.Value.from_f64(1.0f64))
+            p.push("value", std.json.Value.from_f64(v))
+            pe.push(p.finish())
+        },
+        .None => {},
+    }
+    o.push("paramEvents", .List { items: pe })
+    o.push("sc", std.json.Value.from_u64(1u64))
+    o.push("outBuses", std.json.Value.from_u64(3u64))
+    o
+}
+
+test "native-plugrun-vst3-multi-outputs-sidechain-controller" {
+    provide { plugrun.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !t_prepare() { std.test.fail_msg("prepare assets failed"); return }
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root: str = t_assets_root()
+        let home: str = match t_home_setup(temp, root.clone()) {
+            .Ok(h) => h,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let vst_multi_dir: str = std.path.join(std.path.join(root.clone(), "fixtures"), "vst3-multi-valid")
+        let plugin_path: str = std.path.join(std.path.join(std.path.join(std.path.join(vst_multi_dir.clone(), "testmulti.vst3"), "Contents"), "x86_64-linux"), "testmulti.so")
+        let program: str = std.path.join(std.path.join(home.clone(), "plugins-build"), "vst3-host")
+        let roots_vec: Vec<str> = Vec.new<str>()
+        roots_vec.push(vst_multi_dir.clone())
+        let cfg: pluginio.HostConfig = pluginio.HostConfig.new(program, home.clone())
+        cfg.timeout_ms = 2000u64
+        cfg.startup_timeout_ms = 30000u64
+        cfg.trusted_roots = roots_vec
+        let host: pluginio.PluginHost = match pluginio.PluginHost.start(move cfg) {
+            .Ok(h) => h,
+            .Err(e) => { std.test.fail_msg("host start ${e.code}: ${e.message}"); return },
+        }
+        let init_o = std.json.object()
+        init_o.push("op", .Str { value: "init" })
+        init_o.push("path", .Str { value: plugin_path.clone() })
+        init_o.push("plugin", .Str { value: "534c53344d554c544900000100000003" })
+        let opened: pluginio.CallResult = match t_host_request(mut host, move init_o, .None) {
+            .Ok(r) => r,
+            .Err(e) => { pluginio.PluginHost.abort(move host); std.test.fail_msg(e); return },
+        }
+        assert (opened.reply.get("ok") ?? .Null).as_bool() == .Some(true)
+        let params = opened.reply.get("params") ?? .Null
+        assert params.len() == 1u64
+        let ports = opened.reply.get("ports") ?? .Null
+        let aib = ports.get("audioInBuses") ?? .Null
+        assert (aib.get("count") ?? .Null).as_u64() == .Some(2u64)
+        assert (aib.get("hasSidechain") ?? .Null).as_bool() == .Some(true)
+        assert ((ports.get("audioOutBuses") ?? .Null).get("count") ?? .Null).as_u64() == .Some(3u64)
+        let act_o = std.json.object()
+        act_o.push("op", .Str { value: "activate" })
+        act_o.push("sampleRate", std.json.Value.from_f64(48000.0f64))
+        act_o.push("maxFrames", std.json.Value.from_u64(256u64))
+        match t_host_request(mut host, move act_o, .None) {
+            .Ok(r) => assert (r.reply.get("ok") ?? .Null).as_bool() == .Some(true),
+            .Err(e) => { pluginio.PluginHost.abort(move host); std.test.fail_msg(e); return },
+        }
+        let n: u64 = 16u64
+        let res1: pluginio.CallResult = match t_host_request(mut host, t_multi_process_line(n, .None), .Some(t_multi_audio(n))) {
+            .Ok(r) => r,
+            .Err(e) => { pluginio.PluginHost.abort(move host); std.test.fail_msg(e); return },
+        }
+        match res1.audio {
+            .Some(buses) => {
+                assert buses.len() == 3u64
+                assert std.f64.abs(buses[0].left[0].to_f64() - 0.5) < 1.0e-6
+                assert std.f64.abs(buses[0].right[0].to_f64()) < 1.0e-6
+                assert std.f64.abs(buses[1].left[0].to_f64() - 0.5) < 1.0e-6
+                assert std.f64.abs(buses[1].right[0].to_f64() - 0.25) < 1.0e-6
+                assert std.f64.abs(buses[2].left[0].to_f64() + 0.125) < 1.0e-6
+                assert std.f64.abs(buses[2].right[0].to_f64() - 0.0625) < 1.0e-6
+            },
+            .None => { pluginio.PluginHost.abort(move host); std.test.fail_msg("missing audio buses"); return },
+        }
+        let res2: pluginio.CallResult = match t_host_request(mut host, t_multi_process_line(n, .Some(6.0)), .Some(t_multi_audio(n))) {
+            .Ok(r) => r,
+            .Err(e) => { pluginio.PluginHost.abort(move host); std.test.fail_msg(e); return },
+        }
+        let g: f64 = std.f64.pow(10.0, 6.0 / 20.0)
+        match res2.audio {
+            .Some(buses) => {
+                assert buses.len() == 3u64
+                assert std.f64.abs(buses[0].left[0].to_f64() - 0.5 * g) < 1.0e-5
+                assert std.f64.abs(buses[1].left[0].to_f64() - 0.5 * g) < 1.0e-5
+                assert std.f64.abs(buses[2].left[0].to_f64() + 0.125) < 1.0e-6
+            },
+            .None => { pluginio.PluginHost.abort(move host); std.test.fail_msg("missing audio buses"); return },
+        }
+        let save_o = std.json.object()
+        save_o.push("op", .Str { value: "save_state" })
+        match t_host_request(mut host, move save_o, .None) {
+            .Ok(r) => assert ((r.reply.get("bytes") ?? .Null).as_u64() ?? 0u64) == 16u64,
+            .Err(e) => { pluginio.PluginHost.abort(move host); std.test.fail_msg(e); return },
+        }
+        let quit_o = std.json.object()
+        quit_o.push("op", .Str { value: "quit" })
+        match t_host_request(mut host, move quit_o, .None) { .Ok(_) => {}, .Err(_) => {} }
+        pluginio.PluginHost.dispose(move host)
+        let spec: OpenSpec = OpenSpec {
+            home: home.clone(), objects_dir: "", device: "m", plugin: "vst3:534c53344d554c544900000100000003",
+            binary_digest: "", state: "", sample_rate: 48000u64, max_frames: 4096u64, params: Vec.new<ParamValue>(),
+        }
+        let id: u64 = match Plugins.open(spec) { .Ok(x) => x, .Err(e) => { std.test.fail_msg(e); return } }
+        let info: Info = match Plugins.info(id) {
+            .Ok(x) => x,
+            .Err(e) => { Plugins.close(id); std.test.fail_msg(e); return },
+        }
+        assert info.kind == "effect"
+        assert info.sidechain == true
+        assert info.out_buses == 3u64
+        assert info.params.len() == 1u64
+        match Plugins.set_param(id, "1", 6.0) {
+            .Ok(_) => {},
+            .Err(e) => { Plugins.close(id); std.test.fail_msg(e); return },
+        }
+        let bl: Vec<f32> = Vec.filled(n, 0.25f32)
+        let br: Vec<f32> = Vec.filled(n, -0.125f32)
+        let sl: Vec<f32> = Vec.filled(n, 0.5f32)
+        let sr: Vec<f32> = Vec.filled(n, 0.25f32)
+        let block: signal.Block = signal.Block { left: bl, right: br }
+        let sc: signal.Block = signal.Block { left: sl, right: sr }
+        let out: signal.Block = signal.Block { left: Vec.filled(n, 0.0f32), right: Vec.filled(n, 0.0f32) }
+        let tr: Transport = Transport { bpm: 120.0, song_pos_beats: 0.0, song_pos_seconds: 0.0, bar_start_beats: 0.0, bar_number: 0i64, tsig_num: 4u64, tsig_denom: 4u64, playing: true }
+        let no_aux: Vec<signal.Block> = Vec.new()
+        match Plugins.process(id, block, .Some(sc), Vec.new<Event>(), tr, mut out, mut no_aux) {
+            .Ok(_) => {
+                assert std.f64.abs(out.left[0].to_f64() - 0.5 * g) < 1.0e-5
+                assert std.f64.abs(out.right[0].to_f64()) < 1.0e-5
+            },
+            .Err(e) => { Plugins.close(id); std.test.fail_msg(e); return },
+        }
+        Plugins.close(id)
+    }
+}
+
+
+test "native-plugrun-vst3-multi-aux-outputs-and-taps" {
+    provide { plugrun.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !t_prepare() { std.test.fail_msg("prepare assets failed"); return }
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root: str = t_assets_root()
+        let home: str = match t_home_setup(temp, root.clone()) {
+            .Ok(h) => h,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let spec: OpenSpec = OpenSpec {
+            home: home.clone(), objects_dir: "", device: "m", plugin: "vst3:534c53344d554c544900000100000003",
+            binary_digest: "", state: "", sample_rate: 48000u64, max_frames: 4096u64, params: Vec.new<ParamValue>(),
+        }
+        let id: u64 = match Plugins.open(spec) { .Ok(x) => x, .Err(e) => { std.test.fail_msg(e); return } }
+        match Plugins.set_param(id, "1", 6.0) {
+            .Ok(_) => {},
+            .Err(e) => { Plugins.close(id); std.test.fail_msg(e); return },
+        }
+        let n: u64 = 16u64
+        let block: signal.Block = signal.Block { left: Vec.filled(n, 0.25f32), right: Vec.filled(n, -0.125f32) }
+        let sc: signal.Block = signal.Block { left: Vec.filled(n, 0.5f32), right: Vec.filled(n, 0.25f32) }
+        let out: signal.Block = signal.Block { left: Vec.filled(n, 0.0f32), right: Vec.filled(n, 0.0f32) }
+        let aux: Vec<signal.Block> = Vec.new<signal.Block>()
+        aux.push(signal.Block { left: Vec.filled(n, 0.0f32), right: Vec.filled(n, 0.0f32) })
+        aux.push(signal.Block { left: Vec.filled(n, 0.0f32), right: Vec.filled(n, 0.0f32) })
+        let tr: Transport = Transport { bpm: 120.0, song_pos_beats: 0.0, song_pos_seconds: 0.0, bar_start_beats: 0.0, bar_number: 0i64, tsig_num: 4u64, tsig_denom: 4u64, playing: true }
+        let g: f64 = std.f64.pow(10.0, 6.0 / 20.0)
+        match Plugins.process(id, block, .Some(sc), Vec.new<Event>(), tr, mut out, mut aux) {
+            .Ok(_) => {
+                assert std.f64.abs(aux[0].left[0].to_f64() - 0.5 * g) < 1.0e-5
+                assert std.f64.abs(aux[0].right[0].to_f64() - 0.25 * g) < 1.0e-5
+                assert std.f64.abs(aux[1].left[0].to_f64() + 0.125) < 1.0e-5
+                assert std.f64.abs(aux[1].right[0].to_f64() - 0.0625) < 1.0e-5
+            },
+            .Err(e) => { Plugins.close(id); std.test.fail_msg(e); return },
+        }
+        Plugins.close(id)
+        let score: std.json.Value = std.json.Value.parse(r#"{"version":1,"bpm":120,"patterns":[{"id":"p","length":240,"notes":[{"id":"n","at":0,"duration":48,"pitch":60,"velocity":100}]}],"tracks":[{"id":"t","name":"T","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}],"devices":[{"id":"syn","type":"stock.synth","params":{}},{"id":"m","type":"plugin","plugin":"vst3:534c53344d554c544900000100000003","params":{}}],"chains":[{"id":"c","owner":"t","order":["syn","m"]}]}"#)?
+        let inputs = match renderinputs.collect(home.clone(), home.clone(), score.clone(), 48000u64) {
+            .Ok(x) => x,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let args = std.json.object()
+        args.push("tap", .Str { value: "master" })
+        let plan: std.json.Value = match planner.plan(score.clone(), args.finish(), inputs) {
+            .Ok(p) => p,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let taps: Vec<str> = Vec.new<str>()
+        taps.push("master")
+        taps.push("aux:m#1")
+        taps.push("aux:m#2")
+        let audios: Vec<wav.Audio> = match renderer.collect(score, plan, taps.view_of(), inputs) {
+            .Ok(a) => a,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert audios.len() == 3u64
+        let frames: u64 = audios[0].channels[0].len()
+        assert audios[1].channels[0].len() == frames && audios[2].channels[0].len() == frames
+        let peak_master: f64 = 0.0
+        let peak_aux2: f64 = 0.0
+        let peak_aux1: f64 = 0.0
+        for i in 0..frames {
+            let m: f64 = std.f64.abs(audios[0].channels[0][i].to_f64())
+            let a1: f64 = std.f64.abs(audios[1].channels[0][i].to_f64())
+            let a2: f64 = std.f64.abs(audios[2].channels[0][i].to_f64())
+            if m > peak_master { peak_master = m }
+            if a1 > peak_aux1 { peak_aux1 = a1 }
+            if a2 > peak_aux2 { peak_aux2 = a2 }
+            assert std.f64.abs(audios[2].channels[0][i].to_f64() + 0.5 * audios[0].channels[0][i].to_f64()) < 1.0e-5
+        }
+        assert peak_master > 0.001
+        assert peak_aux2 > 0.0005
+        assert peak_aux1 == 0.0
+    }
+}

@@ -1,0 +1,1524 @@
+namespace restoration
+
+priv const DC_OFFSET_ABS: f64 = 0.005
+priv const CLIPPING_ABS: f64 = 1.0
+priv const CLIPPING_MIN_SAMPLES: u64 = 1
+priv const NOISE_FLOOR_QUANTILE: f64 = 0.2
+priv const NOISE_FLOOR_MIN_HZ: f64 = 20.0
+priv const NOISE_FLOOR_MAX_HZ: f64 = 20000.0
+priv const NOISE_FLOOR_WARN_DBFS: f64 = -50.0
+priv const HUM_MAX_HARMONICS: u64 = 12
+priv const HUM_MAX_HZ: f64 = 2000.0
+priv const HUM_PROMINENCE_DB: f64 = 10.0
+priv const HUM_MIN_DBFS: f64 = -100.0
+priv const HUM_HARMONICS_MIN_HITS: u64 = 2
+priv const DEFAULT_STRENGTH: f64 = 0.75
+priv const DEFAULT_FLOOR_DB: f64 = -24.0
+priv const MAX_FLOOR_DB: f64 = 0.0
+priv const MIN_FLOOR_DB: f64 = -120.0
+priv const SILENCE_POWER: f64 = 1e-14
+priv const DENOISE_MIN_FRAMES: u64 = 8
+priv const DENOISE_QUIET_FRAMES: u64 = 48
+priv const TONAL_GUARD_RATIO: f64 = 8.0
+priv const ONSET_JUMP_RATIO: f64 = 2.0
+priv const ONSET_HOLD_FRAMES: u64 = 3
+priv const PSD_FLOOR_DBFS: f64 = -200.0
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+priv fn display_number(x: f64) -> str {
+    if x == std.f64.trunc(x) { return std.json.encode(x.to_i64()) }
+    std.json.encode(x)
+}
+
+priv fn round_to(x: f64, digits: u64) -> f64 {
+    let f = std.f64.pow(10.0, digits.to_f64())
+    let v = js_round(x * f) / f
+    if v == 0.0 { 0.0 } else { v }
+}
+
+priv fn pow2_floor(x: f64) -> f64 {
+    let m = max_f64(1.0, x)
+    std.f64.pow(2.0, std.f64.floor(std.f64.log2(m)))
+}
+
+priv fn pow2_round(x: f64) -> f64 {
+    let m = max_f64(1.0, x)
+    std.f64.pow(2.0, js_round(std.f64.log2(m)))
+}
+
+priv fn power_db(p: f64) -> Option<f64> {
+    if p > 0.0 && std.f64.is_finite(p) {
+        .Some(10.0 * std.f64.log10(p))
+    } else {
+        .None
+    }
+}
+
+priv struct Track {
+    chans: Vec<[f32]>,
+    n: u64,
+    rate: u64,
+}
+
+priv fn make_track(audio: wav.Audio) -> Result<Track, str> {
+    let chans_len = audio.channels.len()
+    if chans_len < 1 || chans_len > 2 {
+        return .Err("channels must be an array of 1 (mono) or 2 (stereo) Float32Array buffers")
+    }
+    if audio.rate == 0 {
+        return .Err("sampleRate must be a finite number > 0, got 0")
+    }
+    let n = audio.channels[0].len()
+    for ci in 0..chans_len {
+        let c = audio.channels[ci]
+        if ci > 0 && c.len() != n {
+            return .Err("all channels must have the same length")
+        }
+        for i in 0..c.len() {
+            if !std.f32.is_finite(c[i]) {
+                return .Err("channels[${ci}][${i}] must be finite")
+            }
+        }
+    }
+    let chans: Vec<[f32]> = Vec.with_capacity<[f32]>(chans_len)
+    for ci in 0..chans_len {
+        chans.push(audio.channels[ci].view_of())
+    }
+    .Ok(Track { chans, n, rate: audio.rate })
+}
+
+priv struct WindowSet {
+    hann: Vec<f64>,
+    sum_hann2: f64,
+}
+
+priv fn make_windows(n: u64) -> WindowSet {
+    let hann: Vec<f64> = Vec.with_capacity<f64>(n)
+    let sum_hann2: f64 = 0.0
+    for i in 0..n {
+        let w = 0.5 * (1.0 - std.f64.cos((2.0 * std.f64.PI * i.to_f64()) / n.to_f64()))
+        hann.push(w)
+        sum_hann2 += w * w
+    }
+    WindowSet { hann, sum_hann2 }
+}
+
+priv struct WelchInternal {
+    win: u64,
+    hop: u64,
+    segments: u64,
+    noise_segments: u64,
+    bin_hz: f64,
+    psd: Vec<f64>,
+    noise_psd: Vec<f64>,
+}
+
+priv fn welch_psd(track: Track, sr: f64, n: u64) -> WelchInternal {
+    let mut_win = min_f64(16384.0, max_f64(256.0, pow2_round(sr * 0.34)))
+    let mut_win2 = if n.to_f64() < mut_win {
+        min_f64(16384.0, max_f64(32.0, pow2_floor(n.to_f64())))
+    } else {
+        mut_win
+    }
+    let win = mut_win2.to_u64()
+    let hop = win >> 1
+    let bins = hop + 1
+    let psd: Vec<f64> = Vec.filled(bins, 0.0)
+    let noise_psd: Vec<f64> = Vec.filled(bins, 0.0)
+    let bin_hz = sr / win.to_f64()
+    if n == 0 {
+        return WelchInternal {
+            win, hop, segments: 0, noise_segments: 0, bin_hz, psd, noise_psd,
+        }
+    }
+    let starts: Vec<i64> = Vec.new()
+    if n >= win {
+        let s: u64 = 0
+        while s + win <= n {
+            starts.push(s.to_i64())
+            s += hop
+        }
+    }
+    if starts.len() == 0 {
+        let off = (win - n) >> 1
+        starts.push(0i64 - off.to_i64())
+    }
+    let windows = make_windows(win)
+    let hann = windows.hann
+    let sum_hann2 = windows.sum_hann2
+    let plan = spectral.fft_plan_pow2(win)
+    let re: Vec<f64> = Vec.filled(win, 0.0)
+    let im: Vec<f64> = Vec.filled(win, 0.0)
+    let seg: Vec<f64> = Vec.filled(bins, 0.0)
+    let keep_quiet: u64 = 16
+    let quiet_rows: Vec<f64> = Vec.filled(keep_quiet * bins, 0.0)
+    let quiet_energy: Vec<f64> = Vec.filled(keep_quiet, 0.0)
+    let quiet_count: u64 = 0
+    let max_quiet: u64 = 0
+    let ch_count = track.chans.len()
+    let scale_seg = 1.0 / (ch_count.to_f64() * win.to_f64() * sum_hann2)
+    let nyq = win >> 1
+    let energy_lo_raw = std.f64.ceil(NOISE_FLOOR_MIN_HZ / bin_hz).to_u64()
+    let energy_lo: u64 = if energy_lo_raw < 1 { 1 } else { energy_lo_raw }
+    let energy_hi_f = std.f64.floor(min_f64(NOISE_FLOOR_MAX_HZ, sr / 2.0) / bin_hz)
+    let energy_hi: u64 = if energy_hi_f < 0.0 {
+        0
+    } else {
+        let hi_raw = energy_hi_f.to_u64()
+        if hi_raw > nyq { nyq } else { hi_raw }
+    }
+    let n_i = n.to_i64()
+    for si in 0..starts.len() {
+        let s = starts[si]
+        for k in 0..bins {
+            seg[k] = 0.0
+        }
+        for ci in 0..ch_count {
+            let ch = track.chans[ci]
+            for j in 0..win {
+                let i = s + j.to_i64()
+                let v = if i >= 0 && i < n_i {
+                    ch[i.to_u64()].to_f64() * hann[j]
+                } else {
+                    0.0
+                }
+                re[j] = v
+                im[j] = 0.0
+            }
+            spectral.fft_exec(mut re, mut im, plan, false)
+            seg[0] += re[0] * re[0] + im[0] * im[0]
+            seg[nyq] += re[nyq] * re[nyq] + im[nyq] * im[nyq]
+            for k in 1..nyq {
+                seg[k] += 2.0 * (re[k] * re[k] + im[k] * im[k])
+            }
+        }
+        let energy: f64 = 0.0
+        for k in 0..bins {
+            let v = seg[k] * scale_seg
+            if !(v > 0.0) {
+                seg[k] = 0.0
+            } else {
+                seg[k] = v
+            }
+            psd[k] += seg[k]
+            if k >= energy_lo && k <= energy_hi {
+                energy += seg[k]
+            }
+        }
+        if energy <= SILENCE_POWER {
+            continue
+        }
+        if quiet_count < keep_quiet {
+            let base = quiet_count * bins
+            for k in 0..bins {
+                quiet_rows[base + k] = seg[k]
+            }
+            quiet_energy[quiet_count] = energy
+            quiet_count += 1
+            if quiet_count == keep_quiet {
+                max_quiet = 0
+                for q in 1..quiet_count {
+                    if quiet_energy[q] > quiet_energy[max_quiet] {
+                        max_quiet = q
+                    }
+                }
+            }
+        } else if energy < quiet_energy[max_quiet] {
+            let base = max_quiet * bins
+            for k in 0..bins {
+                quiet_rows[base + k] = seg[k]
+            }
+            quiet_energy[max_quiet] = energy
+            max_quiet = 0
+            for q in 1..quiet_count {
+                if quiet_energy[q] > quiet_energy[max_quiet] {
+                    max_quiet = q
+                }
+            }
+        }
+    }
+    let seg_count = starts.len()
+    for k in 0..bins {
+        psd[k] = psd[k] / seg_count.to_f64()
+    }
+    let noise_segments: u64 = 0
+    if quiet_count > 0 {
+        let min_energy = quiet_energy[0]
+        for q in 1..quiet_count {
+            if quiet_energy[q] < min_energy {
+                min_energy = quiet_energy[q]
+            }
+        }
+        let use_cutoff = min_energy > 0.0 && std.f64.is_finite(min_energy)
+        let cutoff = if use_cutoff { min_energy * 4.0 } else { 0.0 }
+        for q in 0..quiet_count {
+            if use_cutoff && quiet_energy[q] > cutoff {
+                continue
+            }
+            let base = q * bins
+            for k in 0..bins {
+                noise_psd[k] += quiet_rows[base + k]
+            }
+            noise_segments += 1
+        }
+        if noise_segments == 0 {
+            for q in 0..quiet_count {
+                let base = q * bins
+                for k in 0..bins {
+                    noise_psd[k] += quiet_rows[base + k]
+                }
+            }
+            noise_segments = quiet_count
+        }
+        for k in 0..bins {
+            noise_psd[k] = noise_psd[k] / noise_segments.to_f64()
+        }
+    }
+    WelchInternal {
+        win, hop, segments: seg_count, noise_segments, bin_hz, psd, noise_psd,
+    }
+}
+
+priv struct NoiseFloor {
+    dbfs: Option<f64>,
+    snr_db: Option<f64>,
+    quantile: f64,
+    min_hz: f64,
+    max_hz: f64,
+    bins: u64,
+    method: str,
+}
+
+priv fn estimate_noise_floor(psd: Vec<f64>, bin_hz: f64, sr: f64, segments: u64, rms_dbfs: Option<f64>) -> NoiseFloor {
+    let bins = psd.len()
+    let max_hz = min_f64(NOISE_FLOOR_MAX_HZ, sr / 2.0)
+    let max_hz_out = round_to(max_hz, 2)
+    let values: Vec<f64> = Vec.new()
+    for k in 1..bins {
+        let hz = k.to_f64() * bin_hz
+        if hz >= NOISE_FLOOR_MIN_HZ && hz <= max_hz {
+            values.push(psd[k])
+        }
+    }
+    if values.len() == 0 {
+        for k in 1..bins {
+            values.push(psd[k])
+        }
+    }
+    let shape_u: u64 = if segments < 1 { 1 } else { segments }
+    let shape = shape_u.to_f64()
+    let z = -0.8416212335729143
+    let wh = 1.0 - 1.0 / (9.0 * shape) + z / (3.0 * std.f64.sqrt(shape))
+    let gamma_quantile = max_f64(1e-6, wh * wh * wh)
+    let method = "Welch PSD (Hann, 50% overlap, channel-averaged; quietest up to 16 segments) in ${display_number(round_to(NOISE_FLOOR_MIN_HZ, 2))}..${display_number(max_hz_out)} Hz. q=${NOISE_FLOOR_QUANTILE} bin quantile scaled by in-band bin count; Gamma(${shape_u})-quantile bias correction (Wilson-Hilferty). Segments are ranked by in-band power; silent and >6 dB above quietest segments are excluded."
+    if values.len() == 0 {
+        return NoiseFloor {
+            dbfs: .None, snr_db: .None, quantile: NOISE_FLOOR_QUANTILE,
+            min_hz: NOISE_FLOOR_MIN_HZ, max_hz: max_hz_out, bins: 0, method,
+        }
+    }
+    values.sort_by(|a: f64, b: f64| -> Ordering {
+        if a < b { Ordering.Less }
+        else if a > b { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    let len = values.len()
+    let pos = NOISE_FLOOR_QUANTILE * (len - 1).to_f64()
+    let lo_f = std.f64.floor(pos)
+    let hi_f = std.f64.ceil(pos)
+    let lo = lo_f.to_u64()
+    let hi = hi_f.to_u64()
+    let q = if lo == hi {
+        values[lo]
+    } else {
+        values[lo] + (values[hi] - values[lo]) * (pos - lo_f)
+    }
+    let corrected = (q * len.to_f64()) / gamma_quantile
+    let dbfs: Option<f64> = if corrected > 0.0 && std.f64.is_finite(corrected) {
+        .Some(max_f64(PSD_FLOOR_DBFS, round_to(10.0 * std.f64.log10(corrected), 2)))
+    } else {
+        .None
+    }
+    let snr_db: Option<f64> = match dbfs {
+        .Some(dv) => match rms_dbfs {
+            .Some(rv) => .Some(round_to(rv - dv, 2)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    NoiseFloor {
+        dbfs, snr_db, quantile: NOISE_FLOOR_QUANTILE,
+        min_hz: NOISE_FLOOR_MIN_HZ, max_hz: max_hz_out, bins: len, method,
+    }
+}
+
+priv fn median(mut values: Vec<f64>) -> Option<f64> {
+    if values.len() == 0 {
+        return .None
+    }
+    values.sort_by(|a: f64, b: f64| -> Ordering {
+        if a < b { Ordering.Less }
+        else if a > b { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    let len = values.len()
+    let m = len >> 1
+    if len % 2 != 0 {
+        .Some(values[m])
+    } else {
+        .Some(0.5 * (values[m - 1] + values[m]))
+    }
+}
+
+priv struct HumHarmonic {
+    harmonic: u64,
+    hz: f64,
+    measured_hz: Option<f64>,
+    level_dbfs: Option<f64>,
+    floor_dbfs: Option<f64>,
+    prominence_db: Option<f64>,
+    detected: bool,
+}
+
+priv struct HumCandidate {
+    base_hz: f64,
+    score_db: f64,
+    hits: u64,
+    fundamental_detected: bool,
+    detected: bool,
+    harmonics: Vec<HumHarmonic>,
+}
+
+priv struct HumReport {
+    detected: bool,
+    frequency_hz: Option<f64>,
+    fundamental_detected: bool,
+    max_prominence_db: Option<f64>,
+    best_index: Option<u64>,
+    candidates: Vec<HumCandidate>,
+    method: str,
+}
+
+priv fn analyze_hum(psd: Vec<f64>, bin_hz: f64, sr: f64) -> HumReport {
+    let half = psd.len() - 1
+    let max_hz = min_f64(HUM_MAX_HZ, sr / 2.0)
+    let max_hz_out = round_to(max_hz, 2)
+    let method = "Welch PSD searched within +/-1 bin at 50/60 Hz families up to harmonic ${HUM_MAX_HARMONICS} (<= ${display_number(max_hz_out)} Hz). A harmonic counts when peak-bin power exceeds the local median (offsets 4..12 bins) by >= ${display_number(HUM_PROMINENCE_DB)} dB and component level >= ${display_number(HUM_MIN_DBFS)} dBFS. Family detected when its fundamental counts or >= ${HUM_HARMONICS_MIN_HITS} harmonics count; highest weighted-prominence family is reported."
+    let bases: [f64; 2] = [50.0, 60.0]
+    let candidates: Vec<HumCandidate> = Vec.with_capacity<HumCandidate>(2)
+    for bi in 0..2u64 {
+        let base_hz = bases[bi]
+        let harmonics: Vec<HumHarmonic> = Vec.with_capacity<HumHarmonic>(HUM_MAX_HARMONICS)
+        let hits: u64 = 0
+        let score: f64 = 0.0
+        let h: u64 = 1
+        while h <= HUM_MAX_HARMONICS {
+            let hz = base_hz * h.to_f64()
+            if hz > max_hz {
+                break
+            }
+            let center_f = js_round(hz / bin_hz)
+            if center_f < 1.0 || center_f > half.to_f64() {
+                break
+            }
+            let center = center_f.to_u64()
+            let lo = if center > 1 { center - 1 } else { 1 }
+            let hi_raw = center + 1
+            let hi = if hi_raw > half { half } else { hi_raw }
+            let peak_bin: u64 = lo
+            let peak: f64 = psd[lo]
+            for kk in (lo + 1)..=hi {
+                if psd[kk] > peak {
+                    peak = psd[kk]
+                    peak_bin = kk
+                }
+            }
+            let neighborhood: Vec<f64> = Vec.new()
+            for d in 4..=12u64 {
+                if peak_bin >= d + 1 {
+                    neighborhood.push(psd[peak_bin - d])
+                }
+                if peak_bin + d <= half {
+                    neighborhood.push(psd[peak_bin + d])
+                }
+            }
+            let floor = median(mut neighborhood)
+            let left_ok = peak_bin <= 1 || peak >= psd[peak_bin - 1]
+            let right_ok = peak_bin >= half || peak >= psd[peak_bin + 1]
+            let local_max = peak > 0.0 && left_ok && right_ok
+            let component = peak
+                + (if peak_bin > 1 { psd[peak_bin - 1] } else { 0.0 })
+                + (if peak_bin < half { psd[peak_bin + 1] } else { 0.0 })
+            let level_opt = power_db(component)
+            let floor_opt: Option<f64> = match floor {
+                .Some(fv) => if fv > 0.0 { power_db(fv) } else { .None },
+                .None => .None,
+            }
+            let prominence: Option<f64> = if peak > 0.0 && local_max {
+                match floor {
+                    .Some(fv) => if fv > 0.0 {
+                        .Some(min_f64(120.0, 10.0 * std.f64.log10(peak / fv)))
+                    } else {
+                        .Some(120.0)
+                    },
+                    .None => .Some(120.0),
+                }
+            } else {
+                .None
+            }
+            let measured_hz: Option<f64> = if peak > 0.0 {
+                let offset: f64 = 0.0
+                if peak_bin > 0 && peak_bin < half {
+                    let a = std.f64.ln(max_f64(psd[peak_bin - 1], 1e-30))
+                    let b = std.f64.ln(max_f64(peak, 1e-30))
+                    let c = std.f64.ln(max_f64(psd[peak_bin + 1], 1e-30))
+                    let denom = a - 2.0 * b + c
+                    if denom < 0.0 {
+                        let raw = (0.5 * (a - c)) / denom
+                        offset = max_f64(-1.0, min_f64(1.0, raw))
+                    }
+                }
+                .Some(round_to((peak_bin.to_f64() + offset) * bin_hz, 2))
+            } else {
+                .None
+            }
+            let detected: bool = false
+            let prominence_unrounded: f64 = 0.0
+            match prominence {
+                .Some(pv) => {
+                    if pv >= HUM_PROMINENCE_DB {
+                        match level_opt {
+                            .Some(lv) => {
+                                if lv >= HUM_MIN_DBFS {
+                                    detected = true
+                                    prominence_unrounded = pv
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            }
+            if detected {
+                hits += 1
+                score += prominence_unrounded / std.f64.sqrt(h.to_f64())
+            }
+            let level_rounded: Option<f64> = match level_opt {
+                .Some(v) => .Some(round_to(v, 2)),
+                .None => .None,
+            }
+            let floor_rounded: Option<f64> = match floor_opt {
+                .Some(v) => .Some(round_to(v, 2)),
+                .None => .None,
+            }
+            let prominence_rounded: Option<f64> = match prominence {
+                .Some(v) => .Some(round_to(v, 2)),
+                .None => .None,
+            }
+            harmonics.push(HumHarmonic {
+                harmonic: h,
+                hz: round_to(hz, 2),
+                measured_hz,
+                level_dbfs: level_rounded,
+                floor_dbfs: floor_rounded,
+                prominence_db: prominence_rounded,
+                detected,
+            })
+            h += 1
+        }
+        let fundamental = if harmonics.len() > 0 { harmonics[0].detected } else { false }
+        let cand_detected = fundamental || hits >= HUM_HARMONICS_MIN_HITS
+        candidates.push(HumCandidate {
+            base_hz,
+            score_db: round_to(score, 2),
+            hits,
+            fundamental_detected: fundamental,
+            detected: cand_detected,
+            harmonics,
+        })
+    }
+    let best_index: Option<u64> = .None
+    for c in 0..candidates.len() {
+        match best_index {
+            .None => best_index = .Some(c),
+            .Some(b) => {
+                let c_det = candidates[c].detected
+                let b_det = candidates[b].detected
+                if c_det != b_det {
+                    if c_det {
+                        best_index = .Some(c)
+                    }
+                } else if candidates[c].score_db > candidates[b].score_db {
+                    best_index = .Some(c)
+                }
+            },
+        }
+    }
+    let max_prominence: Option<f64> = .None
+    for c in 0..candidates.len() {
+        for hi in 0..candidates[c].harmonics.len() {
+            match candidates[c].harmonics[hi].prominence_db {
+                .Some(v) => match max_prominence {
+                    .Some(m) => if v > m { max_prominence = .Some(v) },
+                    .None => max_prominence = .Some(v),
+                },
+                .None => {},
+            }
+        }
+    }
+    let max_prominence_rounded: Option<f64> = match max_prominence {
+        .Some(v) => .Some(round_to(v, 2)),
+        .None => .None,
+    }
+    let detected_out: bool = false
+    let frequency_hz: Option<f64> = .None
+    let fundamental_out: bool = false
+    match best_index {
+        .Some(bi) => {
+            detected_out = candidates[bi].detected
+            if detected_out {
+                frequency_hz = .Some(candidates[bi].base_hz)
+                fundamental_out = candidates[bi].fundamental_detected
+            }
+        },
+        .None => {},
+    }
+    HumReport {
+        detected: detected_out,
+        frequency_hz,
+        fundamental_detected: fundamental_out,
+        max_prominence_db: max_prominence_rounded,
+        best_index,
+        candidates,
+        method,
+    }
+}
+
+@derive(Copy)
+priv struct ClipChannel {
+    clipped_samples: u64,
+    clipped_share: f64,
+    max_run: u64,
+}
+
+priv struct WelchInfo {
+    win: u64,
+    hop: u64,
+    segments: u64,
+    bin_hz: f64,
+    psd_dbfs: Vec<f64>,
+}
+
+priv struct Diagnosis {
+    rate: u64,
+    sr: f64,
+    n: u64,
+    channel_count: u64,
+    duration_ms: f64,
+    rms_dbfs: Option<f64>,
+    peak_dbfs: Option<f64>,
+    dc_per: Vec<f64>,
+    dc_max: f64,
+    clipping_detected: bool,
+    clipped_samples: u64,
+    clipped_share: f64,
+    max_run: u64,
+    clip_per: Vec<ClipChannel>,
+    noise_floor: NoiseFloor,
+    hum: HumReport,
+    welch: WelchInfo,
+}
+
+priv fn diagnose_internal(track: Track, sr: f64, n: u64) -> Diagnosis {
+    let ch_count = track.chans.len()
+    let sum_sq: f64 = 0.0
+    let peak: f64 = 0.0
+    let dc_per: Vec<f64> = Vec.with_capacity<f64>(ch_count)
+    let clip_per: Vec<ClipChannel> = Vec.with_capacity<ClipChannel>(ch_count)
+    let total_clipped: u64 = 0
+    let total_max_run: u64 = 0
+    for ci in 0..ch_count {
+        let ch = track.chans[ci]
+        let sum: f64 = 0.0
+        let ch_clipped: u64 = 0
+        let run: u64 = 0
+        let max_run: u64 = 0
+        for i in 0..n {
+            let v = ch[i].to_f64()
+            sum += v
+            sum_sq += v * v
+            let a = abs_f64(v)
+            if a > peak {
+                peak = a
+            }
+            if a >= CLIPPING_ABS {
+                ch_clipped += 1
+                total_clipped += 1
+                run += 1
+                if run > max_run {
+                    max_run = run
+                }
+            } else {
+                run = 0
+            }
+        }
+        if max_run > total_max_run {
+            total_max_run = max_run
+        }
+        dc_per.push(if n > 0 { round_to(sum / n.to_f64(), 6) } else { 0.0 })
+        clip_per.push(ClipChannel {
+            clipped_samples: ch_clipped,
+            clipped_share: if n > 0 { round_to(ch_clipped.to_f64() / n.to_f64(), 6) } else { 0.0 },
+            max_run,
+        })
+    }
+    let rms = if n > 0 {
+        std.f64.sqrt(sum_sq / (n.to_f64() * ch_count.to_f64()))
+    } else {
+        0.0
+    }
+    let rms_dbfs: Option<f64> = if rms > 0.0 {
+        .Some(round_to(20.0 * std.f64.log10(rms), 2))
+    } else {
+        .None
+    }
+    let peak_dbfs: Option<f64> = if peak > 0.0 {
+        .Some(round_to(20.0 * std.f64.log10(peak), 2))
+    } else {
+        .None
+    }
+    let dc_max: f64 = 0.0
+    for i in 0..dc_per.len() {
+        let a = abs_f64(dc_per[i])
+        if a > dc_max {
+            dc_max = a
+        }
+    }
+    let clipped_share = if n > 0 {
+        round_to(total_clipped.to_f64() / (n.to_f64() * ch_count.to_f64()), 6)
+    } else {
+        0.0
+    }
+    let welch = welch_psd(track, sr, n)
+    let psd_dbfs: Vec<f64> = Vec.with_capacity<f64>(welch.psd.len())
+    for k in 0..welch.psd.len() {
+        let p = welch.psd[k]
+        if p > 0.0 {
+            psd_dbfs.push(max_f64(PSD_FLOOR_DBFS, round_to(10.0 * std.f64.log10(p), 2)))
+        } else {
+            psd_dbfs.push(PSD_FLOOR_DBFS)
+        }
+    }
+    let noise_floor = estimate_noise_floor(welch.noise_psd, welch.bin_hz, sr, welch.noise_segments, rms_dbfs)
+    let hum = analyze_hum(welch.psd, welch.bin_hz, sr)
+    Diagnosis {
+        rate: track.rate,
+        sr,
+        n,
+        channel_count: ch_count,
+        duration_ms: round_to((n.to_f64() * 1000.0) / sr, 2),
+        rms_dbfs,
+        peak_dbfs,
+        dc_per,
+        dc_max: round_to(dc_max, 6),
+        clipping_detected: total_clipped >= CLIPPING_MIN_SAMPLES,
+        clipped_samples: total_clipped,
+        clipped_share,
+        max_run: total_max_run,
+        clip_per,
+        noise_floor,
+        hum,
+        welch: WelchInfo {
+            win: welch.win,
+            hop: welch.hop,
+            segments: welch.segments,
+            bin_hz: welch.bin_hz,
+            psd_dbfs,
+        },
+    }
+}
+
+priv fn sval(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn nval(x: f64) -> std.json.Value {
+    std.json.Value.from_f64(x)
+}
+
+priv fn uval(x: u64) -> std.json.Value {
+    std.json.Value.from_u64(x)
+}
+
+priv fn bval(x: bool) -> std.json.Value {
+    std.json.Value.Bool { value: x }
+}
+
+priv fn oval(x: Option<f64>) -> std.json.Value {
+    match x {
+        .Some(v) => nval(v),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn num_list(xs: Vec<f64>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..xs.len() {
+        items.push(nval(xs[i]))
+    }
+    .List { items }
+}
+
+priv fn harmonic_json(h: HumHarmonic) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("harmonic", uval(h.harmonic))
+    o.push("hz", nval(h.hz))
+    o.push("measuredHz", oval(h.measured_hz))
+    o.push("levelDbfs", oval(h.level_dbfs))
+    o.push("floorDbfs", oval(h.floor_dbfs))
+    o.push("prominenceDb", oval(h.prominence_db))
+    o.push("detected", bval(h.detected))
+    o.finish()
+}
+
+priv fn harmonics_json(cand: HumCandidate) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..cand.harmonics.len() {
+        items.push(harmonic_json(cand.harmonics[i]))
+    }
+    .List { items }
+}
+
+priv fn candidate_json(cand: HumCandidate) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("baseHz", nval(cand.base_hz))
+    o.push("scoreDb", nval(cand.score_db))
+    o.push("hits", uval(cand.hits))
+    o.push("fundamentalDetected", bval(cand.fundamental_detected))
+    o.push("detected", bval(cand.detected))
+    o.push("harmonics", harmonics_json(cand))
+    o.finish()
+}
+
+priv fn hum_json(h: HumReport) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("detected", bval(h.detected))
+    o.push("frequencyHz", oval(h.frequency_hz))
+    o.push("fundamentalDetected", bval(h.fundamental_detected))
+    o.push("maxProminenceDb", oval(h.max_prominence_db))
+    let harmonics: std.json.Value = match h.best_index {
+        .Some(bi) => harmonics_json(h.candidates[bi]),
+        .None => .List { items: std.buf.new<std.json.Value>() },
+    }
+    o.push("harmonics", harmonics)
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..h.candidates.len() {
+        items.push(candidate_json(h.candidates[i]))
+    }
+    o.push("candidates", .List { items })
+    o.push("method", sval(h.method))
+    o.push("advisory", bval(true))
+    o.finish()
+}
+
+priv fn thresholds_json() -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("dcOffsetAbs", nval(DC_OFFSET_ABS))
+    o.push("clippingAbs", nval(CLIPPING_ABS))
+    o.push("clippingMinSamples", uval(CLIPPING_MIN_SAMPLES))
+    o.push("noiseFloorQuantile", nval(NOISE_FLOOR_QUANTILE))
+    o.push("noiseFloorMinHz", nval(NOISE_FLOOR_MIN_HZ))
+    o.push("noiseFloorMaxHz", nval(NOISE_FLOOR_MAX_HZ))
+    o.push("noiseFloorWarnDbfs", nval(NOISE_FLOOR_WARN_DBFS))
+    let hf: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    hf.push(nval(50.0))
+    hf.push(nval(60.0))
+    o.push("humFrequenciesHz", .List { items: hf })
+    o.push("humMaxHarmonics", uval(HUM_MAX_HARMONICS))
+    o.push("humMaxHz", nval(HUM_MAX_HZ))
+    o.push("humProminenceDb", nval(HUM_PROMINENCE_DB))
+    o.push("humMinDbfs", nval(HUM_MIN_DBFS))
+    o.push("humHarmonicsMinHits", uval(HUM_HARMONICS_MIN_HITS))
+    o.push("defaultStrength", nval(DEFAULT_STRENGTH))
+    o.push("defaultFloorDb", nval(DEFAULT_FLOOR_DB))
+    o.push("maxFloorDb", nval(MAX_FLOOR_DB))
+    o.push("minFloorDb", nval(MIN_FLOOR_DB))
+    o.push("silencePower", nval(SILENCE_POWER))
+    o.push("denoiseMinFrames", uval(DENOISE_MIN_FRAMES))
+    o.push("denoiseQuietFrames", uval(DENOISE_QUIET_FRAMES))
+    o.push("tonalGuardRatio", nval(TONAL_GUARD_RATIO))
+    o.push("onsetJumpRatio", nval(ONSET_JUMP_RATIO))
+    o.push("onsetHoldFrames", uval(ONSET_HOLD_FRAMES))
+    o.push("psdFloorDbfs", nval(PSD_FLOOR_DBFS))
+    o.finish()
+}
+
+priv fn evidence_json(d: Diagnosis) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let dc_o: std.json.ObjectBuilder = std.json.object()
+    dc_o.push("id", sval("restoration.dcOffset"))
+    dc_o.push("metric", sval("maxAbsChannelMean"))
+    dc_o.push("unit", sval("linear"))
+    dc_o.push("comparison", sval("|x|>="))
+    dc_o.push("threshold", nval(DC_OFFSET_ABS))
+    dc_o.push("value", nval(d.dc_max))
+    dc_o.push("status", sval(if d.dc_max >= DC_OFFSET_ABS { "warn" } else { "pass" }))
+    dc_o.push("advisory", bval(true))
+    dc_o.push("reason", sval("A channel mean departs from zero; DC can waste headroom and click at edits."))
+    dc_o.push("check", sval("Inspect excitation, waveshaping and envelopes at the source before removing DC."))
+    items.push(dc_o.finish())
+    let clip_o: std.json.ObjectBuilder = std.json.object()
+    clip_o.push("id", sval("restoration.clipping"))
+    clip_o.push("metric", sval("clippedSamples"))
+    clip_o.push("unit", sval("samples"))
+    clip_o.push("comparison", sval(">="))
+    clip_o.push("threshold", uval(CLIPPING_MIN_SAMPLES))
+    clip_o.push("value", uval(d.clipped_samples))
+    clip_o.push("status", sval(if d.clipped_samples >= CLIPPING_MIN_SAMPLES { "warn" } else { "pass" }))
+    clip_o.push("advisory", bval(true))
+    clip_o.push("reason", sval("At least one sample reaches the clipping marker |x| >= 1."))
+    clip_o.push("check", sval("Audition clipped runs at maxRun and lower gain before any restoration; denoising cannot rebuild flattened peaks."))
+    items.push(clip_o.finish())
+    let nf_o: std.json.ObjectBuilder = std.json.object()
+    nf_o.push("id", sval("restoration.noiseFloor"))
+    nf_o.push("metric", sval("noiseFloorDbfs"))
+    nf_o.push("unit", sval("dBFS"))
+    nf_o.push("comparison", sval(">"))
+    nf_o.push("threshold", nval(NOISE_FLOOR_WARN_DBFS))
+    nf_o.push("value", oval(d.noise_floor.dbfs))
+    let nf_status = match d.noise_floor.dbfs {
+        .Some(v) => if v > NOISE_FLOOR_WARN_DBFS { "warn" } else { "pass" },
+        .None => "unknown",
+    }
+    nf_o.push("status", sval(nf_status))
+    nf_o.push("advisory", bval(true))
+    nf_o.push("reason", sval("Estimated broadband noise floor is above -50 dBFS."))
+    nf_o.push("check", sval("Confirm whether the floor is tape/room/electronic noise or intentional texture; audition denoiseAudio at modest strength."))
+    items.push(nf_o.finish())
+    let hum_o: std.json.ObjectBuilder = std.json.object()
+    hum_o.push("id", sval("restoration.hum"))
+    hum_o.push("metric", sval("detected"))
+    hum_o.push("unit", sval("boolean"))
+    hum_o.push("comparison", sval(">="))
+    hum_o.push("threshold", uval(1))
+    let rms_known = match d.rms_dbfs {
+        .Some(_) => true,
+        .None => false,
+    }
+    let hum_value: std.json.Value = if !rms_known {
+        std.json.Value.Null
+    } else if d.hum.detected {
+        uval(1)
+    } else {
+        uval(0)
+    }
+    hum_o.push("value", hum_value)
+    let hum_status = if !rms_known {
+        "unknown"
+    } else if d.hum.detected {
+        "warn"
+    } else {
+        "pass"
+    }
+    hum_o.push("status", sval(hum_status))
+    hum_o.push("advisory", bval(true))
+    hum_o.push("reason", sval("A 50/60 Hz harmonic family has a fundamental or >= 2 harmonics at >= 10 dB over the local floor and >= -100 dBFS."))
+    hum_o.push("check", sval("Check grounding, power supplies and cable routing; if the hum is intentional musical content, keep it."))
+    items.push(hum_o.finish())
+    .List { items }
+}
+
+priv fn push_diagnosis(mut o: std.json.ObjectBuilder, d: Diagnosis) {
+    o.push("analyzer", sval("restoration-v1"))
+    o.push("advisory", bval(true))
+    o.push("sampleRate", uval(d.rate))
+    o.push("channelCount", uval(d.channel_count))
+    o.push("frames", uval(d.n))
+    o.push("durationMs", nval(d.duration_ms))
+    o.push("rmsDbfs", oval(d.rms_dbfs))
+    o.push("peakDbfs", oval(d.peak_dbfs))
+    let dc_o: std.json.ObjectBuilder = std.json.object()
+    dc_o.push("perChannel", num_list(d.dc_per))
+    dc_o.push("maxAbs", nval(d.dc_max))
+    o.push("dc", dc_o.finish())
+    let clip_o: std.json.ObjectBuilder = std.json.object()
+    clip_o.push("detected", bval(d.clipping_detected))
+    clip_o.push("clippedSamples", uval(d.clipped_samples))
+    clip_o.push("clippedShare", nval(d.clipped_share))
+    clip_o.push("maxRun", uval(d.max_run))
+    let clip_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..d.clip_per.len() {
+        let co: std.json.ObjectBuilder = std.json.object()
+        co.push("clippedSamples", uval(d.clip_per[i].clipped_samples))
+        co.push("clippedShare", nval(d.clip_per[i].clipped_share))
+        co.push("maxRun", uval(d.clip_per[i].max_run))
+        clip_items.push(co.finish())
+    }
+    clip_o.push("perChannel", .List { items: clip_items })
+    o.push("clipping", clip_o.finish())
+    let nf_o: std.json.ObjectBuilder = std.json.object()
+    nf_o.push("dbfs", oval(d.noise_floor.dbfs))
+    nf_o.push("snrDb", oval(d.noise_floor.snr_db))
+    nf_o.push("quantile", nval(d.noise_floor.quantile))
+    nf_o.push("minHz", nval(d.noise_floor.min_hz))
+    nf_o.push("maxHz", nval(d.noise_floor.max_hz))
+    nf_o.push("bins", uval(d.noise_floor.bins))
+    nf_o.push("method", sval(d.noise_floor.method))
+    o.push("noiseFloor", nf_o.finish())
+    o.push("hum", hum_json(d.hum))
+    let w_o: std.json.ObjectBuilder = std.json.object()
+    w_o.push("windowSize", uval(d.welch.win))
+    w_o.push("hopSize", uval(d.welch.hop))
+    w_o.push("segments", uval(d.welch.segments))
+    w_o.push("binHz", nval(round_to(d.welch.bin_hz, 4)))
+    w_o.push("psdFloorDbfs", nval(PSD_FLOOR_DBFS))
+    w_o.push("psdDbfs", num_list(d.welch.psd_dbfs))
+    w_o.push("method", sval("Welch PSD: periodic Hann window, 50% overlap, channel-averaged one-sided power, normalized so bins sum to mean square. psdDbfs floors unmeasurable bins at psdFloorDbfs."))
+    o.push("welch", w_o.finish())
+    o.push("thresholds", thresholds_json())
+    o.push("evidence", evidence_json(d))
+}
+
+pub fn diagnose(audio: wav.Audio, args: std.json.Value) -> Result<std.json.Value, str> {
+    match args {
+        .Null | .Object { .. } => {},
+        .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            return .Err("diagnose args must be null or an object")
+        },
+    }
+    let track = match make_track(audio) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let sr = track.rate.to_f64()
+    let d = diagnose_internal(track, sr, track.n)
+    let o: std.json.ObjectBuilder = std.json.object()
+    push_diagnosis(mut o, d)
+    .Ok(o.finish())
+}
+
+@derive(Copy)
+priv struct ParsedOptions {
+    strength: f64,
+    floor_db: f64,
+}
+
+priv fn parse_options(args: std.json.Value) -> Result<ParsedOptions, str> {
+    match args {
+        .Null => .Ok(ParsedOptions { strength: DEFAULT_STRENGTH, floor_db: DEFAULT_FLOOR_DB }),
+        .Object { .. } => {
+            let sv = args.get("strength") ?? std.json.Value.Null
+            let strength: f64 = if sv.is_null() {
+                DEFAULT_STRENGTH
+            } else {
+                match sv.as_f64() {
+                    .Some(n) => {
+                        if n < 0.0 || n > 1.0 {
+                            return .Err("strength must be a finite number in [0, 1], got ${n}")
+                        }
+                        n
+                    },
+                    .None => return .Err("strength must be a finite number in [0, 1], got ${sv.encode()}"),
+                }
+            }
+            let fv = args.get("floorDb") ?? std.json.Value.Null
+            let floor_db: f64 = if fv.is_null() {
+                DEFAULT_FLOOR_DB
+            } else {
+                match fv.as_f64() {
+                    .Some(n) => {
+                        if n > MAX_FLOOR_DB || n < MIN_FLOOR_DB {
+                            return .Err("floorDb must be a finite number in [-120, 0], got ${n}")
+                        }
+                        n
+                    },
+                    .None => return .Err("floorDb must be a finite number in [-120, 0], got ${fv.encode()}"),
+                }
+            }
+            .Ok(ParsedOptions { strength, floor_db })
+        },
+        .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            .Err("options must be an object")
+        },
+    }
+}
+
+priv fn denoise_window(sr: f64) -> u64 {
+    min_f64(2048.0, max_f64(256.0, pow2_round(sr * 0.04))).to_u64()
+}
+
+priv struct NoiseStats {
+    noise: Vec<f64>,
+    frames: u64,
+    used_frames: u64,
+    silent_frames: u64,
+}
+
+priv fn estimate_quiet_profile(track: Track, means: Vec<f64>, n: u64, win: u64, hop: u64) -> NoiseStats {
+    let half = win >> 1
+    let bins = half + 1
+    let pad = win >> 1
+    let frames_raw = std.f64.ceil((n + pad).to_f64() / hop.to_f64()).to_u64()
+    let frames: u64 = if frames_raw < 1 { 1 } else { frames_raw }
+    let frames_wanted = DENOISE_QUIET_FRAMES
+    let rows: Vec<f64> = Vec.filled(frames_wanted * bins, 0.0)
+    let energy_of: Vec<f64> = Vec.filled(frames_wanted, 0.0)
+    let windows = make_windows(win)
+    let hann = windows.hann
+    let sum_hann2 = windows.sum_hann2
+    let plan = spectral.fft_plan_pow2(win)
+    let re: Vec<f64> = Vec.filled(win, 0.0)
+    let im: Vec<f64> = Vec.filled(win, 0.0)
+    let power: Vec<f64> = Vec.filled(bins, 0.0)
+    let ch_count = track.chans.len()
+    let scale = 1.0 / (ch_count.to_f64() * win.to_f64() * sum_hann2)
+    let used: u64 = 0
+    let max_row: u64 = 0
+    let silent: u64 = 0
+    let n_i = n.to_i64()
+    for f in 0..frames {
+        let start: i64 = f.to_i64() * hop.to_i64() - pad.to_i64()
+        for b in 0..bins {
+            power[b] = 0.0
+        }
+        for ci in 0..ch_count {
+            let ch = track.chans[ci]
+            let mean = means[ci]
+            for j in 0..win {
+                let i = start + j.to_i64()
+                let sample = if i >= 0 && i < n_i {
+                    (ch[i.to_u64()].to_f64() - mean) * hann[j]
+                } else {
+                    0.0
+                }
+                re[j] = sample
+                im[j] = 0.0
+            }
+            spectral.fft_exec(mut re, mut im, plan, false)
+            power[0] += re[0] * re[0] + im[0] * im[0]
+            power[half] += re[half] * re[half] + im[half] * im[half]
+            for b in 1..half {
+                power[b] += 2.0 * (re[b] * re[b] + im[b] * im[b])
+            }
+        }
+        let energy: f64 = 0.0
+        for b in 0..bins {
+            power[b] = power[b] * scale
+            energy += power[b]
+        }
+        if energy <= SILENCE_POWER {
+            silent += 1
+            continue
+        }
+        if used < frames_wanted {
+            let base = used * bins
+            for b in 0..bins {
+                rows[base + b] = power[b]
+            }
+            energy_of[used] = energy
+            used += 1
+            if used == frames_wanted {
+                max_row = 0
+                for r in 1..used {
+                    if energy_of[r] > energy_of[max_row] {
+                        max_row = r
+                    }
+                }
+            }
+        } else if energy < energy_of[max_row] {
+            let base = max_row * bins
+            for b in 0..bins {
+                rows[base + b] = power[b]
+            }
+            energy_of[max_row] = energy
+            max_row = 0
+            for r in 1..used {
+                if energy_of[r] > energy_of[max_row] {
+                    max_row = r
+                }
+            }
+        }
+    }
+    let noise: Vec<f64> = Vec.filled(bins, 0.0)
+    if used > 0 {
+        for r in 0..used {
+            let base = r * bins
+            for b in 0..bins {
+                noise[b] += rows[base + b]
+            }
+        }
+        for b in 0..bins {
+            noise[b] = noise[b] / used.to_f64()
+        }
+    }
+    NoiseStats { noise, frames, used_frames: used, silent_frames: silent }
+}
+
+priv fn copy_channels(track: Track) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(track.chans.len())
+    for ci in 0..track.chans.len() {
+        let ch = track.chans[ci]
+        let v: Vec<f32> = Vec.with_capacity<f32>(track.n)
+        for i in 0..track.n {
+            v.push(ch[i])
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn rms_after_dbfs(out: Vec<Vec<f32>>, n: u64) -> Option<f64> {
+    let sum_sq: f64 = 0.0
+    let ch_count = out.len()
+    for ci in 0..ch_count {
+        let ch = out[ci]
+        for i in 0..ch.len() {
+            let v = ch[i].to_f64()
+            sum_sq += v * v
+        }
+    }
+    let rms = if n > 0 {
+        std.f64.sqrt(sum_sq / (n.to_f64() * ch_count.to_f64()))
+    } else {
+        0.0
+    }
+    if rms > 0.0 {
+        .Some(round_to(20.0 * std.f64.log10(rms), 2))
+    } else {
+        .None
+    }
+}
+
+priv fn finish_result(d: Diagnosis, move out: Vec<Vec<f32>>, bypassed: bool, reason: Option<str>,
+    strength: f64, floor_db: f64, win: u64, hop: u64, frames: u64,
+    noise_profile_frames: u64, tonal_protected_bins: u64, onset_protected_frames: u64,
+    edge_protected_frames: u64, silent_frames: u64) -> Result<(wav.Audio, std.json.Value), str> {
+    let rms_after = rms_after_dbfs(out, d.n)
+    let o: std.json.ObjectBuilder = std.json.object()
+    push_diagnosis(mut o, d)
+    let po: std.json.ObjectBuilder = std.json.object()
+    po.push("bypassed", bval(bypassed))
+    let reason_v: std.json.Value = match reason {
+        .Some(r) => sval(r),
+        .None => std.json.Value.Null,
+    }
+    po.push("reason", reason_v)
+    po.push("strength", nval(strength))
+    po.push("floorDb", nval(floor_db))
+    po.push("windowSize", uval(win))
+    po.push("hopSize", uval(hop))
+    po.push("frames", uval(frames))
+    po.push("noiseProfileFrames", uval(noise_profile_frames))
+    po.push("tonalProtectedBins", uval(tonal_protected_bins))
+    po.push("onsetProtectedFrames", uval(onset_protected_frames))
+    po.push("edgeProtectedFrames", uval(edge_protected_frames))
+    po.push("silentFrames", uval(silent_frames))
+    po.push("rmsBeforeDbfs", oval(d.rms_dbfs))
+    po.push("rmsAfterDbfs", oval(rms_after))
+    let method = if bypassed {
+        "Exact copy bypass; no STFT reconstruction."
+    } else {
+        "Stereo-linked STFT Wiener gain on DC-centered audio (Hann analysis/synthesis, 75% overlap, COLA normalized; DC restored exactly): quiet-frame noise profile, decision-directed SNR, tonal and onset guards, spectral gain floor."
+    }
+    po.push("method", sval(method))
+    o.push("processing", po.finish())
+    .Ok((wav.Audio { rate: d.rate, channels: out }, o.finish()))
+}
+
+pub fn denoise(audio: wav.Audio, args: std.json.Value) -> Result<(wav.Audio, std.json.Value), str> {
+    let track = match make_track(audio) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let opts = match parse_options(args) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let strength = opts.strength
+    let floor_db = opts.floor_db
+    let sr = track.rate.to_f64()
+    let n = track.n
+    let d = diagnose_internal(track, sr, n)
+    let win = denoise_window(sr)
+    let hop = win >> 2
+    let pad = win >> 1
+    let frames: u64 = if n > 0 {
+        let raw = std.f64.ceil((n + pad).to_f64() / hop.to_f64()).to_u64()
+        if raw < 1 { 1 } else { raw }
+    } else {
+        0
+    }
+    if strength == 0.0 {
+        let out = copy_channels(track)
+        return finish_result(d, move out, true, .Some("strength-zero"), strength, floor_db, win, hop, frames, 0, 0, 0, 0, 0)
+    }
+    if n == 0 {
+        let out = copy_channels(track)
+        return finish_result(d, move out, true, .Some("empty"), strength, floor_db, win, hop, frames, 0, 0, 0, 0, 0)
+    }
+    if frames < DENOISE_MIN_FRAMES {
+        let out = copy_channels(track)
+        return finish_result(d, move out, true, .Some("too-short"), strength, floor_db, win, hop, frames, 0, 0, 0, 0, 0)
+    }
+    let ch_count = track.chans.len()
+    let means: Vec<f64> = Vec.with_capacity<f64>(ch_count)
+    for ci in 0..ch_count {
+        let ch = track.chans[ci]
+        let sum: f64 = 0.0
+        for i in 0..n {
+            sum += ch[i].to_f64()
+        }
+        means.push(sum / n.to_f64())
+    }
+    let profile = estimate_quiet_profile(track, means, n, win, hop)
+    if profile.used_frames == 0 {
+        let out = copy_channels(track)
+        return finish_result(d, move out, true, .Some("silence"), strength, floor_db, win, hop, frames, 0, 0, 0, 0, 0)
+    }
+    if profile.used_frames < 2 {
+        let out = copy_channels(track)
+        return finish_result(d, move out, true, .Some("noise-profile"), strength, floor_db, win, hop, frames, 0, 0, 0, 0, 0)
+    }
+    let half = win >> 1
+    let bins = half + 1
+    let windows = make_windows(win)
+    let hann = windows.hann
+    let sum_hann2 = windows.sum_hann2
+    let plan = spectral.fft_plan_pow2(win)
+    let scale = 1.0 / (ch_count.to_f64() * win.to_f64() * sum_hann2)
+    let out: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(ch_count)
+    for ci in 0..ch_count {
+        out.push(Vec.filled(n, 0.0f32))
+    }
+    let ola: Vec<Vec<f64>> = Vec.with_capacity<Vec<f64>>(ch_count)
+    for ci in 0..ch_count {
+        ola.push(Vec.filled(win, 0.0))
+    }
+    let norm: Vec<f64> = Vec.filled(win, 0.0)
+    let power: Vec<f64> = Vec.filled(bins, 0.0)
+    let gain: Vec<f64> = Vec.filled(bins, 1.0)
+    let prev_gain: Vec<f64> = Vec.filled(bins, 0.0)
+    let prev_gamma: Vec<f64> = Vec.filled(bins, 1.0)
+    let tonal: Vec<u8> = Vec.filled(bins, 0u8)
+    let tonal_prev: Vec<u8> = Vec.filled(bins, 0u8)
+    let spec_re: Vec<f64> = Vec.filled(ch_count * win, 0.0)
+    let spec_im: Vec<f64> = Vec.filled(ch_count * win, 0.0)
+    let work_re: Vec<f64> = Vec.filled(win, 0.0)
+    let work_im: Vec<f64> = Vec.filled(win, 0.0)
+    let noise = profile.noise
+    let floor_lin = std.f64.pow(10.0, floor_db / 20.0)
+    let alpha = 0.98
+    let done: u64 = 0
+    let slow_power: f64 = 0.0
+    let onset_hold: u64 = 0
+    let tonal_protected_bins: u64 = 0
+    let onset_protected_frames: u64 = 0
+    let edge_protected_frames: u64 = 0
+    let silent_frames: u64 = 0
+    let n_i = n.to_i64()
+    let pad_i = pad.to_i64()
+    let win_i = win.to_i64()
+    for f in 0..frames {
+        let start = f * hop
+        let p_emit = done
+        while p_emit < start {
+            let idx = p_emit & (win - 1)
+            let i_signed = p_emit.to_i64() - pad_i
+            if i_signed >= 0 && i_signed < n_i && norm[idx] > 0.0 {
+                let iu = i_signed.to_u64()
+                for ci in 0..ch_count {
+                    out[ci][iu] = (ola[ci][idx] / norm[idx] + means[ci]).to_f32()
+                }
+            }
+            norm[idx] = 0.0
+            for ci in 0..ch_count {
+                ola[ci][idx] = 0.0
+            }
+            p_emit += 1
+        }
+        done = start
+        let padded_start = start.to_i64() - pad_i
+        for ci in 0..ch_count {
+            let ch = track.chans[ci]
+            let mean = means[ci]
+            for j in 0..win {
+                let i = padded_start + j.to_i64()
+                let sample = if i >= 0 && i < n_i {
+                    (ch[i.to_u64()].to_f64() - mean) * hann[j]
+                } else {
+                    0.0
+                }
+                work_re[j] = sample
+                work_im[j] = 0.0
+            }
+            spectral.fft_exec(mut work_re, mut work_im, plan, false)
+            let base = ci * win
+            for j in 0..win {
+                spec_re[base + j] = work_re[j]
+                spec_im[base + j] = work_im[j]
+            }
+        }
+        for b in 0..bins {
+            power[b] = 0.0
+        }
+        for ci in 0..ch_count {
+            let base = ci * win
+            power[0] += spec_re[base] * spec_re[base] + spec_im[base] * spec_im[base]
+            let nbi = base + half
+            power[half] += spec_re[nbi] * spec_re[nbi] + spec_im[nbi] * spec_im[nbi]
+            for b in 1..half {
+                let bi = base + b
+                power[b] += 2.0 * (spec_re[bi] * spec_re[bi] + spec_im[bi] * spec_im[bi])
+            }
+        }
+        let energy: f64 = 0.0
+        for b in 0..bins {
+            power[b] = power[b] * scale
+            energy += power[b]
+        }
+        for b in 0..bins {
+            gain[b] = 1.0
+        }
+        if energy <= SILENCE_POWER {
+            silent_frames += 1
+        } else {
+            for b in 0..bins {
+                tonal[b] = 0u8
+            }
+            for b in 2..(half - 1) {
+                let v = power[b]
+                if v < power[b - 1] || v < power[b + 1] {
+                    continue
+                }
+                let local: f64 = 0.0
+                let count: u64 = 0
+                for dlt in 2..=5u64 {
+                    if b >= dlt + 1 {
+                        local += power[b - dlt]
+                        count += 1
+                    }
+                    if b + dlt <= half - 1 {
+                        local += power[b + dlt]
+                        count += 1
+                    }
+                }
+                if count > 0 && v > TONAL_GUARD_RATIO * (local / count.to_f64()) {
+                    let qstart = if b > 2 { b - 2 } else { 1 }
+                    let qend_raw = b + 2
+                    let qend = if qend_raw > half - 1 { half - 1 } else { qend_raw }
+                    let q = qstart
+                    while q <= qend {
+                        tonal[q] = 1u8
+                        q += 1
+                    }
+                }
+            }
+            let protect_onset: bool = f < 2
+            if f > 0 && energy > slow_power * ONSET_JUMP_RATIO {
+                onset_hold = ONSET_HOLD_FRAMES
+            }
+            if onset_hold > 0 {
+                protect_onset = true
+                onset_hold -= 1
+            }
+            if f == 0 {
+                slow_power = energy
+            } else {
+                let coeff: f64 = if energy > slow_power { 0.08 } else { 0.25 }
+                slow_power += coeff * (energy - slow_power)
+            }
+            let edge = padded_start < 0 || padded_start + win_i > n_i
+            if edge {
+                edge_protected_frames += 1
+            }
+            if protect_onset {
+                onset_protected_frames += 1
+            }
+            for b in 1..half {
+                let nz = if noise[b] > 1e-24 { noise[b] } else { 1e-24 }
+                let gamma = power[b] / nz
+                let gamma_excess = if gamma - 1.0 > 0.0 { gamma - 1.0 } else { 0.0 }
+                let xi = alpha * prev_gain[b] * prev_gain[b] * prev_gamma[b] + (1.0 - alpha) * gamma_excess
+                let core_raw = xi / (1.0 + xi)
+                let core = if core_raw < floor_lin { floor_lin } else { core_raw }
+                prev_gain[b] = core
+                prev_gamma[b] = gamma
+                let left_tonal = if b > 1 && tonal_prev[b - 1] != 0u8 { true } else { false }
+                let right_tonal = if b + 1 < half && tonal_prev[b + 1] != 0u8 { true } else { false }
+                let tonal_guard = tonal[b] != 0u8 && (tonal_prev[b] != 0u8 || left_tonal || right_tonal)
+                if tonal_guard {
+                    tonal_protected_bins += 1
+                }
+                let guarded = tonal_guard || protect_onset || edge
+                let g = if guarded { 1.0 } else { core }
+                gain[b] = 1.0 - strength * (1.0 - g)
+            }
+            for b in 0..bins {
+                tonal_prev[b] = tonal[b]
+            }
+        }
+        for ci in 0..ch_count {
+            let base = ci * win
+            for j in 0..win {
+                work_re[j] = spec_re[base + j]
+                work_im[j] = spec_im[base + j]
+            }
+            for b in 1..half {
+                let g = gain[b]
+                if g != 1.0 {
+                    work_re[b] = work_re[b] * g
+                    work_im[b] = work_im[b] * g
+                    let mirror = win - b
+                    work_re[mirror] = work_re[mirror] * g
+                    work_im[mirror] = work_im[mirror] * g
+                }
+            }
+            spectral.fft_exec(mut work_re, mut work_im, plan, true)
+            for j in 0..win {
+                let idx = (start + j) & (win - 1)
+                let w = hann[j]
+                ola[ci][idx] += work_re[j] * w
+            }
+        }
+        for j in 0..win {
+            let idx = (start + j) & (win - 1)
+            norm[idx] += hann[j] * hann[j]
+        }
+    }
+    let p_final = done
+    let until = done + win
+    while p_final < until {
+        let idx = p_final & (win - 1)
+        let i_signed = p_final.to_i64() - pad_i
+        if i_signed >= 0 && i_signed < n_i && norm[idx] > 0.0 {
+            let iu = i_signed.to_u64()
+            for ci in 0..ch_count {
+                out[ci][iu] = (ola[ci][idx] / norm[idx] + means[ci]).to_f32()
+            }
+        }
+        norm[idx] = 0.0
+        for ci in 0..ch_count {
+            ola[ci][idx] = 0.0
+        }
+        p_final += 1
+    }
+    finish_result(d, move out, false, .None, strength, floor_db, win, hop, frames,
+        profile.used_frames, tonal_protected_bins, onset_protected_frames,
+        edge_protected_frames, silent_frames)
+}

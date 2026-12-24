@@ -84,7 +84,7 @@ and the whole first bar of the new section. Pass the same `revision` and
   These are simple filters, not measurements of a specific device.
 - `audition`: compare the original passage and a filtered one. MCP returns
   actual WAV audio for an audio-capable client/model, not a listening verdict.
-  On the CLI use `--play`, pipe `--stdout` to a WAV player, or use
+  On the CLI pipe `--stdout` to a WAV player, or use
   `artifact-path` to open the generated clip. If audio input
   isn't available, say so and ask for a listening judgment. Do not claim
   a drop hits or a snare is audible from meter readings alone.

@@ -1,0 +1,26 @@
+namespace recovery
+
+test "native-recovery-track-errors-match-legacy" {
+    let score = std.json.Value.parse(r#"{"tracks":[{"id":"lead"},{"id":"echo"}]}"#)?
+    let bad = errors.project("BAD_TRACKS: phase requires two distinct track IDs", "")
+    assert needs_score(bad)
+    let same = enrich(bad.clone(), "phase", std.json.Value.parse(r#"{"a":"lead","b":"lead"}"#)?, score.clone())
+    std.test.assert_eq("duplicate", same.encode(), r#"{"code":"BAD_TRACKS","message":"phase requires two distinct track IDs","entities":[{"kind":"track","id":"lead","problem":"duplicate"}],"expected":["lead","echo"],"total":2,"suggestions":["List each track once."]}"#)
+    let near = enrich(bad, "phase", std.json.Value.parse(r#"{"a":"leed","b":"zzzzzzzz"}"#)?, score)
+    assert near.get("suggestions")?.encode() == r#"["Use track lead instead of leed.","Track zzzzzzzz does not exist."]"#
+}
+
+test "native-recovery-bars-audio-and-passthrough" {
+    let none = std.json.Value.parse("{}")?
+    let bars = errors.project("BAD_BAR_RANGE: Use 1-based bars with untilBar > fromBar (exclusive)", "")
+    let zero = enrich(bars.clone(), "phase", std.json.Value.parse(r#"{"bar":0}"#)?, .Null)
+    assert zero.get("entity")?.encode() == r#"{"kind":"bars","fromBar":0,"untilBar":1}"#
+    assert zero.get("suggestions")?.encode() == r#"["Bars start at 1."]"#
+    let empty = enrich(bars, "audition", std.json.Value.parse(r#"{"fromBar":3,"untilBar":3}"#)?, .Null)
+    assert empty.get("suggestions")?.encode() == r#"["For one bar use fromBar 3, untilBar 4."]"#
+    let audio = enrich(errors.project("BAD_AUDIO_ID: Expected audio digest", ""), "sheet", std.json.Value.parse(r#"{"audio":"x.wav"}"#)?, .Null)
+    assert audio.get("actual")?.as_str() == .Some("x.wav")
+    let other = errors.project("IO_ERROR: nope", "")
+    assert enrich(other.clone(), "sheet", none, .Null) == other
+    assert enrich(zero.clone(), "phase", .Null, .Null) == zero
+}

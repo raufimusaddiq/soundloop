@@ -1,0 +1,1909 @@
+namespace deliverhost
+
+priv const SAMPLE_RATE: u64 = 48000
+priv const TOLERANCE_LU: f64 = 0.3
+const FILM_CAP_BYTES: u64 = 268435456
+const MAX_TRACKS: u64 = 128
+const DELIVER_MAX_BYTES: u64 = 1073741824
+const CONTRIBUTION_METHOD: str = "A: full master. B: effect bypassed or outgoing node audio removed (sidechain keys retained). Shared gain. Difference includes downstream processing; it does not prove audibility."
+const RETURN_DEPTH_METHOD: str = "Master difference relative to mix without this return. Compare with spatial coherence and timbre. Downstream processing is included; not an isolated direct/reverberant ratio."
+
+pub fn handles(name: str) -> bool {
+    name == "master" || name == "deliver" || name == "film" || name == "probe" || name == "contribution" || name == "audibility"
+}
+
+priv fn value(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    value(v, key).as_str() ?? ""
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool {
+    value(v, key).as_bool() ?? false
+}
+
+priv fn num_value(x: f64) -> std.json.Value {
+    std.json.Value.from_f64(x)
+}
+
+priv fn opt_num(x: Option<f64>) -> std.json.Value {
+    match x {
+        .Some(v) => num_value(v),
+        .None => .Null,
+    }
+}
+
+priv fn round2(x: f64) -> f64 {
+    std.f64.floor(x * 100.0 + 0.5) / 100.0
+}
+
+priv fn round3(x: f64) -> f64 {
+    std.f64.floor(x * 1000.0 + 0.5) / 1000.0
+}
+
+priv fn fmt(x: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    s
+}
+
+priv fn js_string(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => value.clone(),
+        .Object { .. } => "[object Object]",
+        .List { items } => {
+            let out: str = ""
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(js_string(items.get(i).clone()))
+            }
+            out
+        }
+    }
+}
+
+priv fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { b.push(items[i].clone()) }
+    .List { items: b }
+}
+
+priv fn str_list(items: Vec<str>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { b.push(.Str { value: items[i].clone() }) }
+    .List { items: b }
+}
+
+priv fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    match v {
+        .List { items } => {
+            for i in 0..items.len() { out.push(items.get(i).clone()) }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn push_object(mut out: std.json.ObjectBuilder, v: std.json.Value) {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n { out.push(keys.get(i).clone(), values.get(i).clone()) }
+        }
+        _ => {}
+    }
+}
+
+priv fn with_key(base: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let out: std.json.ObjectBuilder = std.json.object()
+    let replacement: std.json.Value = val.clone()
+    match base {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k == key {
+                    out.push(k, replacement)
+                    for j in i + 1..n {
+                        out.push(keys.get(j).clone(), values.get(j).clone())
+                    }
+                    return out.finish()
+                }
+                out.push(k, values.get(i).clone())
+            }
+        }
+        _ => {}
+    }
+    out.push(key, replacement)
+    out.finish()
+}
+
+priv fn find_index(items: Vec<std.json.Value>, key: str, expected: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if text(items[i], key) == expected { return .Some(i) }
+    }
+    .None
+}
+
+priv fn contains_str(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+priv fn round4(x: f64) -> f64 {
+    std.f64.floor(x * 10000.0 + 0.5) / 10000.0
+}
+
+priv fn round5(x: f64) -> f64 {
+    std.f64.floor(x * 100000.0 + 0.5) / 100000.0
+}
+
+priv fn js_value_string(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { .. } => match v.as_f64() {
+            .Some(x) => rules.js_number_text(x),
+            .None => "NaN",
+        },
+        .Str { value } => value.clone(),
+        .Object { .. } => "[object Object]",
+        .List { items } => {
+            let out: str = ""
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(js_string(items.get(i).clone()))
+            }
+            out
+        }
+    }
+}
+
+priv fn session_context(home: str, args: std.json.Value) -> Result<(str, str, str, std.json.Value), str> needs { std.sys.Fs } {
+    let session: str = text(args, "session")
+    let head: str = store.head(home, session)?
+    let revision: str = value(args, "revision").as_str() ?? head
+    if !paths.valid_digest(revision) {
+        return .Err("ERROR: Invalid revision digest")
+    }
+    let score: std.json.Value = store.read(home, session, revision)?
+    let dir: str = paths.session_dir(std.path.join(home, "sessions"), session)?
+    .Ok((session, revision, dir, score))
+}
+
+priv fn integrity_view(sig: std.json.Value) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("dc", sig.get("dc") ?? .Null)
+    o.push("rails", sig.get("rails") ?? .Null)
+    o.push("railWindows", sig.get("railWindows") ?? .Null)
+    o.push("warnings", sig.get("warnings") ?? .Null)
+    o.finish()
+}
+
+priv fn true_peak_amp(audio: wav.Audio) -> f64 {
+    if audio.channels.len() == 0 { return 0.0 }
+    if audio.channels.len() == 1 {
+        return levels.true_peak(audio.channels[0].view_of(), audio.channels[0].view_of())
+    }
+    levels.true_peak(audio.channels[0].view_of(), audio.channels[1].view_of())
+}
+
+priv fn true_peak_amp_channels(channels: Vec<Vec<f32>>) -> f64 {
+    if channels.len() == 0 { return 0.0 }
+    if channels.len() == 1 {
+        return levels.true_peak(channels[0].view_of(), channels[0].view_of())
+    }
+    levels.true_peak(channels[0].view_of(), channels[1].view_of())
+}
+
+priv fn lufs_of(audio: wav.Audio) -> Option<f64> {
+    if audio.channels.len() == 0 { return .None }
+    if audio.channels.len() == 1 {
+        return levels.lufs(audio.channels[0].view_of(), audio.channels[0].view_of(), audio.rate)
+    }
+    levels.lufs(audio.channels[0].view_of(), audio.channels[1].view_of(), audio.rate)
+}
+
+priv fn true_peak_dbtp_of(audio: wav.Audio) -> Option<f64> {
+    if audio.channels.len() == 0 { return .None }
+    if audio.channels.len() == 1 {
+        return levels.true_peak_dbtp(audio.channels[0].view_of(), audio.channels[0].view_of())
+    }
+    levels.true_peak_dbtp(audio.channels[0].view_of(), audio.channels[1].view_of())
+}
+
+priv fn sample_peak_dbfs_of(audio: wav.Audio) -> Option<f64> {
+    if audio.channels.len() == 0 { return .None }
+    if audio.channels.len() == 1 {
+        return levels.sample_peak_dbfs(audio.channels[0].view_of(), audio.channels[0].view_of())
+    }
+    levels.sample_peak_dbfs(audio.channels[0].view_of(), audio.channels[1].view_of())
+}
+
+priv fn lra_of(audio: wav.Audio) -> f64 {
+    if audio.channels.len() == 0 { return 0.0 }
+    if audio.channels.len() == 1 {
+        return levels.lra(audio.channels[0].view_of(), audio.channels[0].view_of(), audio.rate)
+    }
+    levels.lra(audio.channels[0].view_of(), audio.channels[1].view_of(), audio.rate)
+}
+
+priv fn clip_count_of(audio: wav.Audio) -> u64 {
+    if audio.channels.len() == 0 { return 0 }
+    if audio.channels.len() == 1 {
+        return levels.clip_count(audio.channels[0].view_of(), audio.channels[0].view_of())
+    }
+    levels.clip_count(audio.channels[0].view_of(), audio.channels[1].view_of())
+}
+
+priv fn preview_publish(dir: str, channels: Vec<Vec<f32>>) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    preview_publish_peak(dir, channels, true_peak_amp_channels(channels))
+}
+
+priv fn preview_publish_peak(dir: str, channels: Vec<Vec<f32>>, peak: f64) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let gain: f64 = if peak > 0.99 { 0.99 / peak } else { 1.0 }
+    let scaled: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+    for k in 0..channels.len() {
+        let ch: Vec<f32> = channels[k].clone()
+        if gain < 1.0 {
+            for i in 0..ch.len() { ch[i] = (ch[i].to_f64() * gain).to_f32() }
+        }
+        scaled.push(ch)
+    }
+    let encoded: Vec<u8> = wav.encode(wav.Audio { rate: SAMPLE_RATE, channels: scaled }, "pcm24")?
+    let artifact: std.json.Value = libraries.publish(dir, encoded.view_of(), "wav")?
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("artifact", artifact)
+    out.push("gainDb", num_value(20.0 * std.f64.log10(gain)))
+    out.push("durationMs", num_value(channels[0].len().to_f64() / 48.0))
+    .Ok(out.finish())
+}
+
+priv fn render_window(score: std.json.Value, inputs: renderinputs.Inputs, from: u64, until: u64, tap: str) -> Result<wav.Audio, str> needs { plugrun.Plugins } {
+    let pa: std.json.ObjectBuilder = std.json.object()
+    pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
+    pa.push("fromFrame", std.json.Value.from_u64(from))
+    pa.push("untilFrame", std.json.Value.from_u64(until))
+    pa.push("tap", .Str { value: tap.clone() })
+    let plan: std.json.Value = planner.plan(score, pa.finish(), inputs)?
+    renderer.render(score, plan, inputs)
+}
+
+priv fn render_omitting(score: std.json.Value, inputs: renderinputs.Inputs, from: u64, until: u64, tap: str, omitted: str) -> Result<wav.Audio, str> needs { plugrun.Plugins } {
+    let pa: std.json.ObjectBuilder = std.json.object()
+    pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
+    pa.push("fromFrame", std.json.Value.from_u64(from))
+    pa.push("untilFrame", std.json.Value.from_u64(until))
+    pa.push("tap", .Str { value: tap.clone() })
+    let plan: std.json.Value = planner.plan(score, pa.finish(), inputs)?
+    renderer.render(score, with_key(plan, "omitAudioFrom", .Str { value: omitted.clone() }), inputs)
+}
+
+priv fn deliver(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env } {
+    let session: str = text(args, "session")
+    let head: str = store.head(home, session)?
+    let revision: str = value(args, "revision").as_str() ?? head
+    if !paths.valid_digest(revision) {
+        return .Err("ERROR: Invalid revision digest")
+    }
+    let dir: str = paths.session_dir(std.path.join(home, "sessions"), session)?
+    let id: str = text(args, "audio")
+    let status: std.json.Value = progress.status(dir, revision, .Some(id.clone()))?
+    if !flag(status, "ready") { return .Ok(status) }
+    let master: std.json.Value = match progress.read(dir, revision, .Some(id.clone()), "bounce")? {
+        .Some(m) => m,
+        .None => return .Err("INVALID_MARKER: bounce marker missing"),
+    }
+    let audio: wav.Audio = libraries.read_audio(dir, id)?
+    let limits: std.json.Value = value(value(status, "verify"), "limits")
+    let verdicts: std.json.Value = analysis.verify(audio, limits)?
+    let signal: std.json.Value = integrity.inspect(audio)?
+    let ack: std.json.Value = integrity.recheck(status, signal, verdicts)?
+    let rail_windows: u64 = value(signal, "railWindows").as_u64() ?? 0
+    if rail_windows > 0 { return .Ok(with_key(ack, "integrity", integrity_view(signal))) }
+    if store.head(home, session)? != revision {
+        return .Err("STALE_REVISION: Session changed during delivery")
+    }
+    if !flag(ack, "ready") { return .Ok(ack) }
+    let score: std.json.Value = store.read(home, session, revision)?
+    let locks: std.json.Value = score.get("packages") ?? .List { items: std.buf.new<std.json.Value>() }
+    let attributions: std.json.Value = samplesets.attributions(cataloghost.registry()?, locks)?
+    let out: std.json.ObjectBuilder = std.json.object()
+    push_object(mut out, ack)
+    out.push("attributions", attributions)
+    if flag(args, "includeDawproject") {
+        let opts: std.json.ObjectBuilder = std.json.object()
+        opts.push("revision", .Str { value: revision.clone() })
+        opts.push("title", .Str { value: session.clone() })
+        let (bytes, summary) = packaging.export(score, opts.finish())?
+        let art: std.json.Value = libraries.publish(dir, bytes.view_of(), "dawproject")?
+        let daw: std.json.ObjectBuilder = std.json.object()
+        daw.push("revision", .Str { value: revision.clone() })
+        daw.push("id", art.get("id") ?? .Null)
+        daw.push("name", art.get("name") ?? .Null)
+        push_object(mut daw, summary)
+        out.push("dawproject", daw.finish())
+    }
+    let artifact: std.json.ObjectBuilder = std.json.object()
+    artifact.push("id", .Str { value: id.clone() })
+    artifact.push("name", .Str { value: "exports/${id}.wav" })
+    artifact.push("frames", master.get("frames") ?? .Null)
+    artifact.push("format", master.get("format") ?? .Null)
+    out.push("artifact", artifact.finish())
+    .Ok(out.finish())
+}
+
+priv fn track_exists(score: std.json.Value, id: str) -> bool {
+    let tracks: Vec<std.json.Value> = items_of(value(score, "tracks"))
+    return find_index(tracks, "id", id).is_some()
+}
+
+priv fn film_archive(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env, plugrun.Plugins } {
+    let (session, revision, dir, score) = session_context(home, args)?
+    let _ = session
+    let inputs = renderinputs.collect(home, dir, score, SAMPLE_RATE)?
+    let ids: Vec<str> = Vec.new<str>()
+    match args.get_view("tracks") {
+        .None => {
+            ids.push("master")
+        }
+        .Some(tv) => {
+            match tv {
+                .List { items } => {
+                    if items.len() == 0 || items.len() > MAX_TRACKS {
+                        return .Err("BAD_TRACKS: film requires distinct track IDs, or omit tracks for the master")
+                    }
+                    for i in 0..items.len() {
+                        let id: str = match items.get(i).as_str() {
+                            .Some(s) => s.clone(),
+                            .None => return .Err("BAD_TRACKS: film requires distinct track IDs, or omit tracks for the master"),
+                        }
+                        if contains_str(ids, id) || !track_exists(score, id) {
+                            return .Err("BAD_TRACKS: film requires distinct track IDs, or omit tracks for the master")
+                        }
+                        ids.push(id)
+                    }
+                }
+                _ => return .Err("BAD_TRACKS: film requires distinct track IDs, or omit tracks for the master"),
+            }
+        }
+    }
+    let plan_args: std.json.ObjectBuilder = std.json.object()
+    plan_args.push("tap", .Str { value: ids[0].clone() })
+    if args.get_view("maxSeconds").is_some() { plan_args.push("maxSeconds", value(args, "maxSeconds")) }
+    let plan0: std.json.Value = planner.plan(score, plan_args.finish(), inputs)?
+    let frames: u64 = value(plan0, "frames").as_u64() ?? 0
+    if frames == 0 || frames * ids.len() * 8 > FILM_CAP_BYTES {
+        return .Err("ERROR: film needs nonempty audio up to 256 MiB; select fewer tracks or reduce maxSeconds")
+    }
+    let until: u64 = value(plan0, "untilFrame").as_u64() ?? 0
+    let pa: std.json.ObjectBuilder = std.json.object()
+    pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
+    pa.push("tap", .Str { value: ids[0].clone() })
+    pa.push("untilFrame", std.json.Value.from_u64(until))
+    let pl: std.json.Value = planner.plan(score, pa.finish(), inputs)?
+    let stems: Vec<wav.Audio> = renderer.collect(score, pl, ids.view_of(), inputs)?
+    for i in 0..ids.len() {
+        if stems[i].channels.len() != 2 || stems[i].channels[0].len() != frames {
+            return .Err("ERROR: film: stem ${ids[i]} length differs from the planned window")
+        }
+    }
+    let film_args: std.json.ObjectBuilder = std.json.object()
+    film_args.push("revision", .Str { value: revision.clone() })
+    if args.get_view("tracks").is_some() { film_args.push("tracks", str_list(ids)) }
+    if args.get_view("fps").is_some() { film_args.push("fps", value(args, "fps")) }
+    if args.get_view("startTimecode").is_some() { film_args.push("startTimecode", value(args, "startTimecode")) }
+    if args.get_view("roles").is_some() { film_args.push("roles", value(args, "roles")) }
+    let locks: std.json.Value = score.get("packages") ?? .List { items: std.buf.new<std.json.Value>() }
+    let credits: std.json.Value = samplesets.attributions(cataloghost.registry()?, locks)?
+    let (archive, summary) = filmexport.export_zip(score, film_args.finish(), stems, credits)?
+    let art: std.json.Value = libraries.publish(dir, archive.view_of(), "zip")?
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("revision", .Str { value: revision.clone() })
+    out.push("id", art.get("id") ?? .Null)
+    out.push("name", art.get("name") ?? .Null)
+    for key in ["size", "stems", "files", "frames", "sampleRate", "next"] {
+        out.push(key, value(summary, key))
+    }
+    .Ok(out.finish())
+}
+
+priv fn probe_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Str { value } => !value.is_empty(),
+        .Number { value } => value.text != "0" && value.text != "0.0",
+        .List { items } => items.len() > 0,
+        .Object { .. } => true,
+    }
+}
+
+priv fn device_kind(d: std.json.Value, home: str) -> str needs { std.sys.Fs } {
+    let typ: str = text(d, "type")
+    if typ == "plugin" {
+        let plug: str = text(d, "plugin")
+        let path: str = std.path.join(std.path.join(home.clone(), "plugins"), "inventory.json")
+        let raw: str = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => return "unknown",
+            std.Malformed { .. } => return "unknown",
+        }
+        let parsed: std.json.Value = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return "unknown" }
+        let pv: std.json.Value = value(parsed, "plugins")
+        if pv.is_array() {
+            for i in 0..pv.len() {
+                let e: std.json.Value = pv.at(i) ?? .Null
+                if text(e.clone(), "id") == plug {
+                    let k: str = text(e, "kind")
+                    if k == "instrument" || k == "effect" { return k }
+                }
+            }
+        }
+        return "unknown"
+    }
+    if typ == "dsl" {
+        let src: str = match value(d, "source").as_str() {
+            .Some(s) => s,
+            .None => "",
+        }
+        match dspcheck.describe(src) {
+            .Ok(desc) => if (value(desc, "ok").as_bool() ?? false) { text(desc, "kind") } else { "unknown" },
+            .Err(_) => "unknown",
+        }
+    } else {
+        let q: std.json.ObjectBuilder = std.json.object()
+        q.push("type", .Str { value: typ.clone() })
+        match catalog.query("device", q.finish()) {
+            .Ok(dev) => text(dev, "kind"),
+            .Err(_) => "unknown",
+        }
+    }
+}
+
+priv fn multisampler_instrument_name(score: std.json.Value, dev: std.json.Value) -> str {
+    if value(dev, "pack").as_str() is .Some(p) { return p }
+    if value(dev, "asset").as_str() is .Some(a) {
+        let assets: Vec<std.json.Value> = items_of(value(score, "assets"))
+        for i in 0..assets.len() {
+            if text(assets[i], "id") == a || text(assets[i], "hash") == a { return text(assets[i], "id") }
+        }
+        return a
+    }
+    if value(dev, "sfz").as_str() is .Some(_) { return text(dev, "id") }
+    match value(dev, "preset").as_str() {
+        .Some(p) => p,
+        .None => "stock.keys",
+    }
+}
+
+priv fn multisampler_ordered_notes(notes: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = notes.clone()
+    for i in 1..out.len() {
+        let cur: std.json.Value = out[i].clone()
+        let cur_at: u64 = value(cur, "at").as_u64() ?? 0u64
+        let j: u64 = i
+        while j > 0u64 && (value(out[j - 1u64], "at").as_u64() ?? 0u64) > cur_at {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = cur
+    }
+    out
+}
+
+priv fn multisampler_report(home: str, dir: str, score: std.json.Value, temp_score: std.json.Value, devices: Vec<std.json.Value>, notes: Vec<std.json.Value>, bpm: f64) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
+    let picked: Option<std.json.Value> = .None
+    for i in 0..devices.len() {
+        if text(devices[i], "type") == "stock.multisampler" {
+            picked = .Some(devices[i].clone())
+            break
+        }
+    }
+    let d: std.json.Value = match picked {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    let sfz_text: str = renderinputs.sfz_source_text(home, dir, temp_score, d)?
+    let inst = match sfz.parse(sfz_text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("SFZ: ${e}"),
+    }
+    let region_count: u64 = inst.regions.len()
+    let warnings: Vec<str> = inst.warnings.clone()
+    let regions: Vec<sfz.Region> = inst.regions.clone()
+    let sec_per_tick: f64 = 60.0 / (bpm * 960.0)
+    let rate: f64 = 1.0 / sec_per_tick
+    let ordered: Vec<std.json.Value> = multisampler_ordered_notes(notes)
+    let plans: Vec<sfz.PlanNote> = Vec.with_capacity<sfz.PlanNote>(ordered.len())
+    let ids: Vec<str> = Vec.with_capacity<str>(ordered.len())
+    for i in 0..ordered.len() {
+        let n: std.json.Value = ordered[i].clone()
+        plans.push(sfz.PlanNote {
+            start: value(n, "at").as_u64() ?? 0u64,
+            dur: value(n, "duration").as_u64() ?? 0u64,
+            pitch: value(n, "pitch").as_u64() ?? 0u64,
+            velocity: value(n, "velocity").as_u64() ?? 0u64,
+            articulation: value(n, "articulation").as_str(),
+        })
+        ids.push(text(n, "id"))
+    }
+    let events: Vec<sfz.TriggerEvent> = sfz.replay_triggers_rate(regions, plans, rate)
+    let triggers_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for ei in 0..events.len() {
+        let e: sfz.TriggerEvent = events[ei].clone()
+        let tr: std.json.ObjectBuilder = std.json.object()
+        tr.push("note", .Str { value: ids[e.note].clone() })
+        tr.push("at", std.json.Value.from_u64(e.frame))
+        tr.push("on", .Bool { value: e.on })
+        tr.push("pitch", std.json.Value.from_u64(e.pitch))
+        tr.push("velocity", std.json.Value.from_u64(e.velocity))
+        match e.sw_last {
+            .Some(v) => tr.push("keyswitch", std.json.Value.from_u64(v)),
+            .None => tr.push("keyswitch", .Null),
+        }
+        let hits_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for hi in 0..e.hits.len() {
+            let h: sfz.Hit = e.hits[hi].clone()
+            let reg: sfz.Region = h.r#region
+            let ho: std.json.ObjectBuilder = std.json.object()
+            ho.push("sample", .Str { value: reg.sample.clone() })
+            let vr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            vr.push(std.json.Value.from_u64(reg.lovel))
+            vr.push(std.json.Value.from_u64(reg.hivel))
+            ho.push("velRange", .List { items: vr })
+            ho.push("seqPosition", std.json.Value.from_u64(reg.seq_position))
+            ho.push("seqLength", std.json.Value.from_u64(reg.seq_length))
+            ho.push("trigger", .Str { value: reg.trigger.as_str() })
+            ho.push("gain", num_value(round3(h.gain)))
+            hits_out.push(ho.finish())
+        }
+        tr.push("regions", .List { items: hits_out })
+        triggers_out.push(tr.finish())
+    }
+    let ms: std.json.ObjectBuilder = std.json.object()
+    ms.push("device", .Str { value: text(d, "id") })
+    ms.push("instrument", .Str { value: multisampler_instrument_name(score, d) })
+    ms.push("regions", std.json.Value.from_u64(region_count))
+    ms.push("unsupportedOpcodes", str_list(warnings))
+    ms.push("triggers", .List { items: triggers_out })
+    .Ok(.Some(ms.finish()))
+}
+
+priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
+    let (session, revision, dir, score_head) = session_context(home, args)?
+    let _ = session
+    let bpm_val: std.json.Value = score_head.get("bpm") ?? .Null
+    let bpm: f64 = bpm_val.as_f64() ?? 0.0
+    let seconds: f64 = match args.get_view("seconds") {
+        .Some(_) => match value(args, "seconds").as_f64() {
+            .Some(x) => x,
+            .None => return .Err("ERROR: Probe duration must be 0.05..8 seconds"),
+        }
+        .None => 2.0,
+    }
+    if !std.f64.is_finite(seconds) || seconds < 0.05 || seconds > 8.0 {
+        return .Err("ERROR: Probe duration must be 0.05..8 seconds")
+    }
+    let source: Option<str> = match args.get_view("source") {
+        .Some(_) => match value(args, "source").as_str() {
+            .Some(s) => .Some(s.replace("\r\n", "\n").replace("\r", "\n")),
+            .None => return .Err("ERROR: Probe source must be a string"),
+        }
+        .None => .None
+    }
+    let has_source: bool = source is .Some(_)
+    if probe_truthy(value(args, "params")) && !has_source {
+        return .Err("ERROR: params requires source; chain devices have their own params")
+    }
+    if probe_truthy(value(args, "tables")) && !has_source {
+        return .Err("ERROR: tables requires source; chain devices have their own tables")
+    }
+    let chain: Vec<std.json.Value> = items_of(value(args, "chain"))
+    if args.get_view("chain").is_some() && !value(args, "chain").is_array() {
+        return .Err("ERROR: chain must be an array of chain devices")
+    }
+    if chain.len() == 0 && !has_source {
+        return .Err("ERROR: Supply PsychoScript source or an ordered device chain")
+    }
+    if chain.len() > 16 { return .Err("ERROR: At most 16 chain devices") }
+    for i in 0..chain.len() {
+        let d: std.json.Value = chain[i].clone()
+        if !d.is_object() {
+            return .Err("ERROR: Each chain device needs id and type")
+        }
+        if value(d, "id").as_str() is .None || value(d, "type").as_str() is .None {
+            return .Err("ERROR: Each chain device needs id and type")
+        }
+        if text(d, "type") == "stock.sampler" || probe_truthy(value(d, "key")) {
+            return .Err("ERROR: Use bounce for sample assets or external sidechain tracks")
+        }
+    }
+    let source_kind: str = "unknown"
+    match source.clone() {
+        .Some(src) => {
+            match dspcheck.describe(src) {
+                .Ok(desc) => {
+                    if !(value(desc, "ok").as_bool() ?? false) {
+                        return .Err("ERROR: ${text(value(desc, "error"), "message")}")
+                    }
+                    source_kind = text(desc, "kind")
+                },
+                .Err(e) => return .Err("ERROR: ${e}"),
+            }
+        }
+        .None => {}
+    }
+    let impulse: bool = if has_source { source_kind == "effect" } else { device_kind(chain[0].clone(), home.clone()) == "effect" }
+    if impulse && args.get_view("notes").is_some() {
+        return .Err("ERROR: For custom notes, place an instrument before the effects")
+    }
+    let length: u64 = std.f64.floor(seconds * bpm / 60.0 * 960.0).to_u64()
+    let notes: std.json.Value = match args.get_view("notes") {
+        .Some(_) => value(args, "notes"),
+        .None => {
+            let n: std.json.ObjectBuilder = std.json.object()
+            n.push("id", .Str { value: "test" })
+            n.push("at", std.json.Value.from_u64(0))
+            n.push("pitch", std.json.Value.from_u64(69))
+            n.push("velocity", std.json.Value.from_u64(96))
+            let dur: u64 = if length / 2 < 1 { 1 } else { length / 2 }
+            n.push("duration", std.json.Value.from_u64(dur))
+            let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            list.push(n.finish())
+            .List { items: list }
+        }
+    }
+    let note_items: Vec<std.json.Value> = items_of(notes)
+    if note_items.len() == 0 || note_items.len() > 128 {
+        return .Err("ERROR: Use 1..128 probe notes")
+    }
+    let devices: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if impulse {
+        let imp: std.json.ObjectBuilder = std.json.object()
+        imp.push("id", .Str { value: "probe-impulse" })
+        imp.push("type", .Str { value: "dsl" })
+        imp.push("params", std.json.object().finish())
+        imp.push("source", .Str { value: "function voice(v,p,s,d){return v.age < 0.5/v.sr ? 0.5 : 0}" })
+        devices.push(imp.finish())
+    }
+    match source {
+        .Some(src) => {
+            let sd: std.json.ObjectBuilder = std.json.object()
+            sd.push("id", .Str { value: "probe-source" })
+            sd.push("type", .Str { value: "dsl" })
+            sd.push("source", .Str { value: src })
+            let src_params: std.json.Value = match value(args, "params") {
+                .Null => std.json.object().finish(),
+                other => other,
+            }
+            sd.push("params", src_params)
+            if probe_truthy(value(args, "tables")) { sd.push("tables", value(args, "tables")) }
+            devices.push(sd.finish())
+        }
+        .None => {}
+    }
+    for i in 0..chain.len() { devices.push(chain[i].clone()) }
+    let order: Vec<str> = Vec.new<str>()
+    for i in 0..devices.len() { order.push(text(devices[i], "id")) }
+    let pattern: std.json.ObjectBuilder = std.json.object()
+    pattern.push("id", .Str { value: "probe-pattern" })
+    pattern.push("length", std.json.Value.from_u64(length))
+    pattern.push("notes", notes)
+    let patterns: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    patterns.push(pattern.finish())
+    let clip: std.json.ObjectBuilder = std.json.object()
+    clip.push("pattern", .Str { value: "probe-pattern" })
+    clip.push("at", std.json.Value.from_u64(0))
+    clip.push("repeats", std.json.Value.from_u64(1))
+    clip.push("transpose", std.json.Value.from_u64(0))
+    let clips: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    clips.push(clip.finish())
+    let track: std.json.ObjectBuilder = std.json.object()
+    track.push("id", .Str { value: "probe-track" })
+    track.push("name", .Str { value: "Probe" })
+    track.push("clips", .List { items: clips })
+    let tracks: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    tracks.push(track.finish())
+    let chain_obj: std.json.ObjectBuilder = std.json.object()
+    chain_obj.push("id", .Str { value: "probe-chain" })
+    chain_obj.push("owner", .Str { value: "probe-track" })
+    chain_obj.push("order", str_list(order))
+    let chains: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    chains.push(chain_obj.finish())
+    let temp: std.json.ObjectBuilder = std.json.object()
+    temp.push("version", std.json.Value.from_u64(1))
+    temp.push("bpm", bpm_val)
+    temp.push("patterns", .List { items: patterns })
+    temp.push("tracks", .List { items: tracks })
+    temp.push("devices", json_list(devices))
+    temp.push("chains", .List { items: chains })
+    if value(score_head, "assets").is_array() { temp.push("assets", value(score_head, "assets")) }
+    if args.get_view("packages").is_some() {
+        temp.push("packages", value(args, "packages"))
+    } else if value(score_head, "packages").is_array() {
+        temp.push("packages", value(score_head, "packages"))
+    }
+    let temp_score: std.json.Value = temp.finish()
+    match score.validate_detailed(temp_score) {
+        .Ok(_) => {},
+        .Err((reason, details)) => return .Err("${reason}\u{1f}${details.encode()}"),
+    }
+    let mix_errs: Vec<str> = guardmix.mix_messages(temp_score)
+    if mix_errs.len() > 0u64 { return .Err(std.text.join(mix_errs, "; ")) }
+    let inputs = renderinputs.collect(home, dir, temp_score, SAMPLE_RATE)?
+    let multisampler_opt: Option<std.json.Value> = multisampler_report(home, dir, score_head, temp_score, devices, note_items, bpm)?
+    let until: u64 = std.f64.floor(seconds * SAMPLE_RATE.to_f64()).to_u64()
+    let audio: wav.Audio = render_window(temp_score, inputs, 0, until, "master")?
+    let (info, measured) = analysis.inspect_probe(audio)
+    let amp: f64 = match measured {
+        .Some(x) => x,
+        .None => true_peak_amp(audio),
+    }
+    let he: std.json.Value = hearing.hearing(audio)?
+    let ir: std.json.Value = if impulse {
+        hearing.impulse_response(audio)?
+    } else {
+        .Null
+    }
+    let harmonics: std.json.Value = if impulse {
+        .Null
+    } else {
+        perceptionhost.harmonic_profile(temp_score, "probe-track", audio, 8)?
+    }
+    let peaks: std.json.Value = timbre.peaks(audio)?
+    let sig: std.json.Value = integrity_view(integrity.inspect(audio)?)
+    let warnings: Vec<str> = Vec.new<str>()
+    match value(sig, "warnings") {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items.get(i).as_str() {
+                    .Some(w) => warnings.push(w.clone()),
+                    .None => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    if !impulse {
+        let observations: Vec<std.json.Value> = items_of(value(harmonics, "observations"))
+        if observations.len() == 0 {
+            warnings.push("No isolated notes long enough for partial analysis. Probe one sustained note at a time.")
+        }
+        let near_fundamental: bool = false
+        for i in 0..observations.len() {
+            let share: Option<f64> = value(value(observations[i], "early"), "fundamentalShare").as_f64()
+            match share {
+                .Some(x) => if x > 0.95 { near_fundamental = true },
+                .None => {}
+            }
+        }
+        if near_fundamental {
+            warnings.push("Over 95% of an early window is near the written fundamental. If you need more texture, compare excitation and body levels before EQ.")
+        }
+    }
+    match levels.dbtp(amp) {
+        .Some(x) => if x > 0.0 { warnings.push("Above full scale before playback trim. Check excitation, body-mode buildup and output gain.") },
+        .None => {}
+    }
+    let preview: std.json.Value = preview_publish_peak(dir, audio.channels, amp)?
+    let art: std.json.Value = preview.get("artifact") ?? .Null
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("revision", .Str { value: revision.clone() })
+    out.push("id", art.get("id") ?? .Null)
+    out.push("name", art.get("name") ?? .Null)
+    out.push("stimulus", .Str { value: if impulse { "impulse" } else { "notes" } })
+    out.push("bpm", bpm_val)
+    out.push("seconds", num_value(seconds))
+    out.push("levels", value(info, "levels"))
+    out.push("tone", value(info, "tone"))
+    out.push("stereo", value(info, "stereo"))
+    out.push("hearing", he)
+    out.push("impulseResponse", ir)
+    out.push("harmonics", harmonics)
+    out.push("peaks", peaks)
+    out.push("integrity", sig)
+    match multisampler_opt {
+        .Some(ms) => out.push("multisampler", ms),
+        .None => {},
+    }
+    out.push("warnings", str_list(warnings))
+    out.push("measurements", .Str { value: "Before preview gain" })
+    out.push("guide", .Str { value: "synthesis" })
+    out.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
+    out.push("gainDb", preview.get("gainDb") ?? .Null)
+    out.push("durationMs", preview.get("durationMs") ?? .Null)
+    .Ok(out.finish())
+}
+
+priv fn mix_node(score: std.json.Value, node: str) -> Result<bool, str> {
+    for key in ["tracks", "buses", "returns"] {
+        let list: Vec<std.json.Value> = items_of(value(score, key))
+        for i in 0..list.len() {
+            if text(list[i], "id") == node { return .Ok(key == "returns") }
+        }
+    }
+    .Err("ERROR: Expected a track, bus or return ID")
+}
+
+priv fn without_effect(score: std.json.Value, effect: str, home: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let dev: Option<std.json.Value> = .None
+    let devs: Vec<std.json.Value> = items_of(value(score, "devices"))
+    for i in 0..devs.len() {
+        if text(devs[i], "id") == effect { dev = .Some(devs[i].clone()) }
+    }
+    match dev {
+        .None => return .Err("ERROR: Expected an attached effect device ID"),
+        .Some(d) => if device_kind(d, home.clone()) != "effect" {
+            return .Err("ERROR: Expected an attached effect device ID")
+        },
+    }
+    let out: std.json.ObjectBuilder = std.json.object()
+    let attached: bool = false
+    match score {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                let v: std.json.Value = values.get(i).clone()
+                if k == "chains" {
+                    let list: Vec<std.json.Value> = items_of(v)
+                    let chains_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    for j in 0..list.len() {
+                        let chain: std.json.Value = list[j].clone()
+                        let order: Vec<std.json.Value> = items_of(value(chain, "order"))
+                        let order_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                        for m in 0..order.len() {
+                            if order[m].as_str() == .Some(effect.clone()) {
+                                attached = true
+                            } else {
+                                order_out.push(order[m].clone())
+                            }
+                        }
+                        chains_out.push(with_key(chain, "order", .List { items: order_out }))
+                    }
+                    out.push(k, .List { items: chains_out })
+                } else if k == "automation" {
+                    let list: Vec<std.json.Value> = items_of(v)
+                    let lanes: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    for j in 0..list.len() {
+                        let lane: std.json.Value = list[j].clone()
+                        if text(lane, "device") != effect { lanes.push(lane) }
+                    }
+                    out.push(k, .List { items: lanes })
+                } else {
+                    out.push(k, v)
+                }
+            }
+        }
+        _ => {}
+    }
+    if !attached { return .Err("ERROR: Expected an attached effect device ID") }
+    .Ok(out.finish())
+}
+
+priv fn diff_metrics(full: wav.Audio, cut: wav.Audio) -> Result<std.json.Value, str> {
+    let nch: u64 = std.num.min<u64>(full.channels.len(), cut.channels.len())
+    if nch == 0 { return .Err("ERROR: Expected nonempty audio") }
+    let frames: u64 = std.num.min<u64>(full.channels[0].len(), cut.channels[0].len())
+    let power: f64 = 0.0
+    let cut_power: f64 = 0.0
+    let residual: f64 = 0.0
+    for k in 0..nch {
+        for i in 0..frames {
+            let x: f64 = full.channels[k][i].to_f64()
+            let y: f64 = cut.channels[k][i].to_f64()
+            power += x * x
+            cut_power += y * y
+            let d: f64 = x - y
+            residual += d * d
+        }
+    }
+    let denom: f64 = 2.0 * frames.to_f64()
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("power", num_value(power))
+    out.push("cutPower", num_value(cut_power))
+    out.push("residual", num_value(residual))
+    out.push("denom", num_value(denom))
+    .Ok(out.finish())
+}
+
+priv fn db_power(power: f64, denom: f64) -> Option<f64> {
+    if power <= 0.0 || denom <= 0.0 { return .None }
+    .Some(round2(10.0 * std.f64.log10(power / denom)))
+}
+
+priv fn contribution(home: str, args: std.json.Value, metadata_only: bool) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
+    let (session, revision, dir, score) = session_context(home, args)?
+    let _ = session
+    let node_opt: Option<str> = match args.get_view("node") {
+        .Some(_) => match value(args, "node").as_str() {
+            .Some(s) => .Some(s),
+            .None => return .Err("ERROR: Expected a track, bus or return ID"),
+        }
+        .None => .None
+    }
+    let effect_opt: Option<str> = match args.get_view("effect") {
+        .Some(_) => match value(args, "effect").as_str() {
+            .Some(s) => .Some(s),
+            .None => return .Err("ERROR: Expected an attached effect device ID"),
+        }
+        .None => .None
+    }
+    let has_node: bool = node_opt is .Some(_)
+    let has_effect: bool = effect_opt is .Some(_)
+    if has_node == has_effect { return .Err("ERROR: Supply exactly one node ID or effect device ID") }
+    let from_bar: u64 = value(args, "fromBar").as_u64() ?? 0
+    let until_bar: u64 = value(args, "untilBar").as_u64() ?? 0
+    if from_bar < 1 || until_bar <= from_bar {
+        return .Err("BAD_BAR_RANGE: Use 1-based bars with untilBar > fromBar (exclusive)")
+    }
+    let grid = timing.parse(score)?
+    let span = timing.bar_frames(grid, from_bar, until_bar, SAMPLE_RATE)?
+    let from: u64 = span.from_frame
+    let until: u64 = span.until_frame
+    let frames: u64 = until - from
+    if frames > 8 * SAMPLE_RATE { return .Err("ERROR: Select at most 8 seconds for contribution") }
+    let profile: str = match args.get_view("profile") {
+        .Some(_) => match value(args, "profile").as_str() {
+            .Some(s) => s.clone(),
+            .None => return .Err("INVALID_ARGUMENT: Invalid argument profile"),
+        },
+        .None => "original",
+    }
+    planner.assert_deterministic(home.clone(), score.clone())?
+    let inputs = renderinputs.collect(home, dir, score, SAMPLE_RATE)?
+    let omitted: str = match node_opt {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let is_return: bool = if has_node { mix_node(score, omitted)? } else { false }
+    let without: std.json.Value = if has_node {
+        score.clone()
+    } else {
+        let effect_id: str = match effect_opt {
+            .Some(s) => s.clone(),
+            .None => "",
+        }
+        without_effect(score, effect_id, home.clone())?
+    }
+    let full: wav.Audio = render_window(score, inputs, from, until, "master")?
+    let cut: wav.Audio = render_omitting(without, inputs, from, until, "master", omitted)?
+    let metrics: std.json.Value = diff_metrics(full, cut)?
+    let power: f64 = value(metrics, "power").as_f64() ?? 0.0
+    let cut_power: f64 = value(metrics, "cutPower").as_f64() ?? 0.0
+    let residual: f64 = value(metrics, "residual").as_f64() ?? 0.0
+    let denom: f64 = value(metrics, "denom").as_f64() ?? 1.0
+    let audibility_val: std.json.Value = compute_audibility(full, cut, profile)?
+    let bands_val: std.json.Value = band_difference(full, cut, SAMPLE_RATE)?
+    let hearing_full: std.json.Value = hearing.hearing(full)?
+    let hearing_cut: std.json.Value = hearing.hearing(cut)?
+    let meta: std.json.ObjectBuilder = std.json.object()
+    match node_opt {
+        .Some(n) => meta.push("node", .Str { value: n.clone() }),
+        .None => {}
+    }
+    match effect_opt {
+        .Some(e) => meta.push("effect", .Str { value: e.clone() }),
+        .None => {}
+    }
+    meta.push("fromFrame", std.json.Value.from_u64(from))
+    meta.push("untilFrame", std.json.Value.from_u64(until))
+    meta.push("fullRmsDbfs", opt_num(db_power(power, denom)))
+    meta.push("withoutRmsDbfs", opt_num(db_power(cut_power, denom)))
+    meta.push("audibility", audibility_val)
+    let h: std.json.ObjectBuilder = std.json.object()
+    h.push("full", hearing_full)
+    h.push("without", hearing_cut)
+    meta.push("hearing", h.finish())
+    if is_return {
+        let depth: std.json.ObjectBuilder = std.json.object()
+        depth.push("returnChangeVsRestDb", opt_num(db_power(residual, cut_power)))
+        depth.push("method", .Str { value: RETURN_DEPTH_METHOD })
+        meta.push("depth", depth.finish())
+    }
+    meta.push("bands", bands_val)
+    meta.push("differenceRmsDbfs", opt_num(db_power(residual, denom)))
+    meta.push("differenceVsFullDb", opt_num(db_power(residual, power)))
+    meta.push("identical", .Bool { value: residual == 0.0 })
+    let gap_frames: u64 = std.f64.floor(SAMPLE_RATE.to_f64() / 4.0 + 0.5).to_u64()
+    meta.push("secondStartsMs", num_value((frames + gap_frames).to_f64() / SAMPLE_RATE.to_f64() * 1000.0))
+    meta.push("method", .Str { value: CONTRIBUTION_METHOD })
+    let metadata: std.json.Value = meta.finish()
+    if metadata_only {
+        progress.record(dir, revision, .None, "audibility", .Bool { value: true })?
+        let out: std.json.ObjectBuilder = std.json.object()
+        out.push("revision", .Str { value: revision.clone() })
+        push_object(mut out, metadata)
+        return .Ok(out.finish())
+    }
+    progress.record(dir, revision, .None, "contribution", .Bool { value: true })?
+    progress.record(dir, revision, .None, "audibility", .Bool { value: true })?
+    let gap: u64 = std.f64.floor(SAMPLE_RATE.to_f64() / 4.0 + 0.5).to_u64()
+    let ab: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+    let nch: u64 = std.num.min<u64>(full.channels.len(), cut.channels.len())
+    for k in 0..nch {
+        let ch: Vec<f32> = Vec.filled(2 * frames + gap, 0.0f32)
+        for i in 0..frames {
+            let fade_in: f64 = i.to_f64() / 240.0
+            let fade_out: f64 = (frames - 1 - i).to_f64() / 240.0
+            let fade: f64 = std.num.min<f64>(1.0, std.num.min<f64>(fade_in, fade_out))
+            ch[i] = (full.channels[k][i].to_f64() * fade).to_f32()
+            ch[frames + gap + i] = (cut.channels[k][i].to_f64() * fade).to_f32()
+        }
+        ab.push(ch)
+    }
+    let preview: std.json.Value = preview_publish(dir, ab)?
+    let art: std.json.Value = preview.get("artifact") ?? .Null
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("revision", .Str { value: revision.clone() })
+    out.push("id", art.get("id") ?? .Null)
+    out.push("name", art.get("name") ?? .Null)
+    push_object(mut out, metadata)
+    out.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
+    out.push("gainDb", preview.get("gainDb") ?? .Null)
+    out.push("durationMs", preview.get("durationMs") ?? .Null)
+    .Ok(out.finish())
+}
+
+priv struct M {
+    gain: f64,
+    lufs: f64,
+    tp: Option<f64>,
+    peak: Option<f64>,
+    lra: f64,
+    clip: bool,
+    frames: u64,
+    blocks: u64,
+    telemetry: Option<std.json.Value>,
+}
+
+priv fn limiter_device(id: str, base_params: std.json.Value, gain: f64, ceiling: f64) -> std.json.Value {
+    let params: std.json.Value = with_key(base_params, "ceilingDbtp", num_value(ceiling))
+    let params2: std.json.Value = with_key(params, "inputGainDb", num_value(round3(gain)))
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("id", .Str { value: id.clone() })
+    o.push("type", .Str { value: "stock.limiter" })
+    o.push("params", params2)
+    o.finish()
+}
+
+priv fn chain_obj(id: str, owner: str, order: Vec<str>) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("id", .Str { value: id.clone() })
+    o.push("owner", .Str { value: owner.clone() })
+    o.push("order", str_list(order))
+    o.finish()
+}
+
+priv fn master_score(score: std.json.Value, stage_devices: Vec<std.json.Value>, lim_id: str, base_params: std.json.Value, gain: f64, ceiling: f64, chain_id: str, order: Vec<str>) -> std.json.Value {
+    let base_devices: Vec<std.json.Value> = items_of(value(score, "devices"))
+    let devs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let lim_replaced: bool = false
+    for i in 0..base_devices.len() {
+        let d: std.json.Value = base_devices[i].clone()
+        if text(d, "id") == lim_id {
+            devs.push(limiter_device(lim_id, base_params, gain, ceiling))
+            lim_replaced = true
+        } else {
+            devs.push(d)
+        }
+    }
+    for i in 0..stage_devices.len() { devs.push(stage_devices[i].clone()) }
+    if !lim_replaced { devs.push(limiter_device(lim_id, base_params, gain, ceiling)) }
+    let base_chains: Vec<std.json.Value> = items_of(value(score, "chains"))
+    let chains_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let chain_replaced: bool = false
+    for i in 0..base_chains.len() {
+        let c: std.json.Value = base_chains[i].clone()
+        if text(c, "id") == chain_id {
+            chains_out.push(chain_obj(chain_id, "master", order))
+            chain_replaced = true
+        } else {
+            chains_out.push(c)
+        }
+    }
+    if !chain_replaced { chains_out.push(chain_obj(chain_id, "master", order)) }
+    let next: std.json.Value = with_key(score, "devices", .List { items: devs })
+    with_key(next, "chains", .List { items: chains_out })
+}
+
+priv struct Cached {
+    capture: Option<renderer.Capture>,
+    premaster: Vec<wav.Audio>,
+    telemetry: std.json.Value,
+    last_gain: f64,
+    last: Vec<wav.Audio>,
+}
+
+priv fn merge_telemetry(all: std.json.Value, part: std.json.Value) -> std.json.Value {
+    let out: std.json.ObjectBuilder = std.json.object()
+    match all {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                match part.get_view(keys[i]) {
+                    .Some(v) => out.push(keys[i].clone(), v.to_owned()),
+                    .None => out.push(keys[i].clone(), value(all, keys[i])),
+                }
+            }
+        }
+        _ => {}
+    }
+    out.finish()
+}
+
+priv fn master_plan(score: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
+    let pa: std.json.ObjectBuilder = std.json.object()
+    pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
+    pa.push("tap", .Str { value: "master" })
+    planner.plan(score, pa.finish(), inputs)
+}
+
+priv fn rendered_master(mut cached: Cached, score: std.json.Value, inputs: renderinputs.Inputs, plan: std.json.Value, lim_id: str) -> Result<(wav.Audio, std.json.Value), str> needs { plugrun.Plugins } {
+    if cached.premaster.len() == 0 {
+        let first: renderer.Captured = renderer.capture(score, plan, ["master", "premaster"], lim_id, inputs)?
+        let audio: Vec<wav.Audio> = std.mem.take(mut first.audio)
+        audio.reverse()
+        let master_audio: wav.Audio = match (try audio.pop()).ok() {
+            .Some(a) => a,
+            .None => return .Err("ERROR: master: no render"),
+        }
+        cached.premaster = audio
+        cached.telemetry = first.telemetry.clone()
+        cached.capture = std.mem.replace<Option<renderer.Capture>>(mut first.capture, .None)
+        return .Ok((master_audio, std.mem.replace<std.json.Value>(mut first.telemetry, .Null)))
+    }
+    let held: Option<renderer.Capture> = std.mem.replace<Option<renderer.Capture>>(mut cached.capture, .None)
+    if held is .Some(c) {
+        let found: Option<(wav.Audio, std.json.Value)> = renderer.replay(mut c, score, plan, inputs)?
+        cached.capture = .Some(c)
+        if found is .Some(pair) {
+            let telemetry: std.json.Value = merge_telemetry(cached.telemetry, pair.1)
+            return .Ok((pair.0.clone(), telemetry))
+        }
+    }
+    renderer.render_with_telemetry(score, plan, inputs)
+}
+
+priv fn measure(mut cached: Cached, known: Vec<M>, score: std.json.Value, inputs: renderinputs.Inputs, stage_devices: Vec<std.json.Value>, lim_id: str, base_params: std.json.Value, gain: f64, ceiling: f64, chain_id: str, order: Vec<str>) -> Result<M, str> needs { plugrun.Plugins } {
+    for i in 0..known.len() {
+        if known[i].gain == gain { return .Ok(known[i].clone()) }
+    }
+    let next_score: std.json.Value = master_score(score, stage_devices, lim_id, base_params, gain, ceiling, chain_id, order)
+    let plan: std.json.Value = master_plan(next_score, inputs)?
+    let (audio, telemetry) = rendered_master(mut cached, next_score, inputs, plan, lim_id)?
+    let lufs: f64 = match lufs_of(audio) {
+        .Some(x) => x,
+        .None => return .Err("ERROR: master: cannot measure LUFS"),
+    }
+    let tp: Option<f64> = true_peak_dbtp_of(audio)
+    let peak: Option<f64> = sample_peak_dbfs_of(audio)
+    let lra: f64 = lra_of(audio)
+    let clip: bool = clip_count_of(audio) > 0
+    cached.last.clear()
+    cached.last.push(audio)
+    cached.last_gain = gain
+    let frames: u64 = value(plan, "frames").as_u64() ?? 0
+    let blocks: u64 = value(plan, "blockCount").as_u64() ?? 0
+    .Ok(M {
+        gain: gain,
+        lufs: lufs,
+        tp: tp,
+        peak: peak,
+        lra: lra,
+        clip: clip,
+        frames: frames,
+        blocks: blocks,
+        telemetry: .Some(telemetry),
+    })
+}
+
+priv fn compliant(m: M, target: f64, ceiling: f64) -> bool {
+    if std.f64.abs(m.lufs - target) > TOLERANCE_LU { return false }
+    match m.tp {
+        .Some(x) => if x <= ceiling + 1e-9 { true } else { false },
+        .None => false,
+    }
+}
+
+priv fn better(m: M, best: Option<M>, target: f64, ceiling: f64) -> bool {
+    match best {
+        .None => true,
+        .Some(b) => {
+            let mc: bool = compliant(m, target, ceiling)
+            let bc: bool = compliant(b, target, ceiling)
+            if mc && !bc { return true }
+            if mc != bc { return false }
+            std.f64.abs(m.lufs - target) < std.f64.abs(b.lufs - target)
+        }
+    }
+}
+
+priv fn next_gain(hist: Vec<M>, target: f64) -> Option<f64> {
+    if hist.len() == 0 { return .None }
+    let cur: M = hist[hist.len() - 1]
+    let mut_next: f64 = cur.gain + (target - cur.lufs)
+    if hist.len() > 1 {
+        let prev: M = hist[hist.len() - 2]
+        let dg: f64 = cur.gain - prev.gain
+        if std.f64.abs(dg) > 1e-12 {
+            let slope: f64 = (cur.lufs - prev.lufs) / dg
+            if std.f64.abs(slope) > 0.05 && std.f64.is_finite(slope) {
+                mut_next = cur.gain + (target - cur.lufs) / slope
+            }
+        }
+    }
+    mut_next = round3(std.num.max<f64>(-24.0, std.num.min<f64>(24.0, mut_next)))
+    if !std.f64.is_finite(mut_next) || std.f64.abs(mut_next - cur.gain) < 1e-4 { return .None }
+    .Some(mut_next)
+}
+
+priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, plugrun.Plugins } {
+    let (session, revision_head, dir, score_head_unused) = session_context(home, args)?
+    let _ = revision_head
+    let _ = dir
+    let _ = score_head_unused
+    let base: str = text(args, "base")
+    let request_id: str = text(args, "requestId")
+    let target_lufs: f64 = match value(args, "targetLufs").as_f64() {
+        .Some(x) => x,
+        .None => {
+            let raw_target: std.json.Value = value(args, "targetLufs")
+            let shown: str = if args.get_view("targetLufs").is_none() { "undefined" } else { js_string(raw_target) }
+            return .Err("ERROR: master: targetLufs must be finite, got ${shown}")
+        },
+    }
+    if !std.f64.is_finite(target_lufs) {
+        return .Err("ERROR: master: targetLufs must be finite, got ${fmt(target_lufs)}")
+    }
+    let ceiling: f64 = match args.get_view("ceilingDbtp") {
+        .Some(_) => match value(args, "ceilingDbtp").as_f64() {
+            .Some(x) => x,
+            .None => { let raw_ceiling: std.json.Value = value(args, "ceilingDbtp"); return .Err("ERROR: master: ceilingDbtp must be in -12..0, got ${js_string(raw_ceiling)}") },
+        }
+        .None => -1.0,
+    }
+    if !std.f64.is_finite(ceiling) || ceiling < -12.0 || ceiling > 0.0 {
+        return .Err("ERROR: master: ceilingDbtp must be in -12..0, got ${fmt(ceiling)}")
+    }
+    let max_iterations: u64 = match args.get_view("maxIterations") {
+        .Some(_) => {
+            let raw: std.json.Value = value(args, "maxIterations")
+            let x: Option<f64> = raw.as_f64()
+            match x {
+                .Some(n) => {
+                    if n != std.f64.trunc(n) || n < 1.0 || n > 12.0 {
+                        return .Err("ERROR: master: maxIterations must be an integer in 1..12, got ${fmt(n)}")
+                    }
+                    n.to_u64()
+                }
+                .None => return .Err("ERROR: master: maxIterations must be an integer in 1..12, got ${js_string(raw)}"),
+            }
+        }
+        .None => 4,
+    }
+    let ms_eq_params: Option<std.json.Value> = match args.get_view("midSideEq") {
+        .Some(_) => {
+            let v: std.json.Value = value(args, "midSideEq")
+            if !v.is_object() {
+                return .Err("ERROR: master: midSideEq must be an object of stock.eq band params, got ${js_string(v)}")
+            }
+            .Some(v)
+        }
+        .None => .None
+    }
+    let mb_params: Option<std.json.Value> = match args.get_view("multiband") {
+        .Some(_) => {
+            let v: std.json.Value = value(args, "multiband")
+            match v {
+                .Str { value: s } => {
+                    if s == "gentle" {
+                        let preset: std.json.Value = std.json.Value.parse("{\"bands\":\"3\",\"lowHz\":150,\"highHz\":5000,\"mix\":1,\"band1ThresholdDb\":-24,\"band1Ratio\":2,\"band1AttackMs\":20,\"band1ReleaseMs\":150,\"band1MakeupDb\":0,\"band2ThresholdDb\":-24,\"band2Ratio\":2,\"band2AttackMs\":20,\"band2ReleaseMs\":150,\"band2MakeupDb\":0,\"band3ThresholdDb\":-24,\"band3Ratio\":2,\"band3AttackMs\":20,\"band3ReleaseMs\":150,\"band3MakeupDb\":0}") ?? .Null
+                        .Some(preset)
+                    } else if s == "glue" {
+                        let preset: std.json.Value = std.json.Value.parse("{\"bands\":\"3\",\"lowHz\":120,\"highHz\":6000,\"mix\":1,\"band1ThresholdDb\":-20,\"band1Ratio\":3,\"band1AttackMs\":30,\"band1ReleaseMs\":200,\"band1MakeupDb\":0,\"band2ThresholdDb\":-20,\"band2Ratio\":3,\"band2AttackMs\":30,\"band2ReleaseMs\":200,\"band2MakeupDb\":0,\"band3ThresholdDb\":-20,\"band3Ratio\":2,\"band3AttackMs\":10,\"band3ReleaseMs\":120,\"band3MakeupDb\":0}") ?? .Null
+                        .Some(preset)
+                    } else {
+                        return .Err("ERROR: master: multiband must be \"gentle\", \"glue\" or a stock.multiband params object, got ${std.json.encode(v)}")
+                    }
+                }
+                .Object { .. } => .Some(v),
+                _ => return .Err("ERROR: master: multiband must be \"gentle\", \"glue\" or a stock.multiband params object, got ${std.json.encode(v)}"),
+            }
+        }
+        .None => .None
+    }
+    let ms_resolved: Option<std.json.Value> = match ms_eq_params.clone() {
+        .Some(ms) => {
+            validate_stage("stock.eq", ms, "midSideEq")?
+            .Some(resolve_stage("stock.eq", ms)?)
+        }
+        .None => .None,
+    }
+    let mb_resolved: Option<std.json.Value> = match mb_params.clone() {
+        .Some(mb) => {
+            validate_stage("stock.multiband", mb, "multiband")?
+            .Some(resolve_stage("stock.multiband", mb)?)
+        }
+        .None => .None,
+    }
+    let source_score: std.json.Value = store.read(home, session, base)?
+    let score_dir: str = paths.session_dir(std.path.join(home, "sessions"), session)?
+    let inputs = renderinputs.collect(home, score_dir, source_score, SAMPLE_RATE)?
+    let base_devices: Vec<std.json.Value> = items_of(value(source_score, "devices"))
+    let base_chains: Vec<std.json.Value> = items_of(value(source_score, "chains"))
+    let master_idx: Option<u64> = find_index(base_chains, "owner", "master")
+    let lim_id: str = "master-limiter"
+    let base_params: std.json.Value = std.json.object().finish()
+    let limiter_exists: bool = false
+    let chain_id: str = "master-rack"
+    let order_init: Vec<str> = Vec.new<str>()
+    match master_idx {
+        .Some(idx) => {
+            let mc: std.json.Value = base_chains[idx].clone()
+            chain_id = text(mc, "id")
+            let ord: Vec<std.json.Value> = items_of(value(mc, "order"))
+            for i in 0..ord.len() {
+                match ord[i].as_str() {
+                    .Some(s) => order_init.push(s.clone()),
+                    .None => {}
+                }
+            }
+            if order_init.len() > 0 {
+                let last_id: str = order_init[order_init.len() - 1].clone()
+                match find_index(base_devices, "id", last_id) {
+                    .Some(di) => if text(base_devices[di], "type") == "stock.limiter" {
+                        limiter_exists = true
+                        lim_id = last_id
+                        base_params = value(base_devices[di], "params")
+                    },
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    if !limiter_exists {
+        let mut_id: str = lim_id.clone()
+        let mut_i: u64 = 2
+        while find_index(base_devices, "id", mut_id).is_some() {
+            mut_id = "master-limiter-${mut_i}"
+            mut_i += 1
+        }
+        lim_id = mut_id
+    }
+    if !limiter_exists {
+        if chain_id == "master-rack" && master_idx is .None {
+            let mut_cid: str = chain_id.clone()
+            let mut_ci: u64 = 2
+            while find_index(base_chains, "id", mut_cid).is_some() {
+                mut_cid = "master-rack-${mut_ci}"
+                mut_ci += 1
+            }
+            chain_id = mut_cid
+        }
+        order_init.push(lim_id.clone())
+    }
+    let stage_devices: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let stage_ids: Vec<str> = Vec.new<str>()
+    let all_device_ids: Vec<str> = Vec.new<str>()
+    for i in 0..base_devices.len() { all_device_ids.push(text(base_devices[i], "id")) }
+    match ms_resolved.clone() {
+        .Some(params) => {
+            let mut_id: str = "master-ms-eq"
+            let mut_i: u64 = 2
+            while contains_str(all_device_ids, mut_id) || contains_str(stage_ids, mut_id) {
+                mut_id = "master-ms-eq-${mut_i}"
+                mut_i += 1
+            }
+            let d: std.json.ObjectBuilder = std.json.object()
+            d.push("id", .Str { value: mut_id.clone() })
+            d.push("type", .Str { value: "stock.eq" })
+            d.push("params", params)
+            stage_devices.push(d.finish())
+            stage_ids.push(mut_id)
+        }
+        .None => {}
+    }
+    match mb_resolved.clone() {
+        .Some(params) => {
+            let mut_id: str = "master-multiband"
+            let mut_i: u64 = 2
+            while contains_str(all_device_ids, mut_id) || contains_str(stage_ids, mut_id) {
+                mut_id = "master-multiband-${mut_i}"
+                mut_i += 1
+            }
+            let d: std.json.ObjectBuilder = std.json.object()
+            d.push("id", .Str { value: mut_id.clone() })
+            d.push("type", .Str { value: "stock.multiband" })
+            d.push("params", params)
+            stage_devices.push(d.finish())
+            stage_ids.push(mut_id)
+        }
+        .None => {}
+    }
+    let order: Vec<str> = Vec.new<str>()
+    let lim_pos: Option<u64> = find_index_str(order_init, lim_id)
+    if stage_ids.len() == 0 {
+        for i in 0..order_init.len() { order.push(order_init[i].clone()) }
+    } else {
+        let at: Option<u64> = lim_pos
+        match at {
+            .Some(pos) => {
+                let is_last: bool = pos == order_init.len() - 1
+                if is_last {
+                    for i in 0..pos { order.push(order_init[i].clone()) }
+                    for i in 0..stage_ids.len() { order.push(stage_ids[i].clone()) }
+                    for i in pos..order_init.len() { order.push(order_init[i].clone()) }
+                } else {
+                    for i in 0..order_init.len() { order.push(order_init[i].clone()) }
+                    for i in 0..stage_ids.len() { order.push(stage_ids[i].clone()) }
+                }
+            }
+            .None => {
+                for i in 0..order_init.len() { order.push(order_init[i].clone()) }
+                for i in 0..stage_ids.len() { order.push(stage_ids[i].clone()) }
+            }
+        }
+    }
+    let initial_gain_raw: f64 = value(base_params, "inputGainDb").as_f64() ?? 0.0
+    let initial_gain: f64 = round3(std.num.max<f64>(-24.0, std.num.min<f64>(24.0, initial_gain_raw)))
+    let sizing: std.json.ObjectBuilder = std.json.object()
+    sizing.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
+    sizing.push("tap", .Str { value: "master" })
+    let sized: std.json.Value = planner.plan(master_score(source_score, stage_devices, lim_id, base_params, initial_gain, ceiling, chain_id, order), sizing.finish(), inputs)?
+    if renderer.retention(sized, inputs)? < 2 { return .Err("RENDER_MEMORY: render memory budget exceeded: retained outputs for 2 taps need ${(value(sized, "frames").as_u64() ?? 0) * 16} bytes > ${renderer.MAX_OUTPUT_BYTES} bytes") }
+    if max_iterations > 1 {
+        let first = master_score(source_score.clone(), stage_devices.clone(), lim_id.clone(), base_params.clone(), initial_gain, ceiling, chain_id.clone(), order.clone())
+        planner.assert_deterministic(home.clone(), first)?
+    }
+    let predicted: Vec<M> = Vec.new<M>()
+    let cached: Cached = Cached { capture: .None, premaster: Vec.new<wav.Audio>(), telemetry: .Null, last_gain: 0.0, last: Vec.new<wav.Audio>() }
+    let cache_reason: Option<str> = if max_iterations == 1 { .Some("single pass") } else { .None }
+    let mut_gain: f64 = initial_gain
+    if cache_reason is .None {
+        let pred_best: Option<M> = .None
+        let pred_done: bool = false
+        for i in 0..max_iterations {
+            if !pred_done {
+                let m: M = measure(mut cached, predicted, source_score, inputs, stage_devices, lim_id, base_params, mut_gain, ceiling, chain_id, order)?
+                predicted.push(m.clone())
+                if better(m, pred_best, target_lufs, ceiling) { pred_best = .Some(m.clone()) }
+                if compliant(m, target_lufs, ceiling) {
+                    pred_best = .Some(m)
+                    pred_done = true
+                } else if i < max_iterations - 1 {
+                    match next_gain(predicted, target_lufs) {
+                        .Some(g) => mut_gain = g,
+                        .None => pred_done = true,
+                    }
+                }
+            }
+        }
+        match pred_best {
+            .Some(m) => mut_gain = m.gain,
+            .None => {}
+        }
+    }
+    let history: Vec<M> = Vec.new<M>()
+    let best: Option<M> = .None
+    let done: bool = false
+    for i in 0..max_iterations {
+        if !done {
+            let m: M = measure(mut cached, predicted, source_score, inputs, stage_devices, lim_id, base_params, mut_gain, ceiling, chain_id, order)?
+            history.push(m.clone())
+            if better(m, best, target_lufs, ceiling) { best = .Some(m.clone()) }
+            if compliant(m, target_lufs, ceiling) {
+                best = .Some(m)
+                done = true
+            } else if i < max_iterations - 1 {
+                match next_gain(history, target_lufs) {
+                    .Some(g) => mut_gain = g,
+                    .None => done = true,
+                }
+            }
+        }
+    }
+    let mut_final: M = match best {
+        .Some(m) => m,
+        .None => return .Err("ERROR: master: no measurement"),
+    }
+    let final_gain: f64 = round3(mut_final.gain)
+    if final_gain != mut_final.gain {
+        mut_final = measure(mut cached, predicted, source_score, inputs, stage_devices, lim_id, base_params, final_gain, ceiling, chain_id, order)?
+    }
+    let final_score: std.json.Value = master_score(source_score, stage_devices, lim_id, base_params, final_gain, ceiling, chain_id, order)
+    let held: Option<renderer.Capture> = std.mem.replace<Option<renderer.Capture>>(mut cached.capture, .None)
+    let replayed: Option<wav.Audio> = .None
+    if cached.last_gain == final_gain {
+        replayed = (try cached.last.pop()).ok()
+    } else if held is .Some(c) {
+        let found: Option<(wav.Audio, std.json.Value)> = renderer.replay(mut c, final_score, master_plan(final_score, inputs)?, inputs)?
+        if found is .Some((audio, _)) { replayed = .Some(audio) }
+    }
+    let kept: Option<wav.Audio> = (try cached.premaster.pop()).ok()
+    let (master_audio, premaster_audio) = match move replayed {
+        .Some(audio) => match move kept {
+            .Some(pre) => (audio, pre),
+            .None => return .Err("ERROR: master: no render"),
+        },
+        .None => {
+            let both: Vec<wav.Audio> = render_taps(final_score, inputs, ["master", "premaster"])?
+            both.reverse()
+            let first: wav.Audio = match (try both.pop()).ok() {
+                .Some(a) => a,
+                .None => return .Err("ERROR: master: no render"),
+            }
+            let second: wav.Audio = match (try both.pop()).ok() {
+                .Some(a) => a,
+                .None => return .Err("ERROR: master: no render"),
+            }
+            (first, second)
+        }
+    }
+    let lufs: Option<f64> = .Some(mut_final.lufs)
+    let lra: f64 = mut_final.lra
+    let tp: Option<f64> = mut_final.tp
+    let peak: Option<f64> = mut_final.peak
+    let clip: bool = mut_final.clip
+    let pre_c: Option<f64> = centroid_hz(premaster_audio)
+    let post_c: Option<f64> = centroid_hz(master_audio)
+    let ratio: Option<f64> = match pre_c {
+        .Some(p) => if p > 0.0 {
+            match post_c { .Some(q) => .Some(q / p), .None => .None }
+        } else { .None },
+        .None => .None,
+    }
+    let shift: Option<f64> = match pre_c {
+        .Some(p) => match post_c { .Some(q) => .Some(round3(q - p)), .None => .None },
+        .None => .None,
+    }
+    let telemetry_all: std.json.Value = match mut_final.telemetry.clone() {
+        .Some(v) => v,
+        .None => return .Err("INTERNAL: master limiter telemetry missing"),
+    }
+    let limiter_tel: std.json.Value = match telemetry_all.get_view(lim_id.clone()) {
+        .Some(v) => v.to_owned(),
+        .None => return .Err("INTERNAL: master limiter telemetry missing"),
+    }
+    let lim_max_db: Option<f64> = value(value(limiter_tel, "max"), "gainReductionDb").as_f64()
+    let lim_mean_db: Option<f64> = value(value(limiter_tel, "mean"), "gainReductionDb").as_f64()
+    let lim_active_share: Option<f64> = value(limiter_tel, "activeShare").as_f64()
+    let telemetry_entry: std.json.Value = without_windows(limiter_tel)
+    let dyn_nodes: std.json.Value = master_nodes(final_score)
+    let dyn_focus: Set<str> = Set.new()
+    match dyn_nodes.clone() {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let inserted: bool = dyn_focus.insert(keys[i].clone())
+                let _ = inserted
+            }
+        }
+        _ => {}
+    }
+    let dyn_inputs: Vec<DynInput> = dynamics_inputs(telemetry_all, dyn_nodes)?
+    let dynamics_report_val: Option<std.json.Value> = dynamics_report(dyn_inputs, dyn_focus)?
+    let mastering_opts: std.json.ObjectBuilder = std.json.object()
+    mastering_opts.push("limiterId", .Str { value: lim_id.clone() })
+    mastering_opts.push("telemetry", telemetry_all)
+    mastering_opts.push("chain", master_chain_list(final_score))
+    match ratio {
+        .Some(r) => mastering_opts.push("centroidRatio", num_value(r)),
+        .None => mastering_opts.push("centroidRatio", .Null),
+    }
+    let mastering_report: std.json.Value = mastering.evidence(premaster_audio, master_audio, mastering_opts.finish())?
+    let warnings: Vec<str> = Vec.new<str>()
+    let mwarnings: Vec<std.json.Value> = items_of(value(mastering_report, "warnings"))
+    for i in 0..mwarnings.len() {
+        match mwarnings[i].as_str() {
+            .Some(s) => warnings.push(s.clone()),
+            .None => {}
+        }
+    }
+    let first_warning: Option<str> = .None
+    for i in 0..warnings.len() {
+        if first_warning is .None && !warnings[i].starts_with("[context]") {
+            first_warning = .Some(warnings[i].clone())
+        }
+    }
+    let tonal_warn: bool = false
+    let mevidence: Vec<std.json.Value> = items_of(value(mastering_report, "evidence"))
+    for i in 0..mevidence.len() {
+        if text(mevidence[i], "rule") == "master.tonalShift" && text(mevidence[i], "status") == "warn" {
+            tonal_warn = true
+        }
+    }
+    let tonal_warning: Option<str> = if tonal_warn {
+        match pre_c {
+            .Some(p) => match post_c {
+                .Some(q) => match ratio {
+                    .Some(r) => .Some("tonal change: master centroid ${fmt(q)}Hz vs premaster ${fmt(p)}Hz (${fixed2(r)}x)"),
+                    .None => .None,
+                },
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else { .None }
+    let warning: Option<str> = match first_warning {
+        .Some(w) => .Some(w),
+        .None => tonal_warning,
+    }
+    let final_obj: std.json.ObjectBuilder = std.json.object()
+    final_obj.push("lufs", opt_num(lufs))
+    final_obj.push("lraLu", num_value(lra))
+    final_obj.push("truePeakDbtp", opt_num(tp))
+    final_obj.push("peakDbfs", opt_num(peak))
+    final_obj.push("clip", .Bool { value: clip })
+    let limiter_info: std.json.ObjectBuilder = std.json.object()
+    limiter_info.push("id", .Str { value: lim_id.clone() })
+    limiter_info.push("inputGainDb", num_value(final_gain))
+    limiter_info.push("ceilingDbtp", num_value(ceiling))
+    limiter_info.push("sourceGainDb", num_value(initial_gain))
+    let gr: std.json.ObjectBuilder = std.json.object()
+    gr.push("maxDb", opt_num(lim_max_db))
+    gr.push("meanDb", opt_num(lim_mean_db))
+    gr.push("activeShare", opt_num(lim_active_share))
+    gr.push("telemetry", telemetry_entry)
+    match dynamics_report_val.clone() {
+        .Some(d) => gr.push("dynamics", d),
+        .None => {}
+    }
+    let history_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..history.len() {
+        let h: std.json.ObjectBuilder = std.json.object()
+        h.push("gain", num_value(history[i].gain))
+        h.push("lufs", num_value(history[i].lufs))
+        history_out.push(h.finish())
+    }
+    let predicted_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..predicted.len() {
+        let h: std.json.ObjectBuilder = std.json.object()
+        h.push("gain", num_value(predicted[i].gain))
+        h.push("lufs", num_value(predicted[i].lufs))
+        h.push("truePeakDbtp", opt_num(predicted[i].tp))
+        predicted_out.push(h.finish())
+    }
+    let search_obj: std.json.ObjectBuilder = std.json.object()
+    match cache_reason {
+        .Some(r) => {
+            search_obj.push("cached", .Bool { value: false })
+            search_obj.push("reason", .Str { value: r })
+        }
+        .None => search_obj.push("cached", .Bool { value: true }),
+    }
+    search_obj.push("predicted", .List { items: predicted_out })
+    let failures: Vec<str> = Vec.new<str>()
+    match lufs {
+        .Some(v) => if std.f64.abs(v - target_lufs) > TOLERANCE_LU {
+            failures.push("LUFS ${fmt(v)} outside ${fmt(target_lufs)} ±${fmt(TOLERANCE_LU)}")
+        },
+        .None => failures.push("LUFS unmeasurable outside ${fmt(target_lufs)} ±${fmt(TOLERANCE_LU)}"),
+    }
+    match tp {
+        .Some(v) => if v > ceiling + 1e-9 {
+            failures.push("true peak ${fmt(v)} dBTP exceeds ceiling ${fmt(ceiling)} dBTP")
+        },
+        .None => failures.push("true peak unmeasurable dBTP exceeds ceiling ${fmt(ceiling)} dBTP"),
+    }
+    let warnings_json: std.json.Value = str_list(warnings)
+    if failures.len() > 0 {
+        let hint: str = if max_iterations == 1 {
+            "; a single pass cannot iterate — retry with a larger maxIterations, freezing nondeterministic live-plugin tracks first"
+        } else { "" }
+        let joined: str = ""
+        for i in 0..failures.len() {
+            if i > 0 { joined.push("; ") }
+            joined.push(failures[i])
+        }
+        let message: str = "master: final render failed compliance: ${joined}${hint}"
+        let out: std.json.ObjectBuilder = std.json.object()
+        out.push("ok", .Bool { value: false })
+        out.push("committed", .Bool { value: false })
+        out.push("code", .Str { value: "MASTER_NOT_COMPLIANT" })
+        out.push("error", .Str { value: message.clone() })
+        out.push("message", .Str { value: message })
+        out.push("revision", .Null)
+        out.push("iterations", std.json.Value.from_u64(history.len()))
+        out.push("converged", .Bool { value: false })
+        out.push("targetLufs", value(args, "targetLufs"))
+        out.push("ceilingDbtp", num_value(ceiling))
+        out.push("toleranceLu", num_value(TOLERANCE_LU))
+        out.push("lufs", opt_num(lufs))
+        out.push("lraLu", num_value(lra))
+        out.push("truePeakDbtp", opt_num(tp))
+        out.push("finalLufs", opt_num(lufs))
+        out.push("finalTruePeakDbtp", opt_num(tp))
+        out.push("final", final_obj.finish())
+        out.push("failures", str_list(failures))
+        out.push("limiter", limiter_info.finish())
+        out.push("gainReduction", gr.finish())
+        out.push("history", .List { items: history_out })
+        out.push("search", search_obj.finish())
+        out.push("mastering", mastering_report)
+        out.push("warnings", warnings_json)
+        return .Ok(out.finish())
+    }
+    score.validate(final_score)?
+    let payload_replace: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..stage_devices.len() {
+        let e: std.json.ObjectBuilder = std.json.object()
+        e.push("kind", .Str { value: "device" })
+        push_object(mut e, stage_devices[i].clone())
+        payload_replace.push(e.finish())
+    }
+    let lim_entry: std.json.ObjectBuilder = std.json.object()
+    lim_entry.push("kind", .Str { value: "device" })
+    push_object(mut lim_entry, limiter_device(lim_id, base_params, final_gain, ceiling))
+    payload_replace.push(lim_entry.finish())
+    let chain_entry: std.json.ObjectBuilder = std.json.object()
+    chain_entry.push("kind", .Str { value: "chain" })
+    push_object(mut chain_entry, chain_obj(chain_id, "master", order))
+    payload_replace.push(chain_entry.finish())
+    let payload: std.json.ObjectBuilder = std.json.object()
+    payload.push("base", .Str { value: base.clone() })
+    payload.push("replace", .List { items: payload_replace })
+    let revision: str = store.commit(home, session, base, request_id, payload.finish(), final_score)?
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("ok", .Bool { value: true })
+    out.push("committed", .Bool { value: true })
+    out.push("revision", .Str { value: revision.clone() })
+    out.push("iterations", std.json.Value.from_u64(history.len()))
+    out.push("converged", .Bool { value: true })
+    out.push("targetLufs", value(args, "targetLufs"))
+    out.push("ceilingDbtp", num_value(ceiling))
+    out.push("lufs", opt_num(lufs))
+    out.push("lraLu", num_value(lra))
+    out.push("truePeakDbtp", opt_num(tp))
+    out.push("finalLufs", opt_num(lufs))
+    out.push("finalTruePeakDbtp", opt_num(tp))
+    out.push("final", final_obj.finish())
+    out.push("limiter", limiter_info.finish())
+    out.push("gainReduction", gr.finish())
+    out.push("centroid", centroid_value(pre_c, post_c, shift, ratio, tonal_warning))
+    out.push("centroidShift", centroid_value(pre_c, post_c, shift, ratio, tonal_warning))
+    match warning {
+        .Some(w) => out.push("warning", .Str { value: w.clone() }),
+        .None => out.push("warning", .Null),
+    }
+    out.push("history", .List { items: history_out })
+    out.push("search", search_obj.finish())
+    out.push("mastering", mastering_report)
+    out.push("warnings", warnings_json)
+    .Ok(out.finish())
+}
+
+priv fn fixed2(x: f64) -> str {
+    std.text.fmt_f64_fixed(x, 2u64)
+}
+
+priv fn find_index_str(items: Vec<str>, needle: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i] == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn centroid_hz(audio: wav.Audio) -> Option<f64> {
+    let report: std.json.Value = analysis.inspect(audio)
+    let centroid: std.json.Value = value(value(report, "tone"), "centroidHz")
+    if text(centroid, "kind") != "measured" { return .None }
+    value(centroid, "value").as_f64()
+}
+
+priv fn centroid_value(pre: Option<f64>, post: Option<f64>, shift: Option<f64>, ratio: Option<f64>, warning: Option<str>) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("premasterHz", opt_num(pre))
+    o.push("masterHz", opt_num(post))
+    o.push("shiftHz", opt_num(shift))
+    o.push("ratio", opt_num(ratio))
+    match warning {
+        .Some(w) => o.push("warning", .Str { value: w.clone() }),
+        .None => o.push("warning", .Null),
+    }
+    o.finish()
+}
+
+priv fn master_chain_list(score: std.json.Value) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let devices: Vec<std.json.Value> = items_of(value(score, "devices"))
+    let chains: Vec<std.json.Value> = items_of(value(score, "chains"))
+    for ci in 0..chains.len() {
+        let owner: str = text(chains[ci], "owner")
+        if owner == "premaster" || owner == "master" {
+            let ord: Vec<std.json.Value> = items_of(value(chains[ci], "order"))
+            for oi in 0..ord.len() {
+                let id: str = ord[oi].as_str() ?? ""
+                let typ: str = ""
+                for di in 0..devices.len() {
+                    if typ.is_empty() && text(devices[di], "id") == id {
+                        typ = text(devices[di], "type")
+                    }
+                }
+                if !id.is_empty() {
+                    let d: std.json.ObjectBuilder = std.json.object()
+                    d.push("id", .Str { value: id.clone() })
+                    d.push("type", .Str { value: typ.clone() })
+                    out.push(d.finish())
+                }
+            }
+        }
+    }
+    .List { items: out }
+}
+
+priv fn render_taps(score: std.json.Value, inputs: renderinputs.Inputs, taps: [str]) -> Result<Vec<wav.Audio>, str> needs { plugrun.Plugins } {
+    let pa: std.json.ObjectBuilder = std.json.object()
+    pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
+    pa.push("tap", .Str { value: taps[0].clone() })
+    let plan: std.json.Value = planner.plan(score, pa.finish(), inputs)?
+    renderer.collect(score, plan, taps, inputs)
+}
+
+priv fn master_nodes(score: std.json.Value) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    let chains: Vec<std.json.Value> = items_of(value(score, "chains"))
+    for ci in 0..chains.len() {
+        let owner: str = text(chains[ci], "owner")
+        if owner == "premaster" || owner == "master" {
+            let ord: Vec<std.json.Value> = items_of(value(chains[ci], "order"))
+            for oi in 0..ord.len() {
+                match ord[oi].as_str() {
+                    .Some(id) => o.push(id, .Str { value: owner.clone() }),
+                    .None => {}
+                }
+            }
+        }
+    }
+    o.finish()
+}
+
+priv fn ensure_code(e: str) -> str {
+    let i: u64 = 0
+    let n: u64 = e.len()
+    while i < n {
+        let c: u8 = e.byte(i)
+        if c == ':' {
+            if i > 0u64 && i + 1u64 < n && e.byte(i + 1u64) == ' ' {
+                return e.clone()
+            }
+            return "ERROR: ${e}"
+        }
+        let upper: bool = c >= 'A' && c <= 'Z'
+        let digit: bool = c >= '0' && c <= '9'
+        if !(upper || digit || c == '_') {
+            return "ERROR: ${e}"
+        }
+        i += 1u64
+    }
+    "ERROR: ${e}"
+}
+
+pub fn call(mut host: publication.Host, home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, plugrun.Plugins } {
+    let _ = host
+    if !handles(name) { return .Err("UNKNOWN_COMMAND: Unknown command ${name}") }
+    let result: Result<std.json.Value, str> = if name == "master" {
+        master(home, args)
+    } else if name == "deliver" {
+        deliver(home, args)
+    } else if name == "film" {
+        film_archive(home, args)
+    } else if name == "probe" {
+        probe(home, args)
+    } else if name == "contribution" {
+        contribution(home, args, false)
+    } else {
+        contribution(home, args, true)
+    }
+    match result {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ensure_code(e)),
+    }
+}

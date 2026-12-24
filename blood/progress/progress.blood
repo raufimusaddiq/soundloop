@@ -1,0 +1,544 @@
+namespace progress
+
+pub const TRUE_PEAK_VERSION: u64 = 2
+
+priv fn check_project(project_dir: str) -> Result<(), str> {
+    if project_dir.len() == 0 { return .Err("INVALID_ARGUMENT: project_dir is required") }
+    .Ok(())
+}
+
+priv fn check_revision(revision: str) -> Result<(), str> {
+    if !paths.valid_digest(revision) { return .Err("INVALID_REVISION: Invalid revision digest") }
+    .Ok(())
+}
+
+priv fn wav_scoped(tool: str) -> bool {
+    for name in ["bounce", "review", "verify", "sheet", "inspect", "fingerprint", "translation", "impact", "transients", "audition", "compare", "vocal", "vocalSpace", "reference"] {
+        if tool == name { return true }
+    }
+    false
+}
+
+priv fn check_audio(audio: Option<str>, tool: str) -> Result<str, str> {
+    match audio {
+        .Some(digest) => {
+            if !paths.valid_digest(digest) { return .Err("INVALID_AUDIO: Expected audio digest") }
+            .Ok(digest.clone())
+        },
+        .None => {
+            if wav_scoped(tool) { return .Err("INVALID_AUDIO: Expected audio digest") }
+            .Ok("")
+        },
+    }
+}
+
+priv fn tool_known(tool: str) -> bool {
+    for name in ["preflight", "latest", "bounce", "partialBounce", "review", "verify", "sheet", "inspect", "fingerprint", "translation", "critique", "impact", "transients", "phase", "masking", "audibility", "vocalSpace", "vocal", "contribution", "audition", "compare", "reference", "arrangement", "mix", "plan", "layers"] {
+        if tool == name { return true }
+    }
+    false
+}
+
+priv fn check_tool(tool: str) -> Result<(), str> {
+    if !tool_known(tool) { return .Err("INVALID_ARGUMENT: Unsupported evidence marker ${tool}") }
+    .Ok(())
+}
+
+priv fn marker_dir(project_dir: str, revision: str, audio: str) -> str {
+    let scope: str = if audio.len() > 0 { audio.clone() } else { "score" }
+    let a: str = std.path.join(project_dir, "production")
+    let b: str = std.path.join(a, "v1")
+    let c: str = std.path.join(b, revision)
+    std.path.join(c, scope)
+}
+
+priv fn marker_path(dir: str, tool: str) -> str {
+    std.path.join(dir, "${tool}.json")
+}
+
+priv fn export_path(project_dir: str, name: str) -> str {
+    let dir: str = std.path.join(project_dir, "exports")
+    std.path.join(dir, name)
+}
+
+priv fn io_error(prefix: str, kind: std.sys.IoKind) -> str {
+    let message: str = kind.message()
+    "${prefix}: ${message}"
+}
+
+priv fn reject_symlink(path: str, what: str) -> Result<(), str> needs { std.sys.Fs } {
+    let i: u64 = 0
+    let n: u64 = path.len()
+    while i < n {
+        while i < n && path.byte(i) == '/' { i += 1 }
+        let start: u64 = i
+        while i < n && path.byte(i) != '/' { i += 1 }
+        if i > start {
+            let prefix: str = path[0..i].clone()
+            let kind: u8 = try {
+                let st: std.sys.Stat = std.sys.Fs.stat(prefix)?
+                if st.kind is std.sys.FileKind.Symlink { 1 } else { 0 }
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is std.sys.IoKind.NotFound { 0 } else { return .Err(io_error("IO_ERROR: Could not inspect ${what}", kind)) }
+                },
+            }
+            if kind == 1 { return .Err("INVALID_PATH: ${what} must not use symbolic links") }
+        }
+    }
+    .Ok(())
+}
+
+priv fn read_marker(dir: str, tool: str) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
+    let path: str = marker_path(dir, tool)
+    reject_symlink(path, "evidence path")?
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { return .Ok(.None) }
+            return .Err(io_error("IO_ERROR: Could not read ${tool} marker", kind))
+        },
+        std.Malformed { .. } => return .Err("INVALID_MARKER: ${tool} marker is not UTF-8"),
+    }
+    let value: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("INVALID_MARKER: ${tool} marker is not valid JSON"),
+    }
+    .Ok(.Some(value))
+}
+
+priv fn write_marker(dir: str, tool: str, value: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
+    let path: str = marker_path(dir, tool)
+    reject_symlink(path, "evidence path")?
+    let text: str = value.encode()
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(io_error("IO_ERROR: Could not prepare evidence directory", kind)),
+    }
+    reject_symlink(path, "evidence path")?
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(io_error("IO_ERROR: Could not write ${tool} marker", kind)),
+    }
+    .Ok(())
+}
+
+pub fn read(project_dir: str, revision: str, audio: Option<str>, tool: str) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
+    check_project(project_dir)?
+    check_revision(revision)?
+    let scope: str = check_audio(audio, tool)?
+    check_tool(tool)?
+    let dir: str = marker_dir(project_dir, revision, scope)
+    read_marker(dir, tool)
+}
+
+pub fn record(project_dir: str, revision: str, audio: Option<str>, tool: str, value: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
+    check_project(project_dir)?
+    check_revision(revision)?
+    let scope: str = check_audio(audio, tool)?
+    check_tool(tool)?
+    let dir: str = marker_dir(project_dir, revision, scope)
+    write_marker(dir, tool, value)
+}
+
+pub fn master(project_dir: str, revision: str, audio: str, frames: u64, format: str, after_preflight: bool) -> Result<(), str> needs { std.sys.Fs } {
+    if audio.len() == 0 { return .Err("INVALID_AUDIO: Expected audio digest") }
+    if format.len() == 0 { return .Err("INVALID_ARGUMENT: format is required") }
+    let bounce: std.json.ObjectBuilder = std.json.object()
+    bounce.push("audio", .Str { value: audio.clone() })
+    bounce.push("frames", std.json.Value.from_u64(frames))
+    bounce.push("format", .Str { value: format.clone() })
+    bounce.push("afterPreflight", .Bool { value: after_preflight })
+    record(project_dir, revision, .Some(audio.clone()), "bounce", bounce.finish())?
+    let latest: std.json.ObjectBuilder = std.json.object()
+    latest.push("audio", .Str { value: audio.clone() })
+    record(project_dir, revision, .None, "latest", latest.finish())?
+    .Ok(())
+}
+
+priv fn add_once(mut items: Vec<str>, name: str) {
+    for i in 0..items.len() {
+        if items[i] == name { return }
+    }
+    items.push(name.clone())
+}
+
+priv fn vec_has(items: [str], name: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == name { return true }
+    }
+    false
+}
+
+priv fn strings_value(items: [str]) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        out.push(.Str { value: items[i].clone() })
+    }
+    .List { items: out }
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let out: Option<std.json.Value> = .None
+            for i in 0..n {
+                if keys.get(i) == key { out = .Some(values.get(i).clone()) }
+            }
+            out
+        },
+        _ => .None,
+    }
+}
+
+priv fn get_or_null(v: std.json.Value, key: str) -> std.json.Value {
+    field(v, key) ?? .Null
+}
+
+priv fn need_bool(v: std.json.Value, key: str, label: str) -> Result<bool, str> {
+    match get_or_null(v, key).as_bool() {
+        .Some(b) => .Ok(b),
+        .None => .Err("INVALID_MARKER: ${label} ${key} must be a boolean"),
+    }
+}
+
+priv fn need_str(v: std.json.Value, key: str, label: str) -> Result<str, str> {
+    match get_or_null(v, key).as_str() {
+        .Some(s) => .Ok(s),
+        .None => .Err("INVALID_MARKER: ${label} ${key} must be a string"),
+    }
+}
+
+priv fn js_truthy(v: std.json.Value) -> bool {
+    if v.is_null() { return false }
+    if v.is_bool() { return v.as_bool() == .Some(true) }
+    if v.is_number() {
+        return match v.as_f64() {
+            .Some(x) => x != 0.0,
+            .None => true,
+        }
+    }
+    if v.is_str() {
+        return match v.as_str() {
+            .Some(s) => s.len() > 0,
+            .None => false,
+        }
+    }
+    true
+}
+
+priv fn export_file_exists(project_dir: str, name: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let path: str = export_path(project_dir, name)
+    reject_symlink(path, "export path")?
+    try {
+        .Ok(std.sys.Fs.exists(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(io_error("IO_ERROR: Could not check export file", kind)),
+    }
+}
+
+priv fn js_number_text(value: std.json.Value) -> Option<str> {
+    match value.as_f64() {
+        .Some(n) => {
+            if n == 0.0 { return .Some("0") }
+            let t = std.f64.trunc(n)
+            if n == t && n >= -9007199254740992.0 && n <= 9007199254740992.0 {
+                let s: str = ""
+                s.push_i64(n.to_i64())
+                return .Some(s)
+            }
+            .Some(std.json.Value.from_f64(n).encode())
+        },
+        .None => .None,
+    }
+}
+
+priv fn partial_note(project_dir: str, revision: str) -> Result<str, str> needs { std.sys.Fs } {
+    let score_dir: str = marker_dir(project_dir, revision, "")
+    let partial: std.json.Value = read_marker(score_dir, "partialBounce")? ?? .Null
+    if !js_truthy(partial) {
+        return .Ok("No bounce exists for this revision")
+    }
+    if !partial.is_object() {
+        return .Err("INVALID_MARKER: partialBounce marker must be an object")
+    }
+    let partial_audio: str = need_str(partial, "audio", "partialBounce marker")?
+    if !paths.valid_digest(partial_audio) {
+        return .Err("INVALID_MARKER: partialBounce audio must be a digest")
+    }
+    let frames: str = match js_number_text(get_or_null(partial, "frames")) {
+        .Some(s) => s,
+        .None => return .Err("INVALID_MARKER: partialBounce frames must be a number"),
+    }
+    let end: str = match js_number_text(get_or_null(partial, "scoreEndFrame")) {
+        .Some(s) => s,
+        .None => return .Err("INVALID_MARKER: partialBounce scoreEndFrame must be a number"),
+    }
+    .Ok("Only a partial bounce exists (${frames} of ${end} frames; untilFrame ended before the score's last bar). Bounce again without untilFrame, or past the end")
+}
+
+priv fn limit_key(key: str) -> bool {
+    for name in ["minLufs", "maxLufs", "maxTruePeakDbtp", "maxSamplePeakDbfs", "minDurationMs", "maxDurationMs", "maxTailMs", "maxTrailingSilenceMs", "maxEndPeakDbfs", "lufsTolerance"] {
+        if key == name { return true }
+    }
+    false
+}
+
+priv fn check_limits(limits: std.json.Value) -> Result<(), str> {
+    if !limits.is_object() {
+        return .Err("INVALID_MARKER: verify limits must be an object")
+    }
+    match limits {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let key: str = keys.get(i).clone()
+                if !limit_key(key) {
+                    return .Err("INVALID_MARKER: verify limits has an unknown key")
+                }
+                let raw: std.json.Value = values.get(i).clone()
+                let num: f64 = match raw.as_f64() {
+                    .Some(x) => x,
+                    .None => return .Err("INVALID_MARKER: verify limits values must be numbers"),
+                }
+                if key == "lufsTolerance" && num < 0.0 {
+                    return .Err("INVALID_MARKER: verify limits lufsTolerance must be non-negative")
+                }
+            }
+        },
+        _ => {},
+    }
+    .Ok(())
+}
+
+priv fn check_verdicts(verdicts: std.json.Value) -> Result<(bool, Vec<str>), str> {
+    let peak_check: bool = false
+    let blockers: Vec<str> = []
+    match verdicts {
+        .List { items } => {
+            for i in 0..items.len() {
+                let verdict: std.json.Value = items.get(i).clone()
+                if !verdict.is_object() {
+                    return .Err("INVALID_MARKER: verify verdict must be an object")
+                }
+                let check: str = match get_or_null(verdict, "check").as_str() {
+                    .Some(s) => s,
+                    .None => return .Err("INVALID_MARKER: verify verdict check must be a string"),
+                }
+                let status_text: str = match get_or_null(verdict, "status").as_str() {
+                    .Some(s) => s,
+                    .None => return .Err("INVALID_MARKER: verify verdict status must be a string"),
+                }
+                if check == "truePeakDbtp" || check == "samplePeakDbfs" { peak_check = true }
+                if status_text != "pass" { blockers.push("${check}: ${status_text}") }
+            }
+        },
+        _ => return .Err("INVALID_MARKER: verify verdicts must be a list"),
+    }
+    .Ok((peak_check, blockers))
+}
+
+pub fn status(project_dir: str, revision: str, audio: Option<str>) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    check_project(project_dir)?
+    check_revision(revision)?
+    let score_dir: str = marker_dir(project_dir, revision, "")
+    let effective: str = ""
+    match audio {
+        .Some(candidate) => {
+            if !paths.valid_digest(candidate) { return .Err("INVALID_AUDIO: Expected audio digest") }
+            effective = candidate.clone()
+        },
+        .None => {
+            match read_marker(score_dir, "latest")? {
+                .Some(latest) => {
+                    if !latest.is_object() {
+                        return .Err("INVALID_MARKER: latest marker must be an object")
+                    }
+                    let latest_audio: std.json.Value = match field(latest, "audio") {
+                        .Some(v) => v,
+                        .None => return .Err("INVALID_MARKER: latest marker must have an audio digest"),
+                    }
+                    let digest: str = match latest_audio.as_str() {
+                        .Some(s) => s,
+                        .None => return .Err("INVALID_AUDIO: Expected audio digest"),
+                    }
+                    if !paths.valid_digest(digest) { return .Err("INVALID_AUDIO: Expected audio digest") }
+                    effective = digest
+                },
+                .None => {},
+            }
+        },
+    }
+    let has_audio: bool = effective.len() > 0
+    let audio_dir: str = if has_audio { marker_dir(project_dir, revision, effective) } else { "" }
+    let preflight_val: std.json.Value = read_marker(score_dir, "preflight")? ?? .Null
+    let has_preflight: bool = js_truthy(preflight_val)
+    let preflight_blocked: bool = false
+    if has_preflight {
+        if !preflight_val.is_object() {
+            return .Err("INVALID_MARKER: preflight marker must be an object")
+        }
+        preflight_blocked = need_bool(preflight_val, "blocked", "preflight marker")?
+    }
+    let master_val: std.json.Value = if has_audio { read_marker(audio_dir, "bounce")? ?? .Null } else { .Null }
+    let after_preflight: bool = false
+    if js_truthy(master_val) {
+        if !master_val.is_object() {
+            return .Err("INVALID_MARKER: bounce marker must be an object")
+        }
+        after_preflight = need_bool(master_val, "afterPreflight", "bounce marker")?
+    }
+    let bounce_present: bool = has_audio && after_preflight
+    if bounce_present {
+        if !export_file_exists(project_dir, "${effective}.wav")? { bounce_present = false }
+    }
+    let review_opt: Option<std.json.Value> = if has_audio { read_marker(audio_dir, "review")? } else { .None }
+    let has_review_marker: bool = review_opt is .Some(_)
+    let review_val: std.json.Value = review_opt ?? .Null
+    let review_truthy: bool = js_truthy(review_val)
+    let review_present: bool = false
+    let review_rail: bool = false
+    let review_rubric: bool = false
+    if review_truthy {
+        if !review_val.is_object() {
+            return .Err("INVALID_MARKER: review marker must be an object")
+        }
+        let png: str = match field(review_val, "png") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s,
+                .None => return .Err("INVALID_MARKER: review marker must have a png id"),
+            },
+            .None => return .Err("INVALID_MARKER: review marker must have a png id"),
+        }
+        if !paths.valid_digest(png) {
+            return .Err("INVALID_MARKER: review marker png must be a digest")
+        }
+        match field(review_val, "railWindows") {
+            .Some(v) => match v.as_f64() {
+                .Some(n) => {
+                    if n < 0.0 || n != std.f64.trunc(n) {
+                        return .Err("INVALID_MARKER: review marker railWindows must be a non-negative integer")
+                    }
+                    review_rail = n != 0.0
+                },
+                .None => return .Err("INVALID_MARKER: review marker railWindows must be a non-negative integer"),
+            },
+            .None => {},
+        }
+        match field(review_val, "rubricRun") {
+            .Some(v) => if !v.is_null() {
+                match v.as_bool() {
+                    .Some(b) => review_rubric = b,
+                    .None => return .Err("INVALID_MARKER: review marker rubricRun must be a boolean"),
+                }
+            },
+            .None => {},
+        }
+        review_present = export_file_exists(project_dir, "${png}.png")?
+    }
+    let saved_opt: Option<std.json.Value> = if has_audio { read_marker(audio_dir, "verify")? } else { .None }
+    let saved_present: bool = saved_opt is .Some(_)
+    let saved_val: std.json.Value = saved_opt ?? .Null
+    let stale_peak: bool = false
+    let saved_is_object: bool = saved_val.is_object()
+    if saved_present && !saved_val.is_null() && !saved_is_object {
+        return .Err("INVALID_MARKER: verify marker must be an object")
+    }
+    let peak_check: bool = false
+    let verdict_blockers: Vec<str> = []
+    if saved_is_object {
+        let limits: std.json.Value = match field(saved_val, "limits") {
+            .Some(v) => v,
+            .None => return .Err("INVALID_MARKER: verify marker must have limits"),
+        }
+        check_limits(limits)?
+        if field(limits, "maxTruePeakDbtp") is .Some(_) {
+            let fresh: bool = match field(saved_val, "truePeakVersion") {
+                .Some(v) => match v.as_f64() {
+                    .Some(x) => x == TRUE_PEAK_VERSION.to_f64(),
+                    .None => false,
+                },
+                .None => false,
+            }
+            stale_peak = !fresh
+        }
+        let verdicts: std.json.Value = match field(saved_val, "verdicts") {
+            .Some(v) => v,
+            .None => return .Err("INVALID_MARKER: verify marker must have verdicts"),
+        }
+        let parsed: (bool, Vec<str>) = check_verdicts(verdicts)?
+        peak_check = parsed.0
+        verdict_blockers = parsed.1
+    }
+    let has_verify: bool = saved_is_object && !stale_peak
+    let missing: Vec<str> = []
+    let blockers: Vec<str> = []
+    if !has_preflight { missing.push("preflight") }
+    if preflight_blocked { blockers.push("Preflight rubric rejected the score") }
+    if !bounce_present { missing.push("bounce") }
+    if !review_present { missing.push("review") }
+    if review_rail { blockers.push("Sustained DC rail in master; inspect review.integrity and repair the source") }
+    if !has_verify { missing.push("verify") }
+    if stale_peak { blockers.push("True-peak meter changed. Run verify again on the exact WAV.") }
+    if has_verify {
+        if !peak_check { blockers.push("Verify with maxTruePeakDbtp or maxSamplePeakDbfs") }
+        for b in verdict_blockers {
+            blockers.push(b.clone())
+        }
+    }
+    let bounce_note: Option<str> = .None
+    if vec_has(missing.view_of(), "bounce") {
+        bounce_note = .Some(partial_note(project_dir, revision)?)
+    }
+    let completed: Vec<str> = []
+    for name in ["plan", "arrangement", "critique", "mix", "masking", "phase", "layers", "contribution", "audibility"] {
+        let marker: std.json.Value = read_marker(score_dir, name)? ?? .Null
+        if js_truthy(marker) { add_once(mut completed, name) }
+    }
+    if has_preflight { add_once(mut completed, "preflight") }
+    if !vec_has(missing.view_of(), "bounce") { add_once(mut completed, "bounce") }
+    if has_audio {
+        for name in ["sheet", "inspect", "fingerprint", "translation", "impact", "transients", "audition", "compare", "vocal", "vocalSpace"] {
+            let marker: std.json.Value = read_marker(audio_dir, name)? ?? .Null
+            if js_truthy(marker) { add_once(mut completed, name) }
+        }
+    }
+    if !vec_has(missing.view_of(), "review") {
+        for name in ["sheet", "inspect", "fingerprint", "translation", "critique"] { add_once(mut completed, name) }
+        add_once(mut completed, "review")
+    }
+    if has_verify { add_once(mut completed, "verify") }
+    let next: str = if preflight_blocked { "preflight" }
+        else if review_rail { "review" }
+        else if missing.len() > 0 { missing[0].clone() }
+        else if blockers.len() > 0 { "verify" }
+        else { "deliver" }
+    let ready: bool = missing.len() == 0 && blockers.len() == 0
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("revision", .Str { value: revision.clone() })
+    out.push("audio", if has_audio { .Str { value: effective.clone() } } else { .Null })
+    out.push("completed", strings_value(completed.view_of()))
+    out.push("missing", strings_value(missing.view_of()))
+    out.push("blockers", strings_value(blockers.view_of()))
+    out.push("next", .Str { value: next })
+    out.push("ready", .Bool { value: ready })
+    if has_review_marker { out.push("review", review_val) }
+    if saved_present && !stale_peak { out.push("verify", saved_val) }
+    if bounce_note is .Some(note) {
+        out.push("bounceNote", .Str { value: note })
+    }
+    out.push("readinessScope", .Str { value: "Technical checks only. Findings and custom review assessments are advisory." })
+    let creative: std.json.ObjectBuilder = std.json.object()
+    creative.push("rubricRun", .Bool { value: review_rubric })
+    creative.push("listening", .Str { value: "unknown" })
+    creative.push("approval", .Str { value: "not assessed" })
+    out.push("creative", creative.finish())
+    out.push("listening", .Str { value: "Audio and images supplied by tools do not establish that anyone listened." })
+    .Ok(out.finish())
+}

@@ -1,0 +1,1273 @@
+namespace store;
+
+pub const MAX_REQUESTS: u64 = 1000u64;
+pub const MAX_MANIFEST_BYTES: u64 = 16777216u64;
+pub const MAX_RECORD_BYTES: u64 = 65536u64;
+pub const MAX_OBJECT_BYTES: u64 = 67108864u64;
+priv const MAX_LOCK_BYTES: u64 = 4096u64;
+priv const LOCK_STALE_NS: i64 = 5_000_000_000i64;
+
+priv struct Manifest {
+    head: str,
+    snap_keys: Vec<str>,
+    snap_vals: Vec<str>,
+    req_keys: Vec<str>,
+    req_hashes: Vec<str>,
+    req_revs: Vec<str>,
+}
+
+priv struct AssetPublish {
+    hash: str,
+    data: Vec<u8>,
+}
+
+@derive(Copy)
+priv enum WriteOutcome {
+    Synced
+    PublishedUnsynced { kind: std.sys.IoKind }
+}
+
+@derive(Copy)
+priv enum CasWrite {
+    Existing
+    Created
+    CreatedUnsynced { kind: std.sys.IoKind }
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn io_msg(prefix: str, kind: std.sys.IoKind) -> str {
+    match kind {
+        std.sys.IoKind.Other { code } => {
+            if code == std.os.ENOSPC { return "DISK_FULL: no space left on device" }
+            "${prefix}: ${kind.message()}"
+        },
+        _ => "${prefix}: ${kind.message()}",
+    }
+}
+
+priv fn lstat_opt(path: str) -> Result<Option<std.sys.Stat>, str> needs { std.sys.Fs } {
+    try {
+        .Ok(.Some(std.sys.Fs.lstat(path)?))
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { .Ok(.None) }
+            else { .Err(io_msg("IO_ERROR: project storage could not be inspected", kind)) }
+        },
+    }
+}
+
+priv fn read_regular_text(path: str, label: str, max_bytes: u64) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let st: std.sys.Stat = match lstat_opt(path)? {
+        .None => return .Ok(.None),
+        .Some(s) => s,
+    };
+    if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: ${label} must not be a symbolic link") }
+    if !(st.kind is std.sys.FileKind.File) { return .Err("NOT_FILE: ${label} must be a regular file") }
+    if st.len > max_bytes { return .Err("TOO_LARGE: ${label} exceeds the size limit") }
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not read ${label}", kind)),
+    };
+    let text: str = try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => return .Err("CORRUPT: ${label} is not valid UTF-8"),
+    };
+    .Ok(.Some(text))
+}
+
+priv fn write_durable_bytes(path: str, bytes: [u8], label: str) -> Result<WriteOutcome, str> needs { std.sys.Fs } {
+    if bytes.len > 134_217_728 { return .Err("TOO_LARGE: ${label} exceeds the size limit") }
+    let staged: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(path, 420u32)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not write ${label}", kind)),
+    };
+    let write_error: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, bytes)?
+        .None
+    } catch {
+        e => .Some { value: e },
+    };
+    if write_error is .Some(err) {
+        std.sys.AtomicFile.abort(move staged)
+        return .Err(io_msg("IO_ERROR: could not write ${label}", err.kind))
+    }
+    let commit_error: Option<std.sys.AtomicCommitError> = try {
+        std.sys.AtomicFile.commit_durable_staged(move staged, std.os.SyncMode.Stable)?
+        .None
+    } catch {
+        e => .Some { value: e },
+    };
+    match commit_error {
+        .None => .Ok(WriteOutcome.Synced),
+        .Some(err) => match err {
+            std.sys.AtomicCommitError.Sync { error } => .Err(io_msg("IO_ERROR: could not write ${label}", error.kind)),
+            std.sys.AtomicCommitError.Close { error } => .Err(io_msg("IO_ERROR: could not write ${label}", error.kind)),
+            std.sys.AtomicCommitError.Rename { error } => .Err(io_msg("IO_ERROR: could not write ${label}", error.kind)),
+            std.sys.AtomicCommitError.SyncDir { error } => {
+                let parent: str = std.path.parent(path) ?? ".";
+                try {
+                    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+                } catch {
+                    e => return .Ok(WriteOutcome.PublishedUnsynced { kind: e.kind }),
+                };
+                .Ok(WriteOutcome.Synced)
+            },
+        },
+    }
+}
+
+priv fn write_durable_text(path: str, content: str, label: str) -> Result<WriteOutcome, str> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    write_durable_bytes(path, bytes.view_of(), label)
+}
+
+priv fn manifest_visible(path: str) -> bool needs { std.sys.Fs } {
+    match lstat_opt(path) {
+        .Ok(.Some(_)) => true,
+        .Ok(.None) => false,
+        .Err(_) => true,
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+}
+
+priv fn remove_file(path: str, label: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { .Ok(()) }
+            else { .Err(io_msg("IO_ERROR: could not remove ${label}", kind)) }
+        },
+    }
+}
+
+priv fn open_dir(dir: str) -> Result<std.os.Fd, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.open(dir, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(io_msg("IO_ERROR: could not open project directory", kind)),
+    }
+}
+
+priv fn lock_dir_fd(fd: std.os.Fd) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(io_msg("IO_ERROR: could not lock project directory", kind)),
+    }
+}
+
+priv fn parse_lock_pid(text: str) -> Option<u64> {
+    let n: u64 = text.len
+    if n == 0u64 { return .None }
+    let value: u64 = 0u64
+    let digits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = text.byte(i)
+        if b == '-' { break }
+        if b < '0' || b > '9' { return .None }
+        if value > 100000000000u64 { return .None }
+        value = value * 10u64 + (b - '0').to_u64()
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 { return .None }
+    .Some(value)
+}
+
+priv fn lock_is_stale(st: std.sys.Stat) -> bool needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    now > 5_000_000_000 && st.modified.ns < now - 5_000_000_000
+}
+
+priv fn pid_is_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
+    if pid == std.os.current_pid().to_u64() { return true }
+    try {
+        std.sys.Process.kill(pid, 0)?
+        true
+    } catch {
+        std.os.Errno { code } => code != std.os.ESRCH,
+    }
+}
+
+priv fn make_lock_token() -> str {
+    let token: str = ""
+    std.text.push_u64(mut token, std.os.current_pid().to_u64())
+    token.push("-store")
+    token
+}
+
+priv fn claim_lock(dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let lock_path: str = std.path.join(dir, ".lock")
+    let existing: Option<std.sys.Stat> = lstat_opt(lock_path)?
+    if existing is .Some(st) {
+        if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: project lock must not be a symbolic link") }
+        if !(st.kind is std.sys.FileKind.File) { return .Err("CORRUPT: project lock is not a regular file") }
+        if !lock_is_stale(st) { return .Err("LOCKED: project is locked by another writer") }
+        let held: Option<str> = read_regular_text(lock_path, "project lock", MAX_LOCK_BYTES)?
+        if held is .Some(text) {
+            match parse_lock_pid(text) {
+                .Some(pid) => if pid_is_alive(pid) { return .Err("LOCKED: project is locked by another writer") },
+                .None => {},
+            }
+        }
+        let current = lstat_opt(lock_path)?
+        let .Some(latest) = current else { return .Err("LOCKED: project lock changed") }
+        if latest.inode != st.inode || latest.dev != st.dev || latest.modified.ns != st.modified.ns ||
+            read_regular_text(lock_path, "project lock", MAX_LOCK_BYTES)? != held {
+            return .Err("LOCKED: project lock changed")
+        }
+        remove_file(lock_path, "project lock")?
+    };
+    let token: str = make_lock_token()
+    let outcome: WriteOutcome = write_durable_text(lock_path, token, "project lock")?
+    match outcome {
+        WriteOutcome.Synced => {},
+        WriteOutcome.PublishedUnsynced { kind } => {
+            release_lock(dir, token)
+            return .Err(io_msg("IO_ERROR: could not write project lock", kind))
+        },
+    }
+    .Ok(token)
+}
+
+priv fn release_lock(dir: str, token: str) needs { std.sys.Fs } {
+    let lock_path: str = std.path.join(dir, ".lock")
+    match read_regular_text(lock_path, "project lock", MAX_LOCK_BYTES) {
+        .Ok(.Some(text)) => {
+            if text == token { remove_quiet(lock_path) }
+        },
+        _ => {},
+    }
+}
+
+priv fn field_opt(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            loop (i: u64 = n) {
+                if i == 0u64 { break .None }
+                else if keys[i - 1u64] == key { break .Some(values[i - 1u64].clone()) }
+                else { continue(i - 1u64) }
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn is_array_index(key: str) -> bool {
+    let n: u64 = key.len
+    if n == 0u64 || n > 10u64 { return false }
+    if key.byte(0u64) == '0' { return n == 1u64 }
+    let value: u64 = 0u64
+    for i in 0..n {
+        let b: u8 = key.byte(i)
+        if b < '0' || b > '9' { return false }
+        value = value * 10u64 + (b - '0').to_u64()
+    }
+    value <= 4294967294u64
+}
+
+priv fn array_index_num(key: str) -> u64 {
+    let value: u64 = 0u64
+    for i in 0..key.len {
+        value = value * 10u64 + (key.byte(i) - '0').to_u64()
+    }
+    value
+}
+
+priv fn record_index(keys: Vec<str>, key: str) -> Option<u64> {
+    for i in 0..keys.len() {
+        if keys[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn record_insert_pos(keys: Vec<str>, key: str) -> u64 {
+    let value: u64 = array_index_num(key)
+    let n: u64 = keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        let cur: str = keys[i]
+        if !is_array_index(cur) { break }
+        if array_index_num(cur) > value { break }
+        i += 1u64
+    }
+    i
+}
+
+priv fn record_set(mut keys: Vec<str>, mut vals: Vec<str>, key: str, val: str) {
+    match record_index(keys, key) {
+        .Some(i) => {
+            let _ = try { vals.set(i, val.clone())?; true } catch { std.NotFound { .. } => false };
+        },
+        .None => {
+            if is_array_index(key) {
+                let pos: u64 = record_insert_pos(keys, key)
+                let _ = try { keys.insert(pos, key.clone())?; true } catch { std.NotFound { .. } => false };
+                let _ = try { vals.insert(pos, val.clone())?; true } catch { std.NotFound { .. } => false };
+            } else {
+                keys.push(key.clone())
+                vals.push(val.clone())
+            }
+        },
+    }
+}
+
+priv fn req_set(
+    mut keys: Vec<str>,
+    mut hashes: Vec<str>,
+    mut revs: Vec<str>,
+    key: str,
+    hash: str,
+    rev: str,
+) {
+    match record_index(keys, key) {
+        .Some(i) => {
+            let _ = try { hashes.set(i, hash.clone())?; true } catch { std.NotFound { .. } => false };
+            let _ = try { revs.set(i, rev.clone())?; true } catch { std.NotFound { .. } => false };
+        },
+        .None => {
+            if is_array_index(key) {
+                let pos: u64 = record_insert_pos(keys, key)
+                let _ = try { keys.insert(pos, key.clone())?; true } catch { std.NotFound { .. } => false };
+                let _ = try { hashes.insert(pos, hash.clone())?; true } catch { std.NotFound { .. } => false };
+                let _ = try { revs.insert(pos, rev.clone())?; true } catch { std.NotFound { .. } => false };
+            } else {
+                keys.push(key.clone())
+                hashes.push(hash.clone())
+                revs.push(rev.clone())
+            }
+        },
+    }
+}
+
+priv fn at_str(v: Vec<str>, i: u64) -> str {
+    v.get_cloned(i) ?? ""
+}
+
+priv fn prune_requests(mut m: Manifest) {
+    let n: u64 = m.req_keys.len()
+    if n <= MAX_REQUESTS { return }
+    let drop: u64 = n - MAX_REQUESTS
+    std.Vec.drop_front<str>(mut m.req_keys, drop)
+    std.Vec.drop_front<str>(mut m.req_hashes, drop)
+    std.Vec.drop_front<str>(mut m.req_revs, drop)
+}
+
+priv fn parse_manifest(text: str) -> Result<Manifest, str> {
+    let root: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("CORRUPT: project manifest is not valid JSON"),
+    };
+    if !(root is .Object { .. }) { return .Err("CORRUPT: project manifest must be an object") }
+    let fmt: std.json.Value = match field_opt(root, "format") {
+        .Some(v) => v,
+        .None => return .Err("FORMAT: unsupported project manifest format"),
+    };
+    match fmt.as_f64() {
+        .Some(n) => if n != 1.0 { return .Err("FORMAT: unsupported project manifest format") },
+        .None => return .Err("FORMAT: unsupported project manifest format"),
+    }
+    let head: str = match field_opt(root, "head") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => return .Err("CORRUPT: project manifest head is not a digest"),
+        },
+        .None => return .Err("CORRUPT: project manifest head is not a digest"),
+    };
+    if !paths.valid_digest(head) { return .Err("CORRUPT: project manifest head is not a digest") }
+    let snap_keys: Vec<str> = Vec.new<str>()
+    let snap_vals: Vec<str> = Vec.new<str>()
+    match field_opt(root, "snapshots") {
+        .None => {},
+        .Some(sv) => match sv {
+            .Object { keys, values } => {
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let key: str = keys.get(i).clone()
+                    let val: str = match values.get(i).as_str() {
+                        .Some(s) => s,
+                        .None => return .Err("CORRUPT: project manifest snapshot value is not a digest"),
+                    };
+                    if !paths.valid_digest(val) {
+                        return .Err("CORRUPT: project manifest snapshot value is not a digest")
+                    }
+                    record_set(mut snap_keys, mut snap_vals, key, val)
+                }
+            },
+            _ => return .Err("CORRUPT: project manifest snapshots must be an object"),
+        },
+    }
+    let req_keys: Vec<str> = Vec.new<str>()
+    let req_hashes: Vec<str> = Vec.new<str>()
+    let req_revs: Vec<str> = Vec.new<str>()
+    match field_opt(root, "requests") {
+        .None => {},
+        .Some(rv) => match rv {
+            .Object { keys, values } => {
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let key: str = keys.get(i).clone()
+                    let entry: std.json.Value = values.get(i).clone()
+                    if !(entry is .Object { .. }) {
+                        return .Err("CORRUPT: project manifest request entry must be an object")
+                    }
+                    let hash: str = match field_opt(entry, "hash") {
+                        .Some(v) => match v.as_str() {
+                            .Some(s) => s,
+                            .None => return .Err("CORRUPT: project manifest request hash is not a digest"),
+                        },
+                        .None => return .Err("CORRUPT: project manifest request hash is not a digest"),
+                    };
+                    let rev: str = match field_opt(entry, "revision") {
+                        .Some(v) => match v.as_str() {
+                            .Some(s) => s,
+                            .None => return .Err("CORRUPT: project manifest request revision is not a digest"),
+                        },
+                        .None => return .Err("CORRUPT: project manifest request revision is not a digest"),
+                    };
+                    if !paths.valid_digest(hash) {
+                        return .Err("CORRUPT: project manifest request hash is not a digest")
+                    }
+                    if !paths.valid_digest(rev) {
+                        return .Err("CORRUPT: project manifest request revision is not a digest")
+                    }
+                    req_set(mut req_keys, mut req_hashes, mut req_revs, key, hash, rev)
+                }
+            },
+            _ => return .Err("CORRUPT: project manifest requests must be an object"),
+        },
+    }
+    .Ok(Manifest {
+        head: head,
+        snap_keys: snap_keys,
+        snap_vals: snap_vals,
+        req_keys: req_keys,
+        req_hashes: req_hashes,
+        req_revs: req_revs,
+    })
+}
+
+priv fn payload_for_hash(payload: std.json.Value) -> std.json.Value {
+    match payload {
+        .Object { keys, values } => {
+            let ks: buf<str> = std.buf.new<str>()
+            let vs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let key: str = keys.get(i).clone()
+                if key != "requestId" {
+                    ks.push(key)
+                    vs.push(values.get(i).clone())
+                }
+            }
+            .Object { keys: ks, values: vs }
+        },
+        _ => payload.clone(),
+    }
+}
+
+priv fn json_quote(s: str) -> str {
+    identity.canonical(.Str { value: s.clone() })
+}
+
+priv fn manifest_text(m: Manifest) -> str {
+    let out: str = ""
+    out.push("{\n  \"format\": 1,\n  \"head\": ")
+    out.push(json_quote(m.head))
+    out.push(",\n  \"snapshots\": ")
+    if m.snap_keys.len() == 0u64 { out.push("{}") } else {
+        out.push("{\n")
+        for i in 0..m.snap_keys.len() {
+            if i > 0u64 { out.push(",\n") }
+            out.push("    ")
+            out.push(json_quote(at_str(m.snap_keys, i)))
+            out.push(": ")
+            out.push(json_quote(at_str(m.snap_vals, i)))
+        }
+        out.push("\n  }")
+    }
+    out.push(",\n  \"requests\": ")
+    if m.req_keys.len() == 0u64 { out.push("{}") } else {
+        out.push("{\n")
+        for i in 0..m.req_keys.len() {
+            if i > 0u64 { out.push(",\n") }
+            out.push("    ")
+            out.push(json_quote(at_str(m.req_keys, i)))
+            out.push(": {\n      \"hash\": ")
+            out.push(json_quote(at_str(m.req_hashes, i)))
+            out.push(",\n      \"revision\": ")
+            out.push(json_quote(at_str(m.req_revs, i)))
+            out.push("\n    }")
+        }
+        out.push("\n  }")
+    }
+    out.push("\n}")
+    out
+}
+
+priv fn load_manifest(dir: str) -> Result<Manifest, str> needs { std.sys.Fs } {
+    let path: str = std.path.join(dir, "project.json")
+    let text: Option<str> = read_regular_text(path, "project manifest", MAX_MANIFEST_BYTES)?
+    let raw: str = match text {
+        .Some(s) => s,
+        .None => return .Err("NO_PROJECT: session has no project manifest"),
+    };
+    parse_manifest(raw)
+}
+
+priv fn confirm_dir(dir: str, label: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: the disk did not confirm the ${label}, so it may not survive a power cut; retry with the same requestId", kind)),
+    };
+    .Ok(())
+}
+
+priv fn save_manifest(dir: str, m: Manifest) -> Result<(), str> needs { std.sys.Fs } {
+    let path: str = std.path.join(dir, "project.json")
+    let text: str = manifest_text(m)
+    if text.len > MAX_MANIFEST_BYTES { return .Err("TOO_LARGE: project manifest exceeds the size limit") }
+    let existing: Option<str> = read_regular_text(path, "project manifest", MAX_MANIFEST_BYTES)?
+    if existing is .Some(old) {
+        if old == text { return confirm_dir(dir, "project manifest") }
+    }
+    match write_durable_text(path, text, "project manifest")? {
+        WriteOutcome.Synced => .Ok(()),
+        WriteOutcome.PublishedUnsynced { .. } => confirm_dir(dir, "project manifest"),
+    }
+}
+
+priv fn write_cas(path: str, content: str, label: str, max_bytes: u64) -> Result<CasWrite, str> needs { std.sys.Fs } {
+    if content.len > max_bytes { return .Err("TOO_LARGE: ${label} exceeds the size limit") }
+    let existing: Option<str> = read_regular_text(path, label, max_bytes)?
+    if existing is .Some(old) {
+        if old != content { return .Err("CORRUPT: ${label} does not match its digest") }
+        confirm_dir(std.path.parent(path) ?? ".", label)?
+        return .Ok(CasWrite.Existing)
+    }
+    match write_durable_text(path, content, label)? {
+        WriteOutcome.Synced => .Ok(CasWrite.Created),
+        WriteOutcome.PublishedUnsynced { kind } => .Ok(CasWrite.CreatedUnsynced { kind }),
+    }
+}
+
+priv fn manifest_needs_revision(dir: str, revision: str) -> bool needs { std.sys.Fs } {
+    match load_manifest(dir) {
+        .Ok(m) => m.head == revision,
+        .Err(e) => !e.starts_with("NO_PROJECT:"),
+    }
+}
+
+priv fn contains_exact_hash(v: std.json.Value, hash: str) -> bool {
+    match v {
+        .Str { value } => value == hash,
+        .List { items } => {
+            for i in 0..items.len() {
+                if contains_exact_hash(items.get(i).clone(), hash) { return true }
+            }
+            false
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i).clone() == hash { return true }
+                if contains_exact_hash(values.get(i).clone(), hash) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn verify_existing_asset(path: str, hash: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    let st: std.sys.Stat = match lstat_opt(path)? {
+        .Some(s) => s,
+        .None => return .Err("CORRUPT: asset ${hash} exists with different bytes"),
+    };
+    if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: asset must not be a symbolic link") }
+    if !(st.kind is std.sys.FileKind.File) { return .Err("NOT_FILE: asset must be a regular file") }
+    if st.len != data.len { return .Err("CORRUPT: asset ${hash} exists with different bytes") }
+    let got: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, data.len)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.Invalid { return .Err("CORRUPT: asset ${hash} exists with different bytes") }
+            return .Err(io_msg("IO_ERROR: could not read asset", kind))
+        },
+    };
+    if !std.bytes.eq(got.view_of(), data) { return .Err("CORRUPT: asset ${hash} exists with different bytes") }
+    .Ok(())
+}
+
+priv fn publish_asset(dir: str, hash: str, data: [u8]) -> Result<bool, str> needs { std.sys.Fs } {
+    if !paths.valid_digest(hash) { return .Err("BAD_ASSET: invalid asset digest") }
+    let assets_path: str = std.path.join(dir, "assets")
+    let existed: bool = match lstat_opt(assets_path)? {
+        .None => false,
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: assets directory must not be a symbolic link") }
+            if !(st.kind is std.sys.FileKind.Dir) { return .Err("NOT_DIR: assets directory is not a directory") }
+            true
+        },
+    };
+    let assets_dir: str = ensure_child_dir(dir, "assets", "assets directory")?
+    if !existed {
+        try {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not sync project directory", kind)),
+        };
+    }
+    let target: str = std.path.join(assets_dir, hash)
+    if lstat_opt(target)? is .Some(_) {
+        verify_existing_asset(target, hash, data)?
+        return .Ok(false)
+    }
+    let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed(hash)
+    let tmp: str = std.path.join(assets_dir, ".${hash}.${pid}-${nonce}.tmp")
+    defer remove_quiet(tmp)
+    match write_durable_bytes(tmp, data, "asset") {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e.clone()),
+    }
+    let link_kind: Option<std.sys.IoKind> = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(target))?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some { value: kind },
+    };
+    if link_kind is .Some(kind) {
+        if kind is std.sys.IoKind.Exists {
+            verify_existing_asset(target, hash, data)?
+            return .Ok(false)
+        }
+        return .Err(io_msg("IO_ERROR: could not publish asset", kind))
+    }
+    let sync_kind: Option<std.sys.IoKind> = try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(assets_dir))?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some { value: kind },
+    };
+    if sync_kind is .Some(kind) {
+        remove_quiet(target)
+        let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(assets_dir));
+        return .Err(io_msg("IO_ERROR: could not sync asset directory", kind))
+    }
+    .Ok(true)
+}
+
+priv fn asset_referenced_by_any_revision(dir: str, hash: str) -> bool needs { std.sys.Fs } {
+    let revisions_dir: str = std.path.join(dir, "revisions")
+    let st: std.sys.Stat = match lstat_opt(revisions_dir) {
+        .Ok(.Some(s)) => s,
+        _ => return true,
+    };
+    if st.kind is std.sys.FileKind.Symlink { return true }
+    if !(st.kind is std.sys.FileKind.Dir) { return true }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(revisions_dir)?
+    } catch {
+        std.sys.IoError { .. } => return true,
+    };
+    let objects_dir: str = std.path.join(dir, "objects")
+    for i in 0..entries.len() {
+        let name: str = entries[i].name.clone()
+        if !name.ends_with(".json") { continue }
+        if !(entries[i].kind is std.sys.FileKind.File) { return true }
+        let path: str = std.path.join(revisions_dir, name)
+        let text: str = match read_regular_text(path, "revision", MAX_RECORD_BYTES) {
+            .Ok(.Some(s)) => s,
+            _ => return true,
+        };
+        let rec: std.json.Value = try {
+            std.json.Value.parse(text)?
+        } catch {
+            std.json.Bad { .. } => return true,
+        };
+        let score_hash: str = match field_opt(rec, "score") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s,
+                .None => return true,
+            },
+            .None => return true,
+        };
+        if !paths.valid_digest(score_hash) { return true }
+        let obj_path: str = std.path.join(objects_dir, score_hash)
+        let obj_text: str = match read_regular_text(obj_path, "object", MAX_OBJECT_BYTES) {
+            .Ok(.Some(s)) => s,
+            _ => return true,
+        };
+        if obj_text.contains(hash) { return true }
+    }
+    false
+}
+
+priv fn cleanup_new_asset(dir: str, asset_hash: Option<str>) needs { std.sys.Fs } {
+    match asset_hash {
+        .Some(hash) => {
+            if !asset_referenced_by_any_revision(dir, hash) {
+                remove_quiet(std.path.join(std.path.join(dir, "assets"), hash))
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn ensure_child_dir(parent: str, name: str, label: str) -> Result<str, str> needs { std.sys.Fs } {
+    let path: str = std.path.join(parent, name)
+    match lstat_opt(path)? {
+        .None => {
+            try {
+                std.sys.Fs.create_dir(path)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if !(kind is std.sys.IoKind.Exists) {
+                        return .Err(io_msg("IO_ERROR: could not create ${label}", kind))
+                    }
+                },
+            };
+        },
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: ${label} must not be a symbolic link") }
+            if !(st.kind is std.sys.FileKind.Dir) { return .Err("NOT_DIR: ${label} is not a directory") }
+            return .Ok(path)
+        },
+    }
+    let st: std.sys.Stat = match lstat_opt(path)? {
+        .Some(s) => s,
+        .None => return .Err("IO_ERROR: ${label} could not be created"),
+    };
+    if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: ${label} must not be a symbolic link") }
+    if !(st.kind is std.sys.FileKind.Dir) { return .Err("NOT_DIR: ${label} is not a directory") }
+    .Ok(path)
+}
+
+priv fn revision_record(parent: Option<str>, object_id: str) -> str {
+    match parent {
+        .Some(p) => "{\"parent\":\"${p}\",\"score\":\"${object_id}\"}",
+        .None => "{\"parent\":null,\"score\":\"${object_id}\"}",
+    }
+}
+
+priv fn read_revision_in_dir(dir: str, revision: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    if !paths.valid_digest(revision) {
+        return .Err("BAD_REVISION: revision ${revision} is not a digest")
+    }
+    let revisions_dir: str = std.path.join(dir, "revisions")
+    match lstat_opt(revisions_dir)? {
+        .None => return .Err("UNKNOWN_REVISION: no revision ${revision}"),
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: revisions directory must not be a symbolic link") }
+            if !(st.kind is std.sys.FileKind.Dir) { return .Err("CORRUPT: revisions path is not a directory") }
+        },
+    }
+    let rev_path: str = std.path.join(revisions_dir, "${revision}.json")
+    let text_opt: Option<str> = read_regular_text(rev_path, "revision", MAX_RECORD_BYTES)?
+    let text: str = match text_opt {
+        .Some(s) => s,
+        .None => return .Err("UNKNOWN_REVISION: no revision ${revision}"),
+    };
+    if identity.digest(text) != revision {
+        return .Err("CORRUPT: revision ${revision} does not match its digest")
+    }
+    let rec: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("CORRUPT: revision ${revision} is not valid JSON"),
+    };
+    if !(rec is .Object { .. }) { return .Err("CORRUPT: revision ${revision} must be an object") }
+    let parent_ok: bool = false
+    match field_opt(rec, "parent") {
+        .Some(pv) => match pv {
+            .Null => parent_ok = true,
+            .Str { value } => parent_ok = paths.valid_digest(value),
+            _ => parent_ok = false,
+        },
+        .None => parent_ok = false,
+    }
+    if !parent_ok { return .Err("CORRUPT: revision ${revision} has a bad parent") }
+    let score_hash: str = match field_opt(rec, "score") {
+        .Some(sv) => match sv.as_str() {
+            .Some(s) => s,
+            .None => return .Err("CORRUPT: revision ${revision} has a bad score digest"),
+        },
+        .None => return .Err("CORRUPT: revision ${revision} has a bad score digest"),
+    };
+    if !paths.valid_digest(score_hash) {
+        return .Err("CORRUPT: revision ${revision} has a bad score digest")
+    }
+    let objects_dir: str = std.path.join(dir, "objects")
+    match lstat_opt(objects_dir)? {
+        .None => return .Err("CORRUPT: missing object ${score_hash}"),
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: objects directory must not be a symbolic link") }
+            if !(st.kind is std.sys.FileKind.Dir) { return .Err("CORRUPT: objects path is not a directory") }
+        },
+    }
+    let obj_path: str = std.path.join(objects_dir, score_hash)
+    let obj_text: str = match read_regular_text(obj_path, "object", MAX_OBJECT_BYTES)? {
+        .Some(s) => s,
+        .None => return .Err("CORRUPT: missing object ${score_hash}"),
+    };
+    if identity.digest(obj_text) != score_hash {
+        return .Err("CORRUPT: object ${score_hash} does not match its digest")
+    }
+    try {
+        .Ok(std.json.Value.parse(obj_text)?)
+    } catch {
+        std.json.Bad { .. } => .Err("CORRUPT: object ${score_hash} is not valid JSON"),
+    }
+}
+
+priv fn valid_root_string(root: str) -> Result<(), str> {
+    if root.len == 0u64 { return .Err("INVALID_ROOT: root directory is required") }
+    if has_nul(root) { return .Err("INVALID_ROOT: root directory contains NUL") }
+    .Ok(())
+}
+
+priv fn session_id_error(session: str) -> str {
+    if session.len > 256u64 { return "BAD_ID: session id must be one path-safe word" }
+    "BAD_ID: session id must be one path-safe word, got ${std.json.encode<str>(session)}"
+}
+
+priv fn existing_session_dir(root: str, session: str) -> Result<str, str> needs { std.sys.Fs } {
+    valid_root_string(root)?
+    if !paths.valid_id(session) || session.len > 256u64 { return .Err(session_id_error(session)) }
+    let root_st: Option<std.sys.Stat> = lstat_opt(root)?
+    if root_st is .None { return .Err("UNKNOWN_SESSION: no session ${session}") }
+    if root_st is .Some(st) {
+        if st.kind is std.sys.FileKind.Symlink { return .Err("INVALID_ROOT: root directory is a symbolic link") }
+        if !(st.kind is std.sys.FileKind.Dir) { return .Err("INVALID_ROOT: root is not a directory") }
+    }
+    let sessions: str = std.path.join(root, "sessions")
+    let sessions_st: Option<std.sys.Stat> = lstat_opt(sessions)?
+    if sessions_st is .None { return .Err("UNKNOWN_SESSION: no session ${session}") }
+    if sessions_st is .Some(st) {
+        if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: sessions directory is a symbolic link") }
+        if !(st.kind is std.sys.FileKind.Dir) { return .Err("INVALID_ROOT: sessions is not a directory") }
+    }
+    match paths.session_dir(sessions, session) {
+        .Ok(dir) => .Ok(dir),
+        .Err(e) => {
+            if e.starts_with("NO_PROJECT:") { .Err("NO_PROJECT: session has no project manifest") }
+            else { .Err(e) }
+        },
+    }
+}
+
+pub fn create(root: str, session: str, score: std.json.Value) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    valid_root_string(root)?
+    if !paths.valid_id(session) || session.len > 256u64 { return .Err(session_id_error(session)) }
+    if !(score is .Object { .. }) { return .Err("ERROR: score must be a JSON object") }
+    let root_st: Option<std.sys.Stat> = lstat_opt(root)?
+    if root_st is .None {
+        try {
+            std.sys.Fs.make_dir_all(root)?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not create root directory", kind)),
+        };
+    }
+    match lstat_opt(root)? {
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return .Err("INVALID_ROOT: root directory is a symbolic link") }
+            if !(st.kind is std.sys.FileKind.Dir) { return .Err("INVALID_ROOT: root is not a directory") }
+        },
+        .None => return .Err("IO_ERROR: root directory could not be created"),
+    }
+    let sessions: str = std.path.join(root, "sessions")
+    let made_sessions: bool = false
+    match lstat_opt(sessions)? {
+        .None => {
+            try {
+                std.sys.Fs.create_dir(sessions)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if !(kind is std.sys.IoKind.Exists) {
+                        return .Err(io_msg("IO_ERROR: could not create sessions directory", kind))
+                    }
+                },
+            };
+            made_sessions = true
+        },
+        .Some(_) => {},
+    }
+    match lstat_opt(sessions)? {
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: sessions directory is a symbolic link") }
+            if !(st.kind is std.sys.FileKind.Dir) { return .Err("INVALID_ROOT: sessions is not a directory") }
+        },
+        .None => return .Err("IO_ERROR: sessions directory could not be created"),
+    }
+    let dir: str = std.path.join(sessions, session)
+    match lstat_opt(dir)? {
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: session directory is a symbolic link") }
+            return .Err("EXISTS: session ${session} already exists")
+        },
+        .None => {},
+    }
+    try {
+        std.sys.Fs.create_dir(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.Exists { return .Err("EXISTS: session ${session} already exists") }
+            return .Err(io_msg("IO_ERROR: could not create session directory", kind))
+        },
+    };
+    let keep: bool = false
+    defer {
+        if !keep {
+            match lstat_opt(dir) {
+                .Ok(.Some(st)) => if st.kind is std.sys.FileKind.Dir { remove_quiet(dir) },
+                _ => {},
+            }
+            if made_sessions { remove_quiet(sessions) }
+        }
+    }
+    let fd: std.os.Fd = open_dir(dir)?
+    defer std.sys.Fs.close_quiet(move fd)
+    lock_dir_fd(fd)?
+    defer { let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock); }
+    let token: str = claim_lock(dir)?
+    defer release_lock(dir, token)
+    let manifest_path: str = std.path.join(dir, "project.json")
+    let obj_path_created: str = ""
+    let obj_was_created: bool = false
+    let rev_path_created: str = ""
+    let rev_was_created: bool = false
+    defer {
+        if !keep {
+            if !manifest_visible(manifest_path) {
+                if rev_was_created { remove_quiet(rev_path_created) }
+                if obj_was_created { remove_quiet(obj_path_created) }
+                remove_quiet(std.path.join(dir, "revisions"))
+                remove_quiet(std.path.join(dir, "objects"))
+            }
+        }
+    }
+    if lstat_opt(manifest_path)? is .Some(_) {
+        keep = true
+        return .Err("EXISTS: session ${session} already exists")
+    }
+    let objects_dir: str = ensure_child_dir(dir, "objects", "objects directory")?
+    let revisions_dir: str = ensure_child_dir(dir, "revisions", "revisions directory")?
+    let canonical_score: str = identity.canonical(score)
+    let object_hash: str = identity.digest(canonical_score)
+    let rev_text: str = revision_record(.None, object_hash)
+    let revision: str = identity.digest(rev_text)
+    let obj_path: str = std.path.join(objects_dir, object_hash)
+    let rev_path: str = std.path.join(revisions_dir, "${revision}.json")
+    obj_path_created = obj_path.clone()
+    match write_cas(obj_path, canonical_score, "object", MAX_OBJECT_BYTES) {
+        .Ok(CasWrite.Existing) => {},
+        .Ok(CasWrite.Created) => obj_was_created = true,
+        .Ok(CasWrite.CreatedUnsynced { kind }) => {
+            obj_was_created = true
+            return .Err(io_msg("IO_ERROR: could not write object", kind))
+        },
+        .Err(e) => return .Err(e.clone()),
+    }
+    rev_path_created = rev_path.clone()
+    match write_cas(rev_path, rev_text, "revision", MAX_RECORD_BYTES) {
+        .Ok(CasWrite.Existing) => {},
+        .Ok(CasWrite.Created) => rev_was_created = true,
+        .Ok(CasWrite.CreatedUnsynced { kind }) => {
+            rev_was_created = true
+            return .Err(io_msg("IO_ERROR: could not write revision", kind))
+        },
+        .Err(e) => return .Err(e.clone()),
+    }
+    let initial: Manifest = Manifest {
+        head: revision.clone(),
+        snap_keys: Vec.new<str>(),
+        snap_vals: Vec.new<str>(),
+        req_keys: Vec.new<str>(),
+        req_hashes: Vec.new<str>(),
+        req_revs: Vec.new<str>(),
+    };
+    match save_manifest(dir, initial) {
+        .Ok(_) => {
+            keep = true
+            .Ok(revision)
+        },
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+pub fn read(root: str, session: str, revision: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let dir: str = existing_session_dir(root, session)?
+    let rev: str = if revision.len == 0u64 {
+        let m: Manifest = load_manifest(dir)?
+        m.head
+    } else {
+        revision.clone()
+    };
+    if !paths.valid_digest(rev) {
+        return .Err("BAD_REVISION: revision ${rev} is not a digest")
+    }
+    read_revision_in_dir(dir, rev)
+}
+
+pub fn head(root: str, session: str) -> Result<str, str> needs { std.sys.Fs } {
+    let dir: str = existing_session_dir(root, session)?
+    let m: Manifest = load_manifest(dir)?
+    .Ok(m.head)
+}
+
+pub fn list(root: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    valid_root_string(root)?
+    match lstat_opt(root)? {
+        .None => return .Ok(Vec.new<str>()),
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: root directory is a symbolic link") }
+            if !(st.kind is std.sys.FileKind.Dir) { return .Ok(Vec.new<str>()) }
+        },
+    }
+    let sessions: str = std.path.join(root, "sessions")
+    match lstat_opt(sessions)? {
+        .None => return .Ok(Vec.new<str>()),
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: sessions directory is a symbolic link") }
+            if !(st.kind is std.sys.FileKind.Dir) { return .Ok(Vec.new<str>()) }
+        },
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(sessions)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not list sessions", kind)),
+    };
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..entries.len() {
+        let entry: std.sys.DirEntry = entries[i]
+        if !(entry.kind is std.sys.FileKind.Dir) { continue }
+        let name: str = entry.name.clone()
+        let manifest_path: str = std.path.join(std.path.join(sessions, name), "project.json")
+        match lstat_opt(manifest_path)? {
+            .Some(st) => {
+                if st.kind is std.sys.FileKind.File { out.push(name) }
+            },
+            .None => {},
+        }
+    }
+    out.sort()
+    .Ok(out)
+}
+
+pub fn snapshot(root: str, session: str, name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if name.trim().len == 0u64 { return .Err("BAD_NAME: invalid snapshot name") }
+    let dir: str = existing_session_dir(root, session)?
+    let fd: std.os.Fd = open_dir(dir)?
+    defer std.sys.Fs.close_quiet(move fd)
+    lock_dir_fd(fd)?
+    defer { let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock); }
+    let token: str = claim_lock(dir)?
+    defer release_lock(dir, token)
+    let m: Manifest = load_manifest(dir)?
+    record_set(mut m.snap_keys, mut m.snap_vals, name, m.head.clone())
+    save_manifest(dir, m)?
+    .Ok(m.head)
+}
+
+pub fn snapshot_revision(root: str, session: str, name: str) -> Result<str, str> needs { std.sys.Fs } {
+    if name.trim().len == 0u64 { return .Err("BAD_NAME: invalid snapshot name") }
+    let dir: str = existing_session_dir(root, session)?
+    let m: Manifest = load_manifest(dir)?
+    snapshot_id(m, name)
+}
+
+priv fn snapshot_id(m: Manifest, name: str) -> Result<str, str> {
+    match record_index(m.snap_keys, name) {
+        .Some(i) => .Ok(at_str(m.snap_vals, i)),
+        .None => {
+            if name.len > 256u64 { .Err("UNKNOWN_SNAPSHOT: no such snapshot") }
+            else { .Err("UNKNOWN_SNAPSHOT: no snapshot ${name}") }
+        },
+    }
+}
+
+priv enum Update {
+    Edit { score: std.json.Value }
+    Restore { name: str }
+}
+
+pub fn restore(root: str, session: str, base: str, request_id: str, name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if name.trim().is_empty() { return .Err("BAD_NAME: invalid snapshot name") }
+    let payload = std.json.object()
+    payload.push("base", .Str { value: base.clone() })
+    payload.push("snapshot", .Str { value: name.clone() })
+    commit_update(root, session, base, request_id, payload.finish(), .Restore { name: name.clone() }, .None)
+}
+
+pub fn commit(
+    root: str,
+    session: str,
+    base: str,
+    request_id: str,
+    payload: std.json.Value,
+    next: std.json.Value,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    commit_update(root, session, base, request_id, payload, .Edit { score: next.clone() }, .None)
+}
+
+pub fn commit_asset(
+    root: str,
+    session: str,
+    base: str,
+    request_id: str,
+    payload: std.json.Value,
+    next: std.json.Value,
+    data: [u8],
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let hash: str = identity.digest(data)
+    let owned: Vec<u8> = Vec.new<u8>()
+    owned.push_bytes(data)
+    commit_update(root, session, base, request_id, payload, .Edit { score: next.clone() }, .Some(AssetPublish { hash: hash, data: owned }))
+}
+
+priv fn commit_update(
+    root: str,
+    session: str,
+    base: str,
+    request_id: str,
+    payload: std.json.Value,
+    move update: Update,
+    asset: Option<AssetPublish>,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if request_id.trim().len == 0u64 { return .Err("BAD_REQUEST_ID: requestId must be non-empty") }
+    let dir: str = existing_session_dir(root, session)?
+    let fd: std.os.Fd = open_dir(dir)?
+    defer std.sys.Fs.close_quiet(move fd)
+    lock_dir_fd(fd)?
+    defer { let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock); }
+    let token: str = claim_lock(dir)?
+    defer release_lock(dir, token)
+    let m: Manifest = load_manifest(dir)?
+    let hash: str = identity.hash(payload_for_hash(payload))
+    match record_index(m.req_keys, request_id) {
+        .Some(i) => {
+            if at_str(m.req_hashes, i) != hash {
+                if request_id.len > 256u64 { return .Err("CONFLICT: requestId was used with a different payload") }
+                return .Err("CONFLICT: requestId ${request_id} was used with a different payload")
+            }
+            confirm_dir(dir, "project manifest")?
+            return .Ok(at_str(m.req_revs, i))
+        },
+        .None => {},
+    }
+    if base != m.head {
+        if base.len > 128u64 { return .Err("STALE_REVISION: base is not head ${m.head}") }
+        return .Err("STALE_REVISION: base ${base} is not head ${m.head}")
+    }
+    let current: std.json.Value = read_revision_in_dir(dir, base)?
+    let next = match update {
+        .Edit { score } => score,
+        .Restore { name } => read_revision_in_dir(dir, snapshot_id(m, name)?)?,
+    }
+    if !next.is_object() { return .Err("ERROR: score must be a JSON object") }
+    let canonical_next: str = identity.canonical(next)
+    let canonical_current: str = identity.canonical(current)
+    let created_asset: Option<str> = .None
+    match asset {
+        .Some(a) => {
+            if !contains_exact_hash(next, a.hash) {
+                return .Err("BAD_ASSET: next score does not reference asset ${a.hash}")
+            };
+            let created: bool = publish_asset(dir, a.hash.clone(), a.data.view_of())?
+            if created { created_asset = .Some(a.hash.clone()) }
+        },
+        .None => {},
+    }
+    if canonical_next == canonical_current {
+        req_set(mut m.req_keys, mut m.req_hashes, mut m.req_revs, request_id, hash, base)
+        prune_requests(mut m)
+        match save_manifest(dir, m) {
+            .Ok(()) => return .Ok(base.clone()),
+            .Err(e) => {
+                cleanup_new_asset(dir, created_asset)
+                return .Err(e)
+            },
+        }
+    }
+    let objects_dir: str = match ensure_child_dir(dir, "objects", "objects directory") {
+        .Ok(v) => v,
+        .Err(e) => {
+            cleanup_new_asset(dir, created_asset)
+            return .Err(e)
+        },
+    }
+    let revisions_dir: str = match ensure_child_dir(dir, "revisions", "revisions directory") {
+        .Ok(v) => v,
+        .Err(e) => {
+            cleanup_new_asset(dir, created_asset)
+            return .Err(e)
+        },
+    }
+    let object_hash: str = identity.digest(canonical_next)
+    let rev_text: str = revision_record(.Some(base.clone()), object_hash)
+    let revision: str = identity.digest(rev_text)
+    let obj_path: str = std.path.join(objects_dir, object_hash)
+    let rev_path: str = std.path.join(revisions_dir, "${revision}.json")
+    let obj_created: bool = match write_cas(obj_path, canonical_next, "object", MAX_OBJECT_BYTES) {
+        .Ok(CasWrite.Existing) => false,
+        .Ok(CasWrite.Created) => true,
+        .Ok(CasWrite.CreatedUnsynced { kind }) => {
+            return .Err(io_msg("IO_ERROR: could not write object", kind))
+        },
+        .Err(e) => {
+            cleanup_new_asset(dir, created_asset)
+            return .Err(e.clone())
+        },
+    }
+    let rev_created: bool = match write_cas(rev_path, rev_text, "revision", MAX_RECORD_BYTES) {
+        .Ok(CasWrite.Existing) => false,
+        .Ok(CasWrite.Created) => true,
+        .Ok(CasWrite.CreatedUnsynced { kind }) => {
+            return .Err(io_msg("IO_ERROR: could not write revision", kind))
+        },
+        .Err(e) => {
+            if obj_created { remove_quiet(obj_path) }
+            cleanup_new_asset(dir, created_asset)
+            return .Err(e.clone())
+        },
+    };
+    m.head = revision.clone()
+    req_set(mut m.req_keys, mut m.req_hashes, mut m.req_revs, request_id, hash, revision)
+    prune_requests(mut m)
+    match save_manifest(dir, m) {
+        .Ok(_) => .Ok(revision),
+        .Err(e) => {
+            if !manifest_needs_revision(dir, revision) {
+                if rev_created { remove_quiet(rev_path) }
+                if obj_created { remove_quiet(obj_path) }
+                cleanup_new_asset(dir, created_asset)
+            }
+            .Err(e.clone())
+        },
+    }
+}

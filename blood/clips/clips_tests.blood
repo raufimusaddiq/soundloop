@@ -1,0 +1,641 @@
+namespace clips
+
+priv fn t2f_linear(t: i64) -> i64 {
+    t * 25
+}
+
+priv fn f2t_linear(f: i64) -> i64 {
+    std.f64.floor(f.to_f64() / 25.0 + 0.5).to_i64()
+}
+
+priv fn t2f_step(t: i64) -> i64 {
+    if t <= 3840 {
+        t * 25
+    } else {
+        96000 + (t - 3840) * 50
+    }
+}
+
+priv fn f2t_step(f: i64) -> i64 {
+    if f <= 96000 {
+        std.f64.floor(f.to_f64() / 25.0 + 0.5).to_i64()
+    } else {
+        3840 + std.f64.floor((f - 96000).to_f64() / 50.0 + 0.5).to_i64()
+    }
+}
+
+priv fn t2f_fast(t: i64) -> i64 {
+    t * 40
+}
+
+priv fn f2t_fast(f: i64) -> i64 {
+    std.f64.floor(f.to_f64() / 40.0 + 0.5).to_i64()
+}
+
+priv fn clip_tick(id: str, asset: str, tick: i64) -> AudioClip {
+    AudioClip { id: id.clone(), asset: asset.clone(), anchor: Anchor.Tick { tick } }
+}
+
+priv fn clip_frame(id: str, asset: str, frame: i64) -> AudioClip {
+    AudioClip { id: id.clone(), asset: asset.clone(), anchor: Anchor.Frame { frame } }
+}
+
+priv fn span_err(r: Result<ClipSpan, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => "",
+    }
+}
+
+priv fn plan_err(r: Result<Option<AudioPlan>, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => "",
+    }
+}
+
+priv fn end_err(r: Result<i64, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => "",
+    }
+}
+
+priv fn must_span(r: Result<ClipSpan, str>) -> ClipSpan {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            ClipSpan { start_frame: 0, src_from: 0, src_to: 0, out_frames: 0 }
+        },
+    }
+}
+
+priv fn must_end(r: Result<i64, str>) -> i64 {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            0
+        },
+    }
+}
+
+priv fn must_plan_opt(move r: Result<Option<AudioPlan>, str>) -> Option<AudioPlan> {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Option.None
+        },
+    }
+}
+
+priv fn must_plan(move r: Result<Option<AudioPlan>, str>) -> AudioPlan {
+    let o: Option<AudioPlan> = must_plan_opt(move r)
+    match o {
+        .Some(p) => p,
+        .None => {
+            assert false
+            AudioPlan { placed: Vec.new(), render_order: Vec.new(), start: 0, end: 0 }
+        },
+    }
+}
+
+priv fn must_map(o: Option<Vec<Knot>>) -> Vec<Knot> {
+    match o {
+        .Some(v) => v.clone(),
+        .None => {
+            assert false
+            Vec.new()
+        },
+    }
+}
+
+priv fn info100() -> Option<AudioSourceInfo> {
+    Option.Some(AudioSourceInfo { frames: 100, rate: 48000 })
+}
+
+priv fn info_all(_asset: str) -> Option<AudioSourceInfo> {
+    Option.Some(AudioSourceInfo { frames: 200000, rate: 48000 })
+}
+
+test "native-fade-shapes-match-legacy" {
+    assert fade_shape(FadeCurve.Linear, 0.0) == 0.0
+    assert fade_shape(FadeCurve.Linear, 0.25) == 0.25
+    assert fade_shape(FadeCurve.Linear, 1.0) == 1.0
+    let pi = std.f64.PI
+    assert fade_shape(FadeCurve.EqualPower, 0.0) == 0.0
+    assert fade_shape(FadeCurve.EqualPower, 1.0) == 1.0
+    let a = fade_shape(FadeCurve.EqualPower, 0.5)
+    let want = std.f64.sin(pi / 4.0)
+    assert (a - want).abs() < 1e-15
+    let e = fade_shape(FadeCurve.Exp, 0.5)
+    let ew = (std.f64.exp(2.0) - 1.0) / (std.f64.exp(4.0) - 1.0)
+    assert (e - ew).abs() < 1e-15
+    assert fade_shape(FadeCurve.Exp, 0.0) == 0.0
+    assert (fade_shape(FadeCurve.Exp, 1.0) - 1.0).abs() < 1e-15
+}
+
+test "native-clip-span-source-rate-trims-and-errors" {
+    let c = AudioClip {
+        id: "c", asset: "a", anchor: Anchor.Tick { tick: 100 },
+        source_end_frame: Option.Some(22050),
+    }
+    let src = AudioSourceInfo { frames: 30000, rate: 44100 }
+    let s = must_span(clip_span(c, 48000, Option.Some(src), |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }))
+    assert s.start_frame == 2500
+    assert s.src_from == 0
+    assert s.src_to == 24000
+    assert s.out_frames == 24000
+    let c2 = AudioClip {
+        id: "c2", asset: "a", anchor: Anchor.Frame { frame: 700 },
+        source_start_frame: Option.Some(10), source_end_frame: Option.Some(100),
+    }
+    let s2 = must_span(clip_span(c2, 48000, Option.Some(src), |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }))
+    assert s2.start_frame == 700
+    assert s2.src_from == 11
+    assert s2.src_to == 109
+    assert s2.out_frames == 98
+    let past = AudioClip {
+        id: "bad", asset: "a", anchor: Anchor.Frame { frame: 0 },
+        source_end_frame: Option.Some(40000),
+    }
+    assert span_err(clip_span(past, 48000, Option.Some(src), |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) })) == "audio clip bad: sourceEndFrame 40000 is past the end of the asset"
+    let unknown = AudioClip { id: "u", asset: "a", anchor: Anchor.Frame { frame: 0 } }
+    assert span_err(clip_span(unknown, 48000, Option.None, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) })) == "audio clip u: asset length unknown (set sourceEndFrame or provide the asset)"
+    let empty = AudioClip {
+        id: "e", asset: "a", anchor: Anchor.Frame { frame: 0 },
+        source_start_frame: Option.Some(50), source_end_frame: Option.Some(50),
+    }
+    assert span_err(clip_span(empty, 48000, Option.Some(src), |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) })) == "audio clip e: empty source range"
+    let explicit = AudioClip {
+        id: "x", asset: "a", anchor: Anchor.Frame { frame: 10 },
+        source_start_frame: Option.Some(5), source_end_frame: Option.Some(100),
+    }
+    let sx = must_span(clip_span(explicit, 48000, Option.None, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }))
+    assert sx.src_from == 5 && sx.src_to == 100 && sx.out_frames == 95
+    let tick_c = clip_tick("t", "a", 7680)
+    let need = AudioClip {
+        id: "need", asset: "a", anchor: Anchor.Tick { tick: 7680 },
+        source_end_frame: Option.Some(100),
+    }
+    assert info100() is .Some(_)
+    let sr = must_span(clip_span(need, 48000, Option.Some(AudioSourceInfo { frames: 200, rate: 48000 }), |t: i64| -> i64 { t2f_step(t) }, |f: i64| -> i64 { f2t_step(f) }))
+    assert sr.start_frame == 96000 + (7680 - 3840) * 50
+    let _unused = tick_c
+}
+
+test "native-clip-span-warp-target-ticks-repitch-and-reverse" {
+    let base = AudioClip {
+        id: "w", asset: "a", anchor: Anchor.Tick { tick: 3840 },
+        source_end_frame: Option.Some(48000),
+    }
+    let src = AudioSourceInfo { frames: 48000, rate: 48000 }
+    let wt = WarpSpec { mode: WarpMode.Beats, target_ticks: Option.Some(1920), pitch_st: Option.None, formant_preserve: Option.None, warp_markers: [] }
+    let wclip = AudioClip {
+        id: "w", asset: "a", anchor: Anchor.Tick { tick: 3840 },
+        source_end_frame: Option.Some(48000), warp: Option.Some(wt),
+    }
+    let s = must_span(clip_span(wclip, 48000, Option.Some(src), |t: i64| -> i64 { t2f_step(t) }, |f: i64| -> i64 { f2t_step(f) }))
+    assert s.start_frame == 96000
+    assert s.out_frames == 96000
+    let frame_anchor = AudioClip {
+        id: "f", asset: "a", anchor: Anchor.Frame { frame: 48000 },
+        source_end_frame: Option.Some(48000),
+        warp: Option.Some(WarpSpec { mode: WarpMode.Vocal, target_ticks: Option.Some(960), warp_markers: [] }),
+    }
+    let sf = must_span(clip_span(frame_anchor, 48000, Option.Some(src), |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }))
+    assert sf.start_frame == 48000
+    assert sf.out_frames == 24000
+    let zero = AudioClip {
+        id: "z", asset: "a", anchor: Anchor.Frame { frame: 0 },
+        source_end_frame: Option.Some(100),
+        warp: Option.Some(WarpSpec { mode: WarpMode.Beats, target_ticks: Option.Some(0), warp_markers: [] }),
+    }
+    assert span_err(clip_span(zero, 48000, Option.Some(src), |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) })) == "audio clip z: targetTicks covers no frames"
+    let up = AudioClip {
+        id: "p", asset: "a", anchor: Anchor.Frame { frame: 0 },
+        source_end_frame: Option.Some(24000),
+        warp: Option.Some(WarpSpec { mode: WarpMode.Repitch, pitch_st: Option.Some(12.0), warp_markers: [] }),
+    }
+    let sp = must_span(clip_span(up, 48000, Option.Some(src), |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }))
+    assert sp.out_frames == 12000
+    let down = AudioClip {
+        id: "d", asset: "a", anchor: Anchor.Frame { frame: 0 },
+        source_end_frame: Option.Some(24000), reverse: true,
+        warp: Option.Some(WarpSpec { mode: WarpMode.Repitch, pitch_st: Option.Some(-12.0), warp_markers: [] }),
+    }
+    let sd = must_span(clip_span(down, 48000, Option.Some(src), |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }))
+    assert sd.out_frames == 48000
+    assert sd.src_from == 0 && sd.src_to == 24000
+    let tiny = AudioClip {
+        id: "tiny", asset: "a", anchor: Anchor.Frame { frame: 0 },
+        source_end_frame: Option.Some(1),
+        warp: Option.Some(WarpSpec { mode: WarpMode.Repitch, pitch_st: Option.Some(24.0), warp_markers: [] }),
+    }
+    let st = must_span(clip_span(tiny, 48000, Option.Some(src), |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }))
+    assert st.out_frames == 1
+    let no_warp = AudioClip {
+        id: "n", asset: "a", anchor: Anchor.Frame { frame: 0 },
+        source_end_frame: Option.Some(100),
+        warp: Option.Some(WarpSpec { mode: WarpMode.None, target_ticks: Option.Some(50), warp_markers: [] }),
+    }
+    let sn = must_span(clip_span(no_warp, 48000, Option.Some(src), |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }))
+    assert sn.out_frames == 100
+    let _b = base
+}
+
+test "native-clip-warp-map-explicit-markers-sorted-and-filtered" {
+    let span = ClipSpan { start_frame: 0, src_from: 0, src_to: 48000, out_frames: 72000 }
+    let mv: Vec<WarpMarker> = Vec.new()
+    mv.push(WarpMarker { source_sec: 0.5, beat: 2.0 })
+    mv.push(WarpMarker { source_sec: 0.0, beat: 0.5 })
+    mv.push(WarpMarker { source_sec: 1.0, beat: 1.5 })
+    mv.push(WarpMarker { source_sec: 0.25, beat: 1.0 })
+    let spec = WarpSpec { mode: WarpMode.Vocal, target_ticks: Option.Some(2880), warp_markers: mv.view_of() }
+    let c = AudioClip {
+        id: "m", asset: "a", anchor: Anchor.Tick { tick: 0 },
+        source_end_frame: Option.Some(48000), warp: Option.Some(spec),
+    }
+    let map = must_map(clip_warp_map(c, 48000, span, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }, []))
+    assert map.len() == 4u64
+    assert map[0] == Knot { src: 0, dst: 0 }
+    assert map[1] == Knot { src: 12000, dst: 24000 }
+    assert map[2] == Knot { src: 24000, dst: 48000 }
+    assert map[3] == Knot { src: 48000, dst: 72000 }
+    let few: Vec<WarpMarker> = Vec.new()
+    few.push(WarpMarker { source_sec: 0.25, beat: 1.0 })
+    let c1 = AudioClip {
+        id: "m1", asset: "a", anchor: Anchor.Tick { tick: 0 },
+        source_end_frame: Option.Some(48000),
+        warp: Option.Some(WarpSpec { mode: WarpMode.Beats, warp_markers: few.view_of() }),
+    }
+    let map1 = must_map(clip_warp_map(c1, 48000, span, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }, []))
+    assert map1.len() == 3u64
+    assert map1[1] == Knot { src: 12000, dst: 24000 }
+    let badm: Vec<WarpMarker> = Vec.new()
+    badm.push(WarpMarker { source_sec: 0.0, beat: 0.5 })
+    badm.push(WarpMarker { source_sec: 1.0, beat: 1.5 })
+    let cbad = AudioClip {
+        id: "mb", asset: "a", anchor: Anchor.Tick { tick: 0 },
+        source_end_frame: Option.Some(48000),
+        warp: Option.Some(WarpSpec { mode: WarpMode.Beats, warp_markers: badm.view_of() }),
+    }
+    match clip_warp_map(cbad, 48000, span, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }, []) {
+        .None => assert true,
+        .Some(_) => assert false,
+    }
+    let cw = AudioClip {
+        id: "mw", asset: "a", anchor: Anchor.Tick { tick: 3840 },
+        source_end_frame: Option.Some(48000), warp: Option.Some(spec),
+    }
+    let span2 = ClipSpan { start_frame: 96000, src_from: 0, src_to: 48000, out_frames: 72000 }
+    let map2 = must_map(clip_warp_map(cw, 48000, span2, |t: i64| -> i64 { t2f_step(t) }, |f: i64| -> i64 { f2t_step(f) }, []))
+    assert map2.len() == 3u64
+    assert map2[1] == Knot { src: 12000, dst: 48000 }
+    assert map2[2] == Knot { src: 48000, dst: 72000 }
+    let cf = AudioClip {
+        id: "mf", asset: "a", anchor: Anchor.Frame { frame: 48000 },
+        source_end_frame: Option.Some(48000), warp: Option.Some(spec),
+    }
+    let spanf = ClipSpan { start_frame: 48000, src_from: 0, src_to: 48000, out_frames: 72000 }
+    let mapf = must_map(clip_warp_map(cf, 48000, spanf, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }, []))
+    assert mapf[1] == Knot { src: 12000, dst: 24000 }
+    let none = AudioClip {
+        id: "mn", asset: "a", anchor: Anchor.Tick { tick: 0 },
+        source_end_frame: Option.Some(48000),
+        warp: Option.Some(WarpSpec { mode: WarpMode.None, warp_markers: mv.view_of() }),
+    }
+    match clip_warp_map(none, 48000, span, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }, []) {
+        .None => assert true,
+        .Some(_) => assert false,
+    }
+}
+
+test "native-clip-warp-map-break-ticks-sorted-deduped-and-filtered" {
+    let span = ClipSpan { start_frame: 4000, src_from: 0, src_to: 48000, out_frames: 38400 }
+    let c = AudioClip {
+        id: "b", asset: "a", anchor: Anchor.Tick { tick: 100 },
+        source_end_frame: Option.Some(48000),
+        warp: Option.Some(WarpSpec { mode: WarpMode.Beats, target_ticks: Option.Some(960), pitch_st: Option.None, formant_preserve: Option.None, warp_markers: [] }),
+    }
+    let bt: Vec<i64> = Vec.new()
+    bt.push(580)
+    bt.push(340)
+    bt.push(340)
+    bt.push(100)
+    bt.push(1060)
+    bt.push(1061)
+    let map = must_map(clip_warp_map(c, 48000, span, |t: i64| -> i64 { t2f_fast(t) }, |f: i64| -> i64 { f2t_fast(f) }, bt.view_of()))
+    assert map.len() == 4u64
+    assert map[0] == Knot { src: 0, dst: 0 }
+    assert map[1] == Knot { src: 12000, dst: 9600 }
+    assert map[2] == Knot { src: 24000, dst: 19200 }
+    assert map[3] == Knot { src: 48000, dst: 38400 }
+    match clip_warp_map(c, 48000, span, |t: i64| -> i64 { t2f_fast(t) }, |f: i64| -> i64 { f2t_fast(f) }, []) {
+        .None => assert true,
+        .Some(_) => assert false,
+    }
+    let c2 = AudioClip {
+        id: "b2", asset: "a", anchor: Anchor.Tick { tick: 0 },
+        source_end_frame: Option.Some(48000),
+        warp: Option.Some(WarpSpec { mode: WarpMode.Beats, target_ticks: Option.Some(960), warp_markers: [] }),
+    }
+    let span2 = ClipSpan { start_frame: 0, src_from: 0, src_to: 48000, out_frames: 38400 }
+    let map2 = must_map(clip_warp_map(c2, 48000, span2, |t: i64| -> i64 { t2f_fast(t) }, |f: i64| -> i64 { f2t_fast(f) }, bt.view_of()))
+    assert map2.len() == 5u64
+    assert map2[1] == Knot { src: 5000, dst: 4000 }
+    assert map2[2] == Knot { src: 17000, dst: 13600 }
+    assert map2[3] == Knot { src: 29000, dst: 23200 }
+}
+
+test "native-plan-partial-overlap-crossfades-and-env-f32" {
+    let clips: [AudioClip] = [
+        AudioClip {
+            id: "a", asset: "A", anchor: Anchor.Frame { frame: 0 },
+            source_end_frame: Option.Some(100), fade_curve: Option.Some(FadeCurve.Linear),
+        },
+        AudioClip {
+            id: "b", asset: "B", anchor: Anchor.Frame { frame: 50 },
+            source_end_frame: Option.Some(100), fade_curve: Option.Some(FadeCurve.Exp),
+        },
+    ]
+    let plan = must_plan(move plan_audio_track("t", clips, 48000, |_a: str| -> Option<AudioSourceInfo> { info100() }, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }, [], 0))
+    assert plan.start == 0 && plan.end == 150
+    assert plan.render_order.len() == 2u64
+    assert plan.render_order[0] == 0u64 && plan.render_order[1] == 1u64
+    let a = plan.placed[0]
+    let b = plan.placed[1]
+    assert a.ops.len() == 1u64 && b.ops.len() == 1u64
+    assert a.gain.to_bits() == 1.0f32.to_bits()
+    let oa = a.ops[0]
+    let ob = b.ops[0]
+    assert oa.lo == 50 && oa.hi == 100 && oa.from == 50 && oa.len == 50 && !oa.duck && oa.dir == -1 && oa.curve == FadeCurve.Exp
+    assert ob.lo == 50 && ob.hi == 100 && ob.from == 50 && ob.len == 50 && !ob.duck && ob.dir == 1 && ob.curve == FadeCurve.Exp
+    assert env_at(a, 49).to_bits() == 1.0f32.to_bits()
+    assert env_at(b, 100).to_bits() == 1.0f32.to_bits()
+    let ta = (0.5f64) / 50.0
+    let want_a = fade_shape(FadeCurve.Exp, 1.0 - ta).to_f32()
+    let want_b = fade_shape(FadeCurve.Exp, ta).to_f32()
+    assert env_at(a, 50).to_bits() == want_a.to_bits()
+    assert env_at(b, 50).to_bits() == want_b.to_bits()
+    let tb = (49.5f64) / 50.0
+    assert env_at(a, 99).to_bits() == fade_shape(FadeCurve.Exp, 1.0 - tb).to_f32().to_bits()
+    assert env_at(b, 99).to_bits() == fade_shape(FadeCurve.Exp, tb).to_f32().to_bits()
+    let tm = (24.0f64 + 0.5) / 50.0
+    assert env_at(a, 74).to_bits() == fade_shape(FadeCurve.Exp, 1.0 - tm).to_f32().to_bits()
+    assert env_at(b, 74).to_bits() == fade_shape(FadeCurve.Exp, tm).to_f32().to_bits()
+    let clips_lin: [AudioClip] = [
+        AudioClip {
+            id: "a", asset: "A", anchor: Anchor.Frame { frame: 0 },
+            source_end_frame: Option.Some(100), fade_curve: Option.Some(FadeCurve.EqualPower),
+        },
+        AudioClip {
+            id: "b", asset: "B", anchor: Anchor.Frame { frame: 0 },
+            source_end_frame: Option.Some(100), fade_curve: Option.Some(FadeCurve.Linear),
+        },
+    ]
+    let plin = must_plan(move plan_audio_track("t", clips_lin, 48000, |_a: str| -> Option<AudioSourceInfo> { info100() }, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }, [], 0))
+    assert plin.placed[0].ops.len() == 2u64
+    assert plin.placed[1].ops.len() == 2u64
+    assert plin.placed[0].ops[0].curve == FadeCurve.Linear
+    assert plin.placed[0].ops[1].curve == FadeCurve.Linear
+    assert plin.placed[0].ops[0].dir == -1
+    assert plin.placed[0].ops[1].dir == 1
+    assert plin.placed[1].ops[0].curve == FadeCurve.Linear
+    assert plin.placed[1].ops[0].dir == 1
+    assert plin.placed[1].ops[1].dir == -1
+}
+
+test "native-plan-contained-lanes-comp-and-same-span" {
+    let clips: [AudioClip] = [
+        AudioClip {
+            id: "outer", asset: "A", anchor: Anchor.Frame { frame: 0 },
+            source_end_frame: Option.Some(1200), lane: Option.Some(0),
+        },
+        AudioClip {
+            id: "inner", asset: "B", anchor: Anchor.Frame { frame: 100 },
+            source_end_frame: Option.Some(1000), lane: Option.Some(1),
+        },
+    ]
+    let plan = must_plan(move plan_audio_track("t", clips, 48000, |_a: str| -> Option<AudioSourceInfo> { info_all("") }, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }, [], 0))
+    let outer = plan.placed[0]
+    let inner = plan.placed[1]
+    assert outer.start == 0 && outer.end == 1200
+    assert inner.start == 100 && inner.end == 1100
+    assert outer.ops.len() == 3u64
+    assert inner.ops.len() == 2u64
+    assert outer.ops[0].duck && outer.ops[0].lo == 580 && outer.ops[0].hi == 620
+    assert outer.ops[1].lo == 100 && outer.ops[1].hi == 580 && outer.ops[1].dir == -1
+    assert outer.ops[2].lo == 620 && outer.ops[2].hi == 1100 && outer.ops[2].dir == 1
+    assert inner.ops[0].lo == 100 && inner.ops[0].hi == 580 && inner.ops[0].dir == 1
+    assert inner.ops[1].lo == 620 && inner.ops[1].hi == 1100 && inner.ops[1].dir == -1
+    assert env_at(outer, 600).to_bits() == 0.0f32.to_bits()
+    assert env_at(outer, 50).to_bits() == 1.0f32.to_bits()
+    assert env_at(inner, 600).to_bits() != 0.0f32.to_bits()
+    let low: [AudioClip] = [
+        AudioClip {
+            id: "outer", asset: "A", anchor: Anchor.Frame { frame: 0 },
+            source_end_frame: Option.Some(1200), lane: Option.Some(1),
+        },
+        AudioClip {
+            id: "inner", asset: "B", anchor: Anchor.Frame { frame: 100 },
+            source_end_frame: Option.Some(1000), lane: Option.Some(0),
+        },
+    ]
+    let plow = must_plan(move plan_audio_track("t", low, 48000, |_a: str| -> Option<AudioSourceInfo> { info_all("") }, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }, [], 0))
+    assert plow.placed[0].ops.len() == 0u64
+    assert plow.placed[1].ops.len() == 1u64
+    assert plow.placed[1].ops[0].duck
+    assert env_at(plow.placed[1], 500).to_bits() == 0.0f32.to_bits()
+    assert env_at(plow.placed[1], 1099).to_bits() == 0.0f32.to_bits()
+    assert env_at(plow.placed[0], 0).to_bits() == 1.0f32.to_bits()
+    let same: [AudioClip] = [
+        AudioClip {
+            id: "first", asset: "A", anchor: Anchor.Frame { frame: 0 }, source_end_frame: Option.Some(100),
+        },
+        AudioClip {
+            id: "second", asset: "B", anchor: Anchor.Frame { frame: 0 }, source_end_frame: Option.Some(100),
+        },
+    ]
+    let ps = must_plan(move plan_audio_track("t", same, 48000, |_a: str| -> Option<AudioSourceInfo> { info_all("") }, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }, [], 0))
+    assert ps.placed[0].ops.len() == 2u64
+    assert ps.placed[1].ops.len() == 2u64
+    assert ps.placed[0].ops[0].dir == -1 && ps.placed[0].ops[0].lo == 0 && ps.placed[0].ops[0].hi == 50
+    assert ps.placed[0].ops[1].dir == 1 && ps.placed[0].ops[1].lo == 50 && ps.placed[0].ops[1].hi == 100
+    assert ps.placed[1].ops[0].dir == 1 && ps.placed[1].ops[0].lo == 0 && ps.placed[1].ops[0].hi == 50
+    assert ps.placed[1].ops[1].dir == -1 && ps.placed[1].ops[1].lo == 50 && ps.placed[1].ops[1].hi == 100
+    assert env_at(ps.placed[0], 0).to_bits() == fade_shape(FadeCurve.EqualPower, 1.0 - 0.5 / 50.0).to_f32().to_bits()
+    assert env_at(ps.placed[1], 0).to_bits() == fade_shape(FadeCurve.EqualPower, 0.5 / 50.0).to_f32().to_bits()
+}
+
+test "native-plan-tiny-overlap-x-min-one-and-fades-clamped" {
+    let clips: [AudioClip] = [
+        AudioClip {
+            id: "o", asset: "A", anchor: Anchor.Frame { frame: 0 }, source_end_frame: Option.Some(200),
+        },
+        AudioClip {
+            id: "i", asset: "B", anchor: Anchor.Frame { frame: 100 }, source_end_frame: Option.Some(2), lane: Option.Some(2),
+        },
+    ]
+    let plan = must_plan(move plan_audio_track("t", clips, 10, |_a: str| -> Option<AudioSourceInfo> { Option.Some(AudioSourceInfo { frames: 200000, rate: 10 }) }, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }, [], 0))
+    let o = plan.placed[0]
+    let i = plan.placed[1]
+    assert o.ops.len() == 2u64
+    assert i.ops.len() == 2u64
+    assert o.ops[0].lo == 100 && o.ops[0].hi == 101 && o.ops[0].dir == -1
+    assert o.ops[1].lo == 101 && o.ops[1].hi == 102 && o.ops[1].dir == 1
+    assert i.ops[0].lo == 100 && i.ops[0].hi == 101 && i.ops[0].dir == 1
+    assert i.ops[1].lo == 101 && i.ops[1].hi == 102 && i.ops[1].dir == -1
+    let f: [AudioClip] = [
+        AudioClip {
+            id: "f", asset: "A", anchor: Anchor.Frame { frame: 10 },
+            source_end_frame: Option.Some(20), fade_in_frames: Option.Some(50),
+            fade_out_frames: Option.Some(30), fade_curve: Option.Some(FadeCurve.Linear),
+        },
+    ]
+    let pf = must_plan(move plan_audio_track("t", f, 48000, |_a: str| -> Option<AudioSourceInfo> { info_all("") }, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }, [], 0))
+    let p = pf.placed[0]
+    assert p.fi == 20 && p.fo == 20 && p.out_frames == 20
+    assert env_at(p, 10).to_bits() == 0.0f32.to_bits()
+    assert env_at(p, 29).to_bits() == 0.0f32.to_bits()
+    let e10 = ((10.0f64 / 20.0) * (9.0f64 / 20.0)).to_f32()
+    assert env_at(p, 20).to_bits() == e10.to_bits()
+}
+
+test "native-plan-reverse-index-gain-muted-delay-and-order" {
+    let clips: [AudioClip] = [
+        AudioClip {
+            id: "c", asset: "A", anchor: Anchor.Frame { frame: 100 },
+            source_start_frame: Option.Some(10), source_end_frame: Option.Some(60),
+            reverse: true, gain_db: Option.Some(-6.0206),
+        },
+    ]
+    let plan = must_plan(move plan_audio_track("t", clips, 48000, |_a: str| -> Option<AudioSourceInfo> { info_all("") }, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }, [], 0))
+    let p = plan.placed[0]
+    assert p.start == 100 && p.end == 150 && p.out_frames == 50
+    assert p.src_from == 10 && p.src_to == 60
+    assert p.gain.to_bits() == std.f64.pow(10.0, -6.0206 / 20.0).to_f32().to_bits()
+    assert p.gain.to_f64() > 0.4999 && p.gain.to_f64() < 0.5001
+    assert body_source_index(p, 100) == 49
+    assert body_source_index(p, 125) == 24
+    assert body_source_index(p, 149) == 0
+    assert env_at(p, 100).to_bits() == p.gain.to_bits()
+    let fwd: [AudioClip] = [
+        AudioClip {
+            id: "f", asset: "A", anchor: Anchor.Frame { frame: 100 },
+            source_start_frame: Option.Some(10), source_end_frame: Option.Some(60),
+        },
+    ]
+    let pf = must_plan(move plan_audio_track("t", fwd, 48000, |_a: str| -> Option<AudioSourceInfo> { info_all("") }, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }, [], 0))
+    let q = pf.placed[0]
+    assert body_source_index(q, 100) == 0
+    assert body_source_index(q, 149) == 49
+    let muted: [AudioClip] = [
+        AudioClip {
+            id: "m", asset: "DEAD", anchor: Anchor.Frame { frame: 0 }, muted: true,
+        },
+    ]
+    let pm = must_plan_opt(move plan_audio_track("t", muted, 48000, |_a: str| -> Option<AudioSourceInfo> { Option.None }, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }, [], 0))
+    match pm {
+        .None => assert true,
+        .Some(_) => assert false,
+    }
+    let miss: [AudioClip] = [
+        AudioClip { id: "c", asset: "DEAD", anchor: Anchor.Frame { frame: 0 } },
+    ]
+    assert plan_err(plan_audio_track("trk", miss, 48000, |_a: str| -> Option<AudioSourceInfo> { Option.None }, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }, [], 0)) == "Missing audio asset DEAD for clip c on track trk"
+    let ord: [AudioClip] = [
+        clip_frame("late", "A", 100),
+        clip_frame("early0", "A", 0),
+        clip_frame("early1", "B", 0),
+    ]
+    let po = must_plan(move plan_audio_track("t", ord, 48000, |_a: str| -> Option<AudioSourceInfo> { AudioSourceInfo { frames: 50, rate: 48000 }; Option.Some(AudioSourceInfo { frames: 50, rate: 48000 }) }, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }, [], 500))
+    assert po.start == 500 && po.end == 650
+    assert po.placed[0].id == "late" && po.placed[0].start == 600
+    assert po.placed[1].start == 500 && po.placed[2].start == 500
+    assert po.render_order[0] == 1u64 && po.render_order[1] == 2u64 && po.render_order[2] == 0u64
+    let earr: [AudioClip] = [
+        clip_frame("a", "A", 1000),
+        clip_frame("b", "A", 2000),
+        AudioClip { id: "m", asset: "DEAD", anchor: Anchor.Frame { frame: 9999 }, muted: true },
+    ]
+    let end = must_end(audio_track_end(earr, 48000, |_a: str| -> Option<AudioSourceInfo> { info100() }, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }))
+    assert end == 2100
+    let none_end: [AudioClip] = [
+        AudioClip { id: "m", asset: "A", anchor: Anchor.Frame { frame: 0 }, muted: true },
+    ]
+    let e0 = must_end(audio_track_end(none_end, 48000, |_a: str| -> Option<AudioSourceInfo> { info100() }, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) }))
+    assert e0 == 0
+    let bad: [AudioClip] = [
+        AudioClip { id: "x", asset: "A", anchor: Anchor.Frame { frame: 0 }, source_end_frame: Option.Some(500) },
+    ]
+    assert end_err(audio_track_end(bad, 48000, |_a: str| -> Option<AudioSourceInfo> { info100() }, |t: i64| -> i64 { t2f_linear(t) }, |f: i64| -> i64 { f2t_linear(f) })) == "audio clip x: sourceEndFrame 500 is past the end of the asset"
+}
+
+test "native-env-multiple-ops-and-duck-precedence" {
+    let ops: Vec<EnvOp> = Vec.new()
+    ops.push(EnvOp { lo: 10, hi: 20, from: 10, len: 10, duck: false, dir: 1, curve: FadeCurve.Linear })
+    ops.push(EnvOp { lo: 12, hi: 14, from: 12, len: 2, duck: true, dir: 1, curve: FadeCurve.Linear })
+    ops.push(EnvOp { lo: 14, hi: 20, from: 14, len: 6, duck: false, dir: -1, curve: FadeCurve.Linear })
+    let p = Placed {
+        id: "p", asset: "a", order: 0, lane: 0, start: 0, end: 50,
+        gain: 0.5f32, curve: FadeCurve.EqualPower, fi: 10, fo: 10,
+        out_frames: 50, reverse: false, src_from: 0, src_to: 50,
+        warp_map: Option.None, ops,
+    }
+    let k_before = 5
+    let e1 = (0.5f64 * fade_shape(FadeCurve.EqualPower, 5.0 / 10.0)).to_f32()
+    assert env_at(p, k_before).to_bits() == e1.to_bits()
+    assert env_at(p, 13).to_bits() == 0.0f32.to_bits()
+    assert env_at(p, 12).to_bits() == 0.0f32.to_bits()
+    let op1_14 = (0.5f64 * fade_shape(FadeCurve.Linear, 4.5 / 10.0)).to_f32().to_f64()
+    let e_after = (op1_14 * fade_shape(FadeCurve.Linear, 1.0 - 0.5 / 6.0)).to_f32()
+    assert env_at(p, 14).to_bits() == e_after.to_bits()
+    let op1_16 = (0.5f64 * fade_shape(FadeCurve.Linear, 6.5 / 10.0)).to_f32().to_f64()
+    let e16 = (op1_16 * fade_shape(FadeCurve.Linear, 1.0 - 2.5 / 6.0)).to_f32()
+    assert env_at(p, 16).to_bits() == e16.to_bits()
+    assert env_at(p, 49).to_bits() == 0.0f32.to_bits()
+    assert env_at(p, 0).to_bits() == 0.0f32.to_bits()
+    let simple: Vec<EnvOp> = Vec.new()
+    let sp = Placed {
+        id: "s", asset: "a", order: 0, lane: 0, start: 0, end: 50,
+        gain: 0.5f32, curve: FadeCurve.EqualPower, fi: 0, fo: 0,
+        out_frames: 50, reverse: false, src_from: 0, src_to: 50,
+        warp_map: Option.None, ops: simple,
+    }
+    assert env_at(sp, 17).to_bits() == sp.gain.to_bits()
+}
+
+test "native-clips-warp-sums-and-markers-reject-overflow" {
+    let asset = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let tick_clip = AudioClip {
+        id: "c", asset: asset.clone(), anchor: Anchor.Tick { tick: 268435445 },
+        warp: Option.Some(WarpSpec { mode: WarpMode.Beats, target_ticks: Option.Some(100), pitch_st: Option.None, formant_preserve: Option.None, warp_markers: [] }),
+    }
+    let r = clip_span(tick_clip, 48000, Option.Some(AudioSourceInfo { frames: 48000, rate: 48000 }), |t: i64| -> i64 { t * 25 }, f2t_linear)
+    assert span_err(r) == "tick must be an integer in 0..268435455"
+    let marker_clip = AudioClip {
+        id: "c", asset: asset.clone(), anchor: Anchor.Tick { tick: 0 },
+        warp: Option.Some(WarpSpec { mode: WarpMode.Beats, target_ticks: Option.Some(2000), pitch_st: Option.None, formant_preserve: Option.None, warp_markers: [
+            WarpMarker { source_sec: 0.1, beat: 500000000.0 },
+        ] }),
+    }
+    let span = must_span(clip_span(marker_clip, 48000, Option.Some(AudioSourceInfo { frames: 48000, rate: 48000 }), |t: i64| -> i64 { t * 25 }, f2t_linear))
+    assert span.out_frames == 50000
+    let wm = clip_warp_map_checked(marker_clip, 48000, span, |t: i64| -> i64 {
+        assert t >= 0 && t <= 268435455
+        t * 25
+    }, f2t_linear, [])
+    match wm {
+        .Err(e) => assert e == "tick must be an integer in 0..268435455",
+        .Ok(_) => assert false,
+    }
+    let frame_clip = AudioClip { id: "c", asset: asset.clone(), anchor: Anchor.Frame { frame: 9007199254739991 }, source_end_frame: Option.Some(2000) }
+    let end = must_end(audio_track_end([frame_clip], 48000, |_a: str| -> Option<AudioSourceInfo> { Option.None }, t2f_linear, f2t_linear))
+    assert end == 9007199254741991
+    let extreme = AudioClip { id: "c", asset: asset, anchor: Anchor.Frame { frame: 9223372036854775807 }, source_end_frame: Option.Some(100) }
+    let end2 = must_end(audio_track_end([extreme], 48000, |_a: str| -> Option<AudioSourceInfo> { Option.None }, t2f_linear, f2t_linear))
+    assert end2 == 9223372036854775807
+}

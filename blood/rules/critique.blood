@@ -1,0 +1,585 @@
+namespace rules
+
+const MAX_EVENTS: u64 = 200000
+const STRUM_WINDOW_SECONDS: f64 = 0.045
+const STRUM_PLACEMENTS: u64 = 64
+const CHARACTER_PARAMS: [str; 25] = ["waveform", "filterMode", "lfoDest", "lfoShape", "algorithm", "mode",
+    "osc2Wave", "osc2Level", "osc2DetuneCents", "unisonVoices", "unisonDetuneCents",
+    "unisonSpread", "subLevel", "noiseLevel", "noise", "filterEnvAmount",
+    "lfoAmount", "pitchEnvAmount", "pitchDrop", "morph", "drive", "driveDb",
+    "bits", "downsample", "reverse"]
+
+priv struct Ev {
+    track: str,
+    pattern: str,
+    at: i64,
+    pitch: i64,
+    velocity: i64,
+    duration: i64,
+}
+
+priv struct TrackRow {
+    id: str,
+    mute: bool,
+    solo: bool,
+    output: str,
+    clips: std.json.Value,
+    audio_clips: std.json.Value,
+}
+
+priv struct PatternRow {
+    id: str,
+    length: i64,
+    at: u64,
+    note_count: u64,
+}
+
+@derive(Copy)
+priv struct MeterRun {
+    at_tick: i64,
+    ticks_per_bar: i64,
+    start_bar: i64,
+}
+
+@derive(Copy)
+priv struct TempoPoint {
+    at_tick: i64,
+    bpm: f64,
+    linear: bool,
+}
+
+priv struct Edge {
+    from: str,
+    to: str,
+}
+
+priv struct DeviceOwner {
+    id: str,
+    owner: str,
+}
+
+priv struct Audibility {
+    tracks: Vec<str>,
+    devices: Vec<str>,
+    reasons: Vec<DeviceOwner>,
+}
+
+priv struct ParamDiff {
+    changed: Vec<str>,
+    character: Vec<str>,
+}
+
+priv struct DslDesc {
+    kind: str,
+    names: Vec<str>,
+    defaults: Vec<f64>,
+}
+
+priv struct PatchRow {
+    name: str,
+    source: str,
+    norm: str,
+}
+
+priv struct BarRow {
+    bar: i64,
+    tracks: Vec<str>,
+    hits: Vec<Vec<i64>>,
+}
+
+priv struct BarSig {
+    bar: i64,
+    items: Vec<str>,
+}
+
+priv struct BlockCount {
+    key: str,
+    starts: Vec<i64>,
+}
+
+priv struct RunRow {
+    start: i64,
+    end: i64,
+    key: str,
+}
+
+priv fn abs_f(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn round_i(x: f64) -> i64 {
+    std.f64.floor(x + 0.5).to_i64()
+}
+
+priv fn cmp_str(a: str, b: str) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+priv fn index_of(xs: Vec<str>, s: str) -> Option<u64> {
+    for i in 0..xs.len() {
+        if xs[i] == s { return .Some(i) }
+    }
+    .None
+}
+
+priv fn add_unique(mut xs: Vec<str>, s: str) {
+    match index_of(xs.clone(), s) {
+        .Some(_) => {}
+        .None => xs.push(s.clone()),
+    }
+}
+
+priv fn has_str(xs: Vec<str>, s: str) -> bool {
+    index_of(xs, s) is .Some
+}
+
+priv fn nonempty_text(v: std.json.Value) -> bool {
+    match v {
+        .Str { value } => value.trim().len() > 0,
+        _ => false,
+    }
+}
+
+priv fn text_trim(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.trim(),
+        _ => "",
+    }
+}
+
+priv fn json_rows(v: std.json.Value) -> Vec<view std.json.Value> {
+    let out: Vec<view std.json.Value> = Vec.new()
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                match v.at_view(i) {
+                    .Some(item) => out.push(move item),
+                    .None => {},
+                }
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+priv fn build_tracks(score: std.json.Value) -> Vec<TrackRow> {
+    let out: Vec<TrackRow> = Vec.new()
+    for t in json_rows(jv(score, "tracks", NIL)) {
+        let output: str = match jv(t, "output", NIL) {
+            .Str { value } => value.clone(),
+            _ => "premaster",
+        }
+        out.push(TrackRow {
+            id: jtext(jv(t, "id", NIL)),
+            mute: jbool(jv(t, "mute", NIL)),
+            solo: jbool(jv(t, "solo", NIL)),
+            output: output,
+            clips: jv(t, "clips", NIL).to_owned(),
+            audio_clips: jv(t, "audioClips", NIL).to_owned(),
+        })
+    }
+    out
+}
+
+priv fn build_patterns(score: std.json.Value) -> Vec<PatternRow> {
+    let out: Vec<PatternRow> = Vec.new()
+    let rows: Vec<view std.json.Value> = json_rows(jv(score, "patterns", NIL))
+    for i in 0..rows.len() {
+        let p: view std.json.Value = rows[i]
+        let notes: view std.json.Value = jv(p, "notes", NIL)
+        out.push(PatternRow {
+            id: jtext(jv(p, "id", NIL)),
+            length: jint(jv(p, "length", NIL)),
+            at: i,
+            note_count: list_len(notes),
+        })
+    }
+    out
+}
+
+priv fn pattern_notes(score: std.json.Value, at: u64) -> view std.json.Value from score {
+    match score.get_view("patterns") {
+        .Some(list) => match list.at_view(at) {
+            .Some(p) => match p.get_view("notes") {
+                .Some(n) => n,
+                .None => score,
+            },
+            .None => score,
+        },
+        .None => score,
+    }
+}
+
+priv fn find_pattern(patterns: Vec<PatternRow>, id: str) -> Option<PatternRow> {
+    for i in 0..patterns.len() {
+        if patterns[i].id == id { return .Some(patterns[i].clone()) }
+    }
+    .None
+}
+
+priv fn track_has_notes(track: TrackRow, patterns: Vec<PatternRow>) -> bool {
+    match track.audio_clips {
+        .List { items } => {
+            for i in 0..items.len() {
+                if !jbool(jv(items.get(i).clone(), "muted", NIL)) { return true }
+            }
+        },
+        _ => {}
+    }
+    match track.clips {
+        .List { items } => {
+            for i in 0..items.len() {
+                let c: std.json.Value = items.get(i).clone()
+                if jnum(jv(c, "repeats", NIL)) > 0.0 {
+                    let pid: str = jtext(jv(c, "pattern", NIL))
+                    match find_pattern(patterns, pid) {
+                        .Some(p) => if p.note_count > 0 { return true },
+                        .None => {}
+                    }
+                }
+            }
+        },
+        _ => {}
+    }
+    false
+}
+
+priv fn track_silent_reason(track: TrackRow, patterns: Vec<PatternRow>, any_solo: bool) -> Option<str> {
+    if track.mute { return .Some("track muted") }
+    if any_solo && !track.solo { return .Some("track soloed out") }
+    if !track_has_notes(track, patterns) { return .Some("track has no notes") }
+    .None
+}
+
+priv fn node_has(nodes: Vec<str>, id: str) -> bool {
+    has_str(nodes, id)
+}
+
+priv fn add_edge(mut edges: Vec<Edge>, from: str, to: str, nodes: Vec<str>) {
+    if !node_has(nodes, from) || !node_has(nodes, to) || from == to { return }
+    for i in 0..edges.len() {
+        if edges[i].from == from && edges[i].to == to { return }
+    }
+    edges.push(Edge { from: from.clone(), to: to.clone() })
+}
+
+priv fn track_find(tracks: Vec<TrackRow>, id: str) -> Option<TrackRow> {
+    for i in 0..tracks.len() {
+        if tracks[i].id == id { return .Some(tracks[i].clone()) }
+    }
+    .None
+}
+
+priv fn analyse_audibility(score: std.json.Value) -> Audibility {
+    let tracks: Vec<TrackRow> = build_tracks(score)
+    let patterns: Vec<PatternRow> = build_patterns(score)
+    let nodes: Vec<str> = Vec.new()
+    nodes.push("premaster")
+    nodes.push("master")
+    for i in 0..tracks.len() { add_unique(mut nodes, tracks[i].id.clone()) }
+    for b in json_rows(jv(score, "buses", NIL)) { add_unique(mut nodes, jtext(jv(b, "id", NIL))) }
+    for r in json_rows(jv(score, "returns", NIL)) { add_unique(mut nodes, jtext(jv(r, "id", NIL))) }
+    let edges: Vec<Edge> = Vec.new()
+    for i in 0..tracks.len() { add_edge(mut edges, tracks[i].id.clone(), tracks[i].output.clone(), nodes) }
+    for b in json_rows(jv(score, "buses", NIL)) {
+        match jv(b, "output", NIL) {
+            .Str { value } => add_edge(mut edges, jtext(jv(b, "id", NIL)), value.clone(), nodes),
+            _ => {}
+        }
+    }
+    for r in json_rows(jv(score, "returns", NIL)) {
+        match jv(r, "output", NIL) {
+            .Str { value } => add_edge(mut edges, jtext(jv(r, "id", NIL)), value.clone(), nodes),
+            _ => {}
+        }
+    }
+    add_edge(mut edges, "premaster", "master", nodes)
+    for s in json_rows(jv(score, "sends", NIL)) {
+        add_edge(mut edges, jtext(jv(s, "from", NIL)), jtext(jv(s, "to", NIL)), nodes)
+    }
+    let any_solo: bool = false
+    for i in 0..tracks.len() { if tracks[i].solo { any_solo = true } }
+    let live: Vec<str> = Vec.new()
+    let queue: Vec<str> = Vec.new()
+    for i in 0..tracks.len() {
+        let t: TrackRow = tracks[i].clone()
+        match track_silent_reason(t, patterns, any_solo) {
+            .Some(_) => {}
+            .None => {
+                if !has_str(live, t.id) {
+                    live.push(t.id.clone())
+                    queue.push(t.id.clone())
+                }
+            },
+        }
+    }
+    let qpos: u64 = 0
+    while qpos < queue.len() {
+        let cur: str = queue[qpos].clone()
+        qpos += 1
+        for i in 0..edges.len() {
+            if edges[i].from != cur { continue }
+            let to: str = edges[i].to.clone()
+            if has_str(live, to.clone()) { continue }
+            match track_find(tracks, to.clone()) {
+                .Some(tt) => {
+                    if tt.mute || (any_solo && !tt.solo) { continue }
+                },
+                .None => {}
+            }
+            live.push(to.clone())
+            queue.push(to.clone())
+        }
+    }
+    let reach: Vec<str> = Vec.new()
+    reach.push("master")
+    let rqpos: u64 = 0
+    while rqpos < reach.len() {
+        let cur: str = reach[rqpos].clone()
+        rqpos += 1
+        for i in 0..edges.len() {
+            if edges[i].to != cur { continue }
+            let from: str = edges[i].from.clone()
+            if !has_str(reach, from.clone()) {
+                reach.push(from.clone())
+            }
+        }
+    }
+    let audible_tracks: Vec<str> = Vec.new()
+    for i in 0..tracks.len() {
+        if has_str(live, tracks[i].id.clone()) && has_str(reach, tracks[i].id.clone()) {
+            audible_tracks.push(tracks[i].id.clone())
+        }
+    }
+    let owners: Vec<DeviceOwner> = Vec.new()
+    for c in json_rows(jv(score, "chains", NIL)) {
+        let owner: str = jtext(jv(c, "owner", NIL))
+        for id in json_rows(jv(c, "order", NIL)) {
+            let did: str = jtext(id)
+            let mut_existing: bool = false
+            for k in 0..owners.len() { if owners[k].id == did { mut_existing = true } }
+            if !mut_existing { owners.push(DeviceOwner { id: did, owner: owner.clone() }) }
+        }
+    }
+    let devices: Vec<str> = Vec.new()
+    let reasons: Vec<DeviceOwner> = Vec.new()
+    for d in json_rows(jv(score, "devices", NIL)) {
+        let did: str = jtext(jv(d, "id", NIL))
+        let owner: Option<str> = {
+            let found: Option<str> = .None
+            for k in 0..owners.len() { if owners[k].id == did { found = .Some(owners[k].owner.clone()) } }
+            found
+        }
+        match owner {
+            .None => {
+                reasons.push(DeviceOwner { id: did, owner: "not in any chain" })
+            },
+            .Some(own) => {
+                if !node_has(nodes, own.clone()) {
+                    reasons.push(DeviceOwner { id: did, owner: "chain owner ${own} does not exist" })
+                } else if !has_str(live, own.clone()) {
+                    let why: str = match track_find(tracks, own.clone()) {
+                        .Some(tr) => match track_silent_reason(tr, patterns, any_solo) {
+                            .Some(w) => w,
+                            .None => "owner ${own} receives no audible signal",
+                        },
+                        .None => "owner ${own} receives no audible signal",
+                    }
+                    reasons.push(DeviceOwner { id: did, owner: why })
+                } else if !has_str(reach, own.clone()) {
+                    reasons.push(DeviceOwner { id: did, owner: "owner ${own} is not routed to master" })
+                } else {
+                    devices.push(did.clone())
+                    reasons.push(DeviceOwner { id: did, owner: "audible via ${own}" })
+                }
+            },
+        }
+    }
+    Audibility { tracks: audible_tracks, devices: devices, reasons: reasons }
+}
+
+priv fn expand_events(score: std.json.Value, audible: Vec<str>, patterns: Vec<PatternRow>) -> Vec<Ev> {
+    let evs: Vec<Ev> = Vec.new()
+    for t in json_rows(jv(score, "tracks", NIL)) {
+        let tid: str = jtext(jv(t, "id", NIL))
+        if !has_str(audible, tid.clone()) { continue }
+        for clip in json_rows(jv(t, "clips", NIL)) {
+            let pid: str = jtext(jv(clip, "pattern", NIL))
+            let pat: PatternRow = match find_pattern(patterns, pid.clone()) {
+                .Some(p) => p,
+                .None => continue,
+            }
+            let rep_raw: f64 = jnum(jv(clip, "repeats", NIL))
+            let repeats: i64 = if rep_raw > 0.0 { std.f64.floor(rep_raw).to_i64() } else { 0 }
+            let transpose: i64 = jint(jv(clip, "transpose", NIL))
+            let clip_at: i64 = jint(jv(clip, "at", NIL))
+            let mut_r: i64 = 0
+            while mut_r < repeats && evs.len() < MAX_EVENTS {
+                let base: i64 = clip_at + mut_r * pat.length
+                let notes: Vec<view std.json.Value> = json_rows(pattern_notes(score, pat.at))
+                for ni in 0..notes.len() {
+                    let n: view std.json.Value = notes[ni]
+                    evs.push(Ev {
+                        track: tid.clone(),
+                        pattern: pat.id.clone(),
+                        at: base + jint(jv(n, "at", NIL)),
+                        pitch: jint(jv(n, "pitch", NIL)) + transpose,
+                        velocity: jint(jv(n, "velocity", NIL)),
+                        duration: jint(jv(n, "duration", NIL)),
+                    })
+                    if evs.len() >= MAX_EVENTS { break }
+                }
+                mut_r += 1
+            }
+        }
+    }
+    evs
+}
+
+priv fn meter_runs(score: std.json.Value) -> Vec<MeterRun> {
+    let out: Vec<MeterRun> = Vec.new()
+    let map: Vec<view std.json.Value> = json_rows(jv(score, "meterMap", NIL))
+    if map.len() == 0 {
+        out.push(MeterRun { at_tick: 0, ticks_per_bar: 3840, start_bar: 1 })
+        return out
+    }
+    let points: Vec<std.json.Value> = Vec.new()
+    let first_tick: i64 = jint(jv(map[0], "atTick", NIL))
+    if first_tick > 0 {
+        points.push(std.json.Value.parse("{\"atTick\":0,\"numerator\":4,\"denominator\":4}") ?? .Null)
+    }
+    for i in 0..map.len() { points.push(map[i].to_owned()) }
+    for i in 0..points.len() {
+        let p: view std.json.Value = points[i]
+        let at: i64 = jint(jv(p, "atTick", NIL))
+        let num: i64 = jint(jv(p, "numerator", NIL))
+        let den: i64 = jint(jv(p, "denominator", NIL))
+        let tpb: i64 = if den > 0 { (num * 3840) / den } else { 3840 }
+        let mut_start: i64 = 1
+        if i > 0 {
+            let prev: MeterRun = out[i - 1]
+            mut_start = prev.start_bar + (at - prev.at_tick) / prev.ticks_per_bar
+        }
+        out.push(MeterRun { at_tick: at, ticks_per_bar: tpb, start_bar: mut_start })
+    }
+    out
+}
+
+priv fn bar_start_tick(bar: i64, runs: Vec<MeterRun>) -> i64 {
+    let idx: u64 = 0
+    for i in 0..runs.len() {
+        if runs[i].start_bar <= bar { idx = i } else { break }
+    }
+    let r: MeterRun = runs[idx]
+    r.at_tick + (bar - r.start_bar) * r.ticks_per_bar
+}
+
+priv fn bar_at_tick(tick: i64, runs: Vec<MeterRun>) -> i64 {
+    let idx: u64 = 0
+    for i in 0..runs.len() {
+        if runs[i].at_tick <= tick { idx = i } else { break }
+    }
+    let r: MeterRun = runs[idx]
+    r.start_bar + (tick - r.at_tick) / r.ticks_per_bar
+}
+
+priv fn tempo_points(score: std.json.Value) -> Vec<TempoPoint> {
+    let out: Vec<TempoPoint> = Vec.new()
+    let bpm: f64 = match jv(score, "bpm", NIL).as_f64() {
+        .Some(x) => x,
+        .None => 120.0,
+    }
+    let map: Vec<view std.json.Value> = json_rows(jv(score, "tempoMap", NIL))
+    if map.len() == 0 {
+        out.push(TempoPoint { at_tick: 0, bpm: bpm, linear: false })
+        return out
+    }
+    if jint(jv(map[0], "atTick", NIL)) > 0 {
+        out.push(TempoPoint { at_tick: 0, bpm: bpm, linear: false })
+    }
+    for i in 0..map.len() {
+        let p: view std.json.Value = map[i]
+        out.push(TempoPoint {
+            at_tick: jint(jv(p, "atTick", NIL)),
+            bpm: jnum(jv(p, "bpm", NIL)),
+            linear: jtext(jv(p, "curve", NIL)) == "linear",
+        })
+    }
+    out
+}
+
+pub fn score_tick_to_seconds(tick: i64, score: std.json.Value) -> f64 {
+    seconds_at(tick, tempo_points(score))
+}
+
+priv fn seconds_at(tick: i64, segs: Vec<TempoPoint>) -> f64 {
+    let seconds: f64 = 0.0
+    for i in 0..segs.len() {
+        let seg: TempoPoint = segs[i]
+        if i + 1 < segs.len() {
+            let next: TempoPoint = segs[i + 1]
+            if tick > next.at_tick {
+                let len: f64 = (next.at_tick - seg.at_tick).to_f64()
+                if seg.linear && next.bpm != seg.bpm {
+                    seconds = seconds + (60.0 / 960.0) * (len / (next.bpm - seg.bpm)) * std.f64.ln(next.bpm / seg.bpm)
+                } else {
+                    seconds = seconds + (60.0 / 960.0) * (len / seg.bpm)
+                }
+                continue
+            }
+            let span: f64 = if tick > seg.at_tick { (tick - seg.at_tick).to_f64() } else { 0.0 }
+            if seg.linear && next.bpm != seg.bpm {
+                let bpm_at: f64 = seg.bpm + (next.bpm - seg.bpm) * (span / (next.at_tick - seg.at_tick).to_f64())
+                seconds = seconds + (60.0 / 960.0) * ((next.at_tick - seg.at_tick).to_f64() / (next.bpm - seg.bpm)) * std.f64.ln(bpm_at / seg.bpm)
+            } else {
+                seconds = seconds + (60.0 / 960.0) * (span / seg.bpm)
+            }
+            return seconds
+        }
+        let span: f64 = if tick > seg.at_tick { (tick - seg.at_tick).to_f64() } else { 0.0 }
+        seconds = seconds + (60.0 / 960.0) * (span / seg.bpm)
+    }
+    seconds
+}
+
+priv fn clamped_seconds(tick: i64, segs: Vec<TempoPoint>) -> f64 {
+    let t: i64 = if tick < 0 { 0 } else if tick > MAX_TICK { MAX_TICK } else { tick }
+    seconds_at(t, segs)
+}
+
+priv fn track_vel_index(ids: Vec<str>, id: str) -> Option<u64> {
+    index_of(ids, id)
+}
+
+priv fn push_check(mut checks: buf<std.json.Value>, id: str, status: str, evidence: str, suggestion: str) {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("id", .Str { value: id.clone() })
+    o.push("status", .Str { value: status.clone() })
+    o.push("evidence", .Str { value: evidence.clone() })
+    o.push("suggestion", .Str { value: suggestion.clone() })
+    checks.push(o.finish())
+}
+
+priv fn sorted_unique(vals: Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = vals.clone()
+    if out.len() < 2 { return out }
+    for i in 1..out.len() {
+        let x: i64 = out[i]
+        let j: i64 = i.to_i64() - 1
+        while j >= 0 && out[j.to_u64()] > x {
+            out[(j + 1i64).to_u64()] = out[j.to_u64()]
+            j = j - 1
+        }
+        let at_j: u64 = if j < 0 { 0 } else { j.to_u64() + 1 }
+        out[at_j] = x
+    }
+    out
+}
+
+priv fn find_bar(mut bars: Vec<BarRow>, bar: i64) -> Option<u64> {
+    for i in 0..bars.len() {
+        if bars[i].bar == bar { return .Some(i) }
+    }
+    .None
+}

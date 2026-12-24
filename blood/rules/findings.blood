@@ -1,0 +1,325 @@
+namespace rules
+
+priv const FINDING_RANK_REPAIR: i64 = 0
+priv const FINDING_RANK_INVESTIGATE: i64 = 1
+priv const FINDING_RANK_CONTEXT: i64 = 2
+
+priv fn priority_rank(p: str) -> i64 {
+    if p == "repair" { FINDING_RANK_REPAIR }
+    else if p == "investigate" { FINDING_RANK_INVESTIGATE }
+    else { FINDING_RANK_CONTEXT }
+}
+
+priv fn finding_make(id: str, priority: str, observation: str, evidence: std.json.Value, investigate: str, next_tools: Vec<str>, rules_value: Option<std.json.Value>) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("id", .Str { value: id.clone() })
+    o.push("priority", .Str { value: priority.clone() })
+    o.push("observation", .Str { value: observation.clone() })
+    o.push("evidence", evidence)
+    o.push("investigate", .Str { value: investigate.clone() })
+    o.push("nextTools", json_str_list(next_tools))
+    match rules_value {
+        .Some(r) => o.push("rules", r),
+        .None => {}
+    }
+    o.finish()
+}
+
+priv fn str_array_x(items: [str; 3], count: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..count { out.push(items[i].clone()) }
+    out
+}
+
+priv fn sort_findings(move out: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    if out.len() < 2 { return out }
+    for i in 1..out.len() {
+        let cur: std.json.Value = out[i].clone()
+        let cr: i64 = priority_rank(jtext(jv(cur, "priority", NIL)))
+        let j: i64 = i.to_i64() - 1
+        while j >= 0 && priority_rank(jtext(jv(out[j.to_u64()], "priority", NIL))) > cr {
+            out[(j + 1i64).to_u64()] = out[j.to_u64()].clone()
+            j = j - 1
+        }
+        let at_j: u64 = if j < 0 { 0 } else { j.to_u64() + 1 }
+        out[at_j] = move cur
+    }
+    out
+}
+
+pub fn rank_findings_value(value: std.json.Value) -> Result<std.json.Value, str> {
+    let items: Vec<view std.json.Value> = match value {
+        .List { .. } => json_rows(value.clone()),
+        .Object { .. } => json_rows(jv(value, "findings", NIL)),
+        _ => return .Err("INVALID_ARGUMENT: findings must be an array"),
+    }
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let owned: Vec<std.json.Value> = Vec.new()
+    for i in 0..items.len() { owned.push(items[i].to_owned()) }
+    let sorted: Vec<std.json.Value> = sort_findings(move owned)
+    for i in 0..sorted.len() { out.push(sorted[i].clone()) }
+    .Ok(.List { items: out })
+}
+
+pub fn score_findings(checks_value: std.json.Value) -> Result<std.json.Value, str> {
+    if !(checks_value is .List { .. }) { return .Err("INVALID_ARGUMENT: checks must be an array") }
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for c in json_rows(checks_value.clone()) {
+        let status: str = jtext(jv(c.clone(), "status", NIL))
+        if status != "warn" && status != "fail" { continue }
+        let cid: str = jtext(jv(c.clone(), "id", NIL))
+        let section: bool = cid.starts_with("section-")
+        let priority: str = if section { "investigate" } else { "context" }
+        let ev_o: std.json.ObjectBuilder = std.json.object()
+        ev_o.push("source", .Str { value: if section { "section-role" } else { "score" } })
+        ev_o.push("status", .Str { value: status.clone() })
+        match jv(c.clone(), "context", NIL) {
+            .Object { .. } => ev_o.push("context", jv(c.clone(), "context", NIL)),
+            _ => {}
+        }
+        let tools: [str; 3] = if section { ["impact", "audition", "fingerprint"] } else { ["preflight", "layers", ""] }
+        let tools_vec: Vec<str> = if section { str_array_x(tools, 3) } else { str_array_x(tools, 2) }
+        let rules_v: Option<std.json.Value> = match jv(c.clone(), "rules", NIL) {
+            .List { items } => if items.len() > 0 { .Some(.List { items: items.clone() }) } else { .None },
+            _ => .None,
+        }
+        out.push(finding_make("score-${cid}", priority.clone(), jtext(jv(c.clone(), "evidence", NIL)), ev_o.finish(), jtext(jv(c.clone(), "suggestion", NIL)), tools_vec, rules_v))
+    }
+    .Ok(.List { items: out })
+}
+
+priv fn maybe_rule(rule_id: str, value: Option<f64>, null_triggers: bool, custom: Option<f64>) -> std.json.Value {
+    let v: std.json.Value = match value {
+        .Some(x) => num_value(x),
+        .None => .Null,
+    }
+    let t: std.json.Value = match custom {
+        .Some(x) => num_value(x),
+        .None => .Null,
+    }
+    match judge(rule_id, v, null_triggers, t) {
+        .Ok(e) => e,
+        .Err(_) => .Null,
+    }
+}
+
+pub fn reference_findings(reference: std.json.Value) -> Result<std.json.Value, str> {
+    if !(reference is .Object { .. }) { return .Err("INVALID_ARGUMENT: reference must be a JSON object") }
+    let out: Vec<std.json.Value> = Vec.new()
+    let tone: view std.json.Value = jv(reference.clone(), "tone", NIL)
+    let dynamics: view std.json.Value = jv(reference.clone(), "dynamics", NIL)
+    let stereo: view std.json.Value = jv(reference.clone(), "stereo", NIL)
+    let arc: view std.json.Value = jv(reference.clone(), "arc", NIL)
+    let zones: Vec<view std.json.Value> = json_rows(jv(stereo.clone(), "zones", NIL))
+    for h in json_rows(jv(tone.clone(), "eqHints", NIL)) {
+        let gain: f64 = jnum(jv(h.clone(), "suggestedGainDb", NIL))
+        let delta: f64 = jnum(jv(h.clone(), "measuredDeltaDb", NIL))
+        let strong: std.json.Value = maybe_rule("reference.toneBandStrong", .Some(delta), false, .None)
+        let prio: str = if rule_status(strong.clone()) == "warn" { "investigate" } else { "context" }
+        let from_hz: f64 = jnum(jv(h.clone(), "fromHz", NIL))
+        let to_hz: f64 = jnum(jv(h.clone(), "toHz", NIL))
+        let center: f64 = jnum(jv(h.clone(), "centerHz", NIL))
+        let shape: str = jtext(jv(h.clone(), "shape", NIL))
+        let dir: str = if delta > 0.0 { "more" } else { "less" }
+        let id: str = "reference-tone-${js_number_text(from_hz)}-${js_number_text(to_hz)}"
+        let obs: str = "Mix has ${js_number_text(abs_f_d2(delta))} dB ${dir} energy than the reference at ${js_number_text(from_hz)}-${js_number_text(to_hz)} Hz (level-normalized)."
+        let ev_o: std.json.ObjectBuilder = std.json.object()
+        ev_o.push("hint", h.clone())
+        ev_o.push("tiltDeltaDbPerOctave", jv(tone, "tiltDeltaDbPerOctave", NIL))
+        let inv: str = "Try a ${shape} near ${js_number_text(center)} Hz of about ${js_number_text(gain)} dB on the mix, or find the source layers in that range with mix.bandLeaders. Keep it if the difference is the intent of this mix."
+        let rules_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        rules_arr.push(maybe_rule("reference.toneBand", .Some(delta), false, .None))
+        rules_arr.push(strong)
+        let tools: Vec<str> = Vec.new()
+        tools.push("mix"); tools.push("masking"); tools.push("contribution")
+        out.push(finding_make(id, prio, obs, ev_o.finish(), inv, tools, .Some(.List { items: rules_arr })))
+    }
+    let delta_plr_opt: Option<f64> = joptnum(jv(dynamics.clone(), "deltaPlrDb", NIL))
+    let plr: std.json.Value = maybe_rule("reference.plr", delta_plr_opt, false, .None)
+    match delta_plr_opt {
+        .Some(dp) => if rule_status(plr.clone()) == "warn" {
+            let dense: std.json.Value = maybe_rule("reference.plrDense", .Some(dp), false, .None)
+            let prio: str = if rule_status(dense.clone()) == "warn" { "investigate" } else { "context" }
+            let dir: str = if dp < 0.0 { "lower (denser, more limited)" } else { "higher (more dynamic)" }
+            let obs: str = "Peak-to-loudness ratio is ${js_number_text(abs_f_d2(dp))} dB ${dir} than the reference."
+            let ev_o: std.json.ObjectBuilder = std.json.object()
+            ev_o.push("mixPlrDb", jv(dynamics.clone(), "mixPlrDb", NIL))
+            ev_o.push("refPlrDb", jv(dynamics.clone(), "refPlrDb", NIL))
+            ev_o.push("deltaPlrDb", jv(dynamics.clone(), "deltaPlrDb", NIL))
+            ev_o.push("mixLufs", jv(dynamics.clone(), "mixLufs", NIL))
+            ev_o.push("refLufs", jv(dynamics.clone(), "refLufs", NIL))
+            ev_o.push("deltaLraLu", jv(dynamics.clone(), "deltaLraLu", NIL))
+            let inv: str = if dp < 0.0 {
+                "Check limiter and bus-compressor gain reduction before raising loudness further; compare transients with transients."
+            } else {
+                "A higher PLR leaves loudness headroom; confirm the target loudness before adding limiting."
+            }
+            let rules_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            rules_arr.push(plr.clone()); rules_arr.push(dense)
+            let tools: Vec<str> = Vec.new()
+            tools.push("master"); tools.push("transients"); tools.push("verify")
+            out.push(finding_make("reference-plr", prio, obs, ev_o.finish(), inv, tools, .Some(.List { items: rules_arr })))
+        },
+        .None => {}
+    }
+    if zones.len() > 0 {
+        let sub: std.json.Value = zones[0].to_owned()
+        let corr: std.json.Value = maybe_rule("reference.subCorrelation", joptnum(jv(sub.clone(), "correlation", NIL)), false, .None)
+        let side: std.json.Value = maybe_rule("reference.subSideToMid", joptnum(jv(sub.clone(), "sideToMidDb", NIL)), false, .None)
+        let wider: std.json.Value = maybe_rule("reference.subWiderThanRef", joptnum(jv(sub.clone(), "deltaCorrelation", NIL)), false, .None)
+        if (rule_status(corr.clone()) == "warn" || rule_status(side.clone()) == "warn") && rule_status(wider.clone()) == "warn" {
+            let phase_v: std.json.Value = maybe_rule("reference.subOutOfPhase", joptnum(jv(sub.clone(), "correlation", NIL)), false, .None)
+            let prio: str = if rule_status(phase_v.clone()) == "warn" { "repair" } else { "investigate" }
+            let sc: str = match joptnum(jv(sub.clone(), "correlation", NIL)) { .Some(v) => js_number_text(v), .None => "n/a" }
+            let rc: str = match joptnum(jv(sub.clone(), "refCorrelation", NIL)) { .Some(v) => js_number_text(v), .None => "n/a" }
+            let sm: str = match joptnum(jv(sub.clone(), "sideToMidDb", NIL)) { .Some(v) => js_number_text(v), .None => "n/a" }
+            let obs: str = "Below 120 Hz the mix is wider than the reference (correlation ${sc} vs ${rc}, side/mid ${sm} dB)."
+            let ev_o: std.json.ObjectBuilder = std.json.object()
+            ev_o.push("zone", sub.clone())
+            ev_o.push("condition", .Str { value: "(subCorrelation or subSideToMid) and subWiderThanRef" })
+            let rules_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            rules_arr.push(corr); rules_arr.push(side); rules_arr.push(wider); rules_arr.push(phase_v)
+            let tools: Vec<str> = Vec.new()
+            tools.push("phase"); tools.push("translation"); tools.push("contribution")
+            out.push(finding_make("reference-sub-width", prio, obs, ev_o.finish(), "Sum the sub range to mono (bass and kick above all) and check the mono translation. Wide low frequencies cost headroom and cancel on mono playback.", tools, .Some(.List { items: rules_arr })))
+        }
+    }
+    let start_zone: u64 = if zones.len() > 0 { 1 } else { 0 }
+    for zi in start_zone..zones.len() {
+        let z: view std.json.Value = zones[zi]
+        let delta_opt: Option<f64> = joptnum(jv(z.clone(), "deltaSideToMidDb", NIL))
+        let width: std.json.Value = maybe_rule("reference.zoneWidth", delta_opt, false, .None)
+        match delta_opt {
+            .Some(dz) => if rule_status(width.clone()) == "warn" {
+                let name: str = jtext(jv(z.clone(), "name", NIL))
+                let lo: str = js_number_text(jnum(jv(z.clone(), "loHz", NIL)))
+                let hi: str = js_number_text(jnum(jv(z.clone(), "hiHz", NIL)))
+                let dir: str = if dz > 0.0 { "wider" } else { "narrower" }
+                let obs: str = "${name} (${lo}-${hi} Hz) is ${js_number_text(abs_f_d2(dz))} dB ${dir} than the reference (side/mid)."
+                let ev_o: std.json.ObjectBuilder = std.json.object()
+                ev_o.push("zone", z.clone())
+                let rules_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                rules_arr.push(width)
+                let tools: Vec<str> = Vec.new()
+                tools.push("contribution"); tools.push("translation")
+                out.push(finding_make("reference-width-${name}", "context", obs, ev_o.finish(), "Compare pan pairs, widening effects and the room return in this range against the reference by ear.", tools, .Some(.List { items: rules_arr })))
+            },
+            .None => {}
+        }
+    }
+    let contrast: std.json.Value = maybe_rule("reference.arcContrast", joptnum(jv(arc.clone(), "deltaContrastDb", NIL)), false, .None)
+    let shape: std.json.Value = maybe_rule("reference.arcShape", joptnum(jv(arc.clone(), "envelopeCorrelation", NIL)), false, .None)
+    if rule_status(contrast.clone()) == "warn" || rule_status(shape.clone()) == "warn" {
+        let obs: str = "Loudness arc differs from the reference (contrast ${opt_text(jv(arc.clone(), "mixContrastDb", NIL))} vs ${opt_text(jv(arc.clone(), "refContrastDb", NIL))} dB, envelope correlation ${opt_text(jv(arc.clone(), "envelopeCorrelation", NIL))})."
+        let ev_o: std.json.ObjectBuilder = std.json.object()
+        let arc_o: std.json.ObjectBuilder = std.json.object()
+        arc_o.push("deltaContrastDb", jv(arc.clone(), "deltaContrastDb", NIL))
+        arc_o.push("envelopeCorrelation", jv(arc.clone(), "envelopeCorrelation", NIL))
+        arc_o.push("mixContrastDb", jv(arc.clone(), "mixContrastDb", NIL))
+        arc_o.push("refContrastDb", jv(arc.clone(), "refContrastDb", NIL))
+        ev_o.push("arc", arc_o.finish())
+        let rules_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        rules_arr.push(contrast); rules_arr.push(shape)
+        let tools: Vec<str> = Vec.new()
+        tools.push("fingerprint"); tools.push("impact")
+        out.push(finding_make("reference-arc", "context", obs, ev_o.finish(), "Compare section energy (fingerprint) between the two forms; a different arc is a structural choice, not an error.", tools, .Some(.List { items: rules_arr })))
+    }
+    let sorted: Vec<std.json.Value> = sort_findings(move out)
+    let buf_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..sorted.len() { buf_out.push(sorted[i].clone()) }
+    .Ok(.List { items: buf_out })
+}
+
+priv fn opt_text(v: std.json.Value) -> str {
+    match joptnum(v) {
+        .Some(x) => js_number_text(x),
+        .None => "n/a",
+    }
+}
+
+priv fn abs_f_d2(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+pub fn vocal_findings(vocal: std.json.Value) -> Result<std.json.Value, str> {
+    if !(vocal is .Object { .. }) { return .Err("INVALID_ARGUMENT: vocal must be a JSON object") }
+    let out: Vec<std.json.Value> = Vec.new()
+    let pitch: view std.json.Value = jv(vocal.clone(), "pitch", NIL)
+    let sib: view std.json.Value = jv(vocal.clone(), "sibilance", NIL)
+    let intel: view std.json.Value = jv(vocal.clone(), "intelligibility", NIL)
+    let peak_opt: Option<f64> = joptnum(jv(sib.clone(), "peakIndexDb", NIL))
+    let threshold_opt: Option<f64> = joptnum(jv(sib.clone(), "thresholdDb", NIL))
+    let sib_e: std.json.Value = maybe_rule("vocal.sibilance", peak_opt, false, threshold_opt)
+    let event_count: i64 = jint(jv(sib.clone(), "eventCount", NIL))
+    let has_suggestion: bool = !(jv(sib.clone(), "suggestion", NIL) is .Null)
+    if event_count > 0 && peak_opt is .Some && has_suggestion && rule_status(sib_e.clone()) == "warn" {
+        let strong: std.json.Value = maybe_rule("vocal.sibilanceStrong", peak_opt, false, .None)
+        let prio: str = if rule_status(strong.clone()) == "warn" { "repair" } else { "investigate" }
+        let events: Vec<view std.json.Value> = json_rows(jv(sib.clone(), "events", NIL))
+        let first_peak_hz: str = if events.len() > 0 { js_number_text(jnum(jv(events[0].clone(), "peakHz", NIL))) } else { "?" }
+        let first_at_ms: str = if events.len() > 0 { js_number_text(jnum(jv(events[0].clone(), "atMs", NIL))) } else { "?" }
+        let ec: str = int_str(event_count)
+        let pk: str = js_number_text(peak_opt ?? 0.0)
+        let obs: str = "${ec} sibilant event(s); the strongest 4-10 kHz burst is ${pk} dB relative to voiced body, near ${first_peak_hz} Hz at ${first_at_ms} ms."
+        let ev_o: std.json.ObjectBuilder = std.json.object()
+        ev_o.push("threshold", jv(sib.clone(), "thresholdDb", NIL))
+        ev_o.push("events", jv(sib.clone(), "events", NIL))
+        ev_o.push("deesser", jv(sib.clone(), "suggestion", NIL))
+        let rules_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        rules_arr.push(sib_e); rules_arr.push(strong)
+        let tools: Vec<str> = Vec.new()
+        tools.push("audition"); tools.push("device"); tools.push("contribution")
+        out.push(finding_make("vocal-sibilance", prio, obs, ev_o.finish(), "Try stock.deesser with the suggested frequency and threshold in listen mode, or automate the sibilant syllables. Check the sound, not only the number.", tools, .Some(.List { items: rules_arr })))
+    }
+    let masked_bands: Vec<view std.json.Value> = json_rows(jv(intel.clone(), "maskedBands", NIL))
+    if masked_bands.len() > 0 {
+        let share_opt: Option<f64> = joptnum(jv(intel.clone(), "maskedShare", NIL))
+        let share: std.json.Value = maybe_rule("vocal.maskedShare", share_opt, false, .None)
+        let prio: str = if rule_status(share.clone()) == "warn" { "investigate" } else { "context" }
+        let pct: f64 = std.f64.round((share_opt ?? 0.0) * 100.0)
+        let worst_hz: str = js_number_text(jnum(jv(masked_bands[0].clone(), "centerHz", NIL)))
+        let obs: str = "${js_number_text(pct)}% of 1-5 kHz vocal energy sits below the bed's masking threshold, worst near ${worst_hz} Hz."
+        let ev_o: std.json.ObjectBuilder = std.json.object()
+        ev_o.push("vocalToBedDb", jv(intel.clone(), "vocalToBedDb", NIL))
+        let mb: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for k in 0..masked_bands.len() { mb.push(masked_bands[k].to_owned()) }
+        ev_o.push("maskedBands", .List { items: mb })
+        ev_o.push("carve", jv(intel.clone(), "carve", NIL))
+        let rules_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        rules_arr.push(maybe_rule("vocal.maskedBand", joptnum(jv(masked_bands[0].clone(), "maskedShare", NIL)), false, .None))
+        rules_arr.push(share)
+        let tools: Vec<str> = Vec.new()
+        tools.push("masking"); tools.push("contribution"); tools.push("mix")
+        out.push(finding_make("vocal-masking", prio, obs, ev_o.finish(), "Carve the bed (dynamic EQ keyed by the vocal) at the listed frequencies, or move the competing part. Confirm with contribution.", tools, .Some(.List { items: rules_arr })))
+    }
+    let unvoiced: std.json.Value = maybe_rule("vocal.unvoiced", joptnum(jv(pitch.clone(), "voicedRatio", NIL)), false, .None)
+    let drift: std.json.Value = maybe_rule("vocal.pitchDrift", joptnum(jv(pitch.clone(), "driftCentsPerSecond", NIL)), false, .None)
+    let spread: std.json.Value = maybe_rule("vocal.pitchSpread", joptnum(jv(pitch.clone(), "stabilityCents", NIL)), false, .None)
+    if rule_status(unvoiced.clone()) == "warn" && joptnum(jv(pitch.clone(), "voicedRatio", NIL)) is .Some {
+        let vr: f64 = joptnum(jv(pitch.clone(), "voicedRatio", NIL)) ?? 0.0
+        let pct: f64 = std.f64.round(vr * 100.0)
+        let obs: str = "Only ${js_number_text(pct)}% of active frames are pitched."
+        let ev_o: std.json.ObjectBuilder = std.json.object()
+        ev_o.push("voicedRatio", jv(pitch.clone(), "voicedRatio", NIL))
+        ev_o.push("activeFrames", jv(pitch.clone(), "activeFrames", NIL))
+        let rules_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        rules_arr.push(unvoiced)
+        let tools: Vec<str> = Vec.new()
+        tools.push("inspect")
+        out.push(finding_make("vocal-unvoiced", "context", obs, ev_o.finish(), "The stem may be spoken, whispered, heavily effected or not a lead vocal; pitch metrics are unreliable here.", tools, .Some(.List { items: rules_arr })))
+    } else if rule_status(drift.clone()) == "warn" || rule_status(spread.clone()) == "warn" {
+        let obs: str = "Sustained pitch wanders (drift ${opt_text(jv(pitch.clone(), "driftCentsPerSecond", NIL))} cents/s, spread ${opt_text(jv(pitch.clone(), "stabilityCents", NIL))} cents)."
+        let ev_o: std.json.ObjectBuilder = std.json.object()
+        ev_o.push("drift", jv(pitch.clone(), "driftCentsPerSecond", NIL))
+        ev_o.push("stabilityCents", jv(pitch.clone(), "stabilityCents", NIL))
+        ev_o.push("vibrato", jv(pitch.clone(), "vibrato", NIL))
+        let rules_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        rules_arr.push(drift); rules_arr.push(spread)
+        let tools: Vec<str> = Vec.new()
+        tools.push("audition"); tools.push("probe")
+        out.push(finding_make("vocal-pitch-drift", "context", obs, ev_o.finish(), "Compare against the intended melody; deliberate scoops and slides also read as drift.", tools, .Some(.List { items: rules_arr })))
+    }
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..out.len() { b.push(out[i].clone()) }
+    .Ok(.List { items: b })
+}

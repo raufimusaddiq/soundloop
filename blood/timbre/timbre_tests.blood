@@ -1,0 +1,301 @@
+namespace timbre
+
+priv fn tone(sr: u64, hz: f64, seconds: f64, amp: f64) -> Vec<f32> {
+    let n = std.f64.floor(sr.to_f64() * seconds + 0.5).to_u64()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = i.to_f64() / sr.to_f64()
+        out.push((amp * std.f64.sin(2.0 * std.f64.PI * hz * t)).to_f32())
+    }
+    out
+}
+
+priv fn square(sr: u64, hz: f64, seconds: f64, amp: f64) -> Vec<f32> {
+    let n = std.f64.floor(sr.to_f64() * seconds + 0.5).to_u64()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = i.to_f64() / sr.to_f64()
+        let s = std.f64.sin(2.0 * std.f64.PI * hz * t)
+        out.push((if s >= 0.0 { amp } else { -amp }).to_f32())
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn noise(n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let state: u64 = 12345u64
+    for i in 0..n {
+        state = (state * 6364136223846793005u64 + 1442695040888963407u64) & 0xffffffffffffffffu64
+        let v = ((state >> 40u64) & 0xffffu64).to_f64() / 32768.0 - 1.0
+        out.push((v * 0.4).to_f32())
+    }
+    out
+}
+
+priv fn mono(rate: u64, samples: Vec<f32>) -> wav.Audio {
+    let channels: Vec<Vec<f32>> = Vec.with_capacity(1)
+    channels.push(samples.clone())
+    wav.Audio { rate: rate, channels: channels }
+}
+
+priv fn stereo(rate: u64, left: Vec<f32>, right: Vec<f32>) -> wav.Audio {
+    let channels: Vec<Vec<f32>> = Vec.with_capacity(2)
+    channels.push(left.clone())
+    channels.push(right.clone())
+    wav.Audio { rate: rate, channels: channels }
+}
+
+priv fn close(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+priv fn ok(v: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match v {
+        .Ok(x) => x.clone(),
+        .Err(e) => { std.test.fail_msg("unexpected error: ${e.clone()}"); std.json.Value.Null }
+    }
+}
+
+priv fn err_text(v: Result<std.json.Value, str>) -> str needs { std.test.Asserts } {
+    match v {
+        .Err(e) => e.clone(),
+        .Ok(_) => { std.test.fail_msg("expected an error"); "" }
+    }
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+priv fn num(v: std.json.Value, key: str) -> f64 {
+    (field(v, key)).as_f64() ?? -99999.0
+}
+
+priv fn num_at(v: std.json.Value, i: u64) -> f64 {
+    (v.at(i) ?? .Null).as_f64() ?? -99999.0
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    (field(v, key)).as_str() ?? ""
+}
+
+priv fn len_of(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        _ => 0,
+    }
+}
+
+priv fn args(frame: u64, hop: u64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("frameSize", std.json.Value.from_u64(frame))
+    o.push("hopSize", std.json.Value.from_u64(hop))
+    o.finish()
+}
+
+priv fn fp(sr: u64, samples: Vec<f32>) -> std.json.Value needs { std.test.Asserts } {
+    ok(fingerprint(mono(sr, samples), args(64u64, 32u64)))
+}
+
+priv fn dist(a: std.json.Value, b: std.json.Value) -> f64 needs { std.test.Asserts } {
+    match distance(a, b) {
+        .Ok(d) => d,
+        .Err(e) => { std.test.fail_msg("unexpected error: ${e.clone()}"); -1.0 }
+    }
+}
+
+
+priv fn err_dist(v: Result<f64, str>) -> str needs { std.test.Asserts } {
+    match v {
+        .Err(e) => e.clone(),
+        .Ok(_) => { std.test.fail_msg("expected an error"); "" }
+    }
+}
+
+priv fn json_of(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+test "native-fingerprint-finite-deterministic-and-evidence-keys" {
+    let sr: u64 = 8000
+    let a = fp(sr, tone(sr, 440.0, 0.10, 0.5))
+    let b = fp(sr, tone(sr, 440.0, 0.10, 0.5))
+    assert a.encode() == b.encode()
+    assert close(num(a, "fundamentalHz"), 440.0, 8.0)
+    assert num(a, "harmonicity") > 0.5
+    assert num(a, "centroidHz") > 200.0
+    assert num(a, "rolloffHz") > num(a, "centroidHz") * 0.5
+    assert num(a, "flatness") >= 0.0 && num(a, "flatness") <= 1.0
+    assert num(a, "brightness") >= 0.0 && num(a, "brightness") <= 1.0
+    assert num(a, "attackMs") >= 0.0
+    assert num(a, "decayMs") >= 0.0
+    assert len_of(field(a, "spectralEnvelope")) == 12u64
+    let mfcc = field(a, "mfcc")
+    assert len_of(field(mfcc, "mean")) == 13u64
+    assert len_of(field(mfcc, "std")) == 13u64
+    assert len_of(field(a, "peaks")) >= 1u64
+    let peak = field(a, "peaks").at(0u64) ?? .Null
+    assert close(num(peak, "hz"), 440.0, 15.0)
+    assert close(dist(a, b), 0.0, 0.0)
+}
+
+test "native-fingerprint-differs-for-different-timbre-and-ignores-level" {
+    let sr: u64 = 8000
+    let sine = fp(sr, tone(sr, 440.0, 0.10, 0.4))
+    let loud = fp(sr, tone(sr, 440.0, 0.10, 0.9))
+    let noisy = fp(sr, noise(800u64))
+    let saw = fp(sr, square(sr, 440.0, 0.10, 0.4))
+    assert close(dist(sine, loud), 0.0, 1e-9)
+    assert dist(sine, noisy) > 0.05
+    assert dist(sine, saw) > 0.001
+    assert noisy.encode() != sine.encode()
+}
+
+test "native-fingerprint-empty-silent-and-options" {
+    let sr: u64 = 8000
+    let empty: wav.Audio = wav.Audio { rate: sr, channels: Vec.new<Vec<f32>>() }
+    let e = ok(fingerprint(empty, .Null))
+    assert num(e, "centroidHz") == 0.0
+    assert num(e, "fundamentalHz") == 0.0
+    assert len_of(field(e, "spectralEnvelope")) == 12u64
+    assert len_of(field(e, "peaks")) == 0u64
+    let silent = ok(fingerprint(mono(sr, Vec.filled(800u64, 0.0f32)), .Null))
+    assert silent.encode() == e.encode()
+    let tiny = ok(fingerprint(mono(sr, Vec.filled(10u64, 0.25f32)), args(64u64, 8u64)))
+    assert num(tiny, "centroidHz") >= 0.0
+    let floor_hi = ok(fingerprint(mono(sr, tone(sr, 440.0, 0.10, 0.5)), json_of("{\"frameSize\":64,\"hopSize\":32,\"silentFloor\":1000000}")))
+    assert num(floor_hi, "centroidHz") == 0.0
+    assert close(dist(silent, e), 0.0, 0.0)
+}
+
+test "native-fingerprint-errors-are-explicit" {
+    let sr: u64 = 8000
+    let good = tone(sr, 440.0, 0.05, 0.5)
+    assert err_text(fingerprint(wav.Audio { rate: 0u64, channels: Vec.new<Vec<f32>>() }, .Null)) == "sampleRate must be in 1..=4000000"
+    assert err_text(fingerprint(wav.Audio { rate: 4000001u64, channels: Vec.new<Vec<f32>>() }, .Null)) == "sampleRate must be in 1..=4000000"
+    let mismatch: Vec<Vec<f32>> = Vec.with_capacity(2)
+    mismatch.push(good.clone())
+    mismatch.push(Vec.filled(10u64, 0.0f32))
+    assert err_text(fingerprint(wav.Audio { rate: sr, channels: mismatch }, .Null)) == "channels must have equal length"
+    let bad: Vec<f32> = good.clone()
+    bad[3] = std.f32.NAN
+    assert err_text(fingerprint(mono(sr, bad), .Null)) == "audio samples must be finite"
+    assert err_text(fingerprint(mono(sr, good), std.json.Value.from_u64(3u64))) == "args must be a JSON object"
+    assert err_text(fingerprint(mono(sr, good), json_of("{\"frameSize\":100}"))) == "frameSize must be a power of two in 64..=4096"
+    assert err_text(fingerprint(mono(sr, good), json_of("{\"hopSize\":0}"))) == "hopSize must be a positive integer"
+    assert err_text(fingerprint(mono(sr, good), json_of("{\"silentFloor\":-1}"))) == "silentFloor must be a finite number >= 0"
+    assert err_text(fingerprint(mono(sr, good), json_of("{\"frameSize\":\"big\"}"))) == "frameSize must be a power of two in 64..=4096"
+}
+
+test "native-distance-validates-fingerprints" {
+    let sr: u64 = 8000
+    let a = fp(sr, tone(sr, 440.0, 0.10, 0.5))
+    assert err_dist(distance(.Null, a)) == "a must be a JSON object"
+    assert err_dist(distance(a, .Null)) == "b must be a JSON object"
+    assert err_dist(distance(json_of("{\"spectralEnvelope\":[]}"), a)) == "a.attackMs is required"
+    assert err_dist(distance(json_of("{\"spectralEnvelope\":[],\"attackMs\":-20}"), a)) == "a.attackMs must be a finite number > -10"
+    let missing_env = json_of("{\"attackMs\":0,\"decayMs\":0,\"harmonicity\":0,\"flatness\":0,\"modulationDepth\":0}")
+    assert err_dist(distance(missing_env, a)) == "a.spectralEnvelope is required"
+    let bad_env = json_of("{\"spectralEnvelope\":[1,\"x\"],\"attackMs\":0,\"decayMs\":0,\"harmonicity\":0,\"flatness\":0,\"modulationDepth\":0}")
+    assert err_dist(distance(bad_env, a)) == "a.spectralEnvelope must be a list of finite numbers"
+    let nan_attack = json_of("{\"spectralEnvelope\":[0],\"attackMs\":0,\"decayMs\":0,\"harmonicity\":0,\"flatness\":0,\"modulationDepth\":\"loud\"}")
+    assert err_dist(distance(nan_attack, a)) == "a.modulationDepth must be a finite number"
+}
+
+priv fn palette_pair(a: str, b: str, fpv: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", std.json.Value.Str { value: a.clone() })
+    o.push("fingerprint", fpv)
+    let o2 = std.json.object()
+    o2.push("id", std.json.Value.Str { value: b.clone() })
+    o2.push("fingerprint", fpv)
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(o.finish())
+    items.push(o2.finish())
+    .List { items: items }
+}
+
+test "native-palette-flags-identical-and-honours-intentional-and-silence" {
+    let sr: u64 = 8000
+    let f = fp(sr, tone(sr, 440.0, 0.10, 0.5))
+    let silent = fp(sr, Vec.filled(800u64, 0.0f32))
+    let near = palette(palette_pair("drums", "bass", f), .Null)
+    let report = ok(near)
+    assert num(report, "threshold") == 0.21
+    assert num(report, "flagged") == 1.0
+    assert len_of(field(report, "tracks")) == 2u64
+    assert text_of(report, "interpretation").contains("Similarity is not redundancy")
+    let pair = field(report, "pairs").at(0u64) ?? .Null
+    assert text_of(pair, "a") == "drums"
+    assert text_of(pair, "b") == "bass"
+    assert num(pair, "distance") == 0.0
+    assert text_of(pair, "flag") == "too similar"
+    assert text_of(pair, "evidence") == "post-fader timbre"
+    assert field(pair, "intentional") is .Bool { value: false }
+    let deliberate = ok(palette(palette_pair("pad", "lead", f), json_of("{\"intentionalPairs\":[{\"a\":\"lead\",\"b\":\"pad\"}]}")))
+    let dp = field(deliberate, "pairs").at(0u64) ?? .Null
+    assert num(deliberate, "flagged") == 0.0
+    assert field(dp, "flag") is .Null
+    assert field(dp, "intentional") is .Bool { value: true }
+    assert text_of(dp, "evidence") == "post-fader timbre"
+    let sil = ok(palette(palette_pair("kick", "room", silent), .Null))
+    let sp = field(sil, "pairs").at(0u64) ?? .Null
+    assert field(sp, "distance") is .Null
+    assert field(sp, "flag") is .Null
+    assert text_of(sp, "evidence") == "insufficient signal"
+    assert num(sil, "flagged") == 0.0
+    let zero = ok(palette(palette_pair("a", "b", f), json_of("{\"threshold\":0}")))
+    assert num(zero, "flagged") == 0.0
+}
+
+test "native-palette-threshold-order-and-errors" {
+    let sr: u64 = 8000
+    let sine = fp(sr, tone(sr, 440.0, 0.10, 0.5))
+    let noisy = fp(sr, noise(800u64))
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let oa = std.json.object()
+    oa.push("id", std.json.Value.Str { value: "a" })
+    oa.push("fingerprint", sine)
+    items.push(oa.finish())
+    let ob = std.json.object()
+    ob.push("id", std.json.Value.Str { value: "b" })
+    ob.push("fingerprint", noisy)
+    items.push(ob.finish())
+    let oc = std.json.object()
+    oc.push("id", std.json.Value.Str { value: "c" })
+    oc.push("fingerprint", sine)
+    items.push(oc.finish())
+    let report = ok(palette(.List { items: items }, json_of("{\"threshold\":2}")))
+    let pairs = field(report, "pairs")
+    assert len_of(pairs) == 3u64
+    let p0 = pairs.at(0u64) ?? .Null
+    let p1 = pairs.at(1u64) ?? .Null
+    let p2 = pairs.at(2u64) ?? .Null
+    assert num(p0, "distance") <= num(p1, "distance")
+    assert num(p1, "distance") <= num(p2, "distance")
+    assert text_of(p0, "a") == "a" && text_of(p0, "b") == "c"
+    assert text_of(p1, "a") == "a" && text_of(p1, "b") == "b"
+    assert text_of(p2, "a") == "b" && text_of(p2, "b") == "c"
+    assert num(report, "flagged") == 3.0
+    assert err_text(palette(.Null, .Null)) == "tracks must be a list of {id, fingerprint} objects"
+    assert err_text(palette(json_of("[1]"), .Null)) == "tracks[0] must be a JSON object"
+    assert err_text(palette(json_of("[{\"fingerprint\":{}}]"), .Null)) == "tracks[0].id is required"
+    assert err_text(palette(json_of("[{\"id\":1,\"fingerprint\":{}}]"), .Null)) == "tracks[0].id must be a string"
+    assert err_text(palette(json_of("[{\"id\":\"a\"}]"), .Null)) == "tracks[0].fingerprint is required"
+    assert err_text(palette(palette_pair("a", "b", sine), json_of("{\"threshold\":-1}"))) == "threshold must be a finite number >= 0"
+    assert err_text(palette(palette_pair("a", "b", sine), std.json.Value.from_u64(1u64))) == "args must be a JSON object"
+    assert err_text(palette(palette_pair("a", "b", sine), json_of("{\"intentionalPairs\":[{\"a\":\"a\",\"b\":\"a\"}]}"))) == "Each intentional pair needs two different track IDs"
+    assert err_text(palette(palette_pair("a", "b", sine), json_of("{\"intentionalPairs\":[{\"a\":\"a\",\"b\":\"zzz\"}]}"))) == "Each intentional pair needs two different track IDs"
+}
+
+test "native-timbre-peaks-equal-fingerprint-peaks" {
+    for samples in [Vec.filled(0, 0.0f32), tone(48000, 440.0, 0.01, 0.5), tone(48000, 220.0, 0.5, 0.8), square(48000, 331.0, 0.3, 0.2), noise(12000), Vec.filled(9000, 0.0f32)] {
+        let audio = mono(48000, samples)
+        let .Ok(full) = timbre.fingerprint(audio, std.json.object().finish()) else { assert false; return }
+        let .Ok(short) = timbre.peaks(audio) else { assert false; return }
+        let .Some(expected) = full.get_view("peaks") else { assert false; return }
+        assert short.encode() == expected.encode()
+    }
+}

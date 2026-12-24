@@ -1,0 +1,594 @@
+namespace codec
+
+priv fn one(x: Vec<f32>) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+    out.push(x.clone())
+    out
+}
+
+priv fn two(a: Vec<f32>, b: Vec<f32>) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+    out.push(a.clone())
+    out.push(b.clone())
+    out
+}
+
+priv fn vec_f32(xs: [f32]) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity<f32>(xs.len())
+    for i in 0..xs.len() { v.push(xs[i]) }
+    v
+}
+
+priv fn vec_u8(xs: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(xs.len())
+    for i in 0..xs.len() { v.push(xs[i]) }
+    v
+}
+
+priv fn mono(rate: u64, samples: Vec<f32>) -> wav.Audio {
+    let chans: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+    chans.push(samples.clone())
+    wav.Audio { rate, channels: chans }
+}
+
+priv fn stereo(rate: u64, left: Vec<f32>, right: Vec<f32>) -> wav.Audio {
+    let chans: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+    chans.push(left.clone())
+    chans.push(right.clone())
+    wav.Audio { rate, channels: chans }
+}
+
+priv fn zeros_audio(rate: u64, channel_count: u64, frames: u64) -> wav.Audio {
+    let chans: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(channel_count)
+    for c in 0..channel_count {
+        let data: Vec<f32> = Vec.filled<f32>(frames, 0.0f32)
+        chans.push(data)
+    }
+    wav.Audio { rate, channels: chans }
+}
+
+priv fn parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn jfield(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    jfield(v, key).as_str() ?? ""
+}
+
+priv fn jnum(v: std.json.Value, key: str) -> f64 {
+    jfield(v, key).as_f64() ?? -999.0
+}
+
+priv fn ji64(v: std.json.Value, key: str) -> i64 {
+    jfield(v, key).as_i64() ?? -999999i64
+}
+
+priv fn ju64(v: std.json.Value, key: str) -> u64 {
+    jfield(v, key).as_u64() ?? 999999u64
+}
+
+priv fn jbool(v: std.json.Value, key: str) -> bool {
+    jfield(v, key).as_bool() ?? false
+}
+
+priv fn jnull(v: std.json.Value, key: str) -> bool {
+    match jfield(v, key) {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn close(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+priv fn enc_err(audio: wav.Audio, args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match codec.encode(audio, args) {
+        .Ok(_) => "<ok>",
+        .Err(e) => e,
+    }
+}
+
+priv fn views(channels: Vec<Vec<f32>>) -> Vec<[f32]> {
+    let out: Vec<[f32]> = Vec.with_capacity<[f32]>(channels.len())
+    for i in 0..channels.len() { out.push(channels[i].view_of()) }
+    out
+}
+
+priv fn noise(n: u64, amp: f64, seed: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    let state: u64 = seed
+    for i in 0..n {
+        state = std.u64.wrapping_add(std.u64.wrapping_mul(state, 1664525u64), 1013904223u64)
+        let u = (state >> 32u64).to_f64() / 4294967295.0
+        out.push(((u * 2.0 - 1.0) * amp).to_f32())
+    }
+    out
+}
+
+priv fn sine(n: u64, amp: f64, hz: f64, rate: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let t = i.to_f64() / rate
+        out.push((amp * std.f64.sin(2.0 * std.f64.PI * hz * t)).to_f32())
+    }
+    out
+}
+
+priv fn lagged(source: [f32], lag: i64, extra: u64) -> Vec<f32> {
+    let n = source.len()
+    let out: Vec<f32> = Vec.filled<f32>(n + extra, 0.0f32)
+    for i in 0..n + extra {
+        let j = i.to_i64() - lag
+        if j >= 0i64 && j < n.to_i64() { out[i] = source[j.to_u64()] }
+    }
+    out
+}
+
+test "native-codec-constants-and-supported-sample-rates" {
+    assert codec.LUFS_TOLERANCE == 0.5
+    assert codec.MAX_CODEC_ATTEMPTS == 6
+    assert codec.FFMPEG_TIMEOUT_MS == 15000
+    assert codec.MAX_ALIGNMENT_LAG_FRAMES == 4096
+    assert codec.ALIGNMENT_WINDOW_FRAMES == 4096
+    assert codec.ALIGNMENT_MAX_WINDOWS == 4
+    assert codec.sample_rate_supported("aac", 7350)
+    assert codec.sample_rate_supported("aac", 48000)
+    assert codec.sample_rate_supported("aac", 96000)
+    assert !codec.sample_rate_supported("aac", 192000)
+    assert codec.sample_rate_supported("mp3", 8000)
+    assert codec.sample_rate_supported("mp3", 48000)
+    assert !codec.sample_rate_supported("mp3", 7350)
+    assert !codec.sample_rate_supported("mp3", 96000)
+    assert !codec.sample_rate_supported("ogg", 48000)
+}
+
+test "native-codec-validates-audio-and-options-before-ffmpeg" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        let opts = parse("{\"format\":\"aac\",\"ceilingDbtp\":-1,\"bitrateKbps\":192}")
+        let ok_audio = mono(48000u64, vec_f32([0.1f32, -0.1f32, 0.25f32, 0.0f32]))
+        let empty_audio = mono(48000u64, Vec.new<f32>())
+        let empty_channels: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+        let no_channels = wav.Audio { rate: 48000u64, channels: empty_channels }
+        let three = stereo(48000u64, vec_f32([0.1f32, 0.2f32]), vec_f32([0.1f32, 0.2f32]))
+        three.channels.push(vec_f32([0.0f32, 0.0f32]))
+        let ragged = stereo(48000u64, vec_f32([0.1f32, 0.2f32]), vec_f32([0.1f32]))
+        let bad = stereo(48000u64, vec_f32([std.f32.from_bits(0x7fc00000u32)]), vec_f32([0.0f32]))
+        let inf = mono(48000u64, vec_f32([std.f32.from_bits(0x7f800000u32)]))
+        assert enc_err(no_channels, opts).starts_with("BAD_CHANNELS")
+        assert enc_err(empty_audio, opts).starts_with("BAD_CHANNELS")
+        assert enc_err(three, opts).starts_with("BAD_CHANNELS")
+        assert enc_err(ragged, opts).starts_with("BAD_CHANNELS")
+        assert enc_err(bad, opts).starts_with("BAD_AUDIO_SAMPLES")
+        assert enc_err(inf, opts).starts_with("BAD_AUDIO_SAMPLES")
+        let zero_rate = mono(0u64, vec_f32([0.1f32]))
+        assert enc_err(zero_rate, opts).starts_with("BAD_SAMPLE_RATE")
+        let high_rate = mono(192000u64, vec_f32([0.1f32]))
+        assert enc_err(high_rate, opts).starts_with("BAD_SAMPLE_RATE")
+        let mp3_high = mono(96000u64, vec_f32([0.1f32]))
+        assert enc_err(mp3_high, parse("{\"format\":\"mp3\",\"ceilingDbtp\":-1}")).starts_with("BAD_SAMPLE_RATE")
+        let mp3_low = mono(7350u64, vec_f32([0.1f32]))
+        assert enc_err(mp3_low, parse("{\"format\":\"mp3\",\"ceilingDbtp\":-1}")).starts_with("BAD_SAMPLE_RATE")
+        assert enc_err(ok_audio, std.json.Value.Null).starts_with("BAD_CODEC_OPTIONS")
+        assert enc_err(ok_audio, parse("{\"format\":\"ogg\",\"ceilingDbtp\":-1}")).starts_with("BAD_CODEC_OPTIONS")
+        assert enc_err(ok_audio, parse("{\"format\":\"aac\"}")).starts_with("BAD_CODEC_OPTIONS")
+        assert enc_err(ok_audio, parse("{\"format\":\"aac\",\"ceilingDbtp\":30}")).starts_with("BAD_CODEC_OPTIONS")
+        assert enc_err(ok_audio, parse("{\"format\":\"aac\",\"ceilingDbtp\":-1,\"targetLufs\":1}")).starts_with("BAD_CODEC_OPTIONS")
+        assert enc_err(ok_audio, parse("{\"format\":\"aac\",\"ceilingDbtp\":-1,\"targetLufs\":-71}")).starts_with("BAD_CODEC_OPTIONS")
+        assert enc_err(ok_audio, parse("{\"format\":\"aac\",\"ceilingDbtp\":-1,\"bitrateKbps\":4}")).starts_with("BAD_CODEC_OPTIONS")
+        assert enc_err(ok_audio, parse("{\"format\":\"aac\",\"ceilingDbtp\":-1,\"bitrateKbps\":128.5}")).starts_with("BAD_CODEC_OPTIONS")
+        assert enc_err(ok_audio, parse("{\"format\":\"aac\",\"ceilingDbtp\":-1,\"bitrateKbps\":513}")).starts_with("BAD_CODEC_OPTIONS")
+        assert enc_err(ok_audio, parse("{\"format\":\"mp3\",\"ceilingDbtp\":-1,\"bitrateKbps\":321}")).starts_with("BAD_CODEC_OPTIONS")
+        assert enc_err(ok_audio, parse("{\"format\":\"aac\",\"ceilingDbtp\":-1,\"bitrateKbps\":512}")).starts_with("FFMPEG_UNAVAILABLE")
+    }
+}
+
+test "native-codec-missing-configured-ffmpeg-is-unavailable" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG", "/no/such/ffmpeg")
+        let audio = mono(48000u64, vec_f32([0.1f32, -0.1f32]))
+        let err = enc_err(audio, parse("{\"format\":\"aac\",\"ceilingDbtp\":-1}"))
+        assert err.starts_with("FFMPEG_UNAVAILABLE")
+        assert !err.contains("/no/such")
+    }
+}
+
+test "native-codec-ffmpeg-timeout-env-boundaries" {
+    provide { std.sys.Env.Test } {
+        assert codec.ffmpeg_timeout_ms() == 15000u64
+        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG_TIMEOUT_MS", "49")
+        assert codec.ffmpeg_timeout_ms() == 15000u64
+        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG_TIMEOUT_MS", "50")
+        assert codec.ffmpeg_timeout_ms() == 50u64
+        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG_TIMEOUT_MS", "300000")
+        assert codec.ffmpeg_timeout_ms() == 300000u64
+        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG_TIMEOUT_MS", "300001")
+        assert codec.ffmpeg_timeout_ms() == 15000u64
+        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG_TIMEOUT_MS", "500.0")
+        assert codec.ffmpeg_timeout_ms() == 500u64
+        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG_TIMEOUT_MS", "500.5")
+        assert codec.ffmpeg_timeout_ms() == 15000u64
+        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG_TIMEOUT_MS", " 512 ")
+        assert codec.ffmpeg_timeout_ms() == 512u64
+        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG_TIMEOUT_MS", "abc")
+        assert codec.ffmpeg_timeout_ms() == 15000u64
+        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG_TIMEOUT_MS", "")
+        assert codec.ffmpeg_timeout_ms() == 15000u64
+    }
+}
+
+test "native-codec-process-boundary-cleans-temp-on-failed-deliverable" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG", "/fake/ffmpeg")
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Fs.make_dir_all("/fake")?
+        std.sys.Fs.write("/fake/ffmpeg", vec_u8([1u8]))?
+        let audio = mono(48000u64, vec_f32([0.1f32, -0.1f32, 0.0f32, 0.2f32]))
+        let err = enc_err(audio, parse("{\"format\":\"mp3\",\"ceilingDbtp\":-1,\"bitrateKbps\":128}"))
+        assert err.starts_with("CODEC_ENCODE_FAILED")
+        assert !err.contains("/tmp")
+        assert !err.contains("/fake")
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list("/tmp")?
+        } catch {
+            std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+        }
+        assert entries.len() == 0u64
+    }
+}
+
+test "native-codec-safe-process-args-no-shell-and-timeout" {
+    let enc_aac: Vec<str> = codec.encode_args("aac", 192u64, 48000u64, 2u64, "input.wav", "deliverable.m4a")
+    assert enc_aac[0] == "-hide_banner"
+    assert enc_aac[2] == "-loglevel"
+    assert enc_aac[3] == "error"
+    assert enc_aac[enc_aac.len() - 1u64] == "deliverable.m4a"
+    assert enc_aac.contains("aac")
+    assert enc_aac.contains("ipod")
+    assert enc_aac.contains("192k")
+    assert enc_aac.contains("48000")
+    let enc_mp3: Vec<str> = codec.encode_args("mp3", 320u64, 44100u64, 1u64, "input.wav", "deliverable.mp3")
+    assert enc_mp3.contains("libmp3lame")
+    assert enc_mp3.contains("mp3")
+    assert enc_mp3.contains("320k")
+    let dec: Vec<str> = codec.decode_args("deliverable.mp3", "decoded.wav")
+    assert dec[0] == "-hide_banner"
+    assert dec.contains("pcm_f32le")
+    assert dec[dec.len() - 1u64] == "decoded.wav"
+    let cmd: std.sys.Command = codec.build_command("/usr/bin/ffmpeg", enc_aac, "/tmp/work", 500u64)
+    assert cmd.program == "/usr/bin/ffmpeg"
+    assert cmd.cwd == "/tmp/work"
+    assert cmd.timeout_ns == 500000000u64
+    assert cmd.args.len() == enc_aac.len()
+    for i in 0..cmd.args.len() { assert cmd.args[i] == enc_aac[i] }
+}
+
+test "native-codec-alignment-silence-too-short-and-periodic-are-ambiguous" {
+    let silent_source = codec.one(Vec.filled<f32>(512u64, 0.0f32))
+    let silent_decoded = codec.one(Vec.filled<f32>(700u64, 0.0f32))
+    let silent = codec.measure_alignment(codec.views(silent_source), codec.views(silent_decoded), 8000.0)
+    assert jstr(silent, "status") == "ambiguous"
+    assert !jbool(silent, "measurable")
+    assert jbool(silent, "ambiguous")
+    assert jbool(silent, "ok")
+    assert jnull(silent, "aligned")
+    assert jnull(silent, "lagFrames")
+    assert jnull(silent, "lagMs")
+    assert jnull(silent, "confidence")
+    assert jnull(silent, "zeroLagCorrelation")
+    assert jstr(silent, "reason") == "silence_or_too_quiet"
+    assert ju64(silent, "maxLagFrames") == 224u64
+    assert ju64(silent, "windowFrames") == 64u64
+    assert ju64(silent, "windowsAnalyzed") == 1u64
+    let short_source = codec.one(Vec.filled<f32>(32u64, 0.1f32))
+    let short_decoded = codec.one(Vec.filled<f32>(40u64, 0.1f32))
+    let short = codec.measure_alignment(codec.views(short_source), codec.views(short_decoded), 8000.0)
+    assert jstr(short, "status") == "ambiguous"
+    assert jstr(short, "reason") == "too_short"
+    let period_source = codec.one(codec.sine(1024u64, 0.2f64, 440.0f64, 8000.0f64))
+    let period_decoded = codec.one(codec.sine(1024u64, 0.2f64, 440.0f64, 8000.0f64))
+    let periodic = codec.measure_alignment(codec.views(period_source), codec.views(period_decoded), 8000.0)
+    assert jstr(periodic, "status") == "ambiguous"
+    assert jbool(periodic, "ok")
+    assert jnull(periodic, "lagFrames")
+    assert jstr(periodic, "reason") == "periodic_or_competing_peaks"
+}
+
+test "native-codec-alignment-measures-zero-and-shifted-nonperiodic-signals" {
+    let src_data = codec.noise(1024u64, 0.25f64, 1234u64)
+    let src: Vec<Vec<f32>> = codec.one(src_data)
+    let zero_vec = codec.one(src_data)
+    let zero = codec.measure_alignment(codec.views(src), codec.views(zero_vec), 8000.0)
+    assert jstr(zero, "status") == "measured"
+    assert jbool(zero, "measurable")
+    assert !jbool(zero, "ambiguous")
+    assert jbool(zero, "aligned")
+    assert jbool(zero, "ok")
+    assert ji64(zero, "lagFrames") == 0i64
+    assert close(jnum(zero, "lagMs"), 0.0, 1e-9)
+    assert jnull(zero, "reason")
+    assert jnum(zero, "confidence") > 0.9
+    let for_pos = codec.one(codec.lagged(src_data.view_of(), 3i64, 128u64))
+    let pos = codec.measure_alignment(codec.views(src), codec.views(for_pos), 8000.0)
+    assert jstr(pos, "status") == "measured"
+    assert ji64(pos, "lagFrames") == 3i64
+    assert close(jnum(pos, "lagMs"), 0.375, 1e-9)
+    assert jnum(pos, "confidence") > 0.9
+    assert !jbool(pos, "aligned")
+    assert !jbool(pos, "ok")
+    assert jstr(pos, "reason") == "signal_shifted"
+    let for_neg = codec.one(codec.lagged(src_data.view_of(), -2i64, 128u64))
+    let neg = codec.measure_alignment(codec.views(src), codec.views(for_neg), 8000.0)
+    assert jstr(neg, "status") == "measured"
+    assert ji64(neg, "lagFrames") == -2i64
+    assert close(jnum(neg, "lagMs"), -0.25, 1e-9)
+    assert jnum(neg, "confidence") > 0.9
+    assert !jbool(neg, "ok")
+    let left_data = codec.noise(1024u64, 0.2f64, 77u64)
+    let right_data = codec.noise(1024u64, 0.2f64, 99u64)
+    let stereo_src = codec.two(left_data, right_data)
+    let stereo_dec = codec.two(codec.lagged(left_data.view_of(), 2i64, 64u64), codec.lagged(right_data.view_of(), 2i64, 64u64))
+    let st = codec.measure_alignment(codec.views(stereo_src), codec.views(stereo_dec), 8000.0)
+    assert jstr(st, "status") == "measured"
+    assert ji64(st, "lagFrames") == 2i64
+    assert !jbool(st, "ok")
+}
+
+test "native-codec-timing-padding-sample-rate-and-channel-bounds" {
+    let aac_ok = codec.zeros_audio(48000u64, 1u64, 3048u64)
+    let t1 = codec.measure_timing(1000u64, 48000u64, 1u64, aac_ok, "aac")
+    assert jbool(t1, "ok")
+    assert ju64(t1, "maxPaddingFrames") == 2048u64
+    assert ji64(t1, "deltaFrames") == 2048i64
+    assert ju64(t1, "paddingFrames") == 2048u64
+    assert close(jnum(t1, "deltaMs"), 42.667, 1e-9)
+    assert jbool(t1, "sampleRateOk")
+    assert jbool(t1, "channelsOk")
+    let aac_over = codec.zeros_audio(48000u64, 1u64, 3049u64)
+    let t2 = codec.measure_timing(1000u64, 48000u64, 1u64, aac_over, "aac")
+    assert !jbool(t2, "ok")
+    assert ji64(t2, "deltaFrames") == 2049i64
+    assert ju64(t2, "paddingFrames") == 2049u64
+    let mp3_ok = codec.zeros_audio(44100u64, 2u64, 3304u64)
+    let t3 = codec.measure_timing(1000u64, 44100u64, 2u64, mp3_ok, "mp3")
+    assert jbool(t3, "ok")
+    assert ju64(t3, "maxPaddingFrames") == 2304u64
+    let mp3_over = codec.zeros_audio(44100u64, 2u64, 3305u64)
+    let t4 = codec.measure_timing(1000u64, 44100u64, 2u64, mp3_over, "mp3")
+    assert !jbool(t4, "ok")
+    let truncated = codec.zeros_audio(48000u64, 1u64, 999u64)
+    let t5 = codec.measure_timing(1000u64, 48000u64, 1u64, truncated, "aac")
+    assert !jbool(t5, "ok")
+    assert ji64(t5, "deltaFrames") == -1i64
+    assert ju64(t5, "paddingFrames") == 0u64
+    let wrong_rate = codec.zeros_audio(44100u64, 1u64, 3048u64)
+    let t6 = codec.measure_timing(1000u64, 48000u64, 1u64, wrong_rate, "aac")
+    assert !jbool(t6, "ok")
+    assert !jbool(t6, "sampleRateOk")
+    assert jbool(t6, "channelsOk")
+    let wrong_channels = codec.zeros_audio(48000u64, 1u64, 3048u64)
+    let t7 = codec.measure_timing(1000u64, 48000u64, 2u64, wrong_channels, "aac")
+    assert !jbool(t7, "ok")
+    assert jbool(t7, "sampleRateOk")
+    assert !jbool(t7, "channelsOk")
+}
+
+test "native-codec-retry-choices-peak-cuts-conflict-boost-and-exhaustion" {
+    let s1: RetryState = codec.RetryState.new()
+    s1.gain_db = 0.0
+    s1.attempted_gains.push(0.0)
+    let g1: Option<f64> = s1.plan(codec.RetryAttempt { attempt: 1u64, ceiling_dbtp: -1.0, max_staged_gain_db: 60.0, target_lufs: .None, integrated_lufs: .None, estimated_lufs: .None, true_peak_dbtp: .Some(0.5), true_peak_ok: false, loudness_ok: true })
+    assert close(g1 ?? 999.0, -1.6, 1e-9)
+    assert s1.peak_miss_streak == 1u64
+    assert close(s1.peak_fail_max_gain_db, 0.0, 1e-9)
+    s1.gain_db = -1.6
+    s1.attempted_gains.push(-1.6)
+    let g2: Option<f64> = s1.plan(codec.RetryAttempt { attempt: 2u64, ceiling_dbtp: -1.0, max_staged_gain_db: 60.0, target_lufs: .None, integrated_lufs: .None, estimated_lufs: .None, true_peak_dbtp: .Some(0.2), true_peak_ok: false, loudness_ok: true })
+    assert close(g2 ?? 999.0, -3.2, 1e-9)
+    assert s1.peak_miss_streak == 2u64
+    assert close(s1.peak_fail_max_gain_db, -1.6, 1e-9)
+    let s2: RetryState = codec.RetryState.new()
+    s2.gain_db = 0.0
+    s2.attempted_gains.push(0.0)
+    let g3: Option<f64> = s2.plan(codec.RetryAttempt { attempt: 1u64, ceiling_dbtp: 0.0, max_staged_gain_db: 60.0, target_lufs: .Some(-10.0), integrated_lufs: .Some(-20.0), estimated_lufs: .None, true_peak_dbtp: .Some(3.0), true_peak_ok: false, loudness_ok: false })
+    assert close(g3 ?? 999.0, 10.0, 1e-9)
+    match s2.boost_floor_db {
+        .Some(f) => assert close(f, 9.5, 1e-9),
+        .None => assert false,
+    }
+    let s3: RetryState = codec.RetryState.new()
+    s3.gain_db = 0.0
+    s3.attempted_gains.push(0.0)
+    s3.attempted_gains.push(5.0)
+    let g4: Option<f64> = s3.plan(codec.RetryAttempt { attempt: 1u64, ceiling_dbtp: 0.0, max_staged_gain_db: 60.0, target_lufs: .Some(-14.0), integrated_lufs: .Some(-20.0), estimated_lufs: .None, true_peak_dbtp: .Some(-5.0), true_peak_ok: true, loudness_ok: false })
+    assert g4 is .None
+    assert s3.exhausted_gain_range
+    let s4: RetryState = codec.RetryState.new()
+    s4.gain_db = 0.0
+    s4.attempted_gains.push(0.0)
+    let g5: Option<f64> = s4.plan(codec.RetryAttempt { attempt: 1u64, ceiling_dbtp: -1.0, max_staged_gain_db: 2.0, target_lufs: .Some(-14.0), integrated_lufs: .Some(-20.0), estimated_lufs: .None, true_peak_dbtp: .Some(-3.0), true_peak_ok: true, loudness_ok: false })
+    assert close(g5 ?? 999.0, 2.0, 1e-9)
+    assert codec.first_untried([1.0, 2.0], [1.0, 0.0]) == .Some(2.0)
+    assert codec.first_untried([1.0, 2.0], [1.0, 2.0]) is .None
+    assert codec.already_tried([0.1234], 0.12349)
+    assert !codec.already_tried([0.1234], 0.124)
+}
+
+test "native-codec-below-gate-loudness-estimate-requires-block-and-boost" {
+    let short = codec.one(codec.vec_f32([0.1f32, 0.2f32]))
+    let a = codec.estimate_below_gate_lufs(short, 48000u64, .Some(-80.0))
+    assert a is .None
+    let quiet: Vec<Vec<f32>> = codec.one(Vec.filled<f32>(19200u64, 0.00001f32))
+    let b = codec.estimate_below_gate_lufs(quiet, 48000u64, .None)
+    assert b is .None
+    let c = codec.estimate_below_gate_lufs(quiet, 48000u64, .Some(0.0))
+    assert c is .None
+    match codec.estimate_below_gate_lufs(quiet, 48000u64, .Some(-80.0)) {
+        .Some(v) => assert std.f64.is_finite(v),
+        .None => assert false,
+    }
+}
+
+priv fn jstr_list(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match jfield(v, key) {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(items.get(i).as_str() ?? "")
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+test "native-codec-structured-errors-preserve-evidence-and-exact-messages" {
+    let cfg_aac = codec.Config { format: "aac", extension: "m4a", ceiling_dbtp: -1.0, target_lufs: .None, bitrate_kbps: 192u64, frames: 1000u64 }
+    let decoded_over = codec.zeros_audio(48000u64, 1u64, 3049u64)
+    let timing_bad = codec.compute_timing(1000u64, 48000u64, 1u64, decoded_over, "aac")
+    let silent: Vec<Vec<f32>> = codec.one(Vec.filled<f32>(512u64, 0.0f32))
+    let alignment_silent = codec.compute_alignment(codec.views(silent), codec.views(silent), 48000.0)
+    let hist_timing: Vec<codec.Attempt> = Vec.new<codec.Attempt>()
+    hist_timing.push(codec.Attempt { attempt: 1u64, gain_db: 0.0, decoded_frames: 3049u64, integrated_lufs: .Some(-20.0), true_peak_dbtp: .Some(-2.5), timing_ok: false, alignment_ok: true, loudness_ok: true, true_peak_ok: true })
+    let report_timing = codec.build_report(cfg_aac, 48000u64, 1u64, 4096u64, .Some(-20.0), .Some(-2.5), timing_bad, alignment_silent, hist_timing, codec.ReportFlags { true_peak_ok: true, loudness_ok: true, final_gain_db: 0.0 })
+    let timing_err = codec.timing_mismatch_error(cfg_aac, 48000u64, 1u64, timing_bad, report_timing)
+    assert jstr(timing_err, "code") == "CODEC_TIMING_MISMATCH"
+    assert jstr(timing_err, "message") == "Decoded aac timing or padding is outside codec bounds"
+    let texp = jfield(timing_err, "expected")
+    let tact = jfield(timing_err, "actual")
+    assert ju64(texp, "sampleRate") == 48000u64
+    assert ju64(texp, "channels") == 1u64
+    match jfield(texp, "frames") {
+        .List { items } => {
+            assert items.len() == 2u64
+            assert items.get(0u64).as_u64() == .Some(1000u64)
+            assert items.get(1u64).as_u64() == .Some(3048u64)
+        },
+        _ => assert false,
+    }
+    assert ju64(tact, "sampleRate") == 48000u64
+    assert ju64(tact, "channels") == 1u64
+    assert ju64(tact, "frames") == 3049u64
+    let trep = jfield(timing_err, "report")
+    assert !jbool(trep, "passed")
+    assert !jbool(jfield(trep, "checks"), "timing")
+    assert ju64(trep, "byteLength") == 4096u64
+    assert jfield(trep, "history").len() == 1u64
+    assert jstr(trep, "integratedLufs") == ""
+    assert jnum(trep, "integratedLufs") == -20.0
+    let tsug = jstr_list(timing_err, "suggestions")
+    assert tsug.len() == 1u64
+    assert tsug[0] == "Check the codec encoder/decoder version and retry with a supported sample rate and channel layout."
+
+    let src_data = codec.noise(1024u64, 0.25f64, 1234u64)
+    let src: Vec<Vec<f32>> = codec.one(src_data)
+    let shifted = codec.one(codec.lagged(src_data.view_of(), 3i64, 128u64))
+    let alignment_shift = codec.compute_alignment(codec.views(src), codec.views(shifted), 48000.0)
+    let decoded_shift = codec.zeros_audio(48000u64, 1u64, 1152u64)
+    let timing_ok = codec.compute_timing(1024u64, 48000u64, 1u64, decoded_shift, "aac")
+    let hist_shift: Vec<codec.Attempt> = Vec.new<codec.Attempt>()
+    hist_shift.push(codec.Attempt { attempt: 1u64, gain_db: 0.0, decoded_frames: 1152u64, integrated_lufs: .Some(-16.0), true_peak_dbtp: .Some(-2.0), timing_ok: true, alignment_ok: false, loudness_ok: true, true_peak_ok: true })
+    let report_shift = codec.build_report(cfg_aac, 48000u64, 1u64, 2048u64, .Some(-16.0), .Some(-2.0), timing_ok, alignment_shift, hist_shift, codec.ReportFlags { true_peak_ok: true, loudness_ok: true, final_gain_db: 0.0 })
+    let shift_err = codec.alignment_mismatch_error(cfg_aac, alignment_shift, report_shift)
+    assert jstr(shift_err, "code") == "CODEC_TIMING_MISMATCH"
+    assert jstr(shift_err, "message") == "Decoded aac signal is shifted relative to the source"
+    assert ji64(jfield(shift_err, "expected"), "lagFrames") == 0i64
+    let sact = jfield(shift_err, "actual")
+    assert ji64(sact, "lagFrames") == 3i64
+    assert jnum(sact, "lagMs") > 0.0
+    assert jnum(sact, "confidence") > 0.9
+    assert ju64(sact, "maxLagFrames") > 0u64
+    let srep = jfield(shift_err, "report")
+    assert !jbool(srep, "passed")
+    assert !jbool(jfield(srep, "checks"), "timing")
+    assert jstr(jfield(srep, "alignment"), "reason") == "signal_shifted"
+    assert jfield(srep, "history").len() == 1u64
+    let ssug = jstr_list(shift_err, "suggestions")
+    assert ssug.len() == 1u64
+    assert ssug[0] == "Check the codec encoder/decoder delay handling; do not publish shifted audio."
+
+    let cfg_lufs = codec.Config { format: "mp3", extension: "mp3", ceiling_dbtp: -1.0, target_lufs: .Some(-14.0), bitrate_kbps: 128u64, frames: 9600u64 }
+    let short_decoded = codec.zeros_audio(48000u64, 1u64, 9600u64)
+    let timing_short = codec.compute_timing(9600u64, 48000u64, 1u64, short_decoded, "mp3")
+    let hist_short: Vec<codec.Attempt> = Vec.new<codec.Attempt>()
+    hist_short.push(codec.Attempt { attempt: 1u64, gain_db: 0.0, decoded_frames: 9600u64, integrated_lufs: .None, true_peak_dbtp: .None, timing_ok: true, alignment_ok: true, loudness_ok: false, true_peak_ok: true })
+    let report_short = codec.build_report(cfg_lufs, 48000u64, 1u64, 1024u64, .None, .None, timing_short, alignment_silent, hist_short, codec.ReportFlags { true_peak_ok: true, loudness_ok: false, final_gain_db: 0.0 })
+    let short_err = codec.lufs_unmeasurable_error(cfg_lufs, report_short)
+    assert jstr(short_err, "code") == "CODEC_LUFS_UNMEASURABLE"
+    assert jstr(short_err, "message") == "Decoded audio loudness is unmeasurable (silent or too short)"
+    assert jstr(short_err, "expected") == "integrated loudness within ±0.5 LU of -14 LUFS"
+    assert jstr(short_err, "actual") == "unmeasurable"
+    assert !jbool(jfield(short_err, "report"), "passed")
+    assert jnull(jfield(short_err, "report"), "integratedLufs")
+    let shsug = jstr_list(short_err, "suggestions")
+    assert shsug.len() == 1u64
+    assert shsug[0] == "Supply at least one 400 ms block of audible mono/stereo audio or omit targetLufs."
+    let hist_two: Vec<codec.Attempt> = Vec.new<codec.Attempt>()
+    hist_two.push(codec.Attempt { attempt: 1u64, gain_db: 0.0, decoded_frames: 9600u64, integrated_lufs: .None, true_peak_dbtp: .None, timing_ok: true, alignment_ok: true, loudness_ok: false, true_peak_ok: true })
+    hist_two.push(codec.Attempt { attempt: 2u64, gain_db: 6.0, decoded_frames: 9600u64, integrated_lufs: .None, true_peak_dbtp: .None, timing_ok: true, alignment_ok: true, loudness_ok: false, true_peak_ok: true })
+    let report_two = codec.build_report(cfg_lufs, 48000u64, 1u64, 1024u64, .None, .None, timing_short, alignment_silent, hist_two, codec.ReportFlags { true_peak_ok: true, loudness_ok: false, final_gain_db: 6.0 })
+    let remained_err = codec.lufs_remained_error(cfg_lufs, report_two)
+    assert jstr(remained_err, "message") == "Decoded mp3 loudness remained unmeasurable after 2 attempts"
+    assert jfield(jfield(remained_err, "report"), "history").len() == 2u64
+    let rsug = jstr_list(remained_err, "suggestions")
+    assert rsug.len() == 2u64
+    assert rsug[1] == "If the source is very quiet, master it louder before encoding or check the codec/bitrate."
+    let report_one = codec.build_report(cfg_lufs, 48000u64, 1u64, 1024u64, .None, .None, timing_short, alignment_silent, hist_short, codec.ReportFlags { true_peak_ok: true, loudness_ok: false, final_gain_db: 0.0 })
+    let remained_one = codec.lufs_remained_error(cfg_lufs, report_one)
+    assert jstr(remained_one, "message") == "Decoded mp3 loudness remained unmeasurable after 1 attempt"
+
+    let cfg_ceiling = codec.Config { format: "mp3", extension: "mp3", ceiling_dbtp: -20.0, target_lufs: .None, bitrate_kbps: 128u64, frames: 1000u64 }
+    let hist_limit: Vec<codec.Attempt> = Vec.new<codec.Attempt>()
+    hist_limit.push(codec.Attempt { attempt: 1u64, gain_db: -12.0, decoded_frames: 1000u64, integrated_lufs: .Some(-18.0), true_peak_dbtp: .Some(-8.0), timing_ok: true, alignment_ok: true, loudness_ok: true, true_peak_ok: false })
+    let timing_limit = codec.compute_timing(1000u64, 48000u64, 1u64, codec.zeros_audio(48000u64, 1u64, 1000u64), "mp3")
+    let report_limit = codec.build_report(cfg_ceiling, 48000u64, 1u64, 2048u64, .Some(-18.0), .Some(-8.0), timing_limit, alignment_silent, hist_limit, codec.ReportFlags { true_peak_ok: false, loudness_ok: true, final_gain_db: -12.0 })
+    let ceiling_err = codec.limits_unmet_error(cfg_ceiling, report_limit, false)
+    assert jstr(ceiling_err, "code") == "CODEC_LIMITS_UNMET"
+    assert jstr(ceiling_err, "message") == "Encoded mp3 did not meet requested delivery limits after 1 attempt"
+    assert jnum(jfield(ceiling_err, "expected"), "maxTruePeakDbtp") == -20.0
+    assert jstr(jfield(ceiling_err, "expected"), "targetLufs") == ""
+    assert jnum(jfield(ceiling_err, "actual"), "truePeakDbtp") == -8.0
+    assert jnum(jfield(ceiling_err, "actual"), "integratedLufs") == -18.0
+    assert !jbool(jfield(ceiling_err, "report"), "passed")
+    assert !jbool(jfield(jfield(ceiling_err, "report"), "checks"), "truePeak")
+    let csug = jstr_list(ceiling_err, "suggestions")
+    assert csug.len() == 2u64
+    assert csug[1] == "Do not publish the deliverable: no verified bytes were returned."
+    let lufs_limit_err = codec.limits_unmet_error(cfg_lufs, report_two, true)
+    assert jstr(lufs_limit_err, "message") == "Encoded mp3 did not meet requested delivery limits after 2 attempts (feasible gain range exhausted)"
+    let lexp = jfield(lufs_limit_err, "expected")
+    assert jnum(lexp, "targetLufs") == -14.0
+    assert jnum(lexp, "lufsToleranceLu") == 0.5
+    let lact = jfield(lufs_limit_err, "actual")
+    assert jnull(lact, "truePeakDbtp")
+    assert jnull(lact, "integratedLufs")
+    assert jnull(lact, "lufsDelta")
+    assert jfield(jfield(lufs_limit_err, "report"), "history").len() == 2u64
+}
+
+test "native-codec-encode-detailed-validation-errors-are-structured" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        let audio = mono(48000u64, vec_f32([0.1f32]))
+        let opts = parse("{\"format\":\"ogg\",\"ceilingDbtp\":-1}")
+        let detailed = match codec.encode_detailed(audio, opts) {
+            .Err(e) => e,
+            .Ok(_) => std.json.Value.Null,
+        }
+        assert jstr(detailed, "code") == "BAD_CODEC_OPTIONS"
+        assert jstr(detailed, "message") == "format must be 'aac' or 'mp3'"
+        assert enc_err(audio, opts).starts_with("BAD_CODEC_OPTIONS: format must be 'aac' or 'mp3'")
+        let unavailable = parse("{\"format\":\"aac\",\"ceilingDbtp\":-1}")
+        let err = match codec.encode_detailed(audio, unavailable) {
+            .Err(e) => e,
+            .Ok(_) => std.json.Value.Null,
+        }
+        assert jstr(err, "code") == "FFMPEG_UNAVAILABLE"
+        assert jstr(err, "message") == "No ffmpeg binary available for codec delivery verification"
+    }
+}

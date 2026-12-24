@@ -1,0 +1,320 @@
+namespace nativezip
+
+pub struct Entry {
+    pub name: str,
+    pub data: Vec<u8>,
+}
+
+@derive(Copy)
+priv struct Span {
+    start: u64,
+    end: u64,
+}
+
+priv struct Meta {
+    name: str,
+    method: u16,
+    crc: u32,
+    csize: u64,
+    usize_: u64,
+    payload_start: u64,
+    payload_end: u64,
+}
+
+priv const SIG_LOCAL: u32 = 0x0403_4b50u32
+priv const SIG_CENTRAL: u32 = 0x0201_4b50u32
+priv const SIG_EOCD: u32 = 0x0605_4b50u32
+priv const FLAG_UTF8: u16 = 0x0800u16
+priv const DOS_DATE: u16 = 0x0021u16
+priv const VERSION: u16 = 20u16
+priv const NAME_MAX: u64 = 512u64
+priv const ZIP_MAX: u64 = 0xffff_ffffu64
+priv const ENTRY_MAX: u64 = 0xffff_fffeu64
+priv const OUTPUT_MAX: u64 = 1_073_741_824u64
+
+priv fn safe_name(name: str) -> bool {
+    let len: u64 = name.len()
+    if len == 0 || len > NAME_MAX { return false }
+    let first: u8 = name.byte(0u64)
+    if first == '/' { return false }
+    if len >= 2u64 && first >= 'A' && first <= 'Z' || len >= 2u64 && first >= 'a' && first <= 'z' {
+        if name.byte(1u64) == ':' { return false }
+    }
+    let seg_start: u64 = 0
+    for i in 0..len {
+        let b: u8 = name.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == '\\' { return false }
+        if b == '/' {
+            let seg_len: u64 = i - seg_start
+            if seg_len == 0 { return false }
+            if seg_len == 1 && name.byte(seg_start) == '.' { return false }
+            if seg_len == 2 && name.byte(seg_start) == '.' && name.byte(seg_start + 1u64) == '.' { return false }
+            seg_start = i + 1u64
+        }
+    }
+    let tail: u64 = len - seg_start
+    if tail == 0 { return false }
+    if tail == 1 && name.byte(seg_start) == '.' { return false }
+    if tail == 2 && name.byte(seg_start) == '.' && name.byte(seg_start + 1u64) == '.' { return false }
+    true
+}
+
+priv fn check_encode(entries: Vec<Entry>, mut seen: Set<str>) -> Result<u64, str> {
+    let count: u64 = entries.len()
+    if count > 0xffffu64 { return .Err("ZIP_TOO_MANY_ENTRIES: archive exceeds the entry count limit") }
+    let local_total: u64 = 0
+    let central_total: u64 = 0
+    for i in 0..count {
+        let name_len: u64 = entries[i].name.len()
+        if !safe_name(entries[i].name) { return .Err("ZIP_BAD_NAME: entry name is empty or unsafe") }
+        if !seen.insert(entries[i].name.clone()) { return .Err("ZIP_DUPLICATE_NAME: duplicate entry name") }
+        let data_len: u64 = entries[i].data.len()
+        if data_len > ENTRY_MAX { return .Err("ZIP_TOO_LARGE: entry data exceeds the ZIP32 limit") }
+        local_total += 30u64 + name_len + data_len
+        central_total += 46u64 + name_len
+        if local_total > ZIP_MAX || central_total > ZIP_MAX { return .Err("ZIP_TOO_LARGE: archive exceeds the ZIP32 limit") }
+    }
+    let total: u64 = local_total + central_total + 22u64
+    if total > ZIP_MAX { return .Err("ZIP_TOO_LARGE: archive exceeds the ZIP32 limit") }
+    .Ok(total)
+}
+
+pub fn encode(entries: Vec<Entry>) -> Result<Vec<u8>, str> {
+    let seen: Set<str> = Set.new()
+    let checked: u64 = match check_encode(entries, mut seen) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(checked)
+    let count: u64 = entries.len()
+    let local_offset: u64 = 0
+    for i in 0..count {
+        let name_len: u64 = entries[i].name.len()
+        let data_len: u64 = entries[i].data.len()
+        let crc: u32 = std.hash.crc32(entries[i].data.view_of())
+        out.push_u32_le(SIG_LOCAL)
+        out.push_u16_le(VERSION)
+        out.push_u16_le(FLAG_UTF8)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(DOS_DATE)
+        out.push_u32_le(crc)
+        out.push_u32_le(data_len.to_u32())
+        out.push_u32_le(data_len.to_u32())
+        out.push_u16_le(name_len.to_u16())
+        out.push_u16_le(0u16)
+        for j in 0..name_len { out.push_byte(entries[i].name.byte(j)) }
+        out.push_bytes(entries[i].data.view_of())
+        local_offset += 30u64 + name_len + data_len
+    }
+    let cd_offset: u64 = local_offset
+    let offset: u64 = 0
+    for i in 0..count {
+        let name_len: u64 = entries[i].name.len()
+        let data_len: u64 = entries[i].data.len()
+        let crc: u32 = std.hash.crc32(entries[i].data.view_of())
+        out.push_u32_le(SIG_CENTRAL)
+        out.push_u16_le(VERSION)
+        out.push_u16_le(VERSION)
+        out.push_u16_le(FLAG_UTF8)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(DOS_DATE)
+        out.push_u32_le(crc)
+        out.push_u32_le(data_len.to_u32())
+        out.push_u32_le(data_len.to_u32())
+        out.push_u16_le(name_len.to_u16())
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(0u32)
+        out.push_u32_le(offset.to_u32())
+        for j in 0..name_len { out.push_byte(entries[i].name.byte(j)) }
+        offset += 30u64 + name_len + data_len
+    }
+    let cd_size: u64 = out.len() - cd_offset
+    out.push_u32_le(SIG_EOCD)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count.to_u16())
+    out.push_u16_le(count.to_u16())
+    out.push_u32_le(cd_size.to_u32())
+    out.push_u32_le(cd_offset.to_u32())
+    out.push_u16_le(0u16)
+    .Ok(out)
+}
+
+pub fn decode(data: [u8]) -> Result<Vec<Entry>, str> {
+    let len: u64 = data.len()
+    if len < 22u64 { return .Err("ZIP_TRUNCATED: archive is shorter than an end record") }
+    let search: u64 = len - 22u64
+    let lowest: u64 = if search > 65535u64 { search - 65535u64 } else { 0u64 }
+    let eocd_at: Option<u64> = .None
+    let at: u64 = search
+    loop {
+        if std.bytes.load_u32_le(data, at) == SIG_EOCD {
+            let c: u64 = std.bytes.load_u16_le(data, at + 20u64).to_u64()
+            if at + 22u64 + c == len {
+                eocd_at = .Some(at)
+                break
+            }
+        }
+        if at == lowest { break }
+        at -= 1u64
+    }
+    let eocd: u64 = match eocd_at {
+        .Some(v) => v,
+        .None => return .Err("ZIP_BAD_EOCD: end of central directory not found"),
+    }
+    let disk: u64 = std.bytes.load_u16_le(data, eocd + 4u64).to_u64()
+    let cd_disk: u64 = std.bytes.load_u16_le(data, eocd + 6u64).to_u64()
+    let disk_count: u64 = std.bytes.load_u16_le(data, eocd + 8u64).to_u64()
+    let count: u64 = std.bytes.load_u16_le(data, eocd + 10u64).to_u64()
+    let cd_size: u64 = std.bytes.load_u32_le(data, eocd + 12u64).to_u64()
+    let cd_offset: u64 = std.bytes.load_u32_le(data, eocd + 16u64).to_u64()
+    if disk != 0u64 || cd_disk != 0u64 || disk_count != count {
+        return .Err("ZIP_UNSUPPORTED: multi-disk archives are not supported")
+    }
+    if cd_size == ZIP_MAX || cd_offset == ZIP_MAX {
+        return .Err("ZIP_UNSUPPORTED: ZIP64 archives are not supported")
+    }
+    if count == 0xffffu64 && eocd >= 20u64 && std.bytes.load_u32_le(data, eocd - 20u64) == 0x0706_4b50u32 {
+        return .Err("ZIP_UNSUPPORTED: ZIP64 archives are not supported")
+    }
+    if cd_offset > eocd || cd_size > eocd - cd_offset || cd_offset + cd_size != eocd {
+        return .Err("ZIP_CORRUPT: central directory bounds are invalid")
+    }
+    let metas: Vec<Meta> = Vec.with_capacity<Meta>(count)
+    let seen: Set<str> = Set.new()
+    let spans: Vec<Span> = Vec.with_capacity<Span>(count)
+    let declared_total: u64 = 0
+    let p: u64 = cd_offset
+    for _ in 0..count {
+        if p > eocd || eocd - p < 46u64 { return .Err("ZIP_TRUNCATED: central directory entry is incomplete") }
+        if std.bytes.load_u32_le(data, p) != SIG_CENTRAL {
+            return .Err("ZIP_BAD_CENTRAL: invalid central directory signature")
+        }
+        let needed: u16 = std.bytes.load_u16_le(data, p + 6u64)
+        if needed > VERSION { return .Err("ZIP_UNSUPPORTED: entry requires a newer ZIP version") }
+        let flags: u16 = std.bytes.load_u16_le(data, p + 8u64)
+        if (flags & 0xf7ffu16) != 0u16 { return .Err("ZIP_UNSUPPORTED: entry flags are not supported") }
+        let method: u16 = std.bytes.load_u16_le(data, p + 10u64)
+        if method != 0u16 && method != 8u16 {
+            return .Err("ZIP_UNSUPPORTED: entry compression method is not supported")
+        }
+        let crc: u32 = std.bytes.load_u32_le(data, p + 16u64)
+        let csize: u64 = std.bytes.load_u32_le(data, p + 20u64).to_u64()
+        let usize_: u64 = std.bytes.load_u32_le(data, p + 24u64).to_u64()
+        let nlen: u64 = std.bytes.load_u16_le(data, p + 28u64).to_u64()
+        let xlen: u64 = std.bytes.load_u16_le(data, p + 30u64).to_u64()
+        let clen: u64 = std.bytes.load_u16_le(data, p + 32u64).to_u64()
+        let disk_start: u64 = std.bytes.load_u16_le(data, p + 34u64).to_u64()
+        let ext_attr: u32 = std.bytes.load_u32_le(data, p + 38u64)
+        let local: u64 = std.bytes.load_u32_le(data, p + 42u64).to_u64()
+        if disk_start != 0u64 { return .Err("ZIP_UNSUPPORTED: multi-disk entries are not supported") }
+        if ((ext_attr >> 16u32) & 0xf000u32) == 0xa000u32 {
+            return .Err("ZIP_UNSAFE: symbolic link entries are not supported")
+        }
+        let rec_len: u64 = 46u64 + nlen + xlen + clen
+        if rec_len > eocd - p { return .Err("ZIP_TRUNCATED: central directory entry is incomplete") }
+        if nlen == 0u64 || nlen > NAME_MAX { return .Err("ZIP_BAD_NAME: entry name is empty or unsafe") }
+        if csize > ENTRY_MAX || usize_ > ENTRY_MAX {
+            return .Err("ZIP_TOO_LARGE: entry data exceeds the ZIP32 limit")
+        }
+        if method == 0u16 && csize != usize_ {
+            return .Err("ZIP_SIZE_MISMATCH: stored entry sizes differ")
+        }
+        if usize_ > OUTPUT_MAX || usize_ > OUTPUT_MAX - declared_total {
+            return .Err("ZIP_TOO_LARGE: archive output exceeds the decompression limit")
+        }
+        declared_total += usize_
+        let name_start: u64 = p + 46u64
+        let name: str = try {
+            std.text.from_utf8_slice(data[name_start..name_start + nlen])?
+        } catch {
+            std.Malformed { .. } => return .Err("ZIP_BAD_NAME: entry name is not valid UTF-8"),
+        }
+        if !safe_name(name) { return .Err("ZIP_BAD_NAME: entry name is empty or unsafe") }
+        if !seen.insert(name.clone()) { return .Err("ZIP_DUPLICATE_NAME: duplicate entry name") }
+        p += rec_len
+        if local > cd_offset || cd_offset - local < 30u64 {
+            return .Err("ZIP_CORRUPT: local header lies outside the entry area")
+        }
+        if std.bytes.load_u32_le(data, local) != SIG_LOCAL {
+            return .Err("ZIP_BAD_LOCAL: invalid local file header signature")
+        }
+        let lneeded: u16 = std.bytes.load_u16_le(data, local + 4u64)
+        if lneeded > VERSION { return .Err("ZIP_UNSUPPORTED: entry requires a newer ZIP version") }
+        let lflags: u16 = std.bytes.load_u16_le(data, local + 6u64)
+        if lflags != flags { return .Err("ZIP_CORRUPT: local and central flags differ") }
+        let lmethod: u16 = std.bytes.load_u16_le(data, local + 8u64)
+        if lmethod != method { return .Err("ZIP_CORRUPT: local and central methods differ") }
+        let lcrc: u32 = std.bytes.load_u32_le(data, local + 14u64)
+        if lcrc != crc { return .Err("ZIP_CORRUPT: local and central checksums differ") }
+        let lcsize: u64 = std.bytes.load_u32_le(data, local + 18u64).to_u64()
+        let lusize: u64 = std.bytes.load_u32_le(data, local + 22u64).to_u64()
+        if lcsize != csize || lusize != usize_ { return .Err("ZIP_CORRUPT: local and central sizes differ") }
+        let lnlen: u64 = std.bytes.load_u16_le(data, local + 26u64).to_u64()
+        let lxlen: u64 = std.bytes.load_u16_le(data, local + 28u64).to_u64()
+        if lnlen != nlen { return .Err("ZIP_CORRUPT: local and central name lengths differ") }
+        let local_name_start: u64 = local + 30u64
+        for j in 0..nlen {
+            if data[local_name_start + j] != data[name_start + j] {
+                return .Err("ZIP_CORRUPT: local and central names differ")
+            }
+        }
+        let payload_start: u64 = local_name_start + lnlen + lxlen
+        if payload_start > cd_offset || cd_offset - payload_start < csize {
+            return .Err("ZIP_TRUNCATED: entry data exceeds the entry area")
+        }
+        let payload_end: u64 = payload_start + csize
+        spans.push(Span { start: local, end: payload_end })
+        metas.push(Meta {
+            name: name,
+            method: method,
+            crc: crc,
+            csize: csize,
+            usize_: usize_,
+            payload_start: payload_start,
+            payload_end: payload_end,
+        })
+    }
+    if p != eocd { return .Err("ZIP_CORRUPT: central directory size mismatch") }
+    spans.sort_by(|a: Span, b: Span| -> std.Ordering {
+        if a.start < b.start { std.Ordering.Less }
+        else if a.start > b.start { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    for i in 1..spans.len() {
+        if spans[i].start < spans[i - 1u64].end {
+            return .Err("ZIP_OVERLAP: entries overlap in the archive")
+        }
+    }
+    let out: Vec<Entry> = Vec.with_capacity<Entry>(metas.len())
+    for i in 0..metas.len() {
+        let raw: [u8] = data[metas[i].payload_start..metas[i].payload_end]
+        let payload: Vec<u8> = if metas[i].method == 0u16 {
+            let v: Vec<u8> = Vec.with_capacity<u8>(metas[i].csize)
+            v.push_bytes(raw)
+            v
+        } else {
+            let inflated: Vec<u8> = try {
+                std.compress.deflate.inflate_raw(raw, metas[i].usize_)?
+            } catch {
+                std.compress.deflate.Error.OutputTooLarge => return .Err("ZIP_SIZE_MISMATCH: deflated entry exceeds its declared size"),
+                std.compress.deflate.Error.Truncated => return .Err("ZIP_TRUNCATED: deflated entry is truncated"),
+                _ => return .Err("ZIP_CORRUPT: deflated entry is malformed"),
+            }
+            if inflated.len() != metas[i].usize_ {
+                return .Err("ZIP_SIZE_MISMATCH: deflated entry size differs from header")
+            }
+            inflated
+        }
+        if std.hash.crc32(payload.view_of()) != metas[i].crc {
+            return .Err("ZIP_CRC_MISMATCH: entry checksum does not match data")
+        }
+        out.push(Entry { name: metas[i].name.clone(), data: payload })
+    }
+    .Ok(out)
+}

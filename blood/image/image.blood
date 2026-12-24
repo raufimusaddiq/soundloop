@@ -1,0 +1,900 @@
+namespace image
+
+pub struct Raster {
+    pub width: u64,
+    pub height: u64,
+    pub rgba: Vec<u8>,
+}
+
+@derive(Copy)
+priv struct RGB {
+    r: f64,
+    g: f64,
+    b: f64,
+}
+
+@derive(Copy)
+priv struct Point {
+    x: f64,
+    y: f64,
+}
+
+@derive(Copy)
+priv struct Mat {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
+}
+
+priv struct SubPath {
+    pts: Vec<Point>,
+    closed: bool,
+}
+
+priv struct Attrs {
+    fill: str,
+    stroke: str,
+    opacity: str,
+    x: str,
+    y: str,
+    width: str,
+    height: str,
+    points: str,
+    d: str,
+    transform: str,
+    stroke_width: str,
+}
+
+priv struct PathState {
+    cmd: u8,
+    args: Vec<f64>,
+    cx: f64,
+    cy: f64,
+    sx: f64,
+    sy: f64,
+    m_first: bool,
+    cur: SubPath,
+    subs: Vec<SubPath>,
+}
+
+priv const MAX_DIM: u64 = 16384
+priv const MAX_PIXELS: u64 = 16_000_000
+
+priv fn push_be32(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 24).to_u8())
+    out.push((v >> 16).to_u8())
+    out.push((v >> 8).to_u8())
+    out.push(v.to_u8())
+}
+
+pub fn encode(width: u64, height: u64, rgba: [u8]) -> Result<Vec<u8>, str> {
+    if width == 0u64 || height == 0u64 { return .Err("PNG dimensions must be positive") }
+    if width > MAX_DIM || height > MAX_DIM { return .Err("PNG dimensions exceed limit") }
+    if width > MAX_PIXELS / height { return .Err("PNG pixel count exceeds limit") }
+    let pixels: u64 = width * height
+    let need: u64 = pixels * 4u64
+    if rgba.len() != need { return .Err("PNG RGBA length mismatch") }
+    let row: u64 = 1u64 + width * 4u64
+    let raw_len: u64 = height * row
+    let raw: Vec<u8> = Vec.filled(raw_len, 0u8)
+    for y in 0..height {
+        let dst: u64 = y * row
+        let src: u64 = y * width * 4u64
+        for k in 0..(width * 4u64) {
+            raw[dst + 1u64 + k] = rgba[src + k]
+        }
+    }
+    let idat: Vec<u8> = std.compress.deflate.deflate_zlib_level(raw.view_of(), 1u8)
+    let out: Vec<u8> = Vec.with_capacity(64u64 + idat.len())
+    let sig: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    for i in 0..8u64 { out.push(sig[i]) }
+    let ihdr: Vec<u8> = Vec.with_capacity(13u64)
+    push_be32(mut ihdr, width.to_u32())
+    push_be32(mut ihdr, height.to_u32())
+    ihdr.push(8u8)
+    ihdr.push(6u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    add_chunk(mut out, "IHDR", ihdr.view_of())
+    add_chunk(mut out, "IDAT", idat.view_of())
+    let empty: [u8; 0] = []
+    add_chunk(mut out, "IEND", empty)
+    .Ok(out)
+}
+
+priv fn add_chunk(mut out: Vec<u8>, name: str, data: [u8]) {
+    push_be32(mut out, data.len().to_u32())
+    let start: u64 = out.len()
+    for i in 0..4u64 { out.push(name.byte(i)) }
+    out.push_bytes(data)
+    let end: u64 = out.len()
+    let crc: u32 = std.hash.crc32(out.view_of()[start..end])
+    push_be32(mut out, crc)
+}
+
+priv fn is_finite3(a: f64, b: f64, c: f64) -> bool {
+    std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.is_finite(c)
+}
+
+priv fn blend(mut buf: Vec<u8>, w: u64, x: u64, y: u64, c: RGB, a0: f64) {
+    if a0 <= 0.0 { return }
+    let a: f64 = std.f64.min(1.0, a0)
+    let i: u64 = (y * w + x) * 4u64
+    let r: f64 = buf[i].to_f64() + (c.r - buf[i].to_f64()) * a
+    let g: f64 = buf[i + 1u64].to_f64() + (c.g - buf[i + 1u64].to_f64()) * a
+    let b: f64 = buf[i + 2u64].to_f64() + (c.b - buf[i + 2u64].to_f64()) * a
+    buf[i] = std.f64.floor(r + 0.5).to_u8()
+    buf[i + 1u64] = std.f64.floor(g + 0.5).to_u8()
+    buf[i + 2u64] = std.f64.floor(b + 0.5).to_u8()
+    buf[i + 3u64] = 255u8
+}
+
+priv fn fill_rect(mut buf: Vec<u8>, w: u64, h: u64, x0: f64, y0: f64, x1: f64, y1: f64, c: RGB, a: f64) {
+    if a <= 0.0 || x1 <= x0 || y1 <= y0 || !is_finite3(x0, y0, x1) || !std.f64.is_finite(y1) { return }
+    let i0f: f64 = std.f64.max(0.0, std.f64.floor(x0))
+    let i1f: f64 = std.f64.min(w.to_f64() - 1.0, std.f64.ceil(x1) - 1.0)
+    let j0f: f64 = std.f64.max(0.0, std.f64.floor(y0))
+    let j1f: f64 = std.f64.min(h.to_f64() - 1.0, std.f64.ceil(y1) - 1.0)
+    if i1f < i0f || j1f < j0f || i1f < 0.0 || j1f < 0.0 { return }
+    let i0: u64 = i0f.to_u64()
+    let i1: u64 = i1f.to_u64()
+    let j0: u64 = j0f.to_u64()
+    let j1: u64 = j1f.to_u64()
+    for j in j0..(j1 + 1u64) {
+        let oy: f64 = std.f64.min(y1, (j + 1u64).to_f64()) - std.f64.max(y0, j.to_f64())
+        if oy <= 0.0 { continue }
+        for i in i0..(i1 + 1u64) {
+            let ox: f64 = std.f64.min(x1, (i + 1u64).to_f64()) - std.f64.max(x0, i.to_f64())
+            if ox > 0.0 { blend(mut buf, w, i, j, c, a * ox * oy) }
+        }
+    }
+}
+
+priv fn fill_poly(mut buf: Vec<u8>, w: u64, h: u64, pts: Vec<Point>, c: RGB, a: f64) {
+    if pts.len() < 3u64 || a <= 0.0 { return }
+    let y0: f64 = std.f64.INFINITY
+    let y1: f64 = -std.f64.INFINITY
+    let yi: u64 = 0
+    while yi < pts.len() {
+        y0 = std.f64.min(y0, pts[yi].y)
+        y1 = std.f64.max(y1, pts[yi].y)
+        yi += 1u64
+    }
+    if !std.f64.is_finite(y0) || !std.f64.is_finite(y1) { return }
+    let j0f: f64 = std.f64.max(0.0, std.f64.floor(y0))
+    let j1f: f64 = std.f64.min(h.to_f64() - 1.0, std.f64.ceil(y1) - 1.0)
+    if j1f < j0f || j1f < 0.0 { return }
+    let j0: u64 = j0f.to_u64()
+    let j1: u64 = j1f.to_u64()
+    let xs: Vec<f64> = Vec.new()
+    for j in j0..(j1 + 1u64) {
+        xs.clear()
+        let yc: f64 = j.to_f64() + 0.5
+        for k in 0..pts.len() {
+            let pa: Point = pts[k]
+            let pb: Point = pts[(k + 1u64) % pts.len()]
+            if (pa.y > yc) != (pb.y > yc) {
+                xs.push(pa.x + ((yc - pa.y) / (pb.y - pa.y)) * (pb.x - pa.x))
+            }
+        }
+        if xs.len() < 2u64 { continue }
+        xs.sort()
+        let m: u64 = 0
+        while m + 1u64 < xs.len() {
+            let lo: f64 = xs[m]
+            let hi: f64 = xs[m + 1u64]
+            let i0f: f64 = std.f64.max(0.0, std.f64.ceil(lo - 0.5))
+            let i1f: f64 = std.f64.min(w.to_f64() - 1.0, std.f64.floor(hi - 0.5))
+            if i1f >= i0f && i1f >= 0.0 {
+                let i0: u64 = i0f.to_u64()
+                let i1: u64 = i1f.to_u64()
+                for i in i0..(i1 + 1u64) { blend(mut buf, w, i, j, c, a) }
+            }
+            m += 2u64
+        }
+    }
+}
+
+priv fn fill_subpath(mut buf: Vec<u8>, w: u64, h: u64, pts: Vec<Point>, c: RGB, a: f64) {
+    let n: u64 = pts.len()
+    if n < 3u64 || a <= 0.0 { return }
+    let area2: f64 = 0.0
+    let x0: f64 = std.f64.INFINITY
+    let x1: f64 = -std.f64.INFINITY
+    let y0: f64 = std.f64.INFINITY
+    let y1: f64 = -std.f64.INFINITY
+    for k in 0..n {
+        let pa: Point = pts[k]
+        let pb: Point = pts[(k + 1u64) % n]
+        area2 = area2 + pa.x * pb.y - pb.x * pa.y
+        x0 = std.f64.min(x0, pa.x)
+        x1 = std.f64.max(x1, pa.x)
+        y0 = std.f64.min(y0, pa.y)
+        y1 = std.f64.max(y1, pa.y)
+    }
+    let bbox: f64 = (x1 - x0) * (y1 - y0)
+    if bbox > 0.0 && std.f64.abs(area2) / 2.0 >= bbox - 0.000001 {
+        fill_rect(mut buf, w, h, x0, y0, x1, y1, c, a)
+    } else {
+        fill_poly(mut buf, w, h, pts, c, a)
+    }
+}
+
+priv fn stroke_seg(mut buf: Vec<u8>, w: u64, h: u64, x0: f64, y0: f64, x1: f64, y1: f64, width: f64, c: RGB, a: f64) {
+    if a <= 0.0 || width <= 0.0 || !is_finite3(x0, y0, x1) || !std.f64.is_finite(y1) || !std.f64.is_finite(width) { return }
+    let hw: f64 = width / 2.0
+    if x0 == x1 && y0 == y1 {
+        fill_rect(mut buf, w, h, x0 - hw, y0 - hw, x0 + hw, y0 + hw, c, a)
+        return
+    }
+    if x0 == x1 {
+        fill_rect(mut buf, w, h, x0 - hw, std.f64.min(y0, y1), x0 + hw, std.f64.max(y0, y1), c, a)
+        return
+    }
+    if y0 == y1 {
+        fill_rect(mut buf, w, h, std.f64.min(x0, x1), y0 - hw, std.f64.max(x0, x1), y0 + hw, c, a)
+        return
+    }
+    let i0f: f64 = std.f64.max(0.0, std.f64.floor(std.f64.min(x0, x1) - hw - 1.0))
+    let i1f: f64 = std.f64.min(w.to_f64() - 1.0, std.f64.ceil(std.f64.max(x0, x1) + hw + 1.0))
+    let j0f: f64 = std.f64.max(0.0, std.f64.floor(std.f64.min(y0, y1) - hw - 1.0))
+    let j1f: f64 = std.f64.min(h.to_f64() - 1.0, std.f64.ceil(std.f64.max(y0, y1) + hw + 1.0))
+    if i1f < i0f || j1f < j0f || i1f < 0.0 || j1f < 0.0 { return }
+    let i0: u64 = i0f.to_u64()
+    let i1: u64 = i1f.to_u64()
+    let j0: u64 = j0f.to_u64()
+    let j1: u64 = j1f.to_u64()
+    let dx: f64 = x1 - x0
+    let dy: f64 = y1 - y0
+    let l2: f64 = dx * dx + dy * dy
+    for j in j0..(j1 + 1u64) {
+        for i in i0..(i1 + 1u64) {
+            let px: f64 = i.to_f64() + 0.5
+            let py: f64 = j.to_f64() + 0.5
+            let t0: f64 = if l2 > 0.0 { ((px - x0) * dx + (py - y0) * dy) / l2 } else { 0.0 }
+            let t: f64 = std.f64.max(0.0, std.f64.min(1.0, t0))
+            let d: f64 = std.f64.hypot(px - (x0 + t * dx), py - (y0 + t * dy))
+            let cov: f64 = std.f64.min(1.0, std.f64.max(0.0, hw + 0.5 - d))
+            if cov > 0.0 { blend(mut buf, w, i, j, c, a * cov) }
+        }
+    }
+}
+
+priv fn mat_identity() -> Mat {
+    Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+priv fn mat_mul(a: Mat, b: Mat) -> Mat {
+    Mat {
+        a: a.a * b.a + a.c * b.b,
+        b: a.b * b.a + a.d * b.b,
+        c: a.a * b.c + a.c * b.d,
+        d: a.b * b.c + a.d * b.d,
+        e: a.a * b.e + a.c * b.f + a.e,
+        f: a.b * b.e + a.d * b.f + a.f,
+    }
+}
+
+priv fn xform(m: Mat, x: f64, y: f64) -> Point {
+    Point { x: m.a * x + m.c * y + m.e, y: m.b * x + m.d * y + m.f }
+}
+
+priv fn stroke_scale(m: Mat) -> f64 {
+    std.f64.sqrt(std.f64.abs(m.a * m.d - m.b * m.c))
+}
+
+priv fn starts_at(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() { return false }
+    for i in 0..needle.len() {
+        if s.byte(at + i) != needle.byte(i) { return false }
+    }
+    true
+}
+
+priv fn find_char(s: str, from: u64, c: u8) -> u64 {
+    let k: u64 = from
+    while k < s.len() {
+        if s.byte(k) == c { return k }
+        k += 1u64
+    }
+    std.u64.MAX
+}
+
+priv fn find_str(s: str, from: u64, needle: str) -> u64 {
+    if needle.len() == 0u64 { return from }
+    if from >= s.len() || needle.len() > s.len() - from { return std.u64.MAX }
+    let limit: u64 = s.len() - needle.len()
+    let k: u64 = from
+    while k <= limit {
+        if starts_at(s, k, needle) { return k }
+        k += 1u64
+    }
+    std.u64.MAX
+}
+
+priv fn scan_number(s: str, start: u64) -> (f64, u64) {
+    let n: u64 = s.len()
+    if start >= n { return (0.0, start) }
+    let i: u64 = start
+    let neg: bool = false
+    let b0: u8 = s.byte(i)
+    if b0 == '-' { neg = true; i += 1u64 } else if b0 == '+' { i += 1u64 }
+    let digits: u64 = 0
+    let val: f64 = 0.0
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b >= '0' && b <= '9' {
+            val = val * 10.0 + (b - '0').to_f64()
+            digits += 1u64
+            i += 1u64
+        } else { break }
+    }
+    if i < n && s.byte(i) == '.' {
+        i += 1u64
+        let frac: f64 = 0.1
+        while i < n {
+            let b: u8 = s.byte(i)
+            if b >= '0' && b <= '9' {
+                val = val + (b - '0').to_f64() * frac
+                frac = frac * 0.1
+                digits += 1u64
+                i += 1u64
+            } else { break }
+        }
+    }
+    if digits == 0u64 { return (0.0, start) }
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        let save: u64 = i
+        i += 1u64
+        let eneg: bool = false
+        if i < n && s.byte(i) == '-' { eneg = true; i += 1u64 }
+        else if i < n && s.byte(i) == '+' { i += 1u64 }
+        let ed: u64 = 0
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            ed = std.num.min<u64>(ed * 10u64 + (s.byte(i) - '0').to_u64(), 400u64)
+            i += 1u64
+        }
+        if ed == 0u64 {
+            i = save
+        } else if ed > 320u64 {
+            if eneg { val = 0.0 } else { val = std.f64.INFINITY }
+        } else {
+            for _ in 0..ed {
+                if eneg { val = val / 10.0 } else { val = val * 10.0 }
+            }
+        }
+    }
+    if neg { val = -val }
+    (val, i)
+}
+
+priv fn parse_numbers(s: str) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    let i: u64 = 0
+    let n: u64 = s.len()
+    while i < n {
+        let (v, next) = scan_number(s, i)
+        if next > i {
+            out.push(v)
+            i = next
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn parse_transform(s: str) -> Mat {
+    let m: Mat = mat_identity()
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        if starts_at(s, i, "translate") {
+            let open: u64 = find_char(s, i + 9u64, '(')
+            let close: u64 = if open < std.u64.MAX { find_char(s, open + 1u64, ')') } else { std.u64.MAX }
+            if close < std.u64.MAX {
+                let nums: Vec<f64> = parse_numbers(s[open + 1u64..close])
+                let tx: f64 = if nums.len() > 0u64 { nums[0] } else { 0.0 }
+                let ty: f64 = if nums.len() > 1u64 { nums[1] } else { 0.0 }
+                m = mat_mul(m, Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: tx, f: ty })
+                i = close + 1u64
+                continue
+            }
+        } else if starts_at(s, i, "scale") {
+            let open: u64 = find_char(s, i + 5u64, '(')
+            let close: u64 = if open < std.u64.MAX { find_char(s, open + 1u64, ')') } else { std.u64.MAX }
+            if close < std.u64.MAX {
+                let nums: Vec<f64> = parse_numbers(s[open + 1u64..close])
+                let sx: f64 = if nums.len() > 0u64 { nums[0] } else { 1.0 }
+                let sy: f64 = if nums.len() > 1u64 { nums[1] } else { sx }
+                m = mat_mul(m, Mat { a: sx, b: 0.0, c: 0.0, d: sy, e: 0.0, f: 0.0 })
+                i = close + 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    m
+}
+
+priv fn hex_digit(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_i32() + 10i32 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_i32() + 10i32 }
+    -1i32
+}
+
+priv fn parse_color(s: str) -> Option<RGB> {
+    if s.len() == 0u64 || s == "none" { return .None }
+    if s == "white" { return .Some(RGB { r: 255.0, g: 255.0, b: 255.0 }) }
+    if s == "black" { return .Some(RGB { r: 0.0, g: 0.0, b: 0.0 }) }
+    let h: str = if s.len() > 0u64 && s.byte(0u64) == '#' { s[1u64..s.len()] } else { s }
+    if h.len() == 3u64 {
+        let r: i32 = hex_digit(h.byte(0u64))
+        let g: i32 = hex_digit(h.byte(1u64))
+        let b: i32 = hex_digit(h.byte(2u64))
+        if r >= 0i32 && g >= 0i32 && b >= 0i32 {
+            return .Some(RGB { r: (r * 17).to_f64(), g: (g * 17).to_f64(), b: (b * 17).to_f64() })
+        }
+    }
+    if h.len() == 6u64 {
+        let r0: i32 = hex_digit(h.byte(0u64))
+        let r1: i32 = hex_digit(h.byte(1u64))
+        let g0: i32 = hex_digit(h.byte(2u64))
+        let g1: i32 = hex_digit(h.byte(3u64))
+        let b0: i32 = hex_digit(h.byte(4u64))
+        let b1: i32 = hex_digit(h.byte(5u64))
+        if r0 >= 0i32 && r1 >= 0i32 && g0 >= 0i32 && g1 >= 0i32 && b0 >= 0i32 && b1 >= 0i32 {
+            return .Some(RGB { r: (r0 * 16i32 + r1).to_f64(), g: (g0 * 16i32 + g1).to_f64(), b: (b0 * 16i32 + b1).to_f64() })
+        }
+    }
+    .Some(RGB { r: 0.0, g: 0.0, b: 0.0 })
+}
+
+priv fn js_num(s: str, d: f64) -> f64 {
+    if s.len() == 0u64 { return d }
+    let v: f64 = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => d }
+    if std.f64.is_finite(v) { v } else { d }
+}
+
+priv fn opacity_of(a: Attrs) -> f64 {
+    if a.opacity.len() == 0u64 { return 1.0 }
+    std.f64.max(0.0, std.f64.min(1.0, js_num(a.opacity, 1.0)))
+}
+
+priv fn stroke_width_of(a: Attrs) -> f64 {
+    let w: f64 = if a.stroke_width.len() == 0u64 { 1.0 } else { std.f64.max(0.0, js_num(a.stroke_width, 1.0)) }
+    w
+}
+
+priv fn is_name_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '-'
+}
+
+priv fn is_attr_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '-'
+}
+
+priv fn default_attrs() -> Attrs {
+    Attrs {
+        fill: "#000",
+        stroke: "",
+        opacity: "",
+        x: "",
+        y: "",
+        width: "",
+        height: "",
+        points: "",
+        d: "",
+        transform: "",
+        stroke_width: "",
+    }
+}
+
+priv fn parse_attrs(s: str) -> Attrs {
+    let a: Attrs = default_attrs()
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = s.byte(i)
+        if is_attr_char(c) {
+            let ns: u64 = i
+            while i < n && is_attr_char(s.byte(i)) { i += 1u64 }
+            let name: str = s[ns..i]
+            while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\n' || s.byte(i) == '\r') { i += 1u64 }
+            if i < n && s.byte(i) == '=' {
+                i += 1u64
+                while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\n' || s.byte(i) == '\r') { i += 1u64 }
+                if i < n && s.byte(i) == '"' {
+                    i += 1u64
+                    let vs: u64 = i
+                    while i < n && s.byte(i) != '"' { i += 1u64 }
+                    let val: str = s[vs..i].clone()
+                    if i < n { i += 1u64 }
+                    if name == "fill" { a.fill = val }
+                    else if name == "stroke" { a.stroke = val }
+                    else if name == "opacity" { a.opacity = val }
+                    else if name == "x" { a.x = val }
+                    else if name == "y" { a.y = val }
+                    else if name == "width" { a.width = val }
+                    else if name == "height" { a.height = val }
+                    else if name == "points" { a.points = val }
+                    else if name == "d" { a.d = val }
+                    else if name == "transform" { a.transform = val }
+                    else if name == "stroke-width" { a.stroke_width = val }
+                }
+            }
+            continue
+        }
+        i += 1u64
+    }
+    a
+}
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        let la: u8 = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn unescape_text(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let n: u64 = s.len()
+    while i < n {
+        if s.byte(i) == '&' {
+            if starts_at(s, i, "&lt;") { out = "${out}<"; i += 4u64; continue }
+            if starts_at(s, i, "&gt;") { out = "${out}>"; i += 4u64; continue }
+            if starts_at(s, i, "&quot;") { out = "${out}\""; i += 6u64; continue }
+            if starts_at(s, i, "&amp;") { out = "${out}&"; i += 5u64; continue }
+        }
+        if s.byte(i) < 128u8 {
+            out = "${out}${s[i..i + 1u64]}"
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char_bounded(s, i, n)
+            let step: u64 = if d.len > 0u64 { d.len } else { 1u64 }
+            let cp: u32 = d.c
+            out = "${out}${std.text.from_scalar(cp)}"
+            i = std.num.min<u64>(i + step, n)
+        }
+    }
+    out
+}
+
+priv fn path_exec(mut st: PathState) {
+    if st.cmd == 0u8 { return }
+    let c: u8 = if st.cmd >= 'a' && st.cmd <= 'z' { st.cmd - 32u8 } else { st.cmd }
+    let rel: bool = st.cmd != c
+    if c == 'Z' {
+        if st.cur.pts.len() > 0u64 {
+            st.cur.closed = true
+            st.cx = st.sx
+            st.cy = st.sy
+        }
+        return
+    }
+    let arity: u64 = if c == 'H' || c == 'V' { 1u64 } else { 2u64 }
+    if st.args.len() < arity { return }
+    if c == 'H' {
+        let x: f64 = if rel { st.cx + st.args[0] } else { st.args[0] }
+        st.cur.pts.push(Point { x: x, y: st.cy })
+        st.cx = x
+        return
+    }
+    if c == 'V' {
+        let y: f64 = if rel { st.cy + st.args[0] } else { st.args[0] }
+        st.cur.pts.push(Point { x: st.cx, y: y })
+        st.cy = y
+        return
+    }
+    let x: f64 = if rel { st.cx + st.args[0] } else { st.args[0] }
+    let y: f64 = if rel { st.cy + st.args[1] } else { st.args[1] }
+    if c == 'M' && st.m_first {
+        if st.cur.pts.len() > 0u64 { st.subs.push(SubPath { pts: st.cur.pts, closed: st.cur.closed }) }
+        let np: Vec<Point> = Vec.new()
+        np.push(Point { x: x, y: y })
+        st.cur = SubPath { pts: np, closed: false }
+        st.cx = x
+        st.cy = y
+        st.sx = x
+        st.sy = y
+        st.m_first = false
+        return
+    }
+    st.cur.pts.push(Point { x: x, y: y })
+    st.cx = x
+    st.cy = y
+}
+
+priv fn parse_path_d(d: str) -> Vec<SubPath> {
+    let st: PathState = PathState {
+        cmd: 0u8,
+        args: Vec.new(),
+        cx: 0.0,
+        cy: 0.0,
+        sx: 0.0,
+        sy: 0.0,
+        m_first: false,
+        cur: SubPath { pts: Vec.new(), closed: false },
+        subs: Vec.new(),
+    }
+    let i: u64 = 0
+    let n: u64 = d.len()
+    while i < n {
+        let b: u8 = d.byte(i)
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+            if st.args.len() > 0u64 { path_exec(mut st) }
+            st.cmd = b
+            st.args.clear()
+            let c: u8 = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+            st.m_first = c == 'M'
+            if c == 'Z' {
+                path_exec(mut st)
+                st.cmd = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        let (v, next) = scan_number(d, i)
+        if next > i {
+            st.args.push(v)
+            let c: u8 = if st.cmd >= 'a' && st.cmd <= 'z' { st.cmd - 32u8 } else { st.cmd }
+            let arity: u64 = if c == 'H' || c == 'V' { 1u64 } else { 2u64 }
+            if st.args.len() >= arity {
+                path_exec(mut st)
+                st.args.clear()
+            }
+            i = next
+        } else {
+            i += 1u64
+        }
+    }
+    if st.args.len() > 0u64 && st.cmd != 0u8 { path_exec(mut st) }
+    if st.cur.pts.len() > 0u64 { st.subs.push(SubPath { pts: st.cur.pts, closed: st.cur.closed }) }
+    st.subs
+}
+
+priv fn transform_pts(m: Mat, src: Vec<Point>) -> Vec<Point> {
+    let dst: Vec<Point> = Vec.with_capacity<Point>(src.len())
+    for p in src { dst.push(xform(m, p.x, p.y)) }
+    dst
+}
+
+priv fn paint_rect(mut buf: Vec<u8>, w: u64, h: u64, a: Attrs, mat: Mat) {
+    let col = parse_color(a.fill)
+    let .Some(c) = col else { return }
+    let x: f64 = js_num(a.x, 0.0)
+    let y: f64 = js_num(a.y, 0.0)
+    let rw: f64 = js_num(a.width, 0.0)
+    let rh: f64 = js_num(a.height, 0.0)
+    if !(rw > 0.0 && rh > 0.0) { return }
+    let p0: Point = xform(mat, x, y)
+    let p1: Point = xform(mat, x + rw, y + rh)
+    fill_rect(mut buf, w, h, std.f64.min(p0.x, p1.x), std.f64.min(p0.y, p1.y), std.f64.max(p0.x, p1.x), std.f64.max(p0.y, p1.y), c, opacity_of(a))
+}
+
+priv fn paint_path(mut buf: Vec<u8>, w: u64, h: u64, a: Attrs, mat: Mat) {
+    let fill = parse_color(a.fill)
+    let stroke = parse_color(a.stroke)
+    if fill is .None && stroke is .None { return }
+    let op: f64 = opacity_of(a)
+    let sw: f64 = stroke_width_of(a) * stroke_scale(mat)
+    let subs: Vec<SubPath> = parse_path_d(a.d)
+    for sub in subs {
+        let pts: Vec<Point> = transform_pts(mat, sub.pts)
+        if pts.len() >= 3u64 {
+            if fill is .Some(fc) { fill_subpath(mut buf, w, h, pts, fc, op) }
+        }
+        if sw > 0.0 {
+            if stroke is .Some(sc) {
+                if pts.len() > 0u64 {
+                    for k in 0..(pts.len() - 1u64) {
+                        stroke_seg(mut buf, w, h, pts[k].x, pts[k].y, pts[k + 1u64].x, pts[k + 1u64].y, sw, sc, op)
+                    }
+                }
+                if sub.closed && pts.len() >= 2u64 {
+                    let f: Point = pts[0]
+                    let l: Point = pts[pts.len() - 1u64]
+                    stroke_seg(mut buf, w, h, l.x, l.y, f.x, f.y, sw, sc, op)
+                }
+            }
+        }
+    }
+}
+
+priv fn paint_polyline(mut buf: Vec<u8>, w: u64, h: u64, a: Attrs, mat: Mat) {
+    let nums: Vec<f64> = parse_numbers(a.points)
+    let pts: Vec<Point> = Vec.new()
+    let k: u64 = 0
+    while k + 1u64 < nums.len() {
+        let p: Point = xform(mat, nums[k], nums[k + 1u64])
+        pts.push(p)
+        k += 2u64
+    }
+    if pts.len() < 2u64 { return }
+    let fill = parse_color(a.fill)
+    let stroke = parse_color(a.stroke)
+    let op: f64 = opacity_of(a)
+    let sw: f64 = stroke_width_of(a) * stroke_scale(mat)
+    if pts.len() >= 3u64 {
+        if fill is .Some(fc) { fill_subpath(mut buf, w, h, pts, fc, op) }
+    }
+    if sw > 0.0 {
+        if stroke is .Some(sc) {
+            for i in 0..(pts.len() - 1u64) {
+                stroke_seg(mut buf, w, h, pts[i].x, pts[i].y, pts[i + 1u64].x, pts[i + 1u64].y, sw, sc, op)
+            }
+        }
+    }
+}
+
+priv fn glyph(c: u8) -> str {
+    match c {
+        '0' => "6999996", '1' => "2622227", '2' => "691248f", '3' => "e11611e", '4' => "1359f11",
+        '5' => "f88e11e", '6' => "688e996", '7' => "f112244", '8' => "6996996", '9' => "6997116",
+        '.' => "0000002", '-' => "000f000", '/' => "0112248",
+        'A' => "699f999", 'B' => "e99e99e", 'C' => "7888887", 'D' => "e99999e", 'E' => "f88e88f",
+        'F' => "f88e888", 'G' => "788b997", 'H' => "999f999", 'I' => "7222227", 'J' => "7111196",
+        'K' => "99aca99", 'L' => "888888f", 'M' => "9ff9999", 'N' => "9ddb999", 'O' => "6999996",
+        'P' => "e99e888", 'Q' => "69999b7", 'R' => "e99ea99", 'S' => "788611e", 'T' => "7222222",
+        'U' => "9999996", 'V' => "9999966", 'W' => "9999ff9", 'X' => "9966699", 'Y' => "9996222",
+        'Z' => "f11248f",
+        _ => "",
+    }
+}
+
+priv fn paint_text(mut buf: Vec<u8>, w: u64, h: u64, a: Attrs, mat: Mat, content: str) {
+    let col = parse_color(a.fill)
+    let .Some(c) = col else { return }
+    let op: f64 = opacity_of(a)
+    let x0: f64 = js_num(a.x, 0.0)
+    let y0: f64 = js_num(a.y, 0.0)
+    let xcur: f64 = x0
+    let upper: str = std.text.upper(content)
+    let n: u64 = upper.len()
+    let i: u64 = 0
+    while i < n {
+        let d: std.text.Decoded = std.text.decode_char_bounded(upper, i, n)
+        let step: u64 = if d.len > 0u64 { d.len } else { 1u64 }
+        if step == 1u64 {
+            let ch: u8 = upper.byte(i)
+            let uc: u8 = if ch >= 'a' && ch <= 'z' { ch - 32u8 } else { ch }
+            let rows: str = glyph(uc)
+            if rows.len() == 7u64 {
+                for r in 0..7u64 {
+                    let row: i32 = hex_digit(rows.byte(r))
+                    if row > 0i32 {
+                        for j in 0..4u64 {
+                            if (row & (8i32 >> j.to_i32())) != 0i32 {
+                                let p0: Point = xform(mat, xcur + j.to_f64(), y0 - 7.0 + r.to_f64())
+                                let p1: Point = xform(mat, xcur + j.to_f64() + 1.0, y0 - 6.0 + r.to_f64())
+                                fill_rect(mut buf, w, h, std.f64.min(p0.x, p1.x), std.f64.min(p0.y, p1.y), std.f64.max(p0.x, p1.x), std.f64.max(p0.y, p1.y), c, op)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        xcur += 6.0
+        i = std.num.min<u64>(i + step, n)
+    }
+}
+
+pub fn rasterize(svg: str) -> Result<Raster, str> {
+    let head: u64 = find_str(svg, 0u64, "<svg")
+    if head == std.u64.MAX { return .Err("SVG missing root") }
+    let head_end: u64 = find_char(svg, head + 4u64, '>')
+    if head_end == std.u64.MAX { return .Err("SVG root unterminated") }
+    let head_attrs: Attrs = parse_attrs(svg[head + 4u64..head_end])
+    let wf: f64 = std.f64.round(js_num(head_attrs.width, 0.0) * 2.0)
+    let hf: f64 = std.f64.round(js_num(head_attrs.height, 0.0) * 2.0)
+    if !std.f64.is_finite(wf) || !std.f64.is_finite(hf) || wf <= 0.0 || hf <= 0.0 {
+        return .Err("SVG dimensions invalid")
+    }
+    if wf > MAX_DIM.to_f64() || hf > MAX_DIM.to_f64() { return .Err("SVG dimensions exceed limit") }
+    let w: u64 = wf.to_u64()
+    let h: u64 = hf.to_u64()
+    if w == 0u64 || h == 0u64 { return .Err("SVG dimensions invalid") }
+    if w > MAX_PIXELS / h { return .Err("SVG pixel count exceeds limit") }
+    let pixels: Vec<u8> = Vec.filled(w * h * 4u64, 255u8)
+    let mat: Mat = Mat { a: 2.0, b: 0.0, c: 0.0, d: 2.0, e: 0.0, f: 0.0 }
+    let stack: Vec<Mat> = Vec.new()
+    let text_open: bool = false
+    let text_attrs: Attrs = default_attrs()
+    let text_mat: Mat = mat
+    let text_buf: str = ""
+    let pos: u64 = head_end + 1u64
+    let n: u64 = svg.len()
+    while pos < n {
+        let lt: u64 = loop (k: u64 = pos) {
+            if k >= n { break n }
+            else if svg.byte(k) == '<' { break k }
+            else { continue(k + 1u64) }
+        }
+        if lt >= n { break }
+        if text_open { text_buf = "${text_buf}${unescape_text(svg[pos..lt])}" }
+        if starts_at(svg, lt, "<!--") {
+            let ce: u64 = find_str(svg, lt + 4u64, "-->")
+            if ce == std.u64.MAX { break }
+            pos = ce + 3u64
+            continue
+        }
+        let closing: bool = lt + 1u64 < n && svg.byte(lt + 1u64) == '/'
+        let ns: u64 = if closing { lt + 2u64 } else { lt + 1u64 }
+        let ne: u64 = loop (k: u64 = ns) {
+            if k < n && is_name_char(svg.byte(k)) { continue(k + 1u64) } else { break k }
+        }
+        if ne == ns { pos = lt + 1u64; continue }
+        let name: str = svg[ns..ne]
+        let k: u64 = ne
+        let quote: bool = false
+        while k < n {
+            let b: u8 = svg.byte(k)
+            if b == '"' { quote = !quote; k += 1u64 }
+            else if b == '>' && !quote { break }
+            else { k += 1u64 }
+        }
+        if k >= n { break }
+        let self_close: bool = k > ne && svg.byte(k - 1u64) == '/'
+        let ae: u64 = if self_close { k - 1u64 } else { k }
+        let attrs: Attrs = parse_attrs(svg[ne..ae])
+        pos = k + 1u64
+        if closing {
+            if eq_ci(name, "g") {
+                if stack.len() > 0u64 {
+                    mat = try { stack.pop()? } catch { NotFound { .. } => mat }
+                }
+            } else if eq_ci(name, "text") && text_open {
+                paint_text(mut pixels, w, h, text_attrs, text_mat, text_buf)
+                text_open = false
+                text_buf = ""
+            }
+            continue
+        }
+        if eq_ci(name, "svg") { continue }
+        if eq_ci(name, "g") {
+            if self_close { continue }
+            stack.push(mat)
+            mat = mat_mul(mat, parse_transform(attrs.transform))
+        } else if eq_ci(name, "text") {
+            if self_close {
+                paint_text(mut pixels, w, h, attrs, mat, "")
+            } else {
+                text_open = true
+                text_attrs = attrs
+                text_mat = mat
+                text_buf = ""
+            }
+        } else if eq_ci(name, "rect") {
+            paint_rect(mut pixels, w, h, attrs, mat)
+        } else if eq_ci(name, "path") {
+            paint_path(mut pixels, w, h, attrs, mat)
+        } else if eq_ci(name, "polyline") {
+            paint_polyline(mut pixels, w, h, attrs, mat)
+        }
+    }
+    .Ok(Raster { width: w, height: h, rgba: pixels })
+}
+
+pub fn renderSvg(svg: str) -> Result<Vec<u8>, str> {
+    let r: Raster = match rasterize(svg) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let bytes: Result<Vec<u8>, str> = encode(r.width, r.height, r.rgba.view_of())
+    match bytes {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(e),
+    }
+}

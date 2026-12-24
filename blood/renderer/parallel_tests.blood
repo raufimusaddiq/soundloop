@@ -1,0 +1,364 @@
+namespace renderer
+
+priv fn pl_next(mut seed: u64, bound: u64) -> u64 {
+    seed = (seed * 48271 + 11) % 2147483647
+    (seed / 97) % bound
+}
+
+priv fn pl_join(items: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn pl_dsl() -> str {
+    "{\"type\":\"dsl\",\"params\":{},\"source\":\"function voice(v,p,s,d){ return Math.sin(v.age*v.freq*6.28)*0.2*v.gate }\"}"
+}
+
+priv fn pl_device(id: str, body: str) -> str {
+    "{\"id\":\"${id}\",${body[1..]}"
+}
+
+priv fn pl_stock(id: str, kind: str, params: str, key: str) -> str {
+    "{\"id\":\"${id}\",\"type\":\"${kind}\",\"params\":${params}${key}}"
+}
+
+priv fn pl_track(id: str, output: str, extra: str) -> str {
+    "{\"id\":\"${id}\",\"name\":\"${id}\",\"output\":\"${output}\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]${extra}}"
+}
+
+priv fn pl_score(tracks: str, buses: str, returns: str, sends: str, devices: str, chains: str, automation: str) -> str {
+    "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":48,\"velocity\":100},{\"id\":\"m\",\"at\":600,\"duration\":480,\"pitch\":60,\"velocity\":90},{\"id\":\"o\",\"at\":1300,\"duration\":200,\"pitch\":67,\"velocity\":110}]}],\"tracks\":[${tracks}],\"buses\":[${buses}],\"returns\":[${returns}],\"sends\":[${sends}],\"devices\":[${devices}],\"chains\":[${chains}],\"automation\":[${automation}]}"
+}
+
+priv fn pl_chain(owner: str, order: str) -> str {
+    "{\"id\":\"c-${owner}\",\"owner\":\"${owner}\",\"order\":[${order}]}"
+}
+
+priv fn pl_same(one: (wav.Audio, std.json.Value), many: (wav.Audio, std.json.Value)) -> str {
+    if one.0.rate != many.0.rate || one.0.channels.len() != many.0.channels.len() { return "format differs" }
+    for ch in 0..one.0.channels.len() {
+        if one.0.channels[ch].len() != many.0.channels[ch].len() { return "length differs" }
+        for i in 0..one.0.channels[ch].len() {
+            if std.f32.to_bits(one.0.channels[ch][i]) != std.f32.to_bits(many.0.channels[ch][i]) { return "sample ${i} of channel ${ch} differs" }
+        }
+    }
+    let a = one.1.encode()
+    let b = many.1.encode()
+    if a != b { return "telemetry differs: ${a} ${b}" }
+    ""
+}
+
+priv fn pl_taken(score: str, plan: str, args: str, threads: u64) -> str needs { std.tasks.Tasks, plugrun.Plugins } {
+    let inputs = args_inputs(parse(args), 48000)
+    let handles: Vec<u64> = Vec.new<u64>()
+    let ready = match prepare(parse(score), parse(plan), [get_str(parse(plan), "tap", "master")], [], inputs, true, mut handles) {
+        .Ok(x) => x,
+        .Err(e) => { close_handles(handles); return "prepare: ${e}" },
+    }
+    let levels = mixgraph.levels(ready.mixer)
+    let count = thread_count(threads, false, ready.nodes, levels, ready.end)
+    if count < 2 { close_handles(handles); return "stayed on one thread" }
+    let nodes = std.mem.replace<Vec<NodeState>>(mut ready.nodes, [])
+    let res = match mix_parallel(mut ready.mixer, move nodes, levels, ready.events, ready.tm, ready.base, ready.windows, ready.end, count, { _, _, _ => }, ready.banks.view_of()) {
+        .Some(_) => "",
+        .None => "parallel path fell back",
+    }
+    close_handles(handles)
+    res
+}
+
+priv fn check_pl_same(name: str, score: str, args: str, until: u64, tap: str) needs { std.tasks.Tasks, std.test.Asserts, plugrun.Plugins } {
+    let plan = "{\"sampleRate\":48000,\"fromFrame\":0,\"untilFrame\":${until},\"tap\":\"${tap}\"}"
+    let inputs = args_inputs(parse(args), 48000)
+    let one = match render_inner(parse(score), parse(plan), inputs, true) {
+        .Ok(x) => x,
+        .Err(e) => { std.test.fail_msg("${name}: ${e}"); return },
+    }
+    let energy = 0.0
+    for i in 0..one.0.channels[0].len() { energy += std.f64.abs(one.0.channels[0][i].to_f64()) }
+    if energy <= 0.0 { std.test.fail_msg("${name}: silent") }
+    for threads in [1u64, 2, 3, 8] {
+        if threads > 1 {
+            let why = pl_taken(score, plan, args, threads)
+            if !why.is_empty() { std.test.fail_msg("${name} x${threads}: ${why}") }
+        }
+        match render_threads(parse(score), parse(plan), inputs, true, threads) {
+            .Ok(many) => {
+                let diff = pl_same(one, many)
+                if !diff.is_empty() { std.test.fail_msg("${name} x${threads}: ${diff}") }
+            },
+            .Err(e) => std.test.fail_msg("${name} x${threads}: ${e}"),
+        }
+    }
+}
+
+priv fn pl_nodes(score: str) -> Vec<str> {
+    let options = routing.Options { sample_rate: 48000.0, plugins: [], ir_frames: [] }
+    let out: Vec<str> = []
+    let graph = match routing.graph_with(parse(score), options) {
+        .Ok(v) => v,
+        .Err(_) => return out,
+    }
+    let .Some(nodes) = graph.get_view("nodes") else { return out }
+    for i in 0..nodes.len() {
+        let node = nodes.at(i) ?? .Null
+        out.push(get_str(node, "id", ""))
+    }
+    out
+}
+
+priv fn check_pl_nodes(name: str, score: str, args: str, from: u64, until: u64) needs { std.tasks.Tasks, std.test.Asserts, plugrun.Plugins } {
+    let plan = "{\"sampleRate\":48000,\"fromFrame\":${from},\"untilFrame\":${until},\"tap\":\"master\"}"
+    let inputs = args_inputs(parse(args), 48000)
+    let ids = pl_nodes(score)
+    if ids.len() < 2 { std.test.fail_msg("${name}: no nodes"); return }
+    let alone: Vec<(wav.Audio, std.json.Value)> = []
+    for i in 0..ids.len() {
+        let one = "{\"sampleRate\":48000,\"fromFrame\":${from},\"untilFrame\":${until},\"tap\":\"${ids[i]}\"}"
+        match render_inner(parse(score), parse(one), inputs, true) {
+            .Ok(x) => alone.push(x),
+            .Err(e) => { std.test.fail_msg("${name}: ${ids[i]}: ${e}"); return },
+        }
+    }
+    for threads in [1u64, 3, 8] {
+        let taps: Vec<str> = []
+        for i in 0..ids.len() { taps.push(ids[i].clone()) }
+        match collect_threads(parse(score), parse(plan), taps, inputs, false, threads) {
+            .Ok(found) => {
+                for i in 0..ids.len() {
+                    let many = (wav.Audio { rate: found.0[i].rate, channels: found.0[i].channels.clone() }, alone[i].1.clone())
+                    let diff = pl_same(alone[i], many)
+                    if !diff.is_empty() { std.test.fail_msg("${name} ${ids[i]} x${threads}: ${diff}") }
+                }
+            },
+            .Err(e) => std.test.fail_msg("${name} x${threads}: ${e}"),
+        }
+    }
+}
+
+priv fn check_pl_error(name: str, score: str, args: str, until: u64, expect: str) needs { std.tasks.Tasks, std.test.Asserts, plugrun.Plugins } {
+    let plan = "{\"sampleRate\":48000,\"fromFrame\":0,\"untilFrame\":${until},\"tap\":\"master\"}"
+    let inputs = args_inputs(parse(args), 48000)
+    let one = match render_inner(parse(score), parse(plan), inputs, true) {
+        .Ok(_) => { std.test.fail_msg("${name}: rendered"); return },
+        .Err(e) => e,
+    }
+    if !one.contains(expect) { std.test.fail_msg("${name}: unexpected ${one}") }
+    for threads in [1u64, 2, 3, 8] {
+        match render_threads(parse(score), parse(plan), inputs, true, threads) {
+            .Ok(_) => std.test.fail_msg("${name} x${threads}: rendered"),
+            .Err(e) => if e != one { std.test.fail_msg("${name} x${threads}: ${e} instead of ${one}") },
+        }
+    }
+}
+
+test "native-parallel-independent-tracks-and-custom-dsl" {
+    provide { plugrun.Unavailable } {
+    let tracks: Vec<str> = []
+    let devices: Vec<str> = []
+    let chains: Vec<str> = []
+    for i in 0..5u64 {
+        tracks.push(pl_track("t${i}", "premaster", ",\"gainDb\":-${i},\"pan\":0.2"))
+        if i < 3 {
+            devices.push(pl_device("i${i}", pl_dsl()))
+        } else {
+            devices.push(pl_stock("i${i}", "stock.synth", "{}", ""))
+        }
+        devices.push(pl_stock("g${i}", "stock.compressor", "{}", ""))
+        chains.push(pl_chain("t${i}", "\"i${i}\",\"g${i}\""))
+    }
+    let score = pl_score(pl_join(tracks), "", "", "", pl_join(devices), pl_join(chains), "")
+    provide { std.tasks.PoolTasks } {
+        check_pl_same("independent", score, "{}", 40000, "master")
+        check_pl_same("tap", score, "{}", 40000, "t2")
+        check_pl_nodes("nodes", score, "{}", 0, 16000)
+        check_pl_nodes("window", score, "{}", 7001, 14003)
+    }
+    }
+}
+
+test "native-parallel-nested-buses-pre-and-post-sends" {
+    provide { plugrun.Unavailable } {
+    let tracks: Vec<str> = [pl_track("t0", "inner", ""), pl_track("t1", "inner", ""), pl_track("t2", "outer", ""), pl_track("t3", "premaster", "")]
+    let buses = "{\"id\":\"inner\",\"name\":\"I\",\"output\":\"outer\",\"gainDb\":-3},{\"id\":\"outer\",\"name\":\"O\",\"output\":\"premaster\"}"
+    let returns = "{\"id\":\"wet\",\"output\":\"premaster\"},{\"id\":\"echo\",\"output\":\"premaster\"}"
+    let sends = "{\"id\":\"s0\",\"from\":\"t0\",\"to\":\"wet\",\"gainDb\":-6,\"tap\":\"postInsert\"},{\"id\":\"s1\",\"from\":\"t2\",\"to\":\"wet\",\"gainDb\":-9},{\"id\":\"s2\",\"from\":\"inner\",\"to\":\"echo\",\"gainDb\":-4,\"tap\":\"postInsert\"},{\"id\":\"s3\",\"from\":\"t3\",\"to\":\"echo\",\"gainDb\":-2}"
+    let devices: Vec<str> = []
+    let chains: Vec<str> = []
+    for i in 0..4u64 {
+        devices.push(pl_stock("i${i}", "stock.synth", "{}", ""))
+        chains.push(pl_chain("t${i}", "\"i${i}\""))
+    }
+    devices.push(pl_stock("rv", "stock.reverb", "{}", ""))
+    devices.push(pl_stock("dl", "stock.delay", "{}", ""))
+    devices.push(pl_stock("lm", "stock.limiter", "{\"inputGainDb\":12}", ""))
+    chains.push(pl_chain("wet", "\"rv\""))
+    chains.push(pl_chain("echo", "\"dl\""))
+    chains.push(pl_chain("outer", "\"lm\""))
+    let automation = "{\"id\":\"a0\",\"target\":{\"kind\":\"track\",\"id\":\"t1\",\"parameter\":\"gainDb\"},\"unit\":\"dB\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":-24},{\"tick\":1900,\"value\":0}]},{\"id\":\"a1\",\"target\":{\"kind\":\"send\",\"id\":\"s0\",\"parameter\":\"gainDb\"},\"unit\":\"dB\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":0},{\"tick\":1900,\"value\":-30}]},{\"id\":\"a2\",\"device\":\"dl\",\"parameter\":\"feedback\",\"unit\":\"native\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":0.1},{\"tick\":1900,\"value\":0.6}]}"
+    let score = pl_score(pl_join(tracks), buses, returns, sends, pl_join(devices), pl_join(chains), automation)
+    provide { std.tasks.PoolTasks } {
+        check_pl_same("buses", score, "{}", 50000, "master")
+        check_pl_nodes("buses nodes", score, "{}", 3001, 20000)
+        check_pl_same("bus tap", score, "{}", 50000, "outer")
+    }
+    }
+}
+
+test "native-parallel-sidechain-keys-and-freeze" {
+    provide { plugrun.Unavailable } {
+    let tracks: Vec<str> = [
+        pl_track("kick", "premaster", ""),
+        pl_track("pad", "premaster", ""),
+        pl_track("bass", "drums", ""),
+        "{\"id\":\"ice\",\"name\":\"ice\",\"clips\":[],\"frozen\":{\"chain\":{\"order\":[\"old\"]}},\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":20000}}]}",
+    ]
+    let buses = "{\"id\":\"drums\",\"name\":\"D\",\"output\":\"premaster\"}"
+    let devices: Vec<str> = [
+        pl_stock("ik", "stock.drum", "{}", ""),
+        pl_stock("ip", "stock.synth", "{}", ""),
+        pl_stock("ib", "stock.synth", "{}", ""),
+        pl_stock("duck", "stock.compressor", "{}", ",\"key\":{\"track\":\"kick\",\"tap\":\"postFader\"}"),
+        pl_stock("duck2", "stock.compressor", "{}", ",\"key\":{\"track\":\"kick\",\"tap\":\"postInsert\"}"),
+        pl_stock("duck3", "stock.gate", "{}", ",\"key\":{\"bus\":\"drums\",\"tap\":\"postFader\"}"),
+    ]
+    let chains: Vec<str> = [pl_chain("kick", "\"ik\""), pl_chain("pad", "\"ip\",\"duck\""), pl_chain("bass", "\"ib\",\"duck2\""), pl_chain("ice", "\"duck3\"")]
+    let args = "{\"assets\":{\"${A64}\":{\"left\":[0.5,0.4,0.3,0.2,0.1,0.2,0.3,0.4]}}}"
+    let score = pl_score(pl_join(tracks), buses, "", "", pl_join(devices), pl_join(chains), "")
+    provide { std.tasks.PoolTasks } {
+        check_pl_same("sidechain", score, args, 45000, "master")
+        check_pl_nodes("sidechain nodes", score, args, 3001, 30000)
+    }
+    }
+}
+
+test "native-parallel-choke-across-tracks" {
+    provide { plugrun.Unavailable } {
+    let args = "{\"samples\":{\"oh\":{\"name\":\"oh\",\"left\":[0.5,0.5,0.5,0.5],\"regions\":[{\"sample\":\"oh\",\"lokey\":46,\"hikey\":46,\"offBy\":1,\"offTime\":0.001,\"loopMode\":\"loop_continuous\",\"loopStart\":1,\"loopEnd\":3}]},\"ch\":{\"name\":\"ch\",\"left\":[0.25,0.25,0.25,0.25],\"regions\":[{\"sample\":\"ch\",\"lokey\":42,\"hikey\":42,\"group\":1,\"loopMode\":\"loop_continuous\",\"loopStart\":0,\"loopEnd\":3}]}}}"
+    provide { std.tasks.PoolTasks } {
+        check_pl_same("choke", choke_score(42), args, 30000, "master")
+        check_pl_nodes("choke nodes", choke_score(42), args, 0, 20000)
+    }
+    }
+}
+
+test "native-parallel-errors-match-one-thread" {
+    provide { plugrun.Unavailable } {
+    let tracks: Vec<str> = []
+    let devices: Vec<str> = []
+    let chains: Vec<str> = []
+    for i in 0..4u64 {
+        tracks.push(pl_track("t${i}", "premaster", ""))
+        chains.push(pl_chain("t${i}", "\"i${i}\""))
+    }
+    devices.push(pl_stock("i0", "stock.synth", "{}", ""))
+    devices.push(pl_stock("i1", "stock.synth", "{}", ""))
+    devices.push("{\"id\":\"i2\",\"type\":\"dsl\",\"params\":{},\"source\":\"function voice(v,p,s,d){ return v.age > 0.2 ? 0/0 : 0.1 }\"}")
+    devices.push("{\"id\":\"i3\",\"type\":\"dsl\",\"params\":{},\"source\":\"function voice(v,p,s,d){ return v.age > 0.05 ? 1/0 : 0.1 }\"}")
+    let score = pl_score(pl_join(tracks), "", "", "", pl_join(devices), pl_join(chains), "")
+    let loud: Vec<str> = []
+    for i in 0..4u64 {
+        loud.push(pl_track("t${i}", "premaster", if i > 1 { ",\"gainDb\":2000" } else { "" }))
+    }
+    let plain: Vec<str> = []
+    for i in 0..4u64 { plain.push(pl_stock("i${i}", "stock.synth", "{}", "")) }
+    let over = pl_score(pl_join(loud), "", "", "", pl_join(plain), pl_join(chains), "")
+    provide { std.tasks.PoolTasks } {
+        check_pl_error("dsl", score, "{}", 30000, "")
+        check_pl_error("overflow", over, "{}", 30000, "Non-finite left sample at frame 1 on node t3, device fader")
+    }
+    }
+}
+
+priv fn pl_random(start: u64) -> (str, str) {
+    let seed = start * 7919 + 17
+    let tracks: Vec<str> = []
+    let buses: Vec<str> = []
+    let returns: Vec<str> = []
+    let sends: Vec<str> = []
+    let devices: Vec<str> = []
+    let chains: Vec<str> = []
+    let automation: Vec<str> = []
+    let track_count = 2 + pl_next(mut seed, 4)
+    let bus_count = pl_next(mut seed, 4)
+    let return_count = pl_next(mut seed, 3)
+    for b in 0..bus_count {
+        let output = if b + 1 < bus_count && pl_next(mut seed, 2) == 0 { "b${b + 1}" } else { "premaster" }
+        buses.push("{\"id\":\"b${b}\",\"name\":\"B\",\"output\":\"${output}\",\"gainDb\":-${pl_next(mut seed, 12)}}")
+    }
+    for r in 0..return_count { returns.push("{\"id\":\"r${r}\",\"output\":\"premaster\"}") }
+    for t in 0..track_count {
+        let output = if bus_count > 0 && pl_next(mut seed, 2) == 0 { "b${pl_next(mut seed, bus_count)}" } else { "premaster" }
+        tracks.push(pl_track("t${t}", output, ",\"gainDb\":-${pl_next(mut seed, 9)}"))
+        let order: str = "\"i${t}\""
+        if pl_next(mut seed, 3) == 0 {
+            devices.push(pl_device("i${t}", pl_dsl()))
+        } else {
+            devices.push(pl_stock("i${t}", "stock.synth", "{}", ""))
+        }
+        if t > 0 && pl_next(mut seed, 3) == 0 {
+            let tap = if pl_next(mut seed, 2) == 0 { "postInsert" } else { "postFader" }
+            devices.push(pl_stock("k${t}", "stock.compressor", "{\"mix\":1}", ",\"key\":{\"track\":\"t${pl_next(mut seed, t)}\",\"tap\":\"${tap}\"}"))
+            order.push(",\"k${t}\"")
+        }
+        if pl_next(mut seed, 3) == 0 {
+            devices.push(pl_stock("l${t}", "stock.limiter", "{\"inputGainDb\":9,\"lookaheadMs\":${1 + pl_next(mut seed, 8)}}", ""))
+            order.push(",\"l${t}\"")
+        }
+        chains.push(pl_chain("t${t}", order))
+        if return_count > 0 && pl_next(mut seed, 2) == 0 {
+            let tap = if pl_next(mut seed, 2) == 0 { "postInsert" } else { "postFader" }
+            sends.push("{\"id\":\"s${t}\",\"from\":\"t${t}\",\"to\":\"r${pl_next(mut seed, return_count)}\",\"gainDb\":-${pl_next(mut seed, 18)},\"tap\":\"${tap}\"}")
+        }
+        if pl_next(mut seed, 3) == 0 {
+            automation.push("{\"id\":\"a${t}\",\"target\":{\"kind\":\"track\",\"id\":\"t${t}\",\"parameter\":\"pan\"},\"unit\":\"pan\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":-1},{\"tick\":1800,\"value\":1}]}")
+        }
+    }
+    for b in 0..bus_count {
+        if pl_next(mut seed, 2) == 0 {
+            devices.push(pl_stock("bd${b}", "stock.delay", "{}", ""))
+            chains.push(pl_chain("b${b}", "\"bd${b}\""))
+        }
+    }
+    for r in 0..return_count {
+        devices.push(pl_stock("rd${r}", "stock.reverb", "{}", ""))
+        chains.push(pl_chain("r${r}", "\"rd${r}\""))
+    }
+    let score = pl_score(pl_join(tracks), pl_join(buses), pl_join(returns), pl_join(sends), pl_join(devices), pl_join(chains), pl_join(automation))
+    (score, "random ${start}")
+}
+
+priv fn check_pl_random_range(from: u64, to: u64) needs { std.tasks.Tasks, std.test.Asserts, plugrun.Plugins } {
+    for seed in from..to {
+        let made = pl_random(seed)
+        check_pl_same(made.1, made.0, "{}", 20000, "master")
+    }
+}
+
+test "native-parallel-seeded-random-graphs-first" {
+    provide { plugrun.Unavailable } {
+    provide { std.tasks.PoolTasks } { check_pl_random_range(0, 3) }
+    }
+}
+
+test "native-parallel-seeded-random-graphs-second" {
+    provide { plugrun.Unavailable } {
+    provide { std.tasks.PoolTasks } { check_pl_random_range(3, 6) }
+    }
+}
+
+test "native-parallel-seeded-random-graphs-third" {
+    provide { plugrun.Unavailable } {
+    provide { std.tasks.PoolTasks } { check_pl_random_range(6, 9) }
+    }
+}
+
+test "native-parallel-seeded-random-graphs-fourth" {
+    provide { plugrun.Unavailable } {
+    provide { std.tasks.PoolTasks } { check_pl_random_range(9, 12) }
+    }
+}

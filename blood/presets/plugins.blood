@@ -1,0 +1,133 @@
+namespace presets
+
+priv const MAX_STATE_BYTES: u64 = 134_217_728u64
+
+priv fn plain(home: str, message: str) -> std.json.Value needs { std.sys.Fs } {
+    err_code(home, "ERROR", message)
+}
+
+priv fn add_warnings(home: str, score: std.json.Value, mut out: std.json.ObjectBuilder) needs { std.sys.Fs } {
+    let found: Vec<str> = planner.mix_warnings(home, score)
+    let warnings: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for line in found { warnings.push(sval(line)) }
+    if inventory_offline(home) {
+        out.push("offline", .Bool { value: true })
+        warnings.push(sval("offline: no plugin inventory; plugin metadata not verified"))
+    }
+    if warnings.len() > 0u64 { out.push("warnings", .List { items: warnings }) }
+}
+
+priv fn session_objects(home: str, session: str) -> Result<str, std.json.Value> needs { std.sys.Fs } {
+    match paths.session_dir(std.path.join(home, "sessions"), session) {
+        .Ok(d) => .Ok(std.path.join(d, "objects")),
+        .Err(e) => .Err(err_value(home, e)),
+    }
+}
+
+priv fn plugin_fields(home: str, objects: str, device: std.json.Value, mut out: std.json.ObjectBuilder) -> Result<(), std.json.Value> needs { std.sys.Fs } {
+    let id: str = text_of(device.clone(), "id")
+    for key in ["plugin", "version"] {
+        match member(device, key) {
+            .Some(v) => out.push(key, v),
+            .None => {},
+        }
+    }
+    match member(device.clone(), "binaryDigest") {
+        .Some(v) => {
+            if !paths.valid_digest(v.as_str() ?? "") {
+                return .Err(plain(home, "device ${id}: invalid plugin binaryDigest ${v.encode()}"))
+            }
+            out.push("binaryDigest", v)
+        },
+        .None => {},
+    }
+    let .Some(state) = member(device, "state") else { return .Ok(()) }
+    let hash: str = state.as_str() ?? ""
+    if !paths.valid_digest(hash) {
+        return .Err(plain(home, "device ${id}: invalid plugin state digest ${state.encode()}"))
+    }
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(std.path.join(objects, hash), MAX_STATE_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(plain(home, "device ${id}: plugin state object ${hash} is missing")),
+    }
+    if raw.len() == 0u64 { return .Err(plain(home, "device ${id}: plugin state object ${hash} is empty")) }
+    if identity.digest(raw.view_of()) != hash { return .Err(plain(home, "device ${id}: plugin state object ${hash} is corrupted")) }
+    out.push("state", sval(hash))
+    out.push("stateBlob", sval(std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)))
+    .Ok(())
+}
+
+priv fn pin_error(home: str, device: str, plugin: str, expected: str, actual: str) -> std.json.Value needs { std.sys.Fs } {
+    let details = std.json.object()
+    details.push("device", sval(device.clone()))
+    details.push("plugin", sval(plugin.clone()))
+    details.push("expected", sval(expected.clone()))
+    let found: str = if actual.is_empty() { "unknown" } else { actual.clone() }
+    if !actual.is_empty() { details.push("actual", sval(actual)) }
+    errors.scrub(errors.public_error("PLUGIN_MISMATCH", "[device ${device}, plugin ${plugin}] plugin binary mismatch: expected ${expected}, actual ${found}", "", details.finish()), roots(home))
+}
+
+priv fn effective_pin(home: str, existing: std.json.Value, payload: std.json.Value) -> Result<Option<str>, std.json.Value> needs { std.sys.Fs, std.sys.Env } {
+    if text_of(payload.clone(), "type") != "plugin" { return .Ok(.None) }
+    let id: str = text_of(existing.clone(), "id")
+    let wanted: str = text_of(payload.clone(), "plugin")
+    let current: str = text_of(existing.clone(), "plugin")
+    let plugin: str = if has_member(payload.clone(), "plugin") { wanted.clone() } else { current.clone() }
+    let pin: str = text_of(payload.clone(), "binaryDigest")
+    let held: str = if text_of(existing.clone(), "type") == "plugin" { text_of(existing.clone(), "binaryDigest") } else { "" }
+    if !held.is_empty() && !pin.is_empty() && held != pin {
+        return .Err(pin_error(home, id, plugin, pin, held))
+    }
+    let effective: str = if !pin.is_empty() {
+        pin.clone()
+    } else {
+        if !held.is_empty() && has_member(payload.clone(), "plugin") && has_member(existing, "plugin") && wanted != current {
+            return .Err(pin_error(home, id, wanted, held, ""))
+        }
+        held.clone()
+    }
+    let result: Option<str> = if effective.is_empty() { .None } else { .Some(effective.clone()) }
+    if plugin.is_empty() { return .Ok(result) }
+    match plugcheck.row(plugcheck.inventory_rows(home), plugin) {
+        .Some(entry) => match pluginhost.verify_binary(home, entry, id, result.clone()) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(err_value(home, e)),
+        },
+        .None => {},
+    }
+    .Ok(result)
+}
+
+priv fn restore_state(home: str, objects: str, name: str, payload: std.json.Value) -> Result<(), std.json.Value> needs { std.sys.Fs } {
+    let quoted: str = sval(name).encode()
+    let .Some(state) = member(payload.clone(), "state") else {
+        if has_member(payload, "stateBlob") { return .Err(plain(home, "preset ${quoted}: state bytes without a state digest")) }
+        return .Ok(())
+    }
+    let hash: str = state.as_str() ?? ""
+    if !paths.valid_digest(hash) { return .Err(plain(home, "preset ${quoted}: invalid state digest")) }
+    let blob: str = text_of(payload, "stateBlob")
+    if blob.is_empty() { return .Err(plain(home, "preset ${quoted}: missing plugin state bytes for ${hash}")) }
+    let raw: Vec<u8> = try {
+        std.enc.base64_decode_vec(blob, .Standard)?
+    } catch {
+        std.Malformed { .. } => Vec.new<u8>(),
+    }
+    if raw.is_empty() { return .Err(plain(home, "preset ${quoted}: empty plugin state bytes")) }
+    let actual: str = identity.digest(raw.view_of())
+    if actual != hash { return .Err(plain(home, "preset ${quoted}: state hash mismatch (expected ${hash}, got ${actual})")) }
+    let target: str = std.path.join(objects, hash.clone())
+    try {
+        std.sys.Fs.make_dir_all(objects.clone())?
+        if std.sys.Fs.exists(target.clone())? {
+            let existing: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(target, MAX_STATE_BYTES)?
+            if identity.digest(existing.view_of()) == hash { return .Ok(()) }
+            return .Err(plain(home, "state object ${hash} exists but is corrupted"))
+        }
+        std.sys.Fs.write_atomic(target, raw.view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(err_code(home, "IO_ERROR", "could not write plugin state object: ${kind.message()}")),
+    }
+    .Ok(())
+}

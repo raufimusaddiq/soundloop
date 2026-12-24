@@ -1,7 +1,8 @@
 # Soundloop reference
 
 See the [quick start and agent prompt](README.md). In the examples below,
-`soundloop` means `bun run soundloop` or the compiled CLI.
+`soundloop` means the native executable (`artifacts/soundloop-blood` in a source
+checkout; see [install](README.md#install)).
 
 
 ## Discover instruments before arranging
@@ -61,13 +62,11 @@ without a SoundFont player.
 ## Start a project without rendering
 
 ```sh
-bun install
-bun run typecheck
-bun run soundloop guide
-bun run soundloop workflow
-bun run soundloop describe
-bun run soundloop new studio/drop.js
-bun run soundloop list
+soundloop guide
+soundloop workflow
+soundloop describe
+soundloop new examples/drop.js
+soundloop list
 ```
 
 Use the returned session ID in place of `ID`. Commands take one JSON object;
@@ -75,11 +74,11 @@ Use the returned session ID in place of `ID`. Commands take one JSON object;
 signatures and the local-only CLI commands. `schema` returns JSON Schema for
 the full score and for `script`'s edit return value;
 unknown fields are rejected. The host stores sessions under `.soundloop/` or
-`SOUNDLOOP_HOME`. Run `bun run build:cli` for a standalone `artifacts/soundloop`
-with the DSP library and plugin bridge worker embedded (`artifacts/soundloop.exe`
-on Windows). CLAP and VST3 processing use separate native executables,
-`clap-host` and `vst3-host` (add `.exe` on Windows), in `$SOUNDLOOP_HOME/plugins-build/`
-(default `.soundloop/plugins-build/`). `soundloop help` and `soundloop help <command>` list usage.
+`SOUNDLOOP_HOME`. The DSP library is built into the executable. CLAP and VST3
+processing use separate executables, `clap-host` and `vst3-host`, which the
+release archive and `tools/build-blood` place next to it; otherwise they are
+looked up in `$SOUNDLOOP_HOME/plugins-build/`. `soundloop help` and
+`soundloop help <command>` list usage.
 
 Shared CLI/MCP tools accept CLI requests as inline JSON,
 `@request.json`, `--file request.json`, `-` or `--stdin`. Use the file and
@@ -94,33 +93,21 @@ and result are each limited to 2 MiB. Files and bare words are local CLI
 conveniences only; MCP receives JSON objects, never paths.
 
 ```sh
-bun run soundloop new --file studio/drop.js
-cat voice.js | bun run soundloop dsl --stdin
-bun run soundloop dsl voice.js
-bun run soundloop device stock.eq
-bun run soundloop edit @edit.json
+soundloop new --file examples/drop.js
+cat voice.js | soundloop dsl --stdin
+soundloop dsl voice.js
+soundloop device stock.eq
+soundloop edit @edit.json
 ```
-
-On Windows PowerShell 5.1, inline JSON quoting mangles double quotes; prefer
-a file or stdin instead of command-line JSON (this applies to the single-quoted
-examples below, including `review` with a `source` rubric):
-
-```powershell
-'{"type":"stock.eq"}' | soundloop device -
-soundloop device --file req.json
-```
-
-(Lengthy example: `$req = @{ session = "ID" } | ConvertTo-Json -Compress; $req | soundloop read -.`)
-Positional arguments such as `soundloop guide synthesis` are PowerShell-safe.
 
 ```sh
-bun run soundloop read '{"session":"ID"}'
-bun run soundloop snapshot '{"session":"ID","name":"A"}'
-bun run soundloop read '{"session":"ID","snapshot":"A"}'
-bun run soundloop plan '{"session":"ID","tap":"premaster"}'
-bun run soundloop device '{}'
-bun run soundloop device '{"type":"stock.delay"}'
-bun run soundloop schema '{}'
+soundloop read '{"session":"ID"}'
+soundloop snapshot '{"session":"ID","name":"A"}'
+soundloop read '{"session":"ID","snapshot":"A"}'
+soundloop plan '{"session":"ID","tap":"premaster"}'
+soundloop device '{}'
+soundloop device '{"type":"stock.delay"}'
+soundloop schema '{}'
 ```
 
 To create take B, use the current revision from `read` in place of `REV`.
@@ -133,13 +120,13 @@ to avoid shortening the captured audio. Use `diff` and `restore` for timing
 edits as for note edits.
 
 ```sh
-bun run soundloop script '{"session":"ID","base":"REV","requestId":"delay-01","source":"const p=score.patterns.find(p=>p.id===\"drop-bass\"); p.notes[1].at+=240; return {replace:[{kind:\"pattern\",...p}]}"}'
-bun run soundloop diff '{"session":"ID","before":"REV","after":"NEW_REV"}'
+soundloop script '{"session":"ID","base":"REV","requestId":"delay-01","source":"const p=score.patterns.find(p=>p.id===\"drop-bass\"); p.notes[1].at+=240; return {replace:[{kind:\"pattern\",...p}]}"}'
+soundloop diff '{"session":"ID","before":"REV","after":"NEW_REV"}'
 ```
 
-For MCP, start `bun studio/cli.ts mcp` from this directory. `create` takes
+For MCP, start `soundloop mcp`. `create` takes
 PsychoScript source directly. Local-only commands `new`, `import`, `unpack`
-and `monitor` accept paths or device controls outside the MCP interface.
+and `scan-plugins` accept paths outside the MCP interface.
 See [the agent skill](skills/soundloop/SKILL.md) for production playbooks.
 
 ## Production guidance for any client
@@ -180,7 +167,7 @@ limits of a technical receipt explicit.
 Run `soundloop lab` for the PsychoScript modeling functions, score helpers
 and plugin capabilities. You can build an instrument from an excitation
 signal, a waveguide and resonant modes, or write a stereo processor with
-independent reflection paths. See [DSP primitives](studio/dsp/README.md#modeling-and-space).
+independent reflection paths. See [DSP primitives](docs/dsp.md#modeling-and-space).
 
 `probe` runs a short experiment through the production renderer without
 editing the score or designating a master. A copyable instrument starter
@@ -208,7 +195,7 @@ This example excites a single mode with an impulse and measures its decay:
 soundloop probe '{"session":"ID","seconds":1,"source":"const delays={m:3}; function process(l,r,p,s,d,ctx){const y=resonate(d.m,l,440,0.6);return [y,y]}"}'
 ```
 
-Append `--play` or `--stdout` for local audio. MCP sends a WAV inline.
+Append `--stdout` to get the WAV bytes locally. MCP sends a WAV inline.
 To test a voice, supply `function voice(v,p,s,d)` instead. The stimulus
 defaults to A4, held for half the probe. `notes` accepts score notes in ticks
 at the session tempo. Pass `params` to vary controls. `chain` accepts up to
@@ -248,7 +235,7 @@ reference](#rules-section-intent-and-error-recovery).
 
 ```sh
 soundloop layers '{"session":"ID","fromBar":1,"untilBar":3}'
-soundloop contribution '{"session":"ID","node":"hall","fromBar":1,"untilBar":3}' --play
+soundloop contribution '{"session":"ID","node":"hall","fromBar":1,"untilBar":3}' --stdout > clip.wav
 ```
 
 `layers` also appears under `review.layers` in preflight scripts. It reports
@@ -273,7 +260,7 @@ numerator or denominator had no energy.
 ## Per-note expression, audibility and vocal space
 
 `soundloop guide performance` explains per-note `bendCents` and `expression`.
-Use the [gesture and fixed-array examples](studio/dsp/README.md#independent-note-gestures-and-dsp-arrays)
+Use the [gesture and fixed-array examples](docs/dsp.md#independent-note-gestures-and-dsp-arrays)
 with `probe` or your own score. `guide drums` explains how MIDI pitch,
 velocity, noise and stacked hits affect `stock.drum`. `help phase`, `help
 transients`, `help probe` and `help vocalSpace` include JSON examples in
@@ -348,13 +335,13 @@ the score and portable bundle. Every new revision starts fresh. A different
 WAV, even from the same revision, requires its own audio checks.
 
 ```sh
-bun run soundloop preflight '{"session":"ID"}'
-bun run soundloop bounce '{"session":"ID","format":"pcm24"}'
+soundloop preflight '{"session":"ID"}'
+soundloop bounce '{"session":"ID","format":"pcm24"}'
 # Use the returned id as WAV.
-bun run soundloop review '{"session":"ID","audio":"WAV"}'
-bun run soundloop verify '{"session":"ID","audio":"WAV","limits":{"maxTruePeakDbtp":-1}}'
-bun run soundloop status '{"session":"ID","audio":"WAV"}'
-bun run soundloop deliver '{"session":"ID","audio":"WAV"}'
+soundloop review '{"session":"ID","audio":"WAV"}'
+soundloop verify '{"session":"ID","audio":"WAV","limits":{"maxTruePeakDbtp":-1}}'
+soundloop status '{"session":"ID","audio":"WAV"}'
+soundloop deliver '{"session":"ID","audio":"WAV"}'
 ```
 
 `review` includes a waveform, spectrogram, stereo scope, section energy,
@@ -370,8 +357,8 @@ reference and up to 64 bins of peak and RMS values across both channels.
 `sheet` alone is useful for previews. To get an image or raw local path:
 
 ```sh
-bun run soundloop sheet '{"session":"ID","audio":"WAV"}' --stdout > sheet.png
-bun run soundloop artifact-path ID PNG_ID --raw
+soundloop sheet '{"session":"ID","audio":"WAV"}' --stdout > sheet.png
+soundloop artifact-path ID PNG_ID --raw
 ```
 
 `deliver` rechecks the file and returns an existing artifact only for a
@@ -553,7 +540,7 @@ soundloop preflight '{"session":"ID","fromBar":17,"untilBar":21,"againstBar":5,"
 soundloop arrangement '{"session":"ID","fromBar":17,"untilBar":21,"againstBar":5}'
 ```
 
-Here `soundloop` means `bun run soundloop`. Substitute your own bars, session,
+Here `soundloop` means the native executable. Substitute your own bars, session,
 track IDs and WAV digest. For a partial bounce, specify `audioStartBar` (the
 first bar of the WAV; default 1). Pin `revision` when checking a prior take.
 
@@ -564,7 +551,7 @@ soundloop phase '{"session":"ID","a":"kick","b":"bass","bar":17}'
 soundloop masking '{"session":"ID","tracks":["snare","keys"],"fromBar":17,"untilBar":19}'
 soundloop translation '{"session":"ID","audio":"WAV"}'
 soundloop fingerprint '{"session":"ID","audio":"WAV","sectionBars":[1,5,13,17,29],"summaryOnly":true}'
-soundloop audition '{"session":"ID","audio":"WAV","fromBar":16,"untilBar":18,"profile":"phone"}' --play
+soundloop audition '{"session":"ID","audio":"WAV","fromBar":16,"untilBar":18,"profile":"phone"}' --stdout > clip.wav
 ```
 
 `phase` and `masking` render aligned track taps. `phase` reports
@@ -592,7 +579,7 @@ the playback profiles and scan the mono sum for persistent tones. Set
 For quicker checks, limit detailed analysis to the passage in question:
 
 ```sh
-bun run soundloop translation '{"session":"ID","audio":"WAV","fromBar":2,"untilBar":4,"detailed":true}'
+soundloop translation '{"session":"ID","audio":"WAV","fromBar":2,"untilBar":4,"detailed":true}'
 ```
 
 On stereo profiles check `monoTones.channels.left` and `.right` for
@@ -618,7 +605,7 @@ different strongest notes.
 
 For a timeline-aligned master, inspect the reported `[fromFrame,untilFrame)`
 with surrounding context using `mix`:
-`bun run soundloop mix '{"session":"ID","fromFrame":96000,"untilFrame":192000,"monoTones":true}'`.
+`soundloop mix '{"session":"ID","fromFrame":96000,"untilFrame":192000,"monoTones":true}'`.
 `nodes[].monoTones` and output `monoTones` use session frames. For excerpts
 add the WAV's start offset. `master.mastering.monoTones` reports premaster
 and master separately. Its `matched` field measures the master peak’s bin
@@ -630,7 +617,7 @@ to test source attribution.
 to omit the ~100 KB envelope frame array (like `fingerprint`/`transients`).
 
 `audition` returns a clip ID and an MCP audio block (up to 12 seconds).
-Use `--play` with an installed player or `--stdout` to pipe WAV bytes.
+Use `--stdout` to pipe the WAV bytes to a player of your own.
 To analyze outside files without importing them or opening a project:
 
 ```sh
@@ -730,23 +717,23 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
 ## Capabilities and limits
 
 - `pack` collects reachable score revisions and available assets. Reopen with
-  `bun run soundloop unpack <bundle.json>`. `midi` exports an editable score.
-- `bun run soundloop import ID sample.wav` adds media by digest. Set a
+  `soundloop unpack <bundle.json>`. `midi` exports an editable score.
+- `soundloop import ID sample.wav` adds media by digest. Set a
   `stock.sampler` device's `asset` to that digest. FLAC files can be indexed
   into the sample library; sampler playback currently requires WAV at the
   session rate (48 kHz).
 - `device {}` lists every stock device type with a summary and param names;
   `device {"type":"stock.delay"}` returns ranges, defaults, units and meters.
   Unknown types fail with `UNKNOWN_DEVICE`.
-- The out-of-process **CLAP** and **VST3** hosts are Cargo-free Rust (pure
-  `std`, no Cargo), compiled directly with `rustc --edition 2024 -O`; both
-  `clap-host` and the sibling `vst3-host` binary use the same compiler.
-  A prebuilt CLAP host works without Rust; if `vst3-host` is missing,
-  VST3 is discovery-only until built. LV2 is always discovery-only. Check `lab`
-  for installed hosts, then scan and check each inventory entry before use.
+- The out-of-process **CLAP** and **VST3** hosts are written in Blood
+  (`blood/claphost`, `blood/vsthost`). LV2 is always discovery-only. Scan and
+  check each inventory entry before use.
+  `lab` reports host binaries only from `$SOUNDLOOP_HOME/plugins-build/`, so
+  it says they are absent when they sit next to the executable; `plugins.scan`
+  finds them there.
   VST3 supports one mono/stereo main bus in each direction, no plugin GUI or
-  native preset loading. See [plugin integration](studio/plugins/INTEGRATION.md)
-  and [native source provenance](THIRD_PARTY.md).
+  native preset loading. See [source provenance](THIRD_PARTY.md) and, for
+  background, the [legacy plugin design notes](docs/legacy/plugin-integration.md).
   `plugins.scan` roots are configured by the host, e.g.
   `SOUNDLOOP_PLUGIN_PATH` or the local `scan-plugins` CLI command (not path
   arguments from agent tools); agents see plugin IDs, never paths.
@@ -801,7 +788,7 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
   `stock.convolver`; `stock.synth` v2 adds `filter`/`flanger`/`phaser`
   sections. Voice-mode DSP supports stereo `voice()` (`[outL,outR]`),
   `v.voiceId`, `whiteNoise()`, `pinkNoise()`, `expAdsr()`, `svf()` and
-  `ladder()`; see the [DSP primitives](studio/dsp/README.md).
+  `ladder()`; see the [DSP primitives](docs/dsp.md).
 - P1 devices: `stock.multiband` (3/4-band Linkwitz-Riley compressor),
   `stock.deesser`, `stock.transient` (attack/sustain shaper) and
   `stock.multisampler` (below). `stock.reverb` is an 8x8 modulated FDN with an
@@ -837,7 +824,7 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
   `tailFrames` and warns when the default tail extends past the
   last bar. `bounce`, `midi`, `sheet` and `pack` return an artifact `id` and a
   session-relative `name`. Resolve a local path with
-  `bun run soundloop artifact-path ID ARTIFACT_ID` (including `.m4a`, `.mp3`
+  `soundloop artifact-path ID ARTIFACT_ID` (including `.m4a`, `.mp3`
   and `.zip` artifacts). `bounce` with `verifyCache:true` checks cached bytes
   against an uncached render before publishing. Use `inspect`, `fingerprint`, `compare`, `verify` or `sheet`
   on WAV IDs; inspect/fingerprint/compare are cached per WAV digest in memory
@@ -856,28 +843,17 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
 - The MCP server returns `structuredContent` alongside text content in
   `tools/call` results and rejects request lines over 8 MiB with JSON-RPC
   error `-32600`.
-- `monitor ID 9 17` previews a rendered loop. The native miniaudio daemon
-  handles playback when available, with a player fallback. Use a persistent
-  MCP connection for `transport.swap`, `transport.play`, `transport.seek`,
-  `transport.loop` and `transport.status`; separate CLI invocations cannot
-  share an in-process transport. Offline `bounce` needs no playback hardware.
+- There is no speaker playback. `transport.swap` takes `device` `offline` or
+  `null` (also `SOUNDLOOP_MONITOR_DEVICE`); the default hardware device fails
+  with `AUDIO_UNAVAILABLE`. Use a persistent MCP connection for
+  `transport.swap`, `transport.play`, `transport.seek`, `transport.loop` and
+  `transport.status`; separate CLI invocations cannot share a transport.
   `transport.status` reports `swapQuantum`: `bar` for uniform bars, `loop`
-  for unequal bars. In the latter case set a loop before swapping during
-  playback, or use `atBar:false` for an immediate crossfade. Changing the
-  tempo or meter map restarts the transport on the new grid.
-- `SOUNDLOOP_REGISTRY` points at a host-managed JSON catalog (see
-  `studio/packages.ts`). Installation caches digest-checked artifacts, not
+  for unequal bars.
+- `SOUNDLOOP_REGISTRY` points at a host-managed JSON catalog. Installation caches digest-checked artifacts, not
   arbitrary executable code. There is no hosted catalog bundled here.
-  Each `<id>/<version>` is a pointer to an immutable, digest-named object.
-  On Linux/macOS a new pointer replaces the old in one atomic rename. Windows
-  uses directory junctions, which cannot be replaced in place: first install
-  is still one rename, but re-pointing an installed version to a different
-  digest parks the old junction and moves the new one in. During that
-  gap, readers retry for up to a second. A synchronous read during a local
-  swap uses the immutable object verified against the requested lock. A path
-  held from `Installed.dir` can briefly see ENOENT. A crash inside the gap
-  leaves no pointer but never touches objects; the next `install` or `ensure`
-  recreates it without downloading. Pointers are never removed recursively.
+  Each `<id>/<version>` is a pointer to an immutable, digest-named object, and
+  a new pointer replaces the old in one atomic rename.
 - `engine` reports UAPMD binaries on PATH. For the built-in native plugin
   hosts use `lab`, `plugins.scan` and `plugins.list` instead.
 
@@ -918,12 +894,10 @@ converted to the session rate with the windowed-sinc SRC used by the sampler).
   the piecewise rate, so a clip spanning a tempoMap ramp/step keeps its
   transients on the beat grid. When omitted and `targetTicks` crosses a
   tempoMap change, anchors are derived from the tempoMap automatically.
-- The warp engine is `studio/warp.ts`: pure TypeScript, deterministic,
+- The warp engine (`blood/warping`) is deterministic, with a
   content-addressed result cache keyed on asset, source range, mode, ratio,
   pitch, formant flag, sample rate and warp map. It is **not** Signalsmith
-  Stretch (no upstream headers are vendored — see THIRD_PARTY.md);
-  `setWarpBackend` lets a native build replace the kernels without touching
-  callers.
+  Stretch.
 - `consolidate {track}` bounces the track's AudioClip layer (comp, crossfades,
   warp, reverse, gain, fades) into one float32 WAV asset and replaces the clips
   with a single frame-anchored clip. Inserts and fader stay. The baked clip no
@@ -936,11 +910,9 @@ converted to the session rate with the windowed-sinc SRC used by the sampler).
 ## Wavetables, reference/vocal metrics, CLAP multi-out
 
 - DSL v3 wavetables: a `dsl` source declares `const tables = { wt: ... }` and
-  reads them with `readTable(t, phase)` or `readTable2D(t, morph, phase)`
-  (identical in WASM and the interpreter). Bind each name per device with
+  reads them with `readTable(t, phase)` or `readTable2D(t, morph, phase)`. Bind each name per device with
   `tables: { wt: "builtin:analog_morph" | "<sha256>" | [samples] }`. Built-in
-  banks: `analog_morph`, `vocal_formant`, `glass_bell`. `library.tableInputs`
-  resolves bindings; patch `morph_wavetable` is a worked example. Limits: 1024
+  banks: `analog_morph`, `vocal_formant`, `glass_bell`. Patch `morph_wavetable` is a worked example. Limits: 1024
   frames per table, 8192 inline samples, tables share the DSP memory budget.
 - `reference {audio, reference}` (or `compare` with `mode: "reference"`) reports
   tonal balance, PLR/LRA, per-band stereo width and loudness arc of a mix
@@ -957,71 +929,38 @@ converted to the session rate with the windowed-sinc SRC used by the sampler).
 ## Develop and export MIDI
 
 ```sh
-bun install
-bun run typecheck
-bun run test:tear:list
-bun run test:tear
-bun run compose studio/house.js house.mid
+tools/blood-deps --fetch
+tools/check-blood        # tests, check and lint for every Blood package
+tools/check-candidate    # build the executable and hosts, then run acceptance tests
+soundloop new examples/house.js
+soundloop midi ID
 ```
 
-Run these commands from the repository root with Bun 1.4+. The Tear models
-and MIDI example need no audio device or FFmpeg. The full suite compiles the
-Cargo-free Rust CLAP/VST3 hosts and local Rust fixtures directly with `rustc
---edition 2024 -O` (Rust 1.85+ with a native linker; no Cargo or C++ compiler).
-Set `SOUNDLOOP_RUSTC` to a compiler path or `none` to use prebuilt hosts only.
-The native monitor daemon
-(`studio/audio/monitor-daemon.c` + `miniaudio.h`) stays on C and uses the
-existing C compiler detection: GCC, then Clang (or `cc`) on Linux/macOS; on
-Windows MinGW GCC when it is on `PATH`, then Visual Studio C++ Build Tools
-(MSVC `cl.exe`, auto-detected via `vswhere`), then Clang. `SOUNDLOOP_COMPILER`
-(`gcc`, `clang` or `msvc`) prefers one toolchain when it is available. On Windows,
-separate multiple directories in `SOUNDLOOP_PLUGIN_PATH`, `CLAP_PATH`,
-`VST3_PATH` and `LV2_PATH` with `;` (instead of `:`). For the compiled CLI, run
-`scan-plugins <dir...>` once from the source checkout with the same
-`SOUNDLOOP_HOME` to build the hosts.
+Building needs the Blood toolchain pinned in `blood/workspace.blood` and Clang
+16+. Plugin tests also need rustc: the test plugins in
+`blood/pluginhost/testdata` are the only Rust left, and they are never shipped.
+CI (`.github/workflows/ci.yml`) requires the Linux x86-64 job, which stages the
+release archive and smoke-tests it offline; a macOS arm64 job runs as a
+candidate and may fail without blocking. `.github/workflows/release.yml`
+publishes Linux x86-64 only, for `v*` tags that match the version in
+`blood/entry/entry.blood` (or on manual dispatch with `publish`).
 
-The CI workflow (`.github/workflows/ci.yml`) is configured for Ubuntu (GCC), Windows (MSVC) and macOS (Clang) with
-Bun 1.4.5 and rustc 1.93.1: typecheck, a native toolchain check
-(`.github/scripts/native-ci.ts`), the property and host tests
-(`studio/instrument-sources.property.test.ts`, `studio/mcp-protocol.property.test.ts` included), Tear models at 100 runs,
-CLAP/VST3 crash and timeout isolation, and a standalone CLI build and smoke test.
-`.github/workflows/release.yml` builds the CLI and native hosts on the same three platforms,
-smoke-tests the packaged binaries, generates `SHA256SUMS.txt` and publishes a GitHub Release
-for `v*` tags (or on manual dispatch when `publish` is enabled; dry-run otherwise).
+Expected values under `fixtures/` were recorded from the legacy TypeScript app
+at commit `381f247d5531446839d8bae8982cc57468af4630`. That commit, with the app
+and its recorders, stays in git history.
 
-Use `bun run test:tear:list` to list suites by kind and see replay pins.
-Filter by feature or kind, e.g. `bun run test:tear:list synth` or
-`bun run test:tear:list generated`. Counts are files, including conditional tests.
-CI checks Tear suites for missing pin files, direct Bun test imports and ticket-style filenames.
-
-Name each suite for the feature it exercises. Register every TypeScript test through Tear:
-
-- In `<feature>.property.test.ts`, use `propTest` from `@anomaly/tear/pbt/bun` for
-  generated inputs. Keep names descriptive and stable: Tear keys saved failures by name.
-- For a fixed fixture, use `exampleTest` from `studio/tear-example.ts`. It runs one
-  explicit Tear example even under the nightly profile. Rerun it by file and name
-  with `bun test studio/cli-version.property.test.ts -t "CLI version flags"`.
-  Bun provides the runner, assertions, grouping and lifecycle hooks.
-- Use `<feature>.tear.ts` for stateful models. Keep model IDs and pinned paths stable.
-
-`bun run test:tear:properties` runs generated properties and fixed examples.
-`bun run test:tear` runs those suites, then discovers `*.tear.ts` models and runs
-100 trials each. `bun run test:tear:faults` separately checks worker isolation
-using deliberately crashing and hanging CLAP and, when available, VST3 fixtures. For a model failure, run the printed
-replay command with `bunx tear` and append `--twice` to check reproducibility.
-
-Edit `studio/house.js`
-to change the kick and bass patterns. The host validates the score, expands
-clips and writes type-1 MIDI. Assign instruments after importing into a DAW.
-The default grid is 4/4 at `bpm`, 960 ticks per quarter. Use `tempoMap`
-and `meterMap` for changes. MIDI export is limited to 16 tracks (`MIDI_TRACK_LIMIT`
-names the count; channels never wrap); scores themselves hold up to 128 tracks.
-MIDI approximates each linear tempo segment with up to 128 steps, using the
-mean tempo over each interval. Above 8192 tempo events export fails with
-`MIDI_TEMPO_EVENTS`. Use `.dawproject` to preserve continuous tempo ramps.
-Same-pitch overlaps require explicit overlap or sustain handling. MIDI 1
-controllers are channel-wide: use separate tracks for independently bent
-voices. For exact playback of expressive scores, export WAV and `pack`.
+Edit `examples/house.js` to change the kick and bass patterns. The host
+validates the score, expands clips and writes type-1 MIDI. Assign instruments
+after importing into a DAW. The default grid is 4/4 at `bpm`, 960 ticks per
+quarter. Use `tempoMap` and `meterMap` for changes. MIDI export is limited to
+16 tracks (`MIDI_TRACK_LIMIT` names the count; channels never wrap); scores
+themselves hold up to 128 tracks. MIDI approximates each linear tempo segment
+with up to 128 steps, using the mean tempo over each interval. Above 8192 tempo
+events export fails with `MIDI_TEMPO_EVENTS`. Use `.dawproject` to preserve
+continuous tempo ramps. Same-pitch overlaps require explicit overlap or sustain
+handling. MIDI 1 controllers are channel-wide: use separate tracks for
+independently bent voices. For exact playback of expressive scores, export WAV
+and `pack`.
 
 ### Timing, space and loudness
 
@@ -1047,7 +986,7 @@ voices. For exact playback of expressive scores, export WAV and `pack`.
 - LUFS uses sample-rate-specific K weighting at 8 kHz and above. Below
   8 kHz loudness is unknown. The original 48 kHz coefficients are unchanged.
 
-## Export to a DAW (.dawproject) and compiled DSP kernels
+## Export to a DAW (.dawproject)
 
 `dawproject` exports a revision as an open-standard `.dawproject` (ZIP with `metadata.xml`,
 `project.xml`, optional `audio/*.wav`) that Bitwig, Studio One and other DAWproject 1.0 hosts
@@ -1063,51 +1002,19 @@ timestamps, so equal scores give byte-identical files; the artifact name is
 result carries size, track/clip/note/marker counts and a verification that decompresses and
 parses every entry. `deliver` takes `includeDawproject: true` to add the same export.
 
-`stock.convolver`, `stock.reverb` and `stock.multiband` run their inner loops as WebAssembly
-kernels emitted at startup by `studio/dsp/kernels.ts` (no binary is checked in). Set
-`SOUNDLOOP_KERNELS=ts` to use the pure-TypeScript reference instead; outputs match within 1e-5.
-`bounce` reports the effective `kernels` mode. Use the same mode for byte-level
-comparisons; the job and stem caches keep the two modes separate.
-`bun run bench` prints before/after wall time and a 64-track mixed stress.
-Set `SOUNDLOOP_BENCHMARKS=1` to enforce speed targets on an idle benchmark
-machine. Normal tests enforce output parity without timing the shared runner.
+## Scripted mixing and mastering
 
-## Optional audio render demo
-
-```sh
-bun run render
-```
-
-Requires Bun 1.4+ and FFmpeg. Each run writes
-three takes under `studio/out/<session>/`. The script measures the first mix,
-adjusts both buses for headroom in take 2, then restores the original in take 3
-and checks that the float mixes match byte for byte. Snapshots last one run.
-
-## PsychoScript mixing and mastering
-
-`studio/mix.js` runs in PsychoScript and calls `snapshot`, `bounce`, `restore`
-and `sameMix`. The Bun host
-resolves four supplied WAVs, builds track filters and two buses, renders a
-float mix, then applies two-pass loudness normalization. It remeasures the
-48 kHz, 24-bit stereo export. Exit code 2 means the delivery check failed.
-Inspect `studio/out/<session>/take1/{master.wav,report.json,graph.txt}`.
-To try a variation, edit the script and run with a new directory name:
-
-```sh
-cd studio
-bun render.ts mix.js take2 pulse.wav air.wav sub.wav bells.wav
-```
-
-## Native monitor (P3-A)
-
-`studio/audio/monitor-daemon.c` (vendored miniaudio 0.11.26, MIT-0/public domain) is a playback daemon: newline-JSON on stdin/stdout (`init load play pause seek loop swap gain mute status quit`; test aids `pump`, `stall`). Devices: `default` (WASAPI/CoreAudio/PipeWire-Pulse-ALSA), `null` (headless, real-time clocked; `--null` forces it), `offline` (deterministic, driven by `pump`); `transport.swap` takes `device` (default `SOUNDLOOP_MONITOR_DEVICE`, else `default`). `studio/audio/build.ts` compiles it with the toolchain from `plugins/build.ts` (cl.exe/gcc/clang), cached by digest; `SOUNDLOOP_NATIVE_MONITOR=0` disables it. `NativeTransport` (studio/transport.ts) drives it: play/pause/seek/setLoop/hotSwapRevision (bar-quantized, click-free)/solo/mute/status; host tools `transport.status|play|seek|loop|swap`. `monitor` and `--play` use it and fall back to aplay/paplay/ffplay. Offline `bounce` never touches it. Solo/mute auditions layer over the authored flags: audition mutes add to authored mutes (never lift them), a non-empty audition solo list replaces authored solos while active, and clearing restores the authored mix. `monitor` opens the native transport before its first render (a failed open does not render twice). A head with a different tempo/meter map restarts the transport: loop and play are re-established and the playhead returns to `fromBar`; the solo/mute audition carries over. Same-timing heads hot-swap on the bar and keep the playhead.
+Drive a mix with `snapshot`, `edit`, `mix`, `master`, `bounce`, `verify` and
+`restore`. [examples/mix.js](examples/mix.js) is kept as a record of the old
+demo script; the native app does not run it (see
+[examples](examples/README.md)).
 
 ## True peak, 128 tracks and per-window dynamics
 
 **True peak.** Every dBTP number (`inspect`, `inspect-file`, `verify`,
 `compare`, `tapMetrics`, streaming `mix` taps, the stock limiter's detector and
 the final `bounce` ceiling trim) now comes from one 4x polyphase meter
-(`TRUE_PEAK_PHASES`, `TruePeakMeter` in `studio/perception.ts`): 128-tap
+(`blood/levels`): 128-tap
 Kaiser(β=8) windowed sinc, 32 taps per phase, silence-padded at the end. The
 earlier 12-tap meter rolled off near Nyquist and read dense masters about 1.4 dB
 low (`Falling-Lights.wav` −1.03 dBTP). Calibration, all 48 kHz:
@@ -1121,16 +1028,14 @@ The meter agrees with FFmpeg within 0.1 dB on both files. The
 high-resolution reference is higher on Falling-Lights because that render has
 energy right at Nyquist, which any 4x BS.1770 meter, including FFmpeg's,
 band-limits. On band-limited material the meter stays within 0.05 dB above and
-0.25 dB below the reference in the tested cases. Results are chunk-size invariant and bit-identical
-between whole-buffer and streaming use (`studio/truepeak.property.test.ts`).
+0.25 dB below the reference in the tested cases. Results are chunk-size invariant
+and bit-identical between whole-buffer and streaming use.
 At 48 kHz, limiter lookahead of 1 ms or more observes the whole 32-sample support.
 `status` requires a new `verify` when a true-peak check used the old meter. Re-run
 `master` or `bounce` on renders made before this change: the limiter now sees
-the higher peaks and may reduce gain more. Opt-in calibration against FFmpeg:
-`SOUNDLOOP_FFMPEG=/path/to/ffmpeg bun test studio/truepeak.property.test.ts`.
+the higher peaks and may reduce gain more.
 
-**Track capacity.** A score holds 1–128 tracks (`MAX_TRACKS` in
-`studio/score.ts`, the `tracks` schema `maxItems`, validation message
+**Track capacity.** A score holds 1–128 tracks (the `tracks` schema `maxItems`, validation message
 `track count must be an integer in 1..128`). Render state, delay lines and the
 streaming meters scale with node count inside the existing render memory budget
 (`planRenderMemory` still rejects over-budget requests; the cap was raised from 64 to 128). Limits that stay lower

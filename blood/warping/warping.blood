@@ -1,0 +1,1070 @@
+namespace warping
+
+const MAX_RATE: u64 = 4_000_000
+const MAX_FRAMES: u64 = 268_435_456
+const MIN_RATIO: f64 = 0.1
+const MAX_RATIO: f64 = 10.0
+const PV_N: u64 = 4096
+const PV_HS: u64 = 1024
+const FC_N: u64 = 2048
+const FC_H: u64 = 512
+const WS_N: u64 = 1024
+const WS_HS: u64 = 512
+const WS_TOL: u64 = 256
+const WS_D: u64 = 4
+const SRC_HALF: u64 = 16
+const SRC_PHASES: u64 = 2048
+
+priv fn maxf(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+priv fn minf(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn clampf(v: f64, lo: f64, hi: f64) -> f64 { maxf(lo, minf(hi, v)) }
+priv fn js_round(x: f64) -> f64 { std.f64.floor(x + 0.5) }
+priv fn round_i64(x: f64) -> i64 { js_round(x).to_i64() }
+priv fn wrap(x: f64) -> f64 { x - 2.0 * std.f64.PI * js_round(x / (2.0 * std.f64.PI)) }
+
+priv fn hann(n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(0.5 - 0.5 * std.f64.cos((2.0 * std.f64.PI * i.to_f64()) / n.to_f64()))
+    }
+    out
+}
+
+priv fn blackman_harris(x: f64) -> f64 {
+    let t = std.f64.PI * (x + 1.0)
+    0.35875 - 0.48829 * std.f64.cos(t) + 0.14128 * std.f64.cos(2.0 * t) - 0.01168 * std.f64.cos(3.0 * t)
+}
+
+priv fn sinc_weights(frac: f64, fc: f64, half: u64, mut out: Vec<f64>) {
+    let sum = 0.0
+    for k in 0..2 * half {
+        let d = k.to_f64() + 1.0 - half.to_f64() - frac
+        let a = std.f64.PI * fc * d
+        let raw = if std.f64.abs(d) < 1e-12 { 1.0 } else { std.f64.sin(a) / a }
+        let w = raw * fc * blackman_harris(d / half.to_f64())
+        out[k] = w
+        sum += w
+    }
+    for k in 0..2 * half { out[k] = out[k] / sum }
+}
+
+priv fn sinc_table(fc: f64) -> Vec<f32> {
+    let stride = 2 * SRC_HALF
+    let table: Vec<f32> = Vec.with_capacity((SRC_PHASES + 1) * stride)
+    let row: Vec<f64> = Vec.filled(stride, 0.0)
+    for p in 0..=SRC_PHASES {
+        sinc_weights(p.to_f64() / SRC_PHASES.to_f64(), fc, SRC_HALF, mut row)
+        for k in 0..stride { table.push(row[k].to_f32()) }
+    }
+    table
+}
+
+priv fn fit(x: Vec<f64>, n: u64) -> Vec<f64> {
+    if x.len() == n { return x.clone() }
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    let lim = if n < x.len() { n } else { x.len() }
+    for i in 0..lim { out[i] = x[i] }
+    out
+}
+
+priv fn resample(x: Vec<f64>, from: f64, to: f64) -> Vec<f64> {
+    if from == to { return x.clone() }
+    let nl = (x.len().to_f64() * to) / from
+    if !(nl > 0.0) { return Vec.new() }
+    let n: u64 = std.f64.floor(nl).to_u64()
+    let fc = minf(1.0, to / from) * 0.95
+    let table = sinc_table(fc)
+    let stride = 2 * SRC_HALF
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    for j in 0..n {
+        let t = (j.to_f64() * from) / to
+        let i0 = std.f64.floor(t)
+        let phase = js_round((t - i0) * SRC_PHASES.to_f64()).to_u64()
+        let base = phase * stride
+        let i0i = i0.to_i64()
+        let sum = 0.0
+        for k in 0..stride {
+            let idx = i0i + k.to_i64() + 1 - SRC_HALF.to_i64()
+            if idx >= 0 && idx < x.len().to_i64() {
+                sum += x[idx.to_u64()] * table[base + k].to_f64()
+            }
+        }
+        out[j] = round_f32(sum)
+    }
+    out
+}
+
+priv fn varispeed(x: Vec<f64>, factor: f64, n: u64) -> Vec<f64> {
+    if factor == 1.0 { return fit(x, n) }
+    fit(resample(x, factor, 1.0), n)
+}
+
+priv fn src_for_dst(map: Vec<clips.Knot>, j: f64) -> f64 {
+    let m = map.len()
+    if j <= map[0].dst.to_f64() { return map[0].src.to_f64() }
+    if j >= map[m - 1].dst.to_f64() { return map[m - 1].src.to_f64() }
+    let lo: u64 = 0
+    let hi: u64 = m - 1
+    while lo + 1 < hi {
+        let mid = (lo + hi) >> 1
+        if map[mid].dst.to_f64() <= j { lo = mid } else { hi = mid }
+    }
+    let a = map[lo]
+    let b = map[lo + 1]
+    let span = maxf(1.0, b.dst.to_f64() - a.dst.to_f64())
+    a.src.to_f64() + ((j - a.dst.to_f64()) * (b.src.to_f64() - a.src.to_f64())) / span
+}
+
+priv fn dst_for_src(map: Vec<clips.Knot>, s: f64) -> f64 {
+    let m = map.len()
+    if s <= map[0].src.to_f64() { return map[0].dst.to_f64() }
+    if s >= map[m - 1].src.to_f64() { return map[m - 1].dst.to_f64() }
+    let lo: u64 = 0
+    let hi: u64 = m - 1
+    while lo + 1 < hi {
+        let mid = (lo + hi) >> 1
+        if map[mid].src.to_f64() <= s { lo = mid } else { hi = mid }
+    }
+    let a = map[lo]
+    let b = map[lo + 1]
+    let span = maxf(1.0, b.src.to_f64() - a.src.to_f64())
+    a.dst.to_f64() + ((s - a.src.to_f64()) * (b.dst.to_f64() - a.dst.to_f64())) / span
+}
+
+priv fn varispeed_mapped(x: Vec<f64>, map: Vec<clips.Knot>, out_len: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(out_len, 0.0)
+    let stride = 2 * SRC_HALF
+    for s in 0..(map.len() - 1) {
+        let a = map[s]
+        let b = map[s + 1]
+        let span = maxf(1.0, b.dst.to_f64() - a.dst.to_f64())
+        let rate = maxf(1e-6, (b.src.to_f64() - a.src.to_f64()) / span)
+        let fc = minf(1.0, 1.0 / rate) * 0.95
+        let table = sinc_table(fc)
+        let from = if a.dst < 0 { 0u64 } else { a.dst.to_u64() }
+        let to_raw = b.dst
+        let to = if to_raw < 0 { 0u64 } else if to_raw.to_u64() > out_len { out_len } else { to_raw.to_u64() }
+        if from < to {
+            for j in from..to {
+                let t = a.src.to_f64() + ((j.to_f64() - a.dst.to_f64()) * (b.src.to_f64() - a.src.to_f64())) / span
+                let i0 = std.f64.floor(t)
+                let phase = js_round((t - i0) * SRC_PHASES.to_f64()).to_u64()
+                let base = phase * stride
+                let i0i = i0.to_i64()
+                let sum = 0.0
+                for k in 0..stride {
+                    let idx = i0i + k.to_i64() + 1 - SRC_HALF.to_i64()
+                    if idx >= 0 && idx < x.len().to_i64() {
+                        sum += x[idx.to_u64()] * table[base + k].to_f64()
+                    }
+                }
+                out[j] = round_f32(sum)
+            }
+        }
+    }
+    out
+}
+
+priv struct Pair {
+    l: Vec<f64>
+    r: Vec<f64>
+}
+
+priv fn round_f32(x: f64) -> f64 { x.to_f32().to_f64() }
+
+priv fn phase_rotation(
+    re: Vec<f64>,
+    im: Vec<f64>,
+    mut prev_in: Vec<f64>,
+    mut out_ph: Vec<f64>,
+    mut theta: Vec<f64>,
+    ha: f64,
+    first: bool,
+) {
+    let bins = PV_N / 2 + 1
+    let mag: Vec<f64> = Vec.filled(bins, 0.0)
+    let ph: Vec<f64> = Vec.filled(bins, 0.0)
+    for b in 0..bins {
+        mag[b] = std.f64.hypot(re[b], im[b])
+        ph[b] = std.f64.atan2(im[b], re[b])
+    }
+    if first {
+        for b in 0..bins {
+            out_ph[b] = ph[b]
+            theta[b] = 0.0
+            prev_in[b] = ph[b]
+        }
+        return
+    }
+    let prop: Vec<f64> = Vec.filled(bins, 0.0)
+    for b in 0..bins {
+        let omega = (2.0 * std.f64.PI * b.to_f64()) / PV_N.to_f64()
+        let inst = omega + wrap(ph[b] - prev_in[b] - omega * ha) / ha
+        prop[b] = out_ph[b] + inst * PV_HS.to_f64()
+    }
+    let peaks: Vec<u64> = Vec.new()
+    for b in 0..bins {
+        let m = mag[b]
+        if m <= 1e-12 { continue }
+        let top = true
+        let d0: i64 = -2
+        let d: i64 = d0
+        while d <= 2 && top {
+            if d != 0 {
+                let o = b.to_i64() + d
+                if o >= 0 && o < bins.to_i64() && mag[o.to_u64()] > m { top = false }
+            }
+            d += 1
+        }
+        if top { peaks.push(b) }
+    }
+    if peaks.len() == 0 {
+        for b in 0..bins { out_ph[b] = prop[b] }
+    } else {
+        let lo: u64 = 0
+        for i in 0..peaks.len() {
+            let p = peaks[i]
+            let hi = if i + 1 < peaks.len() { (p + peaks[i + 1]) >> 1 } else { bins - 1 }
+            let b = lo
+            while b <= hi {
+                out_ph[b] = prop[p] + (ph[b] - ph[p])
+                b += 1
+            }
+            lo = hi + 1
+        }
+    }
+    for b in 0..bins {
+        theta[b] = out_ph[b] - ph[b]
+        prev_in[b] = ph[b]
+    }
+}
+
+priv fn pv_stretch(
+    l: Vec<f64>,
+    r: Vec<f64>,
+    out_len: u64,
+    coherent: bool,
+    map: Vec<clips.Knot>,
+    has_map: bool,
+    transient: bool,
+    sr: u64,
+) -> Pair {
+    let in_len = l.len()
+    let bins = PV_N / 2 + 1
+    let plan = spectral.fft_plan_pow2(PV_N)
+    let w = hann(PV_N)
+    let frames = (out_len + PV_HS - 1) / PV_HS + 2
+    let alen = out_len + PV_N
+    let acc_l: Vec<f64> = Vec.filled(alen, 0.0)
+    let acc_r: Vec<f64> = Vec.filled(alen, 0.0)
+    let norm: Vec<f64> = Vec.filled(alen, 0.0)
+    let pl: Vec<f64> = Vec.filled(bins, 0.0)
+    let ol: Vec<f64> = Vec.filled(bins, 0.0)
+    let tl: Vec<f64> = Vec.filled(bins, 0.0)
+    let pr: Vec<f64> = Vec.filled(bins, 0.0)
+    let orr: Vec<f64> = Vec.filled(bins, 0.0)
+    let tr: Vec<f64> = Vec.filled(bins, 0.0)
+    let re_l: Vec<f64> = Vec.filled(PV_N, 0.0)
+    let im_l: Vec<f64> = Vec.filled(PV_N, 0.0)
+    let re_r: Vec<f64> = Vec.filled(PV_N, 0.0)
+    let im_r: Vec<f64> = Vec.filled(PV_N, 0.0)
+    let mre: Vec<f64> = Vec.filled(bins, 0.0)
+    let mim: Vec<f64> = Vec.filled(bins, 0.0)
+    let mre = mre
+    let mim = mim
+    let prev_center: i64 = 0
+    let ratio = out_len.to_f64() / in_len.to_f64()
+    for k in 0..frames {
+        let center: i64 = if has_map {
+            round_i64(src_for_dst(map, (k * PV_HS).to_f64()))
+        } else {
+            round_i64((k.to_f64() / ratio) * PV_HS.to_f64())
+        }
+        let start = center - (PV_N / 2).to_i64()
+        let ha = maxf(1.0, (center - prev_center).to_f64())
+        for i in 0..PV_N {
+            let s = start + i.to_i64()
+            if s >= 0 && s < in_len.to_i64() {
+                let wi = w[i]
+                let idx = s.to_u64()
+                re_l[i] = l[idx] * wi
+                im_l[i] = 0.0
+                re_r[i] = r[idx] * wi
+                im_r[i] = 0.0
+            } else {
+                re_l[i] = 0.0
+                im_l[i] = 0.0
+                re_r[i] = 0.0
+                im_r[i] = 0.0
+            }
+        }
+        spectral.fft_exec(mut re_l, mut im_l, plan, false)
+        spectral.fft_exec(mut re_r, mut im_r, plan, false)
+        if coherent {
+            for b in 0..bins {
+                mre[b] = re_l[b] + re_r[b]
+                mim[b] = im_l[b] + im_r[b]
+            }
+            phase_rotation(mre, mim, mut pl, mut ol, mut tl, ha, k == 0)
+        } else {
+            phase_rotation(re_l, im_l, mut pl, mut ol, mut tl, ha, k == 0)
+            phase_rotation(re_r, im_r, mut pr, mut orr, mut tr, ha, k == 0)
+        }
+        for b in 0..bins {
+            let csl = std.f64.cos(tl[b])
+            let snl = std.f64.sin(tl[b])
+            let ar = re_l[b] * csl - im_l[b] * snl
+            let ai = re_l[b] * snl + im_l[b] * csl
+            re_l[b] = ar
+            im_l[b] = ai
+            if b > 0 && b < PV_N / 2 {
+                re_l[PV_N - b] = ar
+                im_l[PV_N - b] = -ai
+            }
+        }
+        im_l[0] = 0.0
+        im_l[PV_N / 2] = 0.0
+        spectral.fft_exec(mut re_l, mut im_l, plan, true)
+        if coherent {
+            for b in 0..bins {
+                let csl = std.f64.cos(tl[b])
+                let snl = std.f64.sin(tl[b])
+                let ar = re_r[b] * csl - im_r[b] * snl
+                let ai = re_r[b] * snl + im_r[b] * csl
+                re_r[b] = ar
+                im_r[b] = ai
+                if b > 0 && b < PV_N / 2 {
+                    re_r[PV_N - b] = ar
+                    im_r[PV_N - b] = -ai
+                }
+            }
+        } else {
+            for b in 0..bins {
+                let csr = std.f64.cos(tr[b])
+                let snr = std.f64.sin(tr[b])
+                let ar = re_r[b] * csr - im_r[b] * snr
+                let ai = re_r[b] * snr + im_r[b] * csr
+                re_r[b] = ar
+                im_r[b] = ai
+                if b > 0 && b < PV_N / 2 {
+                    re_r[PV_N - b] = ar
+                    im_r[PV_N - b] = -ai
+                }
+            }
+        }
+        im_r[0] = 0.0
+        im_r[PV_N / 2] = 0.0
+        spectral.fft_exec(mut re_r, mut im_r, plan, true)
+        let base = k * PV_HS
+        for i in 0..PV_N {
+            let idx = base + i
+            if idx < alen {
+                acc_l[idx] += re_l[i] * w[i]
+                acc_r[idx] += re_r[i] * w[i]
+                norm[idx] += w[i] * w[i]
+            }
+        }
+        prev_center = center
+    }
+    let out_l: Vec<f64> = Vec.filled(out_len, 0.0)
+    let out_r: Vec<f64> = Vec.filled(out_len, 0.0)
+    for j in 0..out_len {
+        let idx = j + PV_N / 2
+        let d = maxf(norm[idx], 1e-3)
+        out_l[j] = round_f32(acc_l[idx] / d)
+        out_r[j] = round_f32(acc_r[idx] / d)
+    }
+    if !transient || !has_map { return Pair { l: out_l, r: out_r } }
+    reinject_transients(l, r, out_l, out_r, map, sr)
+}
+
+priv fn detect_onsets(l: Vec<f64>, r: Vec<f64>, sr: u64) -> Vec<u64> {
+    let hop: u64 = 256
+    let len = l.len()
+    let blocks = len / hop
+    let e: Vec<f64> = Vec.filled(blocks, 0.0)
+    for b in 0..blocks {
+        let s = 0.0
+        for i in b * hop..(b + 1) * hop {
+            let dl = l[i] - (if i > 0 { l[i - 1] } else { 0.0 })
+            let dr = r[i] - (if i > 0 { r[i - 1] } else { 0.0 })
+            s += dl * dl + dr * dr
+        }
+        e[b] = s / (hop.to_f64() * 2.0)
+    }
+    let out: Vec<u64> = Vec.new()
+    let min_gap = round_u64(0.08 * sr.to_f64())
+    for b in 8..blocks {
+        let mean = 0.0
+        for i in b - 8..b { mean += e[i] / 8.0 }
+        let prev = if out.len() == 0 { 0u64 } else { out[out.len() - 1] }
+        let ok_gap = out.len() == 0 || b * hop - prev >= min_gap
+        if e[b] > 4.0 * mean + 1e-7 && e[b] > e[b - 1] && ok_gap { out.push(b * hop) }
+    }
+    out
+}
+
+priv fn round_u64(x: f64) -> u64 {
+    let r = js_round(x)
+    if !(r > 0.0) { 0u64 } else { r.to_u64() }
+}
+
+priv fn reinject_transients(
+    in_l: Vec<f64>,
+    in_r: Vec<f64>,
+    st_l: Vec<f64>,
+    st_r: Vec<f64>,
+    map: Vec<clips.Knot>,
+    sr: u64,
+) -> Pair {
+    let in_len = in_l.len()
+    let out_len = st_l.len()
+    let out_l = st_l.clone()
+    let out_r = st_r.clone()
+    let stamps = detect_onsets(in_l, in_r, sr)
+    let half_raw = std.f64.floor(sr.to_f64() * 0.012)
+    let half = if half_raw > 1024.0 { 1024u64 } else { round_u64(half_raw) }
+    if half < 16 || stamps.len() == 0 { return Pair { l: out_l, r: out_r } }
+    for si in 0..stamps.len() {
+        let s = stamps[si]
+        let d = round_i64(dst_for_src(map, s.to_f64()))
+        if d < 0 || d >= out_len.to_i64() { continue }
+        let du = d.to_u64()
+        let len = half * 2
+        if out_len - du < len { len = out_len - du }
+        if in_len - s < len { len = in_len - s }
+        if len < 32 { continue }
+        for c in 0..2u64 {
+            let e_orig = 0.0
+            let e_cur = 0.0
+            for i in 0..len {
+                let xv = if c == 0 { in_l[s + i] } else { in_r[s + i] }
+                let yv = if c == 0 { out_l[du + i] } else { out_r[du + i] }
+                e_orig += xv * xv
+                e_cur += yv * yv
+            }
+            if e_orig < 1e-12 { continue }
+            let g = minf(1.5, (maxf(e_cur, 1e-12) / e_orig).sqrt() + 0.25)
+            let blend = minf(0.85, g)
+            for i in 0..len {
+                let fade = if i < half { i.to_f64() / half.to_f64() } else { (len - i).to_f64() / maxf(1.0, (len - half).to_f64()) }
+                let wgt = clampf(fade, 0.0, 1.0) * blend
+                if c == 0 {
+                    let xv = in_l[s + i]
+                    let yv = out_l[du + i]
+                    out_l[du + i] = round_f32(yv * (1.0 - wgt) + xv * wgt)
+                } else {
+                    let xv = in_r[s + i]
+                    let yv = out_r[du + i]
+                    out_r[du + i] = round_f32(yv * (1.0 - wgt) + xv * wgt)
+                }
+            }
+        }
+    }
+    Pair { l: out_l, r: out_r }
+}
+
+priv fn envelope(
+    mag: Vec<f64>,
+    lifter: u64,
+    mut re: Vec<f64>,
+    mut im: Vec<f64>,
+    mut out: Vec<f64>,
+    plan: spectral.FftPlan,
+) {
+    let n = FC_N
+    let half = n / 2
+    let peak = 0.0
+    for b in 0..=half {
+        let m = mag[b]
+        if m > peak { peak = m }
+    }
+    let floor = peak * 1e-5 + 1e-12
+    for b in 0..=half {
+        re[b] = std.f64.ln(mag[b] + floor)
+        im[b] = 0.0
+    }
+    for b in 1..half {
+        re[n - b] = re[b]
+        im[n - b] = 0.0
+    }
+    spectral.fft_exec(mut re, mut im, plan, true)
+    let i: u64 = lifter + 1
+    while i <= n - lifter - 1 {
+        re[i] = 0.0
+        im[i] = 0.0
+        i += 1
+    }
+    spectral.fft_exec(mut re, mut im, plan, false)
+    for b in 0..=half { out[b] = std.f64.exp(re[b]) }
+}
+
+priv fn spectrum_mag(
+    sl: Vec<f64>,
+    sr: Vec<f64>,
+    start: i64,
+    win: Vec<f64>,
+    coherent: bool,
+    mut out_l: Vec<f64>,
+    mut out_r: Vec<f64>,
+    plan: spectral.FftPlan,
+    mut re: Vec<f64>,
+    mut im: Vec<f64>,
+) {
+    let half = FC_N / 2
+    let len_l = sl.len()
+    let len_r = sr.len()
+    for pass in 0..2u64 {
+        let x = if pass == 0 { sl } else { sr }
+        let xl = if pass == 0 { len_l } else { len_r }
+        for i in 0..FC_N {
+            let s = start + i.to_i64()
+            if s >= 0 && s < xl.to_i64() {
+                re[i] = x[s.to_u64()] * win[i]
+            } else {
+                re[i] = 0.0
+            }
+            im[i] = 0.0
+        }
+        spectral.fft_exec(mut re, mut im, plan, false)
+        if coherent {
+            for b in 0..=half {
+                let p = re[b] * re[b] + im[b] * im[b]
+                if pass == 0 { out_l[b] = p } else { out_l[b] = out_l[b] + p }
+            }
+        } else if pass == 0 {
+            for b in 0..=half {
+                let p = re[b] * re[b] + im[b] * im[b]
+                out_l[b] = p.sqrt()
+            }
+        } else {
+            for b in 0..=half {
+                let p = re[b] * re[b] + im[b] * im[b]
+                out_r[b] = p.sqrt()
+            }
+        }
+    }
+    if coherent {
+        for b in 0..=half { out_l[b] = (out_l[b] / 2.0).sqrt() }
+    }
+}
+
+priv fn frame_gain(
+    mag_y: Vec<f64>,
+    mag_s: Vec<f64>,
+    lifter: u64,
+    mut gain: Vec<f64>,
+    plan: spectral.FftPlan,
+    mut er: Vec<f64>,
+    mut ei: Vec<f64>,
+    mut env_y: Vec<f64>,
+    mut env_s: Vec<f64>,
+) {
+    let half = FC_N / 2
+    let loud = 0.0
+    for b in 0..=half {
+        if mag_y[b] > loud { loud = mag_y[b] }
+    }
+    if loud < 1e-9 {
+        for b in 0..=half { gain[b] = 1.0 }
+        return
+    }
+    envelope(mag_y, lifter, mut er, mut ei, mut env_y, plan)
+    envelope(mag_s, lifter, mut er, mut ei, mut env_s, plan)
+    let before = 0.0
+    let after = 0.0
+    for b in 0..=half {
+        let gb = minf(8.0, maxf(0.125, env_s[b] / env_y[b]))
+        gain[b] = gb
+        before += mag_y[b] * mag_y[b]
+        let v = gb * mag_y[b]
+        after += v * v
+    }
+    let level = if after > 0.0 { (before / after).sqrt() } else { 1.0 }
+    for b in 0..=half { gain[b] = gain[b] * level }
+}
+
+priv fn formant_correct(
+    shifted_l: Vec<f64>,
+    shifted_r: Vec<f64>,
+    ref_l: Vec<f64>,
+    ref_r: Vec<f64>,
+    f: f64,
+    sr: u64,
+    coherent: bool,
+) -> Pair {
+    let n = shifted_l.len()
+    let half = FC_N / 2
+    let plan = spectral.fft_plan_pow2(FC_N)
+    let win = hann(FC_N)
+    let lifter_raw = js_round(sr.to_f64() / 1000.0)
+    let lifter = if lifter_raw < 8.0 { 8u64 } else { lifter_raw.to_u64() }
+    let alen = n + FC_N
+    let acc_l: Vec<f64> = Vec.filled(alen, 0.0)
+    let acc_r: Vec<f64> = Vec.filled(alen, 0.0)
+    let norm: Vec<f64> = Vec.filled(alen, 0.0)
+    let mag_yl: Vec<f64> = Vec.filled(half + 1, 0.0)
+    let mag_yr: Vec<f64> = Vec.filled(half + 1, 0.0)
+    let mag_sl: Vec<f64> = Vec.filled(half + 1, 0.0)
+    let mag_sr: Vec<f64> = Vec.filled(half + 1, 0.0)
+    let env_yl: Vec<f64> = Vec.filled(half + 1, 0.0)
+    let env_sl: Vec<f64> = Vec.filled(half + 1, 0.0)
+    let env_yr: Vec<f64> = Vec.filled(half + 1, 0.0)
+    let env_sr: Vec<f64> = Vec.filled(half + 1, 0.0)
+    let gain_l: Vec<f64> = Vec.filled(half + 1, 1.0)
+    let gain_r: Vec<f64> = Vec.filled(half + 1, 1.0)
+    let re: Vec<f64> = Vec.filled(FC_N, 0.0)
+    let im: Vec<f64> = Vec.filled(FC_N, 0.0)
+    let er: Vec<f64> = Vec.filled(FC_N, 0.0)
+    let ei: Vec<f64> = Vec.filled(FC_N, 0.0)
+    let er = er
+    let ei = ei
+    let frames = (n + FC_H - 1) / FC_H + 2
+    for k in 0..frames {
+        let center = k * FC_H
+        let start = center.to_i64() - (FC_N / 2).to_i64()
+        spectrum_mag(shifted_l, shifted_r, start, win, coherent, mut mag_yl, mut mag_yr, plan, mut re, mut im)
+        let ref_start = round_i64(center.to_f64() * f) - (FC_N / 2).to_i64()
+        spectrum_mag(ref_l, ref_r, ref_start, win, coherent, mut mag_sl, mut mag_sr, plan, mut re, mut im)
+        frame_gain(mag_yl, mag_sl, lifter, mut gain_l, plan, mut er, mut ei, mut env_yl, mut env_sl)
+        if !coherent {
+            frame_gain(mag_yr, mag_sr, lifter, mut gain_r, plan, mut er, mut ei, mut env_yr, mut env_sr)
+        }
+        for pass in 0..2u64 {
+            let x = if pass == 0 { shifted_l } else { shifted_r }
+            let xlen = x.len()
+            for i in 0..FC_N {
+                let s = start + i.to_i64()
+                if s >= 0 && s < xlen.to_i64() { re[i] = x[s.to_u64()] * win[i] } else { re[i] = 0.0 }
+                im[i] = 0.0
+            }
+            spectral.fft_exec(mut re, mut im, plan, false)
+            let gn = if coherent || pass == 0 { gain_l } else { gain_r }
+            for b in 0..=half {
+                re[b] = re[b] * gn[b]
+                im[b] = im[b] * gn[b]
+                if b > 0 && b < half {
+                    re[FC_N - b] = re[b]
+                    im[FC_N - b] = -im[b]
+                }
+            }
+            im[0] = 0.0
+            im[half] = 0.0
+            spectral.fft_exec(mut re, mut im, plan, true)
+            for i in 0..FC_N {
+                let idx = center + i
+                if idx < alen {
+                    if pass == 0 { acc_l[idx] += re[i] * win[i] } else { acc_r[idx] += re[i] * win[i] }
+                }
+            }
+        }
+        for i in 0..FC_N {
+            let idx = center + i
+            if idx < alen { norm[idx] += win[i] * win[i] }
+        }
+    }
+    let out_l: Vec<f64> = Vec.filled(n, 0.0)
+    let out_r: Vec<f64> = Vec.filled(n, 0.0)
+    for j in 0..n {
+        let idx = j + FC_N / 2
+        let d = maxf(norm[idx], 1e-3)
+        out_l[j] = round_f32(acc_l[idx] / d)
+        out_r[j] = round_f32(acc_r[idx] / d)
+    }
+    Pair { l: out_l, r: out_r }
+}
+
+priv fn corr(a: i64, b: i64, len: u64, stride: u64, src: Vec<f64>) -> f64 {
+    let ab = 0.0
+    let aa = 0.0
+    let bb = 0.0
+    let n = src.len().to_i64()
+    let i: u64 = 0
+    while i < len {
+        let ia = a + i.to_i64()
+        let ib = b + i.to_i64()
+        let x = if ia >= 0 && ia < n { src[ia.to_u64()] } else { 0.0 }
+        let y = if ib >= 0 && ib < n { src[ib.to_u64()] } else { 0.0 }
+        ab += x * y
+        aa += x * x
+        bb += y * y
+        i += stride
+    }
+    ab / (aa * bb + 1e-12).sqrt()
+}
+
+priv fn wsola(l: Vec<f64>, r: Vec<f64>, out_len: u64) -> Pair {
+    let in_len = l.len()
+    let ratio = out_len.to_f64() / in_len.to_f64()
+    let guide: Vec<f64> = Vec.filled(in_len, 0.0)
+    for i in 0..in_len {
+        guide[i] = round_f32(l[i] / 2.0)
+        guide[i] = round_f32(guide[i] + r[i] / 2.0)
+    }
+    let dlen = (in_len + WS_D - 1) / WS_D
+    let dec: Vec<f64> = Vec.filled(dlen, 0.0)
+    for i in 0..dlen {
+        let s = 0.0
+        for d in 0..WS_D {
+            let idx = i * WS_D + d
+            if idx < in_len { s += guide[idx] }
+        }
+        dec[i] = round_f32(s / WS_D.to_f64())
+    }
+    let w = hann(WS_N)
+    let first: Vec<f64> = Vec.filled(WS_N, 0.0)
+    for i in 0..WS_N { first[i] = if i < WS_HS { 1.0 } else { w[i] } }
+    let alen = out_len + WS_N
+    let acc_l: Vec<f64> = Vec.filled(alen, 0.0)
+    let acc_r: Vec<f64> = Vec.filled(alen, 0.0)
+    let norm: Vec<f64> = Vec.filled(alen, 0.0)
+    let prev: i64 = 0
+    let k: u64 = 0
+    while k * WS_HS < out_len {
+        let q: i64 = 0
+        if k > 0 {
+            let nominal = round_i64((k.to_f64() * WS_HS.to_f64()) / ratio)
+            let target = prev + WS_HS.to_i64()
+            let lo_raw = nominal - WS_TOL.to_i64()
+            let lo = if lo_raw < 0 { 0i64 } else { lo_raw }
+            let hi_raw = nominal + WS_TOL.to_i64()
+            let hi = if hi_raw > in_len.to_i64() - 1 { in_len.to_i64() - 1 } else { hi_raw }
+            if lo >= hi {
+                let c0 = if nominal < 0 { 0i64 } else { nominal }
+                let cmax = if in_len > 0 { in_len.to_i64() - 1 } else { 0i64 }
+                q = if c0 > cmax { cmax } else { c0 }
+            } else {
+                let best = -1e300
+                let bq = lo
+                let c = ceil_div(lo, WS_D.to_i64())
+                let b3 = floor_div(target, WS_D.to_i64())
+                while c * WS_D.to_i64() <= hi {
+                    let s = corr(c, b3, WS_N / WS_D, 1, dec)
+                    if s > best { best = s; bq = c * WS_D.to_i64() }
+                    c += 1
+                }
+                best = -1e300
+                let c1 = bq - WS_D.to_i64() + 1
+                if c1 < lo { c1 = lo }
+                let cend = bq + WS_D.to_i64() - 1
+                if cend > hi { cend = hi }
+                while c1 <= cend {
+                    let s = corr(c1, target, WS_N, 2, guide)
+                    if s > best { best = s; q = c1 }
+                    c1 += 1
+                }
+            }
+        }
+        let win = if k == 0 { first } else { w }
+        let base = k * WS_HS
+        for i in 0..WS_N {
+            let idx = base + i
+            if idx < alen {
+                let qa = q + i.to_i64()
+                let has = qa >= 0 && qa < in_len.to_i64()
+                if has {
+                    acc_l[idx] += l[qa.to_u64()] * win[i]
+                    acc_r[idx] += r[qa.to_u64()] * win[i]
+                }
+                norm[idx] += win[i]
+            }
+        }
+        prev = q
+        k += 1
+    }
+    let out_l: Vec<f64> = Vec.filled(out_len, 0.0)
+    let out_r: Vec<f64> = Vec.filled(out_len, 0.0)
+    for j in 0..out_len {
+        if norm[j] > 1e-9 {
+            out_l[j] = round_f32(acc_l[j] / norm[j])
+            out_r[j] = round_f32(acc_r[j] / norm[j])
+        }
+    }
+    Pair { l: out_l, r: out_r }
+}
+
+priv fn ceil_div(a: i64, b: i64) -> i64 {
+    if a >= 0 { (a + b - 1) / b } else { a / b }
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    if a >= 0 { a / b } else { -((-a + b - 1) / b) }
+}
+
+priv fn beats_stretch(
+    l: Vec<f64>,
+    r: Vec<f64>,
+    out_len: u64,
+    sr: u64,
+    map: Vec<clips.Knot>,
+    has_map: bool,
+) -> Pair {
+    let in_len = l.len()
+    let ratio = out_len.to_f64() / in_len.to_f64()
+    let raw: Vec<u64> = Vec.new()
+    let onsets = detect_onsets(l, r, sr)
+    for o in onsets {
+        if o > 0 && o < in_len && in_len - o >= 2 * WS_N { raw.push(o) }
+    }
+    if has_map {
+        for ki in 1..(map.len() - 1) {
+            let s = map[ki].src
+            if s > 0 && s < in_len.to_i64() {
+                let o = s.to_u64()
+                if in_len - o >= 2 * WS_N { raw.push(o) }
+            }
+        }
+    }
+    raw.sort()
+    let cuts: Vec<u64> = Vec.new()
+    cuts.push(0u64)
+    let last: Option<u64> = Option.None
+    for o in raw {
+        if last.is_none() || o != last.unwrap_or(0u64) {
+            cuts.push(o)
+            last = .Some(o)
+        }
+    }
+    cuts.push(in_len)
+    let out_l: Vec<f64> = Vec.filled(out_len, 0.0)
+    let out_r: Vec<f64> = Vec.filled(out_len, 0.0)
+    let ramp: u64 = 24
+    for s in 0..(cuts.len() - 1) {
+        let a = cuts[s]
+        let b = cuts[s + 1]
+        let oa: i64 = if s == 0 {
+            0
+        } else if has_map {
+            round_i64(dst_for_src(map, a.to_f64()))
+        } else {
+            round_i64(a.to_f64() * ratio)
+        }
+        let ob: i64 = if s + 2 == cuts.len() {
+            out_len.to_i64()
+        } else if has_map {
+            round_i64(dst_for_src(map, b.to_f64()))
+        } else {
+            round_i64(b.to_f64() * ratio)
+        }
+        let need_i = ob - oa
+        if need_i <= 0 { continue }
+        let need = need_i.to_u64()
+        let seg_l: Vec<f64> = Vec.filled(b - a, 0.0)
+        let seg_r: Vec<f64> = Vec.filled(b - a, 0.0)
+        for i in 0..(b - a) {
+            seg_l[i] = l[a + i]
+            seg_r[i] = r[a + i]
+        }
+        let done = if b - a >= 2 * WS_N && need >= 2 * WS_N {
+            wsola(seg_l, seg_r, need)
+        } else {
+            let factor = (b - a).to_f64() / need.to_f64()
+            Pair { l: varispeed(seg_l, factor, need), r: varispeed(seg_r, factor, need) }
+        }
+        if s > 0 {
+            let lim = if need < ramp { need } else { ramp }
+            for i in 0..lim {
+                let g = i.to_f64() / ramp.to_f64()
+                done.l[i] = round_f32(done.l[i] * g)
+                done.r[i] = round_f32(done.r[i] * g)
+            }
+        }
+        if s + 2 < cuts.len() {
+            let lim = if need < ramp { need } else { ramp }
+            for i in 0..lim {
+                let idx = need - 1 - i
+                let g = i.to_f64() / ramp.to_f64()
+                done.l[idx] = round_f32(done.l[idx] * g)
+                done.r[idx] = round_f32(done.r[idx] * g)
+            }
+        }
+        if oa >= 0 {
+            let oau = oa.to_u64()
+            for i in 0..need {
+                let idx = oau + i
+                if idx < out_len {
+                    out_l[idx] = done.l[i]
+                    out_r[idx] = done.r[i]
+                }
+            }
+        }
+    }
+    Pair { l: out_l, r: out_r }
+}
+
+priv fn add_knot(mut v: Vec<clips.Knot>, src: i64, dst: i64) {
+    v.push(clips.Knot { src, dst })
+}
+
+priv fn normalize_map(
+    knots: Vec<clips.Knot>,
+    in_len: u64,
+    out_frames: u64,
+) -> Result<Option<Vec<clips.Knot>>, str> {
+    if knots.len() == 0 { return .Ok(.None) }
+    let has_prev = false
+    let prev_src: i64 = 0
+    let prev_dst: i64 = 0
+    for k in knots {
+        if k.src < 0 || k.src > in_len.to_i64() || k.dst < 0 || k.dst > out_frames.to_i64() {
+            return .Err("warp map knots out of range")
+        }
+        if has_prev && (k.src <= prev_src || k.dst <= prev_dst) {
+            return .Err("warp map knots must strictly increase")
+        }
+        prev_src = k.src
+        prev_dst = k.dst
+        has_prev = true
+    }
+    let first = knots[0]
+    let last = knots[knots.len() - 1]
+    let need_anchor = first.src != 0 || first.dst != 0 || last.src != in_len.to_i64() || last.dst != out_frames.to_i64()
+    let anchored: Vec<clips.Knot> = Vec.new()
+    if need_anchor && (first.src != 0 || first.dst != 0) {
+        anchored.push(clips.Knot { src: 0, dst: 0 })
+    }
+    for k in knots { anchored.push(k) }
+    if need_anchor && (last.src != in_len.to_i64() || last.dst != out_frames.to_i64()) {
+        anchored.push(clips.Knot { src: in_len.to_i64(), dst: out_frames.to_i64() })
+    }
+    let ratio = out_frames.to_f64() / in_len.to_f64()
+    let uniform = true
+    for k in anchored {
+        let d = k.dst.to_f64() - k.src.to_f64() * ratio
+        let ad = if d < 0.0 { -d } else { d }
+        if ad >= 1.5 { uniform = false }
+    }
+    if uniform { return .Ok(.None) }
+    .Ok(.Some(anchored))
+}
+
+priv fn to_f32_pair(l: Vec<f64>, r: Vec<f64>, n: u64) -> Result<signal.Block, str> {
+    let ol: Vec<f32> = Vec.with_capacity(n)
+    let orr: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        ol.push(l[i].to_f32())
+        orr.push(r[i].to_f32())
+    }
+    .Ok(signal.Block { left: ol, right: orr })
+}
+
+pub fn warp(
+    input: signal.Block,
+    rate: u64,
+    mode: str,
+    frames: u64,
+    pitch_st: f64,
+    formant: bool,
+    knots: Vec<clips.Knot>,
+) -> Result<signal.Block, str> {
+    if rate < 1 || rate > MAX_RATE {
+        return .Err("sampleRate must be in 1..=4000000")
+    }
+    if frames > MAX_FRAMES {
+        return .Err("warp frames exceed maximum")
+    }
+    let in_len = input.left.len()
+    if input.right.len() != in_len {
+        return .Err("channels must have equal length")
+    }
+    if in_len > MAX_FRAMES {
+        return .Err("input exceeds maximum frame count")
+    }
+    if !std.f64.is_finite(pitch_st) {
+        return .Err("pitch shift must be finite")
+    }
+    let known = mode == "none" || mode == "repitch" || mode == "beats" || mode == "vocal" || mode == "poly"
+    if !known {
+        return .Err("unsupported warp mode")
+    }
+    for i in 0..in_len {
+        if !std.f32.is_finite(input.left[i]) || !std.f32.is_finite(input.right[i]) {
+            return .Err("audio samples must be finite")
+        }
+    }
+    if frames == 0 || in_len == 0 {
+        let z_l: Vec<f64> = Vec.filled(frames, 0.0)
+        let z_r: Vec<f64> = Vec.filled(frames, 0.0)
+        return to_f32_pair(z_l, z_r, frames)
+    }
+    let ratio = frames.to_f64() / in_len.to_f64()
+    if mode != "none" && (ratio < MIN_RATIO || ratio > MAX_RATIO) {
+        return .Err("warp ratio outside 0.1..10")
+    }
+    let map: Option<Vec<clips.Knot>> = match normalize_map(knots, in_len, frames) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e),
+    }
+    let has_map = map.is_some()
+    let map_v: Vec<clips.Knot> = map.unwrap_or(Vec.new())
+    let l: Vec<f64> = Vec.filled(in_len, 0.0)
+    let r: Vec<f64> = Vec.filled(in_len, 0.0)
+    for i in 0..in_len {
+        l[i] = input.left[i].to_f64()
+        r[i] = input.right[i].to_f64()
+    }
+    if mode == "none" {
+        return to_f32_pair(fit(l, frames), fit(r, frames), frames)
+    }
+    if mode == "repitch" {
+        let ol: Vec<f64> = if has_map { varispeed_mapped(l, map_v, frames) } else { varispeed(l, in_len.to_f64() / frames.to_f64(), frames) }
+        let orr: Vec<f64> = if has_map { varispeed_mapped(r, map_v, frames) } else { varispeed(r, in_len.to_f64() / frames.to_f64(), frames) }
+        return to_f32_pair(ol, orr, frames)
+    }
+    let f = std.f64.pow(2.0, pitch_st / 12.0)
+    if f == 1.0 && frames == in_len && !has_map {
+        let ol: Vec<f32> = Vec.with_capacity(frames)
+        let orr: Vec<f32> = Vec.with_capacity(frames)
+        for i in 0..frames {
+            ol.push(input.left[i])
+            orr.push(input.right[i])
+        }
+        return .Ok(signal.Block { left: ol, right: orr })
+    }
+    let mid_raw = js_round(frames.to_f64() * f)
+    let mid_lo = maxf(1.0, js_round(in_len.to_f64() * MIN_RATIO))
+    let mid_hi = maxf(mid_lo, js_round(in_len.to_f64() * MAX_RATIO))
+    let mid_f = minf(mid_hi, maxf(mid_lo, mid_raw))
+    if mid_f > MAX_FRAMES.to_f64() {
+        return .Err("intermediate frame count exceeds maximum")
+    }
+    let mid = mid_f.to_u64()
+    let stretch_map: Vec<clips.Knot> = if has_map {
+        let sm: Vec<clips.Knot> = Vec.new()
+        sm.push(clips.Knot { src: 0, dst: 0 })
+        let scale = mid.to_f64() / frames.to_f64()
+        for ki in 1..(map_v.len() - 1) {
+            let k = map_v[ki]
+            let raw_d = js_round(k.dst.to_f64() * scale)
+            let last_d = sm[sm.len() - 1].dst.to_f64()
+            let low = last_d + 1.0
+            let high = (mid - 1).to_f64()
+            let dst_f = minf(high, maxf(low, raw_d))
+            if dst_f > last_d && dst_f < mid.to_f64() {
+                sm.push(clips.Knot { src: k.src, dst: dst_f.to_i64() })
+            }
+        }
+        sm.push(clips.Knot { src: in_len.to_i64(), dst: mid.to_i64() })
+        sm
+    } else {
+        Vec.new()
+    }
+    let stretched: Pair = if mid < 8 {
+        Pair { l: fit(l, mid), r: fit(r, mid) }
+    } else if mode == "beats" {
+        beats_stretch(l, r, mid, rate, stretch_map, has_map)
+    } else {
+        pv_stretch(l, r, mid, mode == "poly", stretch_map, has_map, has_map, rate)
+    }
+    if f == 1.0 {
+        return to_f32_pair(fit(stretched.l, frames), fit(stretched.r, frames), frames)
+    }
+    let eff_f = if mid_f == mid_raw { f } else { mid.to_f64() / frames.to_f64() }
+    let sl = varispeed(stretched.l, eff_f, frames)
+    let sr = varispeed(stretched.r, eff_f, frames)
+    if mode != "beats" && formant {
+        let corrected = formant_correct(sl, sr, stretched.l, stretched.r, eff_f, rate, mode == "poly")
+        return to_f32_pair(corrected.l, corrected.r, frames)
+    }
+    to_f32_pair(sl, sr, frames)
+}

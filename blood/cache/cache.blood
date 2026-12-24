@@ -1,0 +1,1118 @@
+namespace cache
+
+pub const BLOCK_CACHE_FRAMES: u64 = 24576
+pub const BLOCK_CACHE_ENTRY_OVERHEAD: u64 = 128
+pub const BLOCK_CACHE_TRANSIENT_BYTES: u64 = 204800
+pub const BLOCK_CACHE_MIN_BLOCK_BYTES: u64 = 196736
+pub const BLOCK_CACHE_SAMPLE_BYTES: u64 = 128
+pub const DEFAULT_HISTORY: u64 = 256
+pub const DEFAULT_MAX_PENDING_BYTES: u64 = 67108864
+pub const DEFAULT_STEM_BUDGET: u64 = 33554432
+pub const DEFAULT_BLOCK_BUDGET: f64 = 16777216.0
+
+@derive(Eq, Copy, Show)
+pub enum JobStatus {
+    Queued
+    Running
+    Done
+    Failed
+    Cancelled
+}
+
+pub enum Error {
+    TooManySubscribers
+    EmptyKey
+    EmptyRevision
+    InvalidBudget { value: f64 }
+    MissingJob { id: str }
+    InvalidTransition { id: str, from: JobStatus, action: str }
+    PendingBytesExceeded { pending: u64, limit: u64 }
+    Unsupported { what: str }
+}
+
+pub fn Error.tag(err: Error) -> str {
+    match err {
+        .TooManySubscribers => "TOO_MANY_SUBSCRIBERS",
+        .EmptyKey => "EMPTY_KEY",
+        .EmptyRevision => "EMPTY_REVISION",
+        .InvalidBudget { .. } => "INVALID_BUDGET",
+        .MissingJob { .. } => "MISSING_JOB",
+        .InvalidTransition { .. } => "INVALID_TRANSITION",
+        .PendingBytesExceeded { .. } => "PENDING_BYTES_EXCEEDED",
+        .Unsupported { .. } => "UNSUPPORTED",
+    }
+}
+
+@derive(Copy)
+pub struct JobsOptions {
+    pub max_concurrent: Option<u64> = .None
+    pub max_bytes: Option<u64> = .None
+    pub max_pending: u64 = 256
+    pub max_pending_bytes: u64 = DEFAULT_MAX_PENDING_BYTES
+    pub max_history: u64 = DEFAULT_HISTORY
+}
+
+pub struct Artifact {
+    pub key: str
+    pub revision: str
+    pub frames: u64
+    pub data: Vec<u8>
+}
+
+pub struct JobHandle {
+    pub id: str
+    priv slot: u64
+}
+
+pub struct JobRef {
+    pub id: str
+    pub key: str
+    pub revision: str
+    pub frames: u64
+    pub pinned: bool
+}
+
+priv struct JobEntry {
+    id: str
+    key: str
+    revision: str
+    frames: u64
+    pinned: bool
+    status: JobStatus
+    data: Option<Vec<u8>>
+    cached: bool
+    slots: Vec<u64>
+    touched: u64
+}
+
+pub struct Jobs {
+    priv max_concurrent: Option<u64>
+    priv max_bytes: Option<u64>
+    priv max_pending: u64
+    priv max_pending_bytes: u64
+    priv max_history: u64
+    priv entries: Vec<JobEntry>
+    priv queue: Vec<str>
+    priv running_count: u64
+    priv total_bytes: u64
+    priv clock: u64
+    priv seq: u64
+    priv slot_seq: u64
+}
+
+priv fn status_live(s: JobStatus) -> bool {
+    match s {
+        .Queued => true,
+        .Running => true,
+        .Done => false,
+        .Failed => false,
+        .Cancelled => false,
+    }
+}
+
+priv fn has_data(e: JobEntry) -> bool {
+    match e.data {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn data_len(e: JobEntry) -> u64 {
+    match e.data {
+        .Some(d) => d.len(),
+        .None => 0,
+    }
+}
+
+priv fn copy_data(e: JobEntry) -> Vec<u8> {
+    match e.data {
+        .Some(d) => d.clone(),
+        .None => Vec.new<u8>(),
+    }
+}
+
+pub fn Jobs.default() -> Jobs {
+    Jobs.with_options(JobsOptions {})
+}
+
+pub fn Jobs.with_options(options: JobsOptions) -> Jobs {
+    Jobs {
+        max_concurrent: options.max_concurrent,
+        max_bytes: options.max_bytes,
+        max_history: options.max_history,
+        max_pending: options.max_pending,
+        max_pending_bytes: options.max_pending_bytes,
+        entries: Vec.new<JobEntry>(),
+        queue: Vec.new<str>(),
+        running_count: 0,
+        total_bytes: 0,
+        clock: 0,
+        seq: 0,
+        slot_seq: 0,
+    }
+}
+
+priv fn index_by_id(jobs: Jobs, id: str) -> Option<u64> {
+    for i in 0..jobs.entries.len() {
+        if jobs.entries[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cached_index(jobs: Jobs, key: str) -> Option<u64> {
+    for i in 0..jobs.entries.len() {
+        let e: JobEntry = jobs.entries[i]
+        if e.key == key && e.status is .Done && e.cached && has_data(e) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn live_index(jobs: Jobs, key: str) -> Option<u64> {
+    for i in 0..jobs.entries.len() {
+        let e: JobEntry = jobs.entries[i]
+        if e.key == key && status_live(e.status) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn touch_entry(mut jobs: Jobs, i: u64) {
+    jobs.clock += 1
+    jobs.entries[i].touched = jobs.clock
+}
+
+priv fn can_subscribe(jobs: Jobs) -> bool {
+    let pending: u64 = 0
+    for entry in jobs.entries {
+        pending += entry.slots.len()
+        if pending >= jobs.max_pending { return false }
+    }
+    pending < jobs.max_pending
+}
+
+priv fn pending_entry_bytes(jobs: Jobs, i: u64) -> u64 {
+    if jobs.entries[i].status is .Done && jobs.entries[i].slots.len() > 0 {
+        data_len(jobs.entries[i])
+    } else {
+        0
+    }
+}
+
+priv fn new_slot(mut jobs: Jobs, i: u64) -> u64 {
+    jobs.slot_seq += 1
+    jobs.entries[i].slots.push(jobs.slot_seq)
+    jobs.slot_seq
+}
+
+priv fn drop_delivery(mut jobs: Jobs, i: u64) {
+    if !jobs.entries[i].cached && jobs.entries[i].slots.len() == 0 {
+        jobs.entries[i].data = .None
+        jobs.entries[i].touched = 0
+    }
+}
+
+priv fn drop_uncached(mut jobs: Jobs, i: u64) {
+    jobs.entries[i].cached = false
+    jobs.entries[i].touched = 0
+    drop_delivery(mut jobs, i)
+}
+
+priv fn remove_queued(mut jobs: Jobs, id: str) {
+    let i: u64 = 0
+    while i < jobs.queue.len() {
+        if jobs.queue[i] == id {
+            let _ = std.Vec.try_remove(mut jobs.queue, i)
+            return
+        }
+        i += 1
+    }
+}
+
+priv fn trim_history(mut jobs: Jobs) {
+    let cap: u64 = jobs.max_history
+    while jobs.entries.len() > cap {
+        let victim: Option<u64> = .None
+        let i: u64 = 0
+        while i < jobs.entries.len() {
+            let e: JobEntry = jobs.entries[i]
+            if !status_live(e.status) && !e.cached && !has_data(e) {
+                victim = .Some(i)
+                break
+            }
+            i += 1
+        }
+        match victim {
+            .Some(v) => { let _ = std.Vec.try_remove(mut jobs.entries, v) },
+            .None => break,
+        }
+    }
+}
+
+priv fn pump(mut jobs: Jobs) {
+    let can_start: bool = true
+    while can_start {
+        can_start = match jobs.max_concurrent {
+            .None => true,
+            .Some(max) => jobs.running_count < max,
+        }
+        if !can_start { break }
+        let id: str = match std.Vec.try_remove(mut jobs.queue, 0) {
+            .Some(v) => v,
+            .None => break,
+        }
+        match index_by_id(jobs, id) {
+            .Some(i) => {
+                if jobs.entries[i].status is .Queued {
+                    jobs.entries[i].status = .Running
+                    jobs.running_count += 1
+                }
+            },
+            .None => {}
+        }
+    }
+}
+
+priv fn eviction_victim(jobs: Jobs) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..jobs.entries.len() {
+        let e: JobEntry = jobs.entries[i]
+        if !e.cached || e.pinned { continue }
+        best = match best {
+            .None => .Some(i),
+            .Some(b) => if e.touched <= jobs.entries[b].touched { .Some(i) } else { .Some(b) },
+        }
+    }
+    best
+}
+
+priv fn publish(mut jobs: Jobs, i: u64) {
+    let key: str = jobs.entries[i].key.clone()
+    let new_len: u64 = data_len(jobs.entries[i])
+    let old_cache: Option<u64> = .None
+    for j in 0..jobs.entries.len() {
+        if j != i {
+            let e: JobEntry = jobs.entries[j]
+            if e.key == key && e.status is .Done && e.cached && has_data(e) { old_cache = .Some(j) }
+        }
+    }
+    match old_cache {
+        .Some(j) => {
+            let old_bytes: u64 = data_len(jobs.entries[j])
+            jobs.total_bytes -= old_bytes
+            drop_uncached(mut jobs, j)
+        },
+        .None => {}
+    }
+    jobs.entries[i].cached = true
+    touch_entry(mut jobs, i)
+    jobs.total_bytes += new_len
+    match jobs.max_bytes {
+        .Some(max) => {
+            while jobs.total_bytes > max {
+                match eviction_victim(jobs) {
+                    .Some(v) => {
+                        let b: u64 = data_len(jobs.entries[v])
+                        jobs.total_bytes -= b
+                        drop_uncached(mut jobs, v)
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .None => {}
+    }
+}
+
+priv fn artifact_at(jobs: Jobs, i: u64) -> Artifact {
+    let e: JobEntry = jobs.entries[i]
+    Artifact {
+        key: e.key.clone(),
+        revision: e.revision.clone(),
+        frames: e.frames,
+        data: copy_data(e),
+    }
+}
+
+pub fn Jobs.submit(mut jobs: Jobs, key: str, revision: str, frames: u64, pinned: bool) -> Result<JobHandle, Error> {
+    if key.len() == 0 { return .Err(.EmptyKey) }
+    if revision.len() == 0 { return .Err(.EmptyRevision) }
+    if !can_subscribe(jobs) { return .Err(.TooManySubscribers) }
+    match cached_index(jobs, key) {
+        .Some(i) => {
+            if jobs.entries[i].slots.len() == 0 {
+                let next_pending: u64 = Jobs.pending_bytes(jobs) + data_len(jobs.entries[i])
+                if next_pending > jobs.max_pending_bytes {
+                    return .Err(.PendingBytesExceeded { pending: next_pending, limit: jobs.max_pending_bytes })
+                }
+            }
+            touch_entry(mut jobs, i)
+            let slot = new_slot(mut jobs, i)
+            return .Ok(JobHandle { id: jobs.entries[i].id.clone(), slot })
+        },
+        .None => {}
+    }
+    match live_index(jobs, key) {
+        .Some(i) => {
+            touch_entry(mut jobs, i)
+            let slot: u64 = new_slot(mut jobs, i)
+            return .Ok(JobHandle { id: jobs.entries[i].id.clone(), slot: slot })
+        },
+        .None => {}
+    }
+    jobs.seq += 1
+    let id: str = "job-${jobs.seq}"
+    let entry: JobEntry = JobEntry {
+        id: id.clone(),
+        key: key.clone(),
+        revision: revision.clone(),
+        frames: frames,
+        pinned: pinned,
+        status: .Queued,
+        data: .None,
+        cached: false,
+        slots: Vec.new<u64>(),
+        touched: 0,
+    }
+    jobs.entries.push(entry)
+    let idx: u64 = jobs.entries.len() - 1
+    touch_entry(mut jobs, idx)
+    let slot: u64 = new_slot(mut jobs, idx)
+    jobs.queue.push(id.clone())
+    pump(mut jobs)
+    trim_history(mut jobs)
+    .Ok(JobHandle { id: id, slot: slot })
+}
+
+pub fn Jobs.status(jobs: Jobs, id: str) -> Option<JobStatus> {
+    match index_by_id(jobs, id) {
+        .Some(i) => .Some(jobs.entries[i].status),
+        .None => .None,
+    }
+}
+
+pub fn Jobs.has(jobs: Jobs, key: str) -> bool {
+    match cached_index(jobs, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn Jobs.get(mut jobs: Jobs, key: str) -> Option<Artifact> {
+    match cached_index(jobs, key) {
+        .Some(i) => {
+            touch_entry(mut jobs, i)
+            .Some(artifact_at(jobs, i))
+        },
+        .None => .None,
+    }
+}
+
+pub fn Jobs.resident_bytes(jobs: Jobs) -> u64 {
+    jobs.total_bytes
+}
+
+pub fn Jobs.pending_bytes(jobs: Jobs) -> u64 {
+    let total: u64 = 0
+    for i in 0..jobs.entries.len() {
+        total += pending_entry_bytes(jobs, i)
+    }
+    total
+}
+
+pub fn Jobs.running_count(jobs: Jobs) -> u64 {
+    jobs.running_count
+}
+
+pub fn Jobs.running(jobs: Jobs) -> Vec<JobRef> {
+    let out: Vec<JobRef> = Vec.new<JobRef>()
+    for i in 0..jobs.entries.len() {
+        let e: JobEntry = jobs.entries[i]
+        if e.status is .Running {
+            out.push(JobRef {
+                id: e.id.clone(),
+                key: e.key.clone(),
+                revision: e.revision.clone(),
+                frames: e.frames,
+                pinned: e.pinned,
+            })
+        }
+    }
+    out
+}
+
+priv fn slot_pos(jobs: Jobs, idx: u64, slot: u64) -> Option<u64> {
+    for s in 0..jobs.entries[idx].slots.len() {
+        if jobs.entries[idx].slots[s] == slot { return .Some(s) }
+    }
+    .None
+}
+
+priv fn release_slot(mut jobs: Jobs, handle: JobHandle) -> bool {
+    if handle.slot == 0 { return false }
+    let idx: u64 = match index_by_id(jobs, handle.id) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let pos: u64 = match slot_pos(jobs, idx, handle.slot) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let _ = std.Vec.try_remove(mut jobs.entries[idx].slots, pos)
+    let status: JobStatus = jobs.entries[idx].status
+    if status is .Queued && jobs.entries[idx].slots.len() == 0 {
+        jobs.entries[idx].status = .Cancelled
+        remove_queued(mut jobs, handle.id)
+        trim_history(mut jobs)
+    } else if status is .Done {
+        drop_delivery(mut jobs, idx)
+        trim_history(mut jobs)
+    }
+    true
+}
+
+pub fn Jobs.cancel(mut jobs: Jobs, handle: JobHandle) -> bool {
+    release_slot(mut jobs, handle)
+}
+
+pub fn Jobs.release(mut jobs: Jobs, handle: JobHandle) -> bool {
+    release_slot(mut jobs, handle)
+}
+
+pub fn Jobs.claim(mut jobs: Jobs, handle: JobHandle) -> Option<Artifact> {
+    if handle.slot == 0 { return .None }
+    let idx: u64 = match index_by_id(jobs, handle.id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    if !(jobs.entries[idx].status is .Done) { return .None }
+    let pos: u64 = match slot_pos(jobs, idx, handle.slot) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if !has_data(jobs.entries[idx]) { return .None }
+    let artifact: Artifact = artifact_at(jobs, idx)
+    let _ = std.Vec.try_remove(mut jobs.entries[idx].slots, pos)
+    drop_delivery(mut jobs, idx)
+    trim_history(mut jobs)
+    .Some(artifact)
+}
+
+pub fn Jobs.resume(mut jobs: Jobs, id: str) -> Option<JobHandle> {
+    if !can_subscribe(jobs) { return .None }
+    let idx: u64 = match index_by_id(jobs, id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let status: JobStatus = jobs.entries[idx].status
+    if status is .Done || status is .Running || status is .Queued { return .None }
+    let key: str = jobs.entries[idx].key.clone()
+    match live_index(jobs, key) {
+        .Some(j) => {
+            touch_entry(mut jobs, j)
+            let slot: u64 = new_slot(mut jobs, j)
+            return .Some(JobHandle { id: jobs.entries[j].id.clone(), slot: slot })
+        },
+        .None => {}
+    }
+    match cached_index(jobs, key) {
+        .Some(j) => {
+            if jobs.entries[j].slots.len() == 0 {
+                let next_pending: u64 = Jobs.pending_bytes(jobs) + data_len(jobs.entries[j])
+                if next_pending > jobs.max_pending_bytes { return .None }
+            }
+            touch_entry(mut jobs, j)
+            let slot = new_slot(mut jobs, j)
+            return .Some(JobHandle { id: jobs.entries[j].id.clone(), slot })
+        },
+        .None => {}
+    }
+    jobs.entries[idx].status = .Queued
+    jobs.queue.push(id.clone())
+    touch_entry(mut jobs, idx)
+    let slot: u64 = new_slot(mut jobs, idx)
+    pump(mut jobs)
+    .Some(JobHandle { id: id.clone(), slot: slot })
+}
+
+pub fn Jobs.complete(mut jobs: Jobs, id: str, move data: Vec<u8>) -> Result<Artifact, Error> {
+    let idx: u64 = match index_by_id(jobs, id) {
+        .Some(i) => i,
+        .None => return .Err(.MissingJob { id: id.clone() }),
+    }
+    if !(jobs.entries[idx].status is .Running) {
+        return .Err(.InvalidTransition { id: id.clone(), from: jobs.entries[idx].status, action: "complete" })
+    }
+    let added: u64 = if jobs.entries[idx].slots.len() > 0 { data.len() } else { 0 }
+    let next_pending: u64 = Jobs.pending_bytes(jobs) + added
+    if next_pending > jobs.max_pending_bytes {
+        return .Err(.PendingBytesExceeded { pending: next_pending, limit: jobs.max_pending_bytes })
+    }
+    let artifact: Artifact = Artifact {
+        key: jobs.entries[idx].key.clone(),
+        revision: jobs.entries[idx].revision.clone(),
+        frames: jobs.entries[idx].frames,
+        data: data.clone(),
+    }
+    jobs.entries[idx].status = .Done
+    jobs.entries[idx].data = .Some(data)
+    jobs.entries[idx].cached = false
+    jobs.running_count -= 1
+    publish(mut jobs, idx)
+    trim_history(mut jobs)
+    pump(mut jobs)
+    .Ok(artifact)
+}
+
+pub fn Jobs.fail_job(mut jobs: Jobs, id: str) -> Result<(), Error> {
+    let idx: u64 = match index_by_id(jobs, id) {
+        .Some(i) => i,
+        .None => return .Err(.MissingJob { id: id.clone() }),
+    }
+    if !(jobs.entries[idx].status is .Running) {
+        return .Err(.InvalidTransition { id: id.clone(), from: jobs.entries[idx].status, action: "fail" })
+    }
+    jobs.entries[idx].status = .Failed
+    jobs.entries[idx].slots.clear()
+    jobs.running_count -= 1
+    trim_history(mut jobs)
+    pump(mut jobs)
+    .Ok(())
+}
+
+pub fn block_effect_supported(kind: str) -> bool {
+    kind == "stock.gain" || kind == "stock.eq" || kind == "stock.filter" ||
+        kind == "stock.bitcrusher" || kind == "stock.gate"
+}
+
+pub fn block_config_digest(config: std.json.Value) -> str {
+    identity.digest("block-cache-v1\n${identity.canonical(config)}")
+}
+
+pub fn next_block_prefix(prefix: str, block_key: str) -> str {
+    identity.digest("${prefix}\n${block_key}")
+}
+
+pub fn block_source_digest_silent(block_start: u64, frames: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("src-v1|${block_start}|${frames}|silent")
+    std.enc.hex_32(std.crypto.sha256(b.view_of()))
+}
+
+pub fn block_source_digest(start: i64, left: [f32], right: [f32], block_start: u64, frames: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("src-v1|${block_start}|${frames}")
+    let bs: i64 = block_start.to_i64()
+    let lo: i64 = if bs > start { bs } else { start }
+    let ae: i64 = start + left.len().to_i64()
+    let be: i64 = bs + frames.to_i64()
+    let hi: i64 = if ae < be { ae } else { be }
+    let count: i64 = if hi > lo { hi - lo } else { 0 }
+    b.push_str("|${lo - bs}:${count}")
+    if count > 0 {
+        let a: u64 = (lo - start).to_u64()
+        let n: u64 = count.to_u64()
+        for i in 0..n {
+            b.push_u32_le(std.f32.to_bits(left[a + i]))
+            b.push_u32_le(std.f32.to_bits(right[a + i]))
+        }
+    }
+    std.enc.hex_32(std.crypto.sha256(b.view_of()))
+}
+
+pub struct BlockTelemetryTrack {
+    pub device_id: str
+    pub kind: str
+    pub keys: Vec<str>
+    pub columns: Vec<Vec<f64>>
+    pub blocks: u64 = 0
+}
+
+pub struct BlockOutputEntry {
+    pub pair: signal.Block
+    pub window_key: str
+    pub tracks: Vec<BlockTelemetryTrack> = []
+    pub telemetry: Option<std.json.Value> = .None
+}
+
+pub struct BlockStateEntry {
+    pub snapshots: Vec<Vec<f64>>
+}
+
+pub struct BlockCacheStats {
+    pub block_hits: u64
+    pub block_misses: u64
+    pub state_restores: u64
+    pub state_fallbacks: u64
+    pub unsupported: u64
+    pub bypasses: u64
+    pub evictions: u64
+    pub hit_frames: u64
+    pub resident_bytes: u64
+    pub cached_blocks: u64
+    pub cached_states: u64
+}
+
+priv struct BlockSlot {
+    kind: u8
+    prefix: str
+    block: BlockOutputEntry
+    state: BlockStateEntry
+    bytes: u64
+    last_used: u64
+}
+
+pub struct BlockCache {
+    priv budget: f64
+    priv slots: Vec<BlockSlot>
+    priv total_bytes: u64
+    priv clock: u64
+    priv block_hits: u64
+    priv block_misses: u64
+    priv state_restores: u64
+    priv state_fallbacks: u64
+    priv unsupported: u64
+    priv bypasses: u64
+    priv evictions: u64
+    priv hit_frames: u64
+}
+
+priv fn placeholder_block() -> BlockOutputEntry {
+    BlockOutputEntry {
+        pair: signal.Block { left: Vec.new<f32>(), right: Vec.new<f32>() },
+        window_key: "",
+    }
+}
+
+priv fn placeholder_state() -> BlockStateEntry {
+    BlockStateEntry { snapshots: Vec.new<Vec<f64>>() }
+}
+
+pub fn BlockCache.default() -> BlockCache {
+    BlockCache {
+        budget: DEFAULT_BLOCK_BUDGET,
+        slots: Vec.new<BlockSlot>(),
+        total_bytes: 0,
+        clock: 0,
+        block_hits: 0,
+        block_misses: 0,
+        state_restores: 0,
+        state_fallbacks: 0,
+        unsupported: 0,
+        bypasses: 0,
+        evictions: 0,
+        hit_frames: 0,
+    }
+}
+
+pub fn BlockCache.new(budget: f64) -> BlockCache fails { Error } {
+    if !std.f64.is_finite(budget) || budget < 0.0 {
+        fail .InvalidBudget { value: budget }
+    }
+    BlockCache {
+        budget: budget,
+        slots: Vec.new<BlockSlot>(),
+        total_bytes: 0,
+        clock: 0,
+        block_hits: 0,
+        block_misses: 0,
+        state_restores: 0,
+        state_fallbacks: 0,
+        unsupported: 0,
+        bypasses: 0,
+        evictions: 0,
+        hit_frames: 0,
+    }
+}
+
+pub fn BlockCache.budget(c: BlockCache) -> f64 {
+    c.budget
+}
+
+pub fn BlockCache.resident_bytes(c: BlockCache) -> u64 {
+    c.total_bytes
+}
+
+priv fn telemetry_bytes(value: Option<std.json.Value>) -> u64 {
+    match value {
+        .Some(v) => std.json.Value.encode(v).len(),
+        .None => 0,
+    }
+}
+
+priv fn track_bytes(track: BlockTelemetryTrack) -> u64 {
+    let bytes: u64 = 64 + track.device_id.len() + track.kind.len()
+    for k in track.keys {
+        bytes += k.len() + 32
+    }
+    for column in track.columns {
+        bytes += column.len() * 8 + 32
+    }
+    bytes
+}
+
+priv fn block_entry_bytes(prefix: str, entry: BlockOutputEntry) -> u64 {
+    let bytes: u64 = BLOCK_CACHE_ENTRY_OVERHEAD + 6 + prefix.len() + entry.window_key.len() +
+        entry.pair.left.len() * 4 + entry.pair.right.len() * 4
+    for track in entry.tracks {
+        bytes += track_bytes(track)
+    }
+    bytes += telemetry_bytes(entry.telemetry)
+    bytes
+}
+
+priv fn state_entry_bytes(prefix: str, state: BlockStateEntry) -> u64 {
+    let bytes: u64 = BLOCK_CACHE_ENTRY_OVERHEAD + 6 + prefix.len() + state.snapshots.len() * 32
+    for snap in state.snapshots {
+        bytes += snap.len() * 8
+    }
+    bytes
+}
+
+priv fn find_slot(c: BlockCache, kind: u8, prefix: str) -> u64 {
+    for i in 0..c.slots.len() {
+        if c.slots[i].kind == kind && c.slots[i].prefix == prefix { return i }
+    }
+    c.slots.len()
+}
+
+priv fn starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() { return false }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn touch_slot(mut c: BlockCache, i: u64) {
+    c.clock += 1
+    c.slots[i].last_used = c.clock
+}
+
+priv fn put_slot(mut c: BlockCache, move slot: BlockSlot) -> bool {
+    if slot.bytes.to_f64() > c.budget { return false }
+    let bytes: u64 = slot.bytes
+    let kind: u8 = slot.kind
+    let prefix: str = slot.prefix.clone()
+    let existing: u64 = find_slot(c, kind, prefix)
+    if existing < c.slots.len() {
+        match std.Vec.try_remove(mut c.slots, existing) {
+            .Some(old) => { c.total_bytes -= old.bytes },
+            .None => {}
+        }
+    }
+    while (c.total_bytes + bytes).to_f64() > c.budget && c.slots.len() > 0 {
+        let victim: u64 = 0
+        for i in 1..c.slots.len() {
+            if c.slots[i].last_used < c.slots[victim].last_used { victim = i }
+        }
+        match std.Vec.try_remove(mut c.slots, victim) {
+            .Some(old) => {
+                c.total_bytes -= old.bytes
+                c.evictions += 1
+            },
+            .None => break,
+        }
+    }
+    c.clock += 1
+    slot.last_used = c.clock
+    c.slots.push(move slot)
+    c.total_bytes += bytes
+    true
+}
+
+pub fn BlockCache.peek_block(c: BlockCache, prefix: str) -> Option<view BlockOutputEntry> {
+    let i: u64 = find_slot(c, 0u8, prefix)
+    if i == c.slots.len() { return .None }
+    match c.slots.get_view(i) {
+        .Some(s) => .Some(s.block),
+        .None => .None,
+    }
+}
+
+pub fn BlockCache.get_block(mut c: BlockCache, prefix: str) -> Option<view BlockOutputEntry> {
+    let i: u64 = find_slot(c, 0u8, prefix)
+    if i == c.slots.len() { return .None }
+    touch_slot(mut c, i)
+    match c.slots.get_view(i) {
+        .Some(s) => .Some(s.block),
+        .None => .None,
+    }
+}
+
+pub fn BlockCache.put_block(mut c: BlockCache, prefix: str, move entry: BlockOutputEntry) -> bool {
+    let bytes: u64 = block_entry_bytes(prefix, entry)
+    let slot: BlockSlot = BlockSlot {
+        kind: 0u8,
+        prefix: prefix.clone(),
+        block: entry,
+        state: placeholder_state(),
+        bytes: bytes,
+        last_used: 0,
+    }
+    put_slot(mut c, move slot)
+}
+
+pub fn BlockCache.peek_state(c: BlockCache, prefix: str) -> Option<view BlockStateEntry> {
+    let i: u64 = find_slot(c, 1u8, prefix)
+    if i == c.slots.len() { return .None }
+    match c.slots.get_view(i) {
+        .Some(s) => .Some(s.state),
+        .None => .None,
+    }
+}
+
+pub fn BlockCache.get_state(mut c: BlockCache, prefix: str) -> Option<view BlockStateEntry> {
+    let i: u64 = find_slot(c, 1u8, prefix)
+    if i == c.slots.len() { return .None }
+    touch_slot(mut c, i)
+    match c.slots.get_view(i) {
+        .Some(s) => .Some(s.state),
+        .None => .None,
+    }
+}
+
+pub fn BlockCache.put_state(mut c: BlockCache, prefix: str, move state: BlockStateEntry) -> bool {
+    let bytes: u64 = state_entry_bytes(prefix, state)
+    let slot: BlockSlot = BlockSlot {
+        kind: 1u8,
+        prefix: prefix.clone(),
+        block: placeholder_block(),
+        state: state,
+        bytes: bytes,
+        last_used: 0,
+    }
+    put_slot(mut c, move slot)
+}
+
+pub fn BlockCache.invalidate(mut c: BlockCache, prefix: str) -> u64 {
+    let removed: u64 = 0
+    let i: u64 = c.slots.len()
+    while i > 0 {
+        i -= 1
+        if c.slots[i].prefix == prefix {
+            match std.Vec.try_remove(mut c.slots, i) {
+                .Some(old) => {
+                    c.total_bytes -= old.bytes
+                    removed += 1
+                },
+                .None => {}
+            }
+        }
+    }
+    removed
+}
+
+pub fn BlockCache.invalidate_prefix(mut c: BlockCache, prefix: str) -> u64 {
+    let removed: u64 = 0
+    let i: u64 = c.slots.len()
+    while i > 0 {
+        i -= 1
+        if starts_with(c.slots[i].prefix, prefix) {
+            match std.Vec.try_remove(mut c.slots, i) {
+                .Some(old) => {
+                    c.total_bytes -= old.bytes
+                    removed += 1
+                },
+                .None => {}
+            }
+        }
+    }
+    removed
+}
+
+pub fn BlockCache.note_hit(mut c: BlockCache, frames: u64) {
+    c.block_hits += 1
+    c.hit_frames += frames
+}
+
+pub fn BlockCache.note_miss(mut c: BlockCache) { c.block_misses += 1 }
+pub fn BlockCache.note_restore(mut c: BlockCache) { c.state_restores += 1 }
+pub fn BlockCache.note_fallback(mut c: BlockCache) { c.state_fallbacks += 1 }
+pub fn BlockCache.note_unsupported(mut c: BlockCache) { c.unsupported += 1 }
+pub fn BlockCache.note_bypass(mut c: BlockCache) { c.bypasses += 1 }
+
+pub fn BlockCache.stats(c: BlockCache) -> BlockCacheStats {
+    let cached_blocks: u64 = 0
+    let cached_states: u64 = 0
+    for i in 0..c.slots.len() {
+        if c.slots[i].kind == 0u8 { cached_blocks += 1 } else { cached_states += 1 }
+    }
+    BlockCacheStats {
+        block_hits: c.block_hits,
+        block_misses: c.block_misses,
+        state_restores: c.state_restores,
+        state_fallbacks: c.state_fallbacks,
+        unsupported: c.unsupported,
+        bypasses: c.bypasses,
+        evictions: c.evictions,
+        hit_frames: c.hit_frames,
+        resident_bytes: c.total_bytes,
+        cached_blocks: cached_blocks,
+        cached_states: cached_states,
+    }
+}
+
+pub fn BlockCache.clear(mut c: BlockCache) {
+    c.slots.clear()
+    c.total_bytes = 0
+}
+
+pub fn BlockCache.reset_stats(mut c: BlockCache) {
+    c.block_hits = 0
+    c.block_misses = 0
+    c.state_restores = 0
+    c.state_fallbacks = 0
+    c.unsupported = 0
+    c.bypasses = 0
+    c.evictions = 0
+    c.hit_frames = 0
+}
+
+pub struct StemEntry {
+    key: str
+    pair: signal.Block
+    telemetry: Option<std.json.Value>
+    bytes: u64
+    last_used: u64
+}
+
+pub struct StemCache {
+    priv budget: u64
+    priv bytes: u64
+    priv clock: u64
+    priv epoch: u64
+    priv entries: Vec<StemEntry>
+}
+
+pub fn StemCache.default() -> StemCache {
+    StemCache.new(DEFAULT_STEM_BUDGET)
+}
+
+pub fn StemCache.new(budget: u64) -> StemCache {
+    StemCache {
+        budget: budget,
+        bytes: 0,
+        clock: 0,
+        epoch: std.u64.MAX,
+        entries: Vec.new<StemEntry>(),
+    }
+}
+
+pub fn StemCache.budget(c: StemCache) -> u64 { c.budget }
+pub fn StemCache.resident_bytes(c: StemCache) -> u64 { c.bytes }
+
+priv fn stem_index(c: StemCache, key: str) -> u64 {
+    for i in 0..c.entries.len() {
+        if c.entries[i].key == key { return i }
+    }
+    c.entries.len()
+}
+
+priv fn stem_touch(mut c: StemCache, i: u64) {
+    c.clock += 1
+    c.entries[i].last_used = c.clock
+}
+
+pub fn StemCache.begin(mut c: StemCache) { c.epoch = c.clock + 1 }
+
+pub fn StemCache.room(c: StemCache) -> u64 {
+    let held: u64 = 0
+    for i in 0..c.entries.len() {
+        if c.entries[i].last_used >= c.epoch { held += c.entries[i].bytes }
+    }
+    c.budget - held
+}
+
+pub fn StemCache.hold(mut c: StemCache, key: str, frames: u64) -> bool {
+    let i: u64 = stem_index(c, key)
+    if i == c.entries.len() || c.entries[i].pair.left.len() != frames { return false }
+    stem_touch(mut c, i)
+    true
+}
+
+pub fn StemCache.read(c: StemCache, key: str, from: u64, mut block: signal.Block) -> bool {
+    let i: u64 = stem_index(c, key)
+    if i == c.entries.len() { return false }
+    let n: u64 = block.left.len()
+    if from + n > c.entries[i].pair.left.len() { return false }
+    let mono: bool = c.entries[i].pair.right.is_empty()
+    for k in 0..n {
+        let left: f32 = c.entries[i].pair.left[from + k]
+        block.left[k] = left
+        block.right[k] = if mono { left } else { c.entries[i].pair.right[from + k] }
+    }
+    true
+}
+
+pub fn StemCache.peek(c: StemCache, key: str) -> Option<view signal.Block> {
+    let i: u64 = stem_index(c, key)
+    if i == c.entries.len() { return .None }
+    match c.entries.get_view(i) {
+        .Some(e) => .Some(e.pair),
+        .None => .None,
+    }
+}
+
+pub fn StemCache.get(mut c: StemCache, key: str) -> Option<view signal.Block> {
+    let i: u64 = stem_index(c, key)
+    if i == c.entries.len() { return .None }
+    stem_touch(mut c, i)
+    match c.entries.get_view(i) {
+        .Some(e) => .Some(e.pair),
+        .None => .None,
+    }
+}
+
+pub fn StemCache.get_telemetry(c: StemCache, key: str) -> Option<std.json.Value> {
+    let i: u64 = stem_index(c, key)
+    if i == c.entries.len() { return .None }
+    match c.entries.get_view(i) {
+        .Some(e) => match e.telemetry {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn StemCache.put(mut c: StemCache, key: str, move pair: signal.Block, telemetry: Option<std.json.Value>) -> bool {
+    let size: u64 = (pair.left.len() + pair.right.len()) * 4
+    if size > c.budget || stem_index(c, key) < c.entries.len() || size > c.room() { return false }
+    while c.bytes + size > c.budget && c.entries.len() > 0 {
+        let victim: u64 = 0
+        for i in 1..c.entries.len() {
+            if c.entries[i].last_used < c.entries[victim].last_used { victim = i }
+        }
+        if c.entries[victim].last_used >= c.epoch { return false }
+        match std.Vec.try_remove(mut c.entries, victim) {
+            .Some(old) => { c.bytes -= old.bytes },
+            .None => break,
+        }
+    }
+    c.clock += 1
+    c.entries.push(StemEntry {
+        key: key.clone(),
+        pair: pair,
+        telemetry: telemetry.clone(),
+        bytes: size,
+        last_used: c.clock,
+    })
+    c.bytes += size
+    true
+}
+
+pub fn StemCache.invalidate(mut c: StemCache, key: str) -> bool {
+    let i: u64 = stem_index(c, key)
+    if i == c.entries.len() { return false }
+    match std.Vec.try_remove(mut c.entries, i) {
+        .Some(old) => {
+            c.bytes -= old.bytes
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn StemCache.clear(mut c: StemCache) {
+    c.entries.clear()
+    c.bytes = 0
+}

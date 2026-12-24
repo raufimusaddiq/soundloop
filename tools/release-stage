@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$repo"
+
+usage() { echo "Usage: tools/release-stage [--out DIR] BIN_DIR [VERSION]" >&2; exit 2; }
+out=""
+bin=""
+version=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out) [[ $# -ge 2 ]] || usage; out="$2"; shift 2 ;;
+    -h|--help) echo "Usage: tools/release-stage [--out DIR] BIN_DIR [VERSION]"; exit 0 ;;
+    -*) usage ;;
+    *) if [[ -z $bin ]]; then bin="$1"; elif [[ -z $version ]]; then version="$1"; else usage; fi; shift ;;
+  esac
+done
+[[ -n $bin ]] || usage
+[[ -d $bin ]] || { echo "release-stage: binary directory not found: $bin" >&2; exit 1; }
+version="${version:-$(tools/release-versions app)}"
+blood_version="$(tools/release-versions blood)"
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] || { echo "release-stage: invalid version $version" >&2; exit 1; }
+[[ ! -L $bin ]] || { echo "release-stage: refusing symlinked binary directory" >&2; exit 1; }
+out="${out:-$repo/artifacts}"
+mkdir -p "$out"
+name="soundloop-$version-linux-x64"
+stage="$out/$name"
+rm -rf -- "$stage"
+mkdir -p "$stage/skills/soundloop" "$stage/notices"
+
+app=""
+if [[ -f $bin/soundloop && ! -L $bin/soundloop ]]; then app="$bin/soundloop"
+elif [[ -f $bin/soundloop-blood && ! -L $bin/soundloop-blood ]]; then app="$bin/soundloop-blood"
+else echo "release-stage: missing executable $bin/soundloop or $bin/soundloop-blood" >&2; exit 1; fi
+for f in "$app" "$bin/clap-host" "$bin/vst3-host"; do
+  [[ -f $f && ! -L $f && -x $f ]] || { echo "release-stage: expected regular executable $(basename "$f") in $bin" >&2; exit 1; }
+  [[ $(stat -c %s "$f") -gt 0 ]] || { echo "release-stage: empty binary $f" >&2; exit 1; }
+done
+[[ $(od -An -tx1 -N4 "$app" | tr -d ' \n') == 7f454c46 ]] || { echo "release-stage: $app is not an ELF binary" >&2; exit 1; }
+[[ $(od -An -tx1 -j18 -N2 "$app" | tr -d ' \n') == 3e00 ]] || { echo "release-stage: $app is not x86-64" >&2; exit 1; }
+
+tmp_home="$(mktemp -d "${TMPDIR:-/tmp}/soundloop-stage.XXXXXX")"
+trap 'rm -rf -- "$tmp_home"' EXIT
+reported="$(env -i HOME="$tmp_home" TMPDIR="$tmp_home" SOUNDLOOP_HOME="$tmp_home" PATH= "$app" --version)"
+[[ $reported == "soundloop $version" ]] || { echo "release-stage: binary reports '$reported', expected 'soundloop $version'" >&2; exit 1; }
+reported_info="$(env -i HOME="$tmp_home" TMPDIR="$tmp_home" SOUNDLOOP_HOME="$tmp_home" PATH= "$app" --build-info)"
+expected_info="{\"engine\":\"blood\",\"toolchain\":\"$blood_version\"}"
+[[ $reported_info == "$expected_info" ]] || { echo "release-stage: --build-info '$reported_info', expected '$expected_info'" >&2; exit 1; }
+patches_out="$(env -i HOME="$tmp_home" TMPDIR="$tmp_home" SOUNDLOOP_HOME="$tmp_home" PATH= "$app" patches '{}')"
+[[ $patches_out == *bowed_string* ]] || { echo "release-stage: built-in patches are not embedded in $app" >&2; exit 1; }
+
+cp -- "$app" "$stage/soundloop"
+cp -- "$bin/clap-host" "$stage/clap-host"
+cp -- "$bin/vst3-host" "$stage/vst3-host"
+chmod 0755 "$stage/soundloop" "$stage/clap-host" "$stage/vst3-host"
+
+mkdir -p "$stage/docs" "$stage/examples"
+cp -R -- docs/. "$stage/docs/"
+cp -R -- examples/. "$stage/examples/"
+for f in LICENSE THIRD_PARTY.md README.md REFERENCE.md CHANGELOG.md; do
+  [[ -s $f ]] || { echo "release-stage: missing $f" >&2; exit 1; }
+  cp -- "$f" "$stage/$f"
+done
+cp -R -- skills/soundloop/. "$stage/skills/soundloop/"
+refs=(start-and-compose score-first genre-and-arrangement sound-design mix master-and-deliver taste-and-sound-identity)
+for topic in "${refs[@]}"; do
+  [[ -s $stage/skills/soundloop/references/$topic.md ]] || { echo "release-stage: missing skill reference $topic.md" >&2; exit 1; }
+done
+for f in blood-LICENSE.txt blood-THIRD-PARTY-NOTICES.md blood-UNICODE-LICENSE.txt psychoscript-LICENSE.txt; do
+  [[ -s tools/notices/$f ]] || { echo "release-stage: missing notice tools/notices/$f" >&2; exit 1; }
+  cp -- "tools/notices/$f" "$stage/notices/$f"
+done
+
+(
+  cd "$stage"
+  find . -type f ! -name CHECKSUMS.sha256 -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum > CHECKSUMS.sha256
+)
+archive="$out/$name.tar.gz"
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='UTC 2020-01-01' -czf "$archive" -C "$out" "$name"
+( cd "$out" && sha256sum "$name.tar.gz" > SHA256SUMS.txt )
+printf 'staged %s\n' "$stage"
+printf 'archive %s\n' "$archive"

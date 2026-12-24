@@ -1,0 +1,363 @@
+namespace generation
+
+priv const MAX_SECONDS: u64 = 10
+priv const WAVETABLE_FRAME: u64 = 2048
+priv const MAX_SOURCE_UNITS: u64 = 64000
+priv const DEFAULT_RATE: u64 = 48000
+
+priv fn field(args: std.json.Value, key: str) -> Option<std.json.Value> {
+    match args.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn normalize_newlines(source: str) -> str {
+    source.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+priv fn utf16_length(text: str) -> u64 {
+    std.utf16.utf8_to_utf16(text).len()
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn utf8_space_len(s: str, at: u64) -> u64 {
+    let b: u8 = s.byte(at)
+    if b == ' ' || b == '\t' || b == '\n' || b == 0x0bu8 || b == 0x0cu8 || b == '\r' {
+        return 1u64
+    }
+    if b < 0x80u8 { return 0u64 }
+    let n: u64 = s.len()
+    if b >= 0xC2u8 && b <= 0xDFu8 && at + 1u64 < n {
+        let b1: u8 = s.byte(at + 1u64)
+        if b1 >= 0x80u8 && b1 <= 0xBFu8 {
+            let cp: u32 = ((b & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+            if cp == 0x00A0u32 { return 2u64 }
+        }
+        return 0u64
+    }
+    if b >= 0xE0u8 && b <= 0xEFu8 && at + 2u64 < n {
+        let b1: u8 = s.byte(at + 1u64)
+        let b2: u8 = s.byte(at + 2u64)
+        if b1 >= 0x80u8 && b1 <= 0xBFu8 && b2 >= 0x80u8 && b2 <= 0xBFu8 {
+            let cp: u32 = ((b & 0x0Fu8).to_u32() << 12u32) | ((b1 & 0x3Fu8).to_u32() << 6u32) | (b2 & 0x3Fu8).to_u32()
+            if cp == 0x1680u32 || (cp >= 0x2000u32 && cp <= 0x200Au32) || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32 || cp == 0xFEFFu32 {
+                return 3u64
+            }
+        }
+        return 0u64
+    }
+    0u64
+}
+
+priv fn has_dsp_entry(source: str) -> bool {
+    let n: u64 = source.len()
+    if n < 8u64 { return false }
+    let i: u64 = 0
+    while i + 8u64 <= n {
+        if std.text.matches_at(source, i, "function") && (i == 0u64 || !is_word_byte(source.byte(i - 1u64))) {
+            let j: u64 = i + 8u64
+            let ws: u64 = 0u64
+            while j < n {
+                let w: u64 = utf8_space_len(source, j)
+                if w == 0u64 { break }
+                ws += w
+                j += w
+            }
+            if ws > 0u64 {
+                let name_len: u64 = if j + 5u64 <= n && std.text.matches_at(source, j, "voice") {
+                    5u64
+                } else if j + 7u64 <= n && std.text.matches_at(source, j, "process") {
+                    7u64
+                } else {
+                    0u64
+                }
+                if name_len > 0u64 {
+                    let k: u64 = loop (k: u64 = j + name_len) {
+                        if k >= n { break k }
+                        let w: u64 = utf8_space_len(source, k)
+                        if w == 0u64 { break k }
+                        continue(k + w)
+                    }
+                    if k < n && source.byte(k) == '(' {
+                        return true
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn kind_of(args: std.json.Value) -> Result<str, str> {
+    match field(args, "kind") {
+        .None => .Ok("oneshot"),
+        .Some(v) => match v.as_str() {
+            .Some(k) => if k == "oneshot" || k == "wavetable" || k == "ir" {
+                .Ok(k)
+            } else {
+                .Err("generateAsset: unknown kind ${k}")
+            },
+            .None => .Err("generateAsset: unknown kind ${v.encode()}"),
+        },
+    }
+}
+
+priv fn number_text(x: f64) -> str {
+    let s: str = "${x}"
+    if s.ends_with(".0") {
+        return s[0..s.len() - 2u64].clone()
+    }
+    s
+}
+
+priv fn sample_rate_of(args: std.json.Value) -> Result<u64, str> {
+    match field(args, "sampleRate") {
+        .None => .Ok(DEFAULT_RATE),
+        .Some(v) => match v.as_f64() {
+            .Some(x) => {
+                if !std.f64.is_finite(x) || x != std.f64.floor(x) || x < 1.0 || x > 384000.0 {
+                    return .Err("generateAsset: bad sampleRate ${number_text(x)}")
+                }
+                .Ok(x.to_u64())
+            },
+            .None => .Err("generateAsset: bad sampleRate ${v.encode()}"),
+        },
+    }
+}
+
+priv fn seconds_of(args: std.json.Value) -> Result<Option<f64>, str> {
+    let found: Option<std.json.Value> = match field(args, "seconds") {
+        .Some(v) => .Some(v),
+        .None => match field(args, "lengthS") {
+            .Some(v) => .Some(v),
+            .None => field(args, "durationS"),
+        },
+    }
+    match found {
+        .None => .Ok(.None),
+        .Some(v) => match v.as_f64() {
+            .Some(x) => {
+                if !std.f64.is_finite(x) || !(x > 0.0) || x > MAX_SECONDS.to_f64() {
+                    return .Err("generateAsset: lengthS must be > 0 and <= ${MAX_SECONDS}")
+                }
+                .Ok(.Some(x))
+            },
+            .None => .Err("generateAsset: lengthS must be > 0 and <= ${MAX_SECONDS}"),
+        },
+    }
+}
+
+priv fn finite_value(v: std.json.Value, what: str, index: u64) -> Result<f32, str> {
+    match v.as_f64() {
+        .Some(x) => {
+            let f: f32 = x.to_f32()
+            if std.f32.is_finite(f) {
+                .Ok(f)
+            } else {
+                .Err("${what} element ${index} is not a finite number")
+            }
+        },
+        .None => .Err("${what} element ${index} is not a finite number"),
+    }
+}
+
+priv fn finite_array(v: std.json.Value, what: str) -> Result<Vec<f32>, str> {
+    match v {
+        .List { items } => {
+            let out: Vec<f32> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let x: f32 = finite_value(items[i].clone(), what, i)?
+                out.push(x)
+            }
+            .Ok(out)
+        },
+        _ => .Err("${what} must be an array of numbers"),
+    }
+}
+
+priv fn scripting_error_text(raw: str) -> str {
+    try {
+        let parsed: std.json.Value = std.json.Value.parse(raw)?
+        match parsed {
+            .Object { .. } => match (parsed.get("message") ?? std.json.Value.Null).as_str() {
+                .Some(msg) => msg,
+                .None => raw.clone(),
+            },
+            _ => raw.clone(),
+        }
+    } catch {
+        std.json.Bad { .. } => raw.clone(),
+    }
+}
+
+priv fn channel_count_of(value: std.json.Value) -> u64 {
+    match value {
+        .List { items } => items.len(),
+        _ => 0u64,
+    }
+}
+
+pub fn generate(source: str, args: std.json.Value) -> Result<(Vec<u8>, std.json.Value), str> needs { std.sys.Clock } {
+    if source.len() == 0u64 {
+        return .Err("generateAsset: source must be a non-empty string")
+    }
+    let normalized: str = normalize_newlines(source)
+    if utf16_length(normalized) > MAX_SOURCE_UNITS {
+        return .Err("generateAsset: source exceeds 64 KB")
+    }
+    if has_dsp_entry(normalized) {
+        return .Err("generateAsset: unsupported engine dsp-wasm for source declaring function voice/process; the DSP interpreter host is separate")
+    }
+    let sr: u64 = sample_rate_of(args)?
+    let kind: str = kind_of(args)?
+    let max_frames: u64 = MAX_SECONDS * sr
+    let source_digest: str = identity.digest(normalized)
+    let seconds_opt: Option<f64> = seconds_of(args)?
+    let explicit_frames: Option<u64> = .None
+    if kind == "wavetable" {
+        match field(args, "frames") {
+            .Some(v) => match v.as_f64() {
+                .Some(x) => {
+                    if !std.f64.is_finite(x) || x != std.f64.floor(x) || x < 1.0 {
+                        return .Err("generateAsset: frames must be a positive integer")
+                    }
+                    if x * WAVETABLE_FRAME.to_f64() > max_frames.to_f64() {
+                        return .Err("generateAsset: wavetable exceeds ${MAX_SECONDS}s at ${sr} Hz")
+                    }
+                    explicit_frames = .Some(x.to_u64())
+                },
+                .None => return .Err("generateAsset: frames must be a positive integer"),
+            },
+            .None => {}
+        }
+    }
+    let expected_samples: u64 = 0u64
+    if kind == "wavetable" {
+        let frames: u64 = explicit_frames ?? 1u64
+        expected_samples = frames * WAVETABLE_FRAME
+        if expected_samples > max_frames {
+            return .Err("generateAsset: wavetable exceeds ${MAX_SECONDS}s at ${sr} Hz")
+        }
+    } else {
+        let seconds: f64 = seconds_opt ?? 1.0
+        let rounded: f64 = std.f64.floor(seconds * sr.to_f64() + 0.5)
+        expected_samples = if rounded < 1.0 { 1u64 } else { rounded.to_u64() }
+    }
+    let value: std.json.Value = match scripting.generate(normalized, expected_samples, sr) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("generateAsset psychoscript: ${scripting_error_text(e)}"),
+    }
+    let channels: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+    let wavetable_frames: u64 = 0u64
+    let frame_count: u64 = 0u64
+    if kind == "wavetable" {
+        let first: std.json.Value = value.at(0) ?? std.json.Value.Null
+        let first_is_array: bool = match first {
+            .List { .. } => true,
+            _ => false,
+        }
+        let flat: Vec<f32> = Vec.new<f32>()
+        if first_is_array {
+            let returned_frames: u64 = channel_count_of(value)
+            match explicit_frames {
+                .Some(want) => if want != returned_frames {
+                    return .Err("generateAsset: script returned ${returned_frames} wavetable frames, expected ${want}")
+                },
+                .None => {}
+            }
+            for f in 0..returned_frames {
+                let frame_value: std.json.Value = value.at(f) ?? std.json.Value.Null
+                let frame: Vec<f32> = finite_array(frame_value, "wavetable frame ${f}")?
+                if frame.len() != WAVETABLE_FRAME {
+                    return .Err("generateAsset: wavetable frame ${f} has ${frame.len()} samples, expected ${WAVETABLE_FRAME}")
+                }
+                for x in frame { flat.push(x) }
+            }
+            wavetable_frames = returned_frames
+        } else {
+            flat = finite_array(value, "wavetable samples")?
+            if flat.len() == 0u64 || flat.len() % WAVETABLE_FRAME != 0u64 {
+                return .Err("generateAsset: wavetable length ${flat.len()} is not a multiple of ${WAVETABLE_FRAME}")
+            }
+            wavetable_frames = flat.len() / WAVETABLE_FRAME
+            match explicit_frames {
+                .Some(want) => if want != wavetable_frames {
+                    return .Err("generateAsset: script returned ${wavetable_frames} wavetable frames, expected ${want}")
+                },
+                .None => {}
+            }
+        }
+        if flat.len() > max_frames {
+            return .Err("generateAsset: wavetable exceeds ${MAX_SECONDS}s at ${sr} Hz")
+        }
+        frame_count = flat.len()
+        channels.push(flat)
+    } else {
+        if channel_count_of(value) == 0u64 {
+            return .Err("generateAsset: script must return an array of numbers or [left, right]")
+        }
+        let first: std.json.Value = value.at(0) ?? std.json.Value.Null
+        let first_is_array: bool = match first {
+            .List { .. } => true,
+            _ => false,
+        }
+        if first_is_array {
+            let count: u64 = channel_count_of(value)
+            if count > 2u64 {
+                return .Err("generateAsset: expected mono or stereo arrays, got ${count} channels")
+            }
+            for i in 0..count {
+                let chan_value: std.json.Value = value.at(i) ?? std.json.Value.Null
+                let ch: Vec<f32> = finite_array(chan_value, "channel ${i}")?
+                channels.push(ch)
+            }
+            let frames: u64 = channels[0].len()
+            for c in channels {
+                if c.len() != frames {
+                    return .Err("generateAsset: channel lengths differ")
+                }
+            }
+        } else {
+            let ch: Vec<f32> = finite_array(value, "samples")?
+            channels.push(ch)
+        }
+        frame_count = channels[0].len()
+        if frame_count < 1u64 {
+            return .Err("generateAsset: script returned an empty buffer")
+        }
+        if frame_count > max_frames {
+            return .Err("generateAsset: output ${frame_count} frames exceeds ${MAX_SECONDS}s at ${sr} Hz")
+        }
+    }
+    let channel_count: u64 = channels.len()
+    let audio: wav.Audio = wav.Audio { rate: sr, channels: channels }
+    let wav_bytes: Vec<u8> = match wav.encode(audio, "float32") {
+        .Ok(bytes) => bytes,
+        .Err(e) => return .Err(e),
+    }
+    let meta: std.json.ObjectBuilder = std.json.object()
+    meta.push("source", std.json.Value.Str { value: "generated" })
+    meta.push("engine", std.json.Value.Str { value: "psychoscript" })
+    meta.push("sourceDigest", std.json.Value.Str { value: source_digest })
+    meta.push("kind", std.json.Value.Str { value: kind.clone() })
+    meta.push("sampleRate", std.json.Value.from_u64(sr))
+    meta.push("channels", std.json.Value.from_u64(channel_count))
+    meta.push("frames", std.json.Value.from_u64(frame_count))
+    if kind == "wavetable" {
+        let wt: std.json.ObjectBuilder = std.json.object()
+        wt.push("frameSize", std.json.Value.from_u64(WAVETABLE_FRAME))
+        wt.push("frames", std.json.Value.from_u64(wavetable_frames))
+        meta.push("wavetable", wt.finish())
+    }
+    meta.push("role", std.json.Value.Str { value: kind.clone() })
+    let tags: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    tags.push(std.json.Value.Str { value: "generated" })
+    tags.push(std.json.Value.Str { value: kind })
+    meta.push("tags", std.json.Value.List { items: tags })
+    .Ok((wav_bytes, meta.finish()))
+}

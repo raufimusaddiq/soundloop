@@ -1,0 +1,515 @@
+namespace dsp
+
+@derive(Copy)
+priv enum TokKind {
+    Eof,
+    Ident,
+    Number,
+    Str,
+    Punct,
+    Keyword,
+}
+
+priv struct Tok {
+    kind: TokKind,
+    next_pos: u64,
+    text: str,
+    num: f64,
+    raw: str,
+    start: u64,
+    end: u64,
+    line: u64,
+    col: u64,
+    end_line: u64,
+    end_col: u64,
+    nl_before: bool,
+}
+
+priv fn tok_dummy() -> Tok {
+    Tok {
+        kind: TokKind.Eof,
+        next_pos: 0,
+        text: "",
+        num: 0.0,
+        raw: "",
+        start: 0,
+        end: 0,
+        line: 1,
+        col: 0,
+        end_line: 1,
+        end_col: 0,
+        nl_before: false,
+    }
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_bin_digit(b: u8) -> bool {
+    b == '0' || b == '1'
+}
+
+priv fn utf16_width(c: u8) -> u64 {
+    if (c & 0xC0) == 0x80 { 0 }
+    else if c >= 0xF0 { 2 }
+    else { 1 }
+}
+
+priv fn utf16_span(src: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    let i: u64 = from
+    while i < to {
+        n += utf16_width(src.byte(i))
+        i += 1
+    }
+    n
+}
+
+priv fn ident_width(src: str, at: u64, first: bool) -> u64 {
+    if at >= src.len() { return 0 }
+    let b = src.byte(at)
+    if b < 128 { return if is_ident_char(b, first) { 1 } else { 0 } }
+    if !src.is_char_boundary(at) { return 0 }
+    let decoded = std.text.decode_char(src, at)
+    let letter = std.text.is_alphabetic(decoded.c) || (!first && std.text.is_alphanumeric(decoded.c))
+    if letter { decoded.len } else { 0 }
+}
+
+priv fn is_keyword(s: str) -> bool {
+    if s == "const" || s == "let" || s == "var" || s == "function" || s == "return" { return true }
+    if s == "if" || s == "else" || s == "for" || s == "while" || s == "do" { return true }
+    if s == "break" || s == "continue" || s == "switch" || s == "case" || s == "default" { return true }
+    if s == "throw" || s == "try" || s == "catch" || s == "finally" { return true }
+    if s == "new" || s == "this" || s == "typeof" || s == "void" || s == "delete" { return true }
+    if s == "in" || s == "instanceof" || s == "true" || s == "false" || s == "null" { return true }
+    if s == "class" || s == "async" || s == "await" || s == "yield" { return true }
+    if s == "import" || s == "export" || s == "with" || s == "debugger" { return true }
+    false
+}
+
+priv fn next_token(src: str, at: u64, line: u64, col: u64, u_at: u64) -> Tok fails { DslFail } {
+    let pos: u64 = at
+    let ln: u64 = line
+    let cl: u64 = col
+    let nl: bool = false
+    while pos < src.len() {
+        let b: u8 = src.byte(pos)
+        if b == 32 || b == 9 || b == 11 || b == 12 || b == 13 {
+            pos += 1
+            cl += 1
+        } else if b == 10 {
+            pos += 1
+            ln += 1
+            cl = 0
+            nl = true
+        } else if b == 47 && pos + 1 < src.len() && src.byte(pos + 1) == 47 {
+            pos += 2
+            cl += 2
+            while pos < src.len() && src.byte(pos) != 10 {
+                cl += utf16_width(src.byte(pos))
+                pos += 1
+            }
+        } else if b == 47 && pos + 1 < src.len() && src.byte(pos + 1) == 42 {
+            let start_line = ln
+            let start_col = cl
+            pos += 2
+            cl += 2
+            let closed: bool = false
+            while pos < src.len() {
+                if src.byte(pos) == 42 && pos + 1 < src.len() && src.byte(pos + 1) == 47 {
+                    pos += 2
+                    cl += 2
+                    closed = true
+                    break
+                }
+                let c = src.byte(pos)
+                if c == 10 {
+                    pos += 1
+                    ln += 1
+                    cl = 0
+                    nl = true
+                } else {
+                    cl += utf16_width(c)
+                    pos += 1
+                }
+            }
+            if !closed { fail mk_fail(start_line, start_col + 1, "Unterminated comment", "") }
+        } else {
+            break
+        }
+    }
+    let tstart = pos
+    let ustart = u_at + utf16_span(src, at, tstart)
+    let tline = ln
+    let tcol = cl
+    if pos >= src.len() {
+        return Tok {
+            kind: TokKind.Eof,
+            next_pos: pos,
+            text: "",
+            num: 0.0,
+            raw: "",
+            start: ustart,
+            end: ustart,
+            line: tline,
+            col: tcol,
+            end_line: tline,
+            end_col: tcol,
+            nl_before: nl,
+        }
+    }
+    let b: u8 = src.byte(pos)
+    let head = ident_width(src, pos, true)
+    if head > 0 {
+        cl += utf16_span(src, pos, pos + head)
+        pos += head
+        while true {
+            let step = ident_width(src, pos, false)
+            if step == 0 { break }
+            cl += utf16_span(src, pos, pos + step)
+            pos += step
+        }
+        let text = src[tstart..pos].clone()
+        let kind: TokKind = if is_keyword(text) { TokKind.Keyword } else { TokKind.Ident }
+        return Tok {
+            kind: kind,
+            raw: text.clone(),
+            text: text,
+            num: 0.0,
+            start: ustart,
+            end: ustart + utf16_span(src, tstart, pos),
+            next_pos: pos,
+            line: tline,
+            col: tcol,
+            end_line: ln,
+            end_col: cl,
+            nl_before: nl,
+        }
+    }
+    if is_digit(b) || (b == 46 && pos + 1 < src.len() && is_digit(src.byte(pos + 1))) {
+        if b == 48 && pos + 1 < src.len() && (src.byte(pos + 1) == 120 || src.byte(pos + 1) == 88) {
+            pos += 2
+            cl += 2
+            let hs = pos
+            let digits: u64 = 0u64
+            while pos < src.len() {
+                let c: u8 = src.byte(pos)
+                if is_hex_digit(c) { digits += 1; pos += 1; cl += 1 }
+                else if c == 95 && digits > 0 && pos + 1 < src.len() && is_hex_digit(src.byte(pos + 1)) { pos += 1; cl += 1 }
+                else { break }
+            }
+            if digits == 0 { fail mk_fail(tline, tcol + 1, "Invalid number", "") }
+            let raw = src[tstart..pos].clone()
+            let val: f64 = 0.0
+            let i: u64 = hs
+            while i < pos {
+                let c: u8 = src.byte(i)
+                if c != 95 {
+                    let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else { (c - 'A').to_u64() + 10 }
+                    val = val * 16.0 + d.to_f64()
+                }
+                i += 1
+            }
+            if !std.f64.is_finite(val) { fail mk_fail(tline, tcol + 1, "Invalid number", "") }
+            return Tok {
+                kind: TokKind.Number,
+                next_pos: pos,
+                text: raw.clone(),
+                num: val,
+                raw: raw,
+                start: ustart,
+                end: ustart + utf16_span(src, tstart, pos),
+                line: tline,
+                col: tcol,
+                end_line: ln,
+                end_col: cl,
+                nl_before: nl,
+            }
+        }
+        if b == 48 && pos + 1 < src.len() && (src.byte(pos + 1) == 98 || src.byte(pos + 1) == 66) {
+            pos += 2
+            cl += 2
+            let bs = pos
+            let digits: u64 = 0u64
+            while pos < src.len() {
+                let c: u8 = src.byte(pos)
+                if is_bin_digit(c) { digits += 1; pos += 1; cl += 1 }
+                else if c == 95 && digits > 0 && pos + 1 < src.len() && is_bin_digit(src.byte(pos + 1)) { pos += 1; cl += 1 }
+                else { break }
+            }
+            if digits == 0 { fail mk_fail(tline, tcol + 1, "Invalid number", "") }
+            let raw = src[tstart..pos].clone()
+            let val: f64 = 0.0
+            let i: u64 = bs
+            while i < pos {
+                let c: u8 = src.byte(i)
+                if c != 95 {
+                    val = val * 2.0 + if c == '1' { 1.0 } else { 0.0 }
+                }
+                i += 1
+            }
+            if !std.f64.is_finite(val) { fail mk_fail(tline, tcol + 1, "Invalid number", "") }
+            return Tok {
+                kind: TokKind.Number,
+                next_pos: pos,
+                text: raw.clone(),
+                num: val,
+                raw: raw,
+                start: ustart,
+                end: ustart + utf16_span(src, tstart, pos),
+                line: tline,
+                col: tcol,
+                end_line: ln,
+                end_col: cl,
+                nl_before: nl,
+            }
+        }
+        while pos < src.len() {
+            let c: u8 = src.byte(pos)
+            if is_digit(c) { pos += 1; cl += 1 }
+            else if c == 95 && pos > tstart && pos + 1 < src.len() && is_digit(src.byte(pos + 1)) { pos += 1; cl += 1 }
+            else { break }
+        }
+        if pos < src.len() && src.byte(pos) == 46 {
+            pos += 1
+            cl += 1
+            let frac_digits: u64 = 0u64
+            while pos < src.len() {
+                let c: u8 = src.byte(pos)
+                if is_digit(c) { frac_digits += 1; pos += 1; cl += 1 }
+                else if c == 95 && frac_digits > 0 && pos + 1 < src.len() && is_digit(src.byte(pos + 1)) { pos += 1; cl += 1 }
+                else { break }
+            }
+        }
+        if pos < src.len() && (src.byte(pos) == 101 || src.byte(pos) == 69) {
+            pos += 1
+            cl += 1
+            if pos < src.len() && (src.byte(pos) == 43 || src.byte(pos) == 45) { pos += 1; cl += 1 }
+            let ds = pos
+            let exp_digits: u64 = 0u64
+            while pos < src.len() {
+                let c: u8 = src.byte(pos)
+                if is_digit(c) { exp_digits += 1; pos += 1; cl += 1 }
+                else if c == 95 && exp_digits > 0 && pos + 1 < src.len() && is_digit(src.byte(pos + 1)) { pos += 1; cl += 1 }
+                else { break }
+            }
+            if pos == ds || exp_digits == 0 { fail mk_fail(tline, tcol + 1, "Invalid number", "") }
+        }
+        let raw = src[tstart..pos].clone()
+        let clean = raw.replace("_", "")
+        let norm: str = ""
+        if raw.byte(0) == 46 { norm.push("0") }
+        norm.push(clean)
+        if raw.ends_with(".") { norm.push("0") }
+        let val: f64 = try { std.num.parse_f64(norm)? } catch { std.Malformed { .. } => fail mk_fail(tline, tcol + 1, "Invalid number", "") }
+        if !std.f64.is_finite(val) { fail mk_fail(tline, tcol + 1, "Invalid number", "") }
+        return Tok {
+            kind: TokKind.Number,
+            next_pos: pos,
+            text: raw.clone(),
+            num: val,
+            raw: raw,
+            start: ustart,
+            end: ustart + utf16_span(src, tstart, pos),
+            line: tline,
+            col: tcol,
+            end_line: ln,
+            end_col: cl,
+            nl_before: nl,
+        }
+    }
+    if b == 96 {
+        fail mk_fail(tline, tcol + 1, "template strings are not allowed in DSP code", "use numeric expressions only")
+    }
+    if b == 34 || b == 39 {
+        let quote = b
+        pos += 1
+        cl += 1
+        let bytes: Vec<u8> = []
+        let closed: bool = false
+        while pos < src.len() {
+            let c: u8 = src.byte(pos)
+            if c == quote {
+                pos += 1
+                cl += 1
+                closed = true
+                break
+            }
+            if c == 10 {
+                fail mk_fail(tline, tcol + 1, "Unterminated string constant", "")
+            }
+            if c == 92 {
+                pos += 1
+                cl += 1
+                if pos >= src.len() { fail mk_fail(tline, tcol + 1, "Unterminated string constant", "") }
+                let e: u8 = src.byte(pos)
+                if e == 110 { bytes.push(10); pos += 1; cl += 1 }
+                else if e == 114 { bytes.push(13); pos += 1; cl += 1 }
+                else if e == 116 { bytes.push(9); pos += 1; cl += 1 }
+                else if e == 98 { bytes.push(8); pos += 1; cl += 1 }
+                else if e == 102 { bytes.push(12); pos += 1; cl += 1 }
+                else if e == 118 { bytes.push(11); pos += 1; cl += 1 }
+                else if e == 48 { bytes.push(0); pos += 1; cl += 1 }
+                else if e == 92 { bytes.push(92); pos += 1; cl += 1 }
+                else if e == 39 { bytes.push(39); pos += 1; cl += 1 }
+                else if e == 34 { bytes.push(34); pos += 1; cl += 1 }
+                else if e == 10 { pos += 1; ln += 1; cl = 0 }
+                else if e == 120 {
+                    pos += 1
+                    cl += 1
+                    if pos + 1 >= src.len() || !is_hex_digit(src.byte(pos)) || !is_hex_digit(src.byte(pos + 1)) {
+                        fail mk_fail(tline, tcol + 1, "Invalid escape sequence", "")
+                    }
+                    let d1 = hex_val(src.byte(pos))
+                    let d2 = hex_val(src.byte(pos + 1))
+                    bytes.push((d1 * 16 + d2).to_u8())
+                    pos += 2
+                    cl += 2
+                } else if e == 117 {
+                    pos += 1
+                    cl += 1
+                    if pos + 3 >= src.len() || !is_hex_digit(src.byte(pos)) || !is_hex_digit(src.byte(pos + 1)) || !is_hex_digit(src.byte(pos + 2)) || !is_hex_digit(src.byte(pos + 3)) {
+                        fail mk_fail(tline, tcol + 1, "Invalid escape sequence", "")
+                    }
+                    let cp: u32 = 0u32
+                    cp = cp * 16u32 + hex_val(src.byte(pos))
+                    cp = cp * 16u32 + hex_val(src.byte(pos + 1))
+                    cp = cp * 16u32 + hex_val(src.byte(pos + 2))
+                    cp = cp * 16u32 + hex_val(src.byte(pos + 3))
+                    push_cp(mut bytes, cp)
+                    pos += 4
+                    cl += 4
+                } else {
+                    cl += utf16_width(e)
+                    bytes.push(e)
+                    pos += 1
+                }
+            } else {
+                bytes.push(c)
+                cl += utf16_width(c)
+                pos += 1
+            }
+        }
+        if !closed { fail mk_fail(tline, tcol + 1, "Unterminated string constant", "") }
+        let text: str = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail mk_fail(tline, tcol + 1, "Invalid string", "") }
+        let raw = src[tstart..pos].clone()
+        return Tok {
+            kind: TokKind.Str,
+            next_pos: pos,
+            text: text,
+            num: 0.0,
+            raw: raw,
+            start: ustart,
+            end: ustart + utf16_span(src, tstart, pos),
+            line: tline,
+            col: tcol,
+            end_line: ln,
+            end_col: cl,
+            nl_before: nl,
+        }
+    }
+    let ops3: [str; 7] = ["**=", "===", "!==", "<<=", ">>=", "...", ">>>"]
+    let k: u64 = 0
+    while k < ops3.len() {
+        let op = ops3[k]
+        if pos + op.len() <= src.len() && src.matches_at(pos, op) {
+            pos += op.len()
+            cl += op.len()
+            return Tok {
+                kind: TokKind.Punct,
+                next_pos: pos,
+                text: op.clone(),
+                num: 0.0,
+                raw: op.clone(),
+                start: ustart,
+                end: ustart + utf16_span(src, tstart, pos),
+                line: tline,
+                col: tcol,
+                end_line: ln,
+                end_col: cl,
+                nl_before: nl,
+            }
+        }
+        k += 1
+    }
+    let ops2: [str; 22] = ["==", "!=", "<=", ">=", "&&", "||", "**", "+=", "-=", "*=", "/=", "%=", "++", "--", "=>", "??", "?.", "<<", ">>", "&=", "|=", "^="]
+    k = 0
+    while k < ops2.len() {
+        let op = ops2[k]
+        if pos + 2 <= src.len() && src.matches_at(pos, op) {
+            pos += 2
+            cl += 2
+            return Tok {
+                kind: TokKind.Punct,
+                next_pos: pos,
+                text: op.clone(),
+                num: 0.0,
+                raw: op.clone(),
+                start: ustart,
+                end: ustart + utf16_span(src, tstart, pos),
+                line: tline,
+                col: tcol,
+                end_line: ln,
+                end_col: cl,
+                nl_before: nl,
+            }
+        }
+        k += 1
+    }
+    let single = "()[]{};,.:?+-*/%<>=!&|^~"
+    let found: bool = false
+    let j: u64 = 0
+    while j < single.len() {
+        if single.byte(j) == b { found = true; break }
+        j += 1
+    }
+    if b == 64 { fail mk_fail(tline, tcol + 1, "Decorators are not supported.", "") }
+    if b == 92 { fail mk_fail(tline, tcol + 2, "Expecting Unicode escape sequence \\uXXXX", "") }
+    if !found { fail mk_fail(tline, tcol + 1, "Unexpected character", "") }
+    pos += 1
+    cl += 1
+    let text = src[tstart..pos].clone()
+    Tok {
+        kind: TokKind.Punct,
+        next_pos: pos,
+        text: text.clone(),
+        num: 0.0,
+        raw: text,
+        start: ustart,
+        end: ustart + utf16_span(src, tstart, pos),
+        line: tline,
+        col: tcol,
+        end_line: ln,
+        end_col: cl,
+        nl_before: nl,
+    }
+}
+
+priv fn hex_val(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { (c - '0').to_u32() }
+    else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10u32 }
+    else { (c - 'A').to_u32() + 10u32 }
+}
+
+priv fn push_cp(mut bytes: Vec<u8>, cp: u32) {
+    if cp <= 0x7Fu32 {
+        bytes.push(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        bytes.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        bytes.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        bytes.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        bytes.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        bytes.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        bytes.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        bytes.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        bytes.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        bytes.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}

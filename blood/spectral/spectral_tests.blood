@@ -1,0 +1,246 @@
+namespace spectral
+
+priv fn close(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+priv fn fp(block: signal.Block, rate: u64) -> std.json.Value fails { std.NotFound } {
+    let v = match fingerprint(block, rate) {
+        .Ok(x) => x,
+        .Err(_) => { assert false; std.json.Value.Null }
+    }
+    v
+}
+
+priv fn field_or(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn num_or(v: std.json.Value, key: str) -> f64 {
+    (field_or(v, key)).as_f64() ?? -1.0
+}
+
+priv fn list_len(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => 0,
+    }
+}
+
+test "native-fft-impulse-roundtrip-and-bounds" {
+    let re: Vec<f64> = [1.0, 0.0, 0.0, 0.0]
+    let im: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    match fft(mut re, mut im, false) {
+        .Ok(_) => (),
+        .Err(_) => assert false,
+    }
+    for k in 0..4 {
+        assert close(re[k], 1.0, 1e-12)
+        assert close(im[k], 0.0, 1e-12)
+    }
+    let original: Vec<f64> = [0.25, -0.5, 1.0, 0.125, 0.0, -0.25, 0.5, 0.75]
+    let zeros: Vec<f64> = Vec.filled(8, 0.0)
+    match fft(mut original, mut zeros, false) {
+        .Ok(_) => (),
+        .Err(_) => assert false,
+    }
+    match fft(mut original, mut zeros, true) {
+        .Ok(_) => (),
+        .Err(_) => assert false,
+    }
+    let want: Vec<f64> = [0.25, -0.5, 1.0, 0.125, 0.0, -0.25, 0.5, 0.75]
+    for k in 0..8 {
+        assert close(original[k], want[k], 1e-9)
+        assert close(zeros[k], 0.0, 1e-9)
+    }
+    let bad: Vec<f64> = [1.0, 2.0, 3.0]
+    let bad_im: Vec<f64> = [0.0, 0.0, 0.0]
+    match fft(mut bad, mut bad_im, false) {
+        .Ok(_) => assert false,
+        .Err(_) => (),
+    }
+    match fft_plan(0) {
+        .Ok(_) => assert false,
+        .Err(_) => (),
+    }
+}
+
+test "native-hann-and-real-magnitudes" {
+    let w: Vec<f64> = match hann(8) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; Vec.filled<f64>(8, 0.0) }
+    }
+    assert close(w[0], 0.0, 1e-12)
+    assert close(w[7], 0.0, 1e-12)
+    assert close(w[1], w[6], 1e-12)
+    assert close(w[2], w[5], 1e-12)
+    let sum: f64 = 0.0
+    for i in 0..8 { sum = sum + w[i] }
+    assert close(sum, 3.5, 1e-12)
+    match hann(1) {
+        .Ok(_) => assert false,
+        .Err(_) => (),
+    }
+    let block = signal.silence(1024)
+    for i in 0..1024 {
+        let phase = (2.0 * std.f64.PI * 64.0 * i.to_f64()) / 1024.0
+        block.left[i] = std.f64.sin(phase).to_f32()
+    }
+    let mag: Vec<f64> = match magnitudes(block, 0, 1024) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; Vec.filled<f64>(1, 0.0) }
+    }
+    assert mag.len() == 513
+    for k in 1..512 {
+        if k != 64 {
+            assert mag[64] > mag[k]
+        }
+    }
+    assert close(mag[64], 0.5 * 511.5, 1.0)
+    match magnitudes(block, 0, 1000) {
+        .Ok(_) => assert false,
+        .Err(_) => (),
+    }
+}
+
+test "native-spectral-peaks" {
+    let power: Vec<f64> = [0.0, 0.0, 0.25, 0.0, 1.0, 0.0, 0.1, 0.0, 0.0]
+    let peaks: Vec<Peak> = match spectral_peaks(power, 8000, 5) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; Vec.with_capacity<Peak>(0) }
+    }
+    assert peaks.len() == 1
+    assert close(peaks[0].hz, 2000.0, 0.01)
+    let db = peaks[0].relative_db ?? 99.0
+    assert close(db, 0.0, 1e-9)
+    let not_pow: Vec<f64> = [0.0, 1.0, 0.0]
+    match spectral_peaks(not_pow, 0, 5) {
+        .Ok(_) => assert false,
+        .Err(_) => (),
+    }
+}
+
+test "native-fingerprint-sine-and-empty" {
+    let empty: std.json.Value = match fingerprint(signal.silence(0), 48000) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; std.json.Value.Null }
+    }
+    assert list_len(field_or(empty, "peaks")) == 0
+    assert list_len(field_or(empty, "spectralEnvelope")) == 12
+    assert num_or(empty, "centroidHz") == 0.0
+    let silent: std.json.Value = match fingerprint(signal.silence(1024), 48000) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; std.json.Value.Null }
+    }
+    assert num_or(silent, "fundamentalHz") == 0.0
+    let block = signal.silence(4096)
+    for i in 0..4096 {
+        let phase = (2.0 * std.f64.PI * 440.0 * i.to_f64()) / 48000.0
+        let s = (0.5 * std.f64.sin(phase)).to_f32()
+        block.left[i] = s
+        block.right[i] = s
+    }
+    let fpv: std.json.Value = match fingerprint(block, 48000) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; std.json.Value.Null }
+    }
+    let f0 = num_or(fpv, "fundamentalHz")
+    let centroid = num_or(fpv, "centroidHz")
+    let flatness = num_or(fpv, "flatness")
+    let harmonicity = num_or(fpv, "harmonicity")
+    let brightness = num_or(fpv, "brightness")
+    let attack = num_or(fpv, "attackMs")
+    let decay = num_or(fpv, "decayMs")
+    assert f0 > 420.0 && f0 < 460.0
+    assert centroid > 400.0 && centroid < 480.0
+    assert flatness >= 0.0 && flatness < 0.05
+    assert harmonicity > 0.8
+    assert brightness >= 0.0 && brightness < 0.05
+    assert attack >= 0.0 && attack < 20.0
+    assert decay >= 0.0
+    let env = field_or(fpv, "spectralEnvelope")
+    assert list_len(env) == 12
+    let mfcc = field_or(fpv, "mfcc")
+    assert list_len(field_or(mfcc, "mean")) == 13
+    assert list_len(field_or(mfcc, "std")) == 13
+    let peaks = field_or(fpv, "peaks")
+    assert list_len(peaks) > 0
+}
+
+test "native-fingerprint-errors" {
+    assert fingerprint(signal.silence(32), 0).is_err()
+    let bad = signal.silence(64)
+    bad.left[5] = std.f32.NAN
+    assert fingerprint(bad, 48000).is_err()
+    let mismatch = signal.Block { left: Vec.filled(4, 0.0f32), right: Vec.filled(3, 0.0f32) }
+    assert fingerprint(mismatch, 48000).is_err()
+}
+
+priv fn fft_direct(raw: Vec<u64>) -> str {
+    let n: u64 = raw[0]
+    let re: Vec<f64> = Vec.with_capacity(n)
+    let im: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        re.push(std.f64.from_bits(raw[1 + i]))
+        im.push(std.f64.from_bits(raw[1 + n + i]))
+    }
+    let out: str = ""
+    for k in 0..n {
+        let sr: f64 = 0.0
+        let si: f64 = 0.0
+        for j in 0..n {
+            let ang = (-2.0 * std.f64.PI * (k * j).to_f64()) / n.to_f64()
+            let c = std.f64.cos(ang)
+            let s = std.f64.sin(ang)
+            sr += re[j] * c - im[j] * s
+            si += re[j] * s + im[j] * c
+        }
+        if k > 0 { out.push(",") }
+        std.text.push_i64(mut out, std.f64.round(sr * 1_000_000.0).to_i64())
+        out.push(":")
+        std.text.push_i64(mut out, std.f64.round(si * 1_000_000.0).to_i64())
+    }
+    out
+}
+
+priv fn fft_fast(raw: Vec<u64>) -> str {
+    let n: u64 = raw[0]
+    let re: Vec<f64> = Vec.with_capacity(n)
+    let im: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        re.push(std.f64.from_bits(raw[1 + i]))
+        im.push(std.f64.from_bits(raw[1 + n + i]))
+    }
+    match fft(mut re, mut im, false) {
+        .Ok(_) => (),
+        .Err(_) => return "error",
+    }
+    let out: str = ""
+    for k in 0..n {
+        if k > 0 { out.push(",") }
+        std.text.push_i64(mut out, std.f64.round(re[k] * 1_000_000.0).to_i64())
+        out.push(":")
+        std.text.push_i64(mut out, std.f64.round(im[k] * 1_000_000.0).to_i64())
+    }
+    out
+}
+
+test "native-fft-radix2-equals-direct-dft" {
+    verify.compare<Vec<u64>, str>(
+        verify.TrialOptions { seed: 41, trials: 48, name: "spectral_fft_direct" },
+        { mut t: std.Tape =>
+            let sizes: [u64; 6] = [1, 2, 4, 8, 16, 32]
+            let n: u64 = sizes[t.pick(6)]
+            let raw: Vec<u64> = []
+            raw.push(n)
+            for _ in 0..2 * n {
+                let v: i64 = t.int_span(-16, 16)
+                raw.push(std.f64.to_bits(v.to_f64() * 0.125))
+            }
+            raw
+        },
+        { raw => fft_fast(raw) },
+        { raw => fft_direct(raw) },
+    )
+}

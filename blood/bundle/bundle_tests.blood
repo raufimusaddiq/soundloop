@@ -1,0 +1,326 @@
+namespace bundle;
+
+priv fn ok_text(r: Result<str, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg(e);
+            ""
+        },
+    }
+}
+
+priv fn bytes_of(items: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new<u8>();
+    for i in 0..items.len { v.push(items[i]) }
+    v
+}
+
+priv fn put_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn put_bytes(path: str, items: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, bytes_of(items))?
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    (v.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn map_put(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out: std.json.ObjectBuilder = std.json.object();
+    let found: bool = false;
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len());
+            for i in 0..n {
+                if keys.get(i) == key {
+                    out.push(keys.get(i).clone(), value);
+                    found = true;
+                } else {
+                    out.push(keys.get(i).clone(), values.get(i).clone());
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    if !found { out.push(key, value) }
+    out.finish()
+}
+
+priv fn map_without(v: std.json.Value, key: str) -> std.json.Value {
+    let out: std.json.ObjectBuilder = std.json.object();
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len());
+            for i in 0..n {
+                if keys.get(i) != key {
+                    out.push(keys.get(i).clone(), values.get(i).clone());
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    out.finish()
+}
+
+priv fn leftovers(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return 99u64,
+    };
+    let n: u64 = 0u64;
+    for i in 0..entries.len() {
+        if entries[i].name.contains(".import-") { n += 1u64 }
+    }
+    n
+}
+
+priv fn make_source(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir: str = std.path.join(base, "source");
+    std.sys.Fs.make_dir_all(std.path.join(dir, "objects"))?;
+    std.sys.Fs.make_dir_all(std.path.join(dir, "revisions"))?;
+    std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?;
+    let blob_bytes: Vec<u8> = bytes_of([0u8, 3u8, 4u8, 255u8]);
+    let blob_hash: str = identity.digest(blob_bytes.view_of());
+    let asset_bytes: Vec<u8> = bytes_of([5u8, 4u8, 3u8, 2u8, 1u8]);
+    let asset_hash: str = identity.digest(asset_bytes.view_of());
+    let offline_hash: str = identity.digest("offline-bytes");
+    let score1: str = r#"{"version":1,"bpm":128,"patterns":[{"id":"p","length":1920,"notes":[{"id":"n","at":0,"pitch":60,"duration":480,"velocity":100}]}],"tracks":[{"id":"t","name":"T","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}],"devices":[{"id":"d","type":"plugin","plugin":"clap:test","params":{},"state":"STATE"}],"assets":[{"id":"a","hash":"ASSET"},{"id":"b","hash":"OFFLINE"}]}"#.replace("STATE", blob_hash).replace("ASSET", asset_hash).replace("OFFLINE", offline_hash);
+    let score2: str = r#"{"version":1,"bpm":96,"patterns":[{"id":"p","length":1920,"notes":[{"id":"n","at":0,"pitch":60,"duration":480,"velocity":100}]}],"tracks":[{"id":"t","name":"T","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}]}"#;
+    let obj1: str = identity.digest(score1);
+    let obj2: str = identity.digest(score2);
+    let rec1: str = r#"{"parent":null,"score":"OBJ"}"#.replace("OBJ", obj1);
+    let rev1: str = identity.digest(rec1);
+    let rec2: str = r#"{"parent":"PARENT","score":"OBJ"}"#.replace("PARENT", rev1).replace("OBJ", obj2);
+    let rev2: str = identity.digest(rec2);
+    put_text(std.path.join(std.path.join(dir, "objects"), obj1), score1)?;
+    put_text(std.path.join(std.path.join(dir, "objects"), obj2), score2)?;
+    std.sys.Fs.write(std.path.join(std.path.join(dir, "objects"), blob_hash), blob_bytes)?;
+    std.sys.Fs.write(std.path.join(std.path.join(dir, "assets"), asset_hash), asset_bytes)?;
+    put_text(std.path.join(std.path.join(dir, "revisions"), "${rev1}.json"), rec1)?;
+    put_text(std.path.join(std.path.join(dir, "revisions"), "${rev2}.json"), rec2)?;
+    let manifest: str = r#"{"format":1,"head":"HEAD","snapshots":{"original":"REV1","__proto__":"REV2"},"requests":{}}"#.replace("HEAD", rev2).replace("REV1", rev1).replace("REV2", rev2);
+    put_text(std.path.join(dir, "project.json"), manifest)?;
+    dir
+}
+
+test "native-bundle-pack-unpack-roundtrip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bundle")?;
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = td.path();
+        let src: str = make_source(root)?;
+        let empty_attrs: std.json.Value = std.json.Value.parse("[]")?;
+        let bundle_text: str = ok_text(pack(src, empty_attrs));
+        let parsed: std.json.Value = std.json.Value.parse(bundle_text)?;
+        let head: str = text_of(parsed, "head");
+        assert text_of(parsed, "format") == "";
+        assert (parsed.get("format") ?? .Null).as_u64() == .Some(1u64);
+        assert head.len() == 64u64;
+        assert (parsed.get("attributions") ?? .Null).is_null();
+        let snap_src: std.json.Value = parsed.get("snapshots")?;
+        assert text_of(snap_src, "original") != "";
+        assert text_of(snap_src, "__proto__") == head;
+        let target: str = std.path.join(root, "imported");
+        let got_head: str = ok_text(unpack(bundle_text, target));
+        assert got_head == head;
+        let manifest_out: str = std.sys.Fs.read_text(std.path.join(target, "project.json"))?;
+        let m_out: std.json.Value = std.json.Value.parse(manifest_out)?;
+        assert text_of(m_out, "head") == head;
+        assert text_of(m_out.get("snapshots")?, "__proto__") == head;
+        assert text_of(m_out.get("snapshots")?, "original") == text_of(snap_src, "original");
+        let blob_bytes: Vec<u8> = bytes_of([0u8, 3u8, 4u8, 255u8]);
+        let blob_hash: str = identity.digest(blob_bytes.view_of());
+        let blob_out: Vec<u8> = std.sys.Fs.read(std.path.join(std.path.join(target, "objects"), blob_hash))?;
+        assert blob_out.len() == 4u64;
+        assert blob_out[0] == 0u8 && blob_out[1] == 3u8 && blob_out[2] == 4u8 && blob_out[3] == 255u8;
+        let asset_bytes: Vec<u8> = bytes_of([5u8, 4u8, 3u8, 2u8, 1u8]);
+        let asset_hash: str = identity.digest(asset_bytes.view_of());
+        let asset_out: Vec<u8> = std.sys.Fs.read(std.path.join(std.path.join(target, "assets"), asset_hash))?;
+        assert asset_out.len() == 5u64;
+        assert asset_out[0] == 5u8 && asset_out[4] == 1u8;
+        let offline_hash: str = identity.digest("offline-bytes");
+        assert !(std.sys.Fs.exists(std.path.join(std.path.join(target, "assets"), offline_hash))?);
+        let repacked: str = ok_text(pack(target, empty_attrs));
+        assert repacked == bundle_text;
+        let attr: std.json.Value = std.json.Value.parse(r#"[{"id":"pack","version":"1.0.0","kind":"sample-pack","license":"CC-BY-4.0","attribution":"By Example"}]"#)?;
+        let with_attr: str = ok_text(pack(src, attr));
+        let attr_bundle: std.json.Value = std.json.Value.parse(with_attr)?;
+        let attrs: std.json.Value = attr_bundle.get("attributions")?;
+        assert attrs.is_array();
+        assert attrs.len() == 1u64;
+        assert text_of(attrs.at(0)?, "id") == "pack";
+        let attr_target: str = std.path.join(root, "attr-import");
+        let attr_head: str = ok_text(unpack(with_attr, attr_target));
+        assert attr_head == head;
+        assert ok_text(pack(attr_target, empty_attrs)) == with_attr
+        assert ok_text(pack(attr_target, attr)) == with_attr
+        assert pack_at(src, "wrong", attr).is_err()
+        let .Ok((exact, credits)) = pack_at(src, head, attr) else { assert false; return }
+        assert exact == with_attr
+        assert credits.len() == 1
+        let empty_target: str = std.path.join(root, "empty-target");
+        std.sys.Fs.make_dir_all(empty_target)?;
+        let empty_head: str = ok_text(unpack(bundle_text, empty_target));
+        assert empty_head == head;
+        let slash_target: str = std.path.join(root, "slash-target");
+        let slash_head: str = ok_text(unpack(bundle_text, "${slash_target}/"));
+        assert slash_head == head;
+        let bad_attr: std.json.Value = .Str { value: "bad" };
+        match pack(src, bad_attr) {
+            .Err(e) => assert e == "Expected attributions array",
+            .Ok(_) => assert false,
+        }
+        assert leftovers(root) == 0u64;
+    }
+}
+
+test "native-bundle-storage-fixtures" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bundle-fixture")?;
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = td.path();
+        let storage: std.json.Value = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/storage.json")?)?;
+        let media: std.json.Value = storage.get("mediaBundle")?;
+        let media_text: str = media.encode();
+        let head: str = text_of(media, "head");
+        let media_target: str = std.path.join(root, "media");
+        let imported: str = ok_text(unpack(media_text, media_target));
+        assert imported == head;
+        let repacked: str = ok_text(pack(media_target, std.json.Value.parse("[]")?));
+        assert repacked == identity.canonical(media);
+        let empty_blobs: std.json.Value = std.json.object().finish();
+        let broken: std.json.Value = map_put(media, "blobs", empty_blobs);
+        let broken_target: str = std.path.join(root, "broken");
+        let broken_err: str = match unpack(broken.encode(), broken_target) {
+            .Err(e) => e,
+            .Ok(_) => "",
+        };
+        let expected_missing: str = text_of(storage.get("missingBlob")?, "message");
+        assert broken_err == expected_missing;
+        assert !(std.sys.Fs.exists(broken_target)?);
+        let good: std.json.Value = storage.get("goodBundle")?;
+        let good_head: str = text_of(good, "head");
+        let objects_bad: std.json.Value = map_put(good.get("objects")?, "../bad", .Str { value: "{}" });
+        let invalid_key: std.json.Value = map_put(good, "objects", objects_bad);
+        let err_invalid: str = match unpack(invalid_key.encode(), std.path.join(root, "c-invalid")) {
+            .Err(e) => e,
+            .Ok(_) => "",
+        };
+        assert err_invalid == "bad object hash ../bad";
+        let revisions_bad: std.json.Value = map_put(good.get("revisions")?, good_head, .Str { value: "{}" });
+        let bad_record: std.json.Value = map_put(good, "revisions", revisions_bad);
+        let err_record: str = match unpack(bad_record.encode(), std.path.join(root, "c-record")) {
+            .Err(e) => e,
+            .Ok(_) => "",
+        };
+        assert err_record == "revision ${good_head} does not match its record";
+        let objects_first: str = match good.get("objects")? {
+            .Object { keys, values } => if keys.len() > 0u64 { keys.get(0).clone() } else { "" },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => "",
+        };
+        let objects_bad2: std.json.Value = map_put(good.get("objects")?, objects_first, .Str { value: "{}" });
+        let bad_object: std.json.Value = map_put(good, "objects", objects_bad2);
+        let err_object: str = match unpack(bad_object.encode(), std.path.join(root, "c-object")) {
+            .Err(e) => e,
+            .Ok(_) => "",
+        };
+        assert err_object == "object ${objects_first} does not match its content";
+        let head_rec: std.json.Value = std.json.Value.parse(text_of(good.get("revisions")?, good_head))?;
+        let parent_id: str = text_of(head_rec, "parent");
+        let revisions_no_parent: std.json.Value = map_without(good.get("revisions")?, parent_id);
+        let dangling: std.json.Value = map_put(good, "revisions", revisions_no_parent);
+        let err_dangling: str = match unpack(dangling.encode(), std.path.join(root, "c-parent")) {
+            .Err(e) => e,
+            .Ok(_) => "",
+        };
+        assert err_dangling == "revision ${good_head} has missing parent ${parent_id}";
+        let snapshots_bad: std.json.Value = map_put(good.get("snapshots")?, "other", .Str { value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" });
+        let missing_snap: std.json.Value = map_put(good, "snapshots", snapshots_bad);
+        let err_snap: str = match unpack(missing_snap.encode(), std.path.join(root, "c-snap")) {
+            .Err(e) => e,
+            .Ok(_) => "",
+        };
+        assert err_snap == "snapshot other points at missing revision aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let blobs_bad: std.json.Value = map_put(good.get("blobs")?, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .Str { value: "AA==" });
+        let bad_blob: std.json.Value = map_put(good, "blobs", blobs_bad);
+        let err_blob: str = match unpack(bad_blob.encode(), std.path.join(root, "c-blob")) {
+            .Err(e) => e,
+            .Ok(_) => "",
+        };
+        assert err_blob == "blob aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa does not match its bytes";
+        let assets_bad: std.json.Value = map_put(good.get("assets")?, "0000000000000000000000000000000000000000000000000000000000000000", .Str { value: "AA==" });
+        let bad_asset: std.json.Value = map_put(good, "assets", assets_bad);
+        let err_asset: str = match unpack(bad_asset.encode(), std.path.join(root, "c-asset")) {
+            .Err(e) => e,
+            .Ok(_) => "",
+        };
+        assert err_asset == "asset 0000000000000000000000000000000000000000000000000000000000000000 does not match its bytes";
+        assert leftovers(root) == 0u64;
+    }
+}
+
+test "native-bundle-unsafe-target-and-symlinks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bundle-safety")?;
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = td.path();
+        let src: str = make_source(root)?;
+        let bundle_text: str = ok_text(pack(src, std.json.Value.parse("[]")?));
+        let occupied: str = std.path.join(root, "occupied");
+        std.sys.Fs.make_dir_all(occupied)?;
+        put_text(std.path.join(occupied, "keep.txt"), "keep")?;
+        let err_occupied: str = match unpack(bundle_text, occupied) {
+            .Err(e) => e,
+            .Ok(_) => "",
+        };
+        assert err_occupied == "import target <target> is not empty";
+        assert std.sys.Fs.read_text(std.path.join(occupied, "keep.txt"))? == "keep";
+        let parsed: std.json.Value = std.json.Value.parse(bundle_text)?;
+        let head: str = text_of(parsed, "head");
+        let revisions_bad: std.json.Value = map_put(parsed.get("revisions")?, head, .Str { value: "{}" });
+        let bad: std.json.Value = map_put(parsed, "revisions", revisions_bad);
+        let absent: str = std.path.join(root, "absent-import");
+        let err_absent: str = match unpack(bad.encode(), absent) {
+            .Err(e) => e,
+            .Ok(_) => "",
+        };
+        assert err_absent == "revision ${head} does not match its record";
+        assert !(std.sys.Fs.exists(absent)?);
+        let empty_corrupt: str = std.path.join(root, "empty-corrupt");
+        std.sys.Fs.make_dir_all(empty_corrupt)?;
+        let _ = match unpack(bad.encode(), empty_corrupt) {
+            .Err(e) => e,
+            .Ok(_) => "",
+        };
+        let empty_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(empty_corrupt)?;
+        assert empty_entries.len() == 0u64;
+        let real: str = std.path.join(root, "real");
+        std.sys.Fs.make_dir_all(real)?;
+        let link_target: str = std.path.join(root, "link-target");
+        std.sys.Fs.symlink(real, link_target)?;
+        let err_link: str = match unpack(bundle_text, link_target) {
+            .Err(e) => e,
+            .Ok(_) => "",
+        };
+        assert err_link.contains("SYMLINK");
+        let real_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(real)?;
+        assert real_entries.len() == 0u64;
+        let asset_bytes: Vec<u8> = bytes_of([5u8, 4u8, 3u8, 2u8, 1u8]);
+        let asset_hash: str = identity.digest(asset_bytes.view_of());
+        let outside: str = std.path.join(root, "outside-asset");
+        std.sys.Fs.write(outside, bytes_of([5u8, 4u8, 3u8, 2u8, 1u8]))?;
+        let asset_path: str = std.path.join(std.path.join(src, "assets"), asset_hash);
+        std.sys.Fs.remove(asset_path)?;
+        std.sys.Fs.symlink(outside, asset_path)?;
+        let err_pack: str = match pack(src, std.json.Value.parse("[]")?) {
+            .Err(e) => e,
+            .Ok(_) => "",
+        };
+        assert err_pack.contains("SYMLINK");
+        assert leftovers(root) == 0u64;
+    }
+}

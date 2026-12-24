@@ -1,0 +1,1058 @@
+namespace timbre
+
+priv const MAX_RATE: u64 = 4_000_000
+priv const MIN_WIN: u64 = 64
+priv const MAX_WIN: u64 = 4096
+priv const DEFAULT_WIN: u64 = 2048
+priv const DEFAULT_SILENT_FLOOR: f64 = 1e-4
+priv const DEFAULT_THRESHOLD: f64 = 0.21
+priv const PALETTE_INTERPRETATION: str = "Similarity is not redundancy. Check role, overlap and A/B contribution before removing a part."
+
+priv fn sv(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn r3(x: f64) -> f64 {
+    if x == 0.0 { return 0.0 }
+    if !std.f64.is_finite(x) { return x }
+    let y = std.f64.round(x * 1000.0) / 1000.0
+    if y == 0.0 { 0.0 } else { y }
+}
+
+priv fn clamp01(x: f64) -> f64 {
+    std.f64.max(0.0, std.f64.min(1.0, x))
+}
+
+priv fn absf(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+priv fn value_list(xs: [f64]) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..xs.len() {
+        items.push(std.json.Value.from_f64(xs[i]))
+    }
+    .List { items }
+}
+
+priv fn peaks_value(peaks: [spectral.Peak]) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..peaks.len() {
+        let o = std.json.object()
+        o.push("hz", std.json.Value.from_f64(peaks[i].hz))
+        let rel: std.json.Value = match peaks[i].relative_db {
+            .Some(v) => std.json.Value.from_f64(v),
+            .None => .Null,
+        }
+        o.push("relativeDb", rel)
+        items.push(o.finish())
+    }
+    .List { items }
+}
+
+priv fn empty_fingerprint() -> std.json.Value {
+    let zero13: Vec<f64> = Vec.filled(13, 0.0)
+    let zero12: Vec<f64> = Vec.filled(12, 0.0)
+    let empty_peaks: Vec<spectral.Peak> = Vec.with_capacity(0)
+    let mo = std.json.object()
+    mo.push("mean", value_list(zero13))
+    mo.push("std", value_list(zero13))
+    let o = std.json.object()
+    o.push("peaks", peaks_value(empty_peaks))
+    o.push("mfcc", mo.finish())
+    o.push("fundamentalHz", std.json.Value.from_f64(0.0))
+    o.push("centroidHz", std.json.Value.from_f64(0.0))
+    o.push("rolloffHz", std.json.Value.from_f64(0.0))
+    o.push("flatness", std.json.Value.from_f64(0.0))
+    o.push("attackMs", std.json.Value.from_f64(0.0))
+    o.push("decayMs", std.json.Value.from_f64(0.0))
+    o.push("harmonicity", std.json.Value.from_f64(0.0))
+    o.push("brightness", std.json.Value.from_f64(0.0))
+    o.push("modulationDepth", std.json.Value.from_f64(0.0))
+    o.push("spectralEnvelope", value_list(zero12))
+    o.finish()
+}
+
+priv fn validate_audio(audio: wav.Audio) -> Result<u64, str> {
+    if audio.rate < 1 || audio.rate > MAX_RATE {
+        return .Err("sampleRate must be in 1..=4000000")
+    }
+    let nch = audio.channels.len()
+    if nch == 0 {
+        return .Ok(0)
+    }
+    let n = audio.channels[0].len()
+    for c in 0..nch {
+        let ch = audio.channels[c]
+        if ch.len() != n {
+            return .Err("channels must have equal length")
+        }
+        for i in 0..ch.len() {
+            if !std.f32.is_finite(ch[i]) {
+                return .Err("audio samples must be finite")
+            }
+        }
+    }
+    .Ok(n)
+}
+
+priv fn parse_fingerprint_options(args: std.json.Value) -> Result<(u64, u64, f64), str> {
+    let frame_size: u64 = DEFAULT_WIN
+    let hop_opt: Option<u64> = .None
+    let silent_floor: f64 = DEFAULT_SILENT_FLOOR
+    match args {
+        .Null => (),
+        .Object { .. } => {
+            match args.get_view("frameSize") {
+                .Some(v) => {
+                    if !v.is_null() {
+                        match v.as_f64() {
+                            .Some(x) => {
+                                if !std.f64.is_finite(x) || x != std.f64.trunc(x) || x < 64.0 || x > 4096.0 {
+                                    return .Err("frameSize must be a power of two in 64..=4096")
+                                }
+                                let u = x.to_u64()
+                                if (u & (u - 1u64)) != 0u64 {
+                                    return .Err("frameSize must be a power of two in 64..=4096")
+                                }
+                                frame_size = u
+                            },
+                            .None => return .Err("frameSize must be a power of two in 64..=4096"),
+                        }
+                    }
+                },
+                .None => (),
+            }
+            match args.get_view("hopSize") {
+                .Some(v) => {
+                    if !v.is_null() {
+                        match v.as_f64() {
+                            .Some(x) => {
+                                if !std.f64.is_finite(x) || x != std.f64.trunc(x) || x < 1.0 || x > 9007199254740992.0 {
+                                    return .Err("hopSize must be a positive integer")
+                                }
+                                hop_opt = .Some(x.to_u64())
+                            },
+                            .None => return .Err("hopSize must be a positive integer"),
+                        }
+                    }
+                },
+                .None => (),
+            }
+            match args.get_view("silentFloor") {
+                .Some(v) => {
+                    if !v.is_null() {
+                        match v.as_f64() {
+                            .Some(x) => {
+                                if !std.f64.is_finite(x) || x < 0.0 {
+                                    return .Err("silentFloor must be a finite number >= 0")
+                                }
+                                silent_floor = x
+                            },
+                            .None => return .Err("silentFloor must be a finite number >= 0"),
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            return .Err("args must be a JSON object")
+        },
+    }
+    let hop: u64 = match hop_opt {
+        .Some(h) => h,
+        .None => {
+            let h = frame_size / 4u64
+            if h < 1u64 { 1u64 } else { h }
+        },
+    }
+    .Ok((frame_size, hop, silent_floor))
+}
+
+priv fn frame_power(channels: [Vec<f32>], start: u64, win: u64, w: [f64], plan: spectral.FftPlan, mut re: Vec<f64>, mut im: Vec<f64>) -> Result<Vec<f64>, str> {
+    let half = win >> 1
+    let out: Vec<f64> = Vec.filled(half + 1, 0.0)
+    for c in 0..channels.len() {
+        let ch = channels[c]
+        re.clear()
+        im.clear()
+        for j in 0..win {
+            let idx = start + j
+            let sample: f64 = if idx < ch.len() { ch[idx].to_f64() } else { 0.0 }
+            let weighted: f64 = sample * w[j]
+            if !std.f64.is_finite(weighted) {
+                return .Err("FFT inputs must be finite")
+            }
+            re.push(weighted)
+            im.push(0.0)
+        }
+        spectral.fft_exec(mut re, mut im, plan, false)
+        for k in 0..=half {
+            let p = re[k] * re[k] + im[k] * im[k]
+            out[k] = out[k] + p
+        }
+    }
+    .Ok(out)
+}
+
+priv fn estimate_harmonicity(mono: [f32], starts: [u64], win: u64, sr: f64, n: u64) -> f64 {
+    let min_raw = std.f64.floor(sr / 1000.0)
+    let min_lag: u64 = if min_raw < 1.0 { 1u64 } else { min_raw.to_u64() }
+    let max_sr = std.f64.floor(sr / 55.0).to_u64()
+    let max_lag = std.num.min<u64>(win >> 1, max_sr)
+    if n <= max_lag + 8u64 {
+        return 0.0
+    }
+    let prefix: Vec<f64> = Vec.with_capacity(n + 1)
+    prefix.push(0.0)
+    let acc: f64 = 0.0
+    for i in 0..n {
+        let v = mono[i].to_f64()
+        acc = acc + v * v
+        prefix.push(acc)
+    }
+    let reps: Vec<u64> = Vec.with_capacity(6)
+    if starts.len() <= 6u64 {
+        for i in 0..starts.len() {
+            reps.push(starts[i])
+        }
+    } else {
+        for i in 0..6u64 {
+            let idx = (i * (starts.len() - 1u64)) / 5u64
+            reps.push(starts[idx])
+        }
+    }
+    let harm_sum: f64 = 0.0
+    let harm_count: u64 = 0
+    for r in 0..reps.len() {
+        let start = reps[r]
+        let remainder = n - start
+        let len = if win < remainder { win } else { remainder }
+        if len <= max_lag + 8u64 {
+            continue
+        }
+        let span_raw = len - max_lag
+        let span = if span_raw < 1024u64 { span_raw } else { 1024u64 }
+        let e0 = prefix[start + span] - prefix[start]
+        let best_r: f64 = 0.0
+        for lag in min_lag..=max_lag {
+            let dot: f64 = 0.0
+            for i in 0..span {
+                dot = dot + mono[start + i].to_f64() * mono[start + i + lag].to_f64()
+            }
+            let e1 = prefix[start + span + lag] - prefix[start + lag]
+            let rv = if e0 > 0.0 && e1 > 0.0 { dot / (e0 * e1).sqrt() } else { 0.0 }
+            if rv > best_r {
+                best_r = rv
+            }
+        }
+        harm_sum = harm_sum + clamp01(best_r)
+        harm_count += 1u64
+    }
+    if harm_count > 0u64 { harm_sum / harm_count.to_f64() } else { 0.0 }
+}
+
+priv fn dct_matrix() -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(13u64 * 26u64)
+    let root: f64 = (2.0f64 / 26.0f64).sqrt()
+    let inv_root2: f64 = 0.7071067811865476
+    for k in 0..13u64 {
+        for m in 0..26u64 {
+            let ang = (std.f64.PI * (m.to_f64() + 0.5) * k.to_f64()) / 26.0
+            let factor: f64 = if k == 0u64 { inv_root2 } else { 1.0 }
+            let val: f64 = std.f64.cos(ang) * root * factor
+            out.push(val)
+        }
+    }
+    out
+}
+
+priv fn mfcc13(power: [f64], f0: f64, sr: f64, win: u64, dct: [f64]) -> Vec<f64> {
+    let count: u64 = 26
+    let bin_hz = sr / win.to_f64()
+    let half_width = std.f64.max(0.3 * f0, 2.5 * bin_hz)
+    let half_bins = power.len() - 1u64
+    let energies: Vec<f64> = Vec.with_capacity(count)
+    let max_e: f64 = 0.0
+    for h in 1..=count {
+        let center = h.to_f64() * f0
+        let lo_raw = std.f64.floor((center - half_width) / bin_hz)
+        let lo: u64 = if lo_raw < 1.0 { 1u64 } else { lo_raw.to_u64() }
+        let hi_raw = std.f64.ceil((center + half_width) / bin_hz)
+        let hi: u64 = if hi_raw > half_bins.to_f64() { half_bins } else { hi_raw.to_u64() }
+        let e: f64 = 0.0
+        let k: u64 = lo
+        while k <= hi {
+            e = e + power[k]
+            k += 1u64
+        }
+        energies.push(e)
+        if e > max_e {
+            max_e = e
+        }
+    }
+    let floor_val = std.f64.max(max_e * 1e-6, 1e-12)
+    let log_e: Vec<f64> = Vec.with_capacity(count)
+    for h in 0..count {
+        log_e.push(std.f64.ln(std.f64.max(energies[h], floor_val)))
+    }
+    let out: Vec<f64> = Vec.with_capacity(13)
+    for k in 0..13u64 {
+        let s: f64 = 0.0
+        let row = k * 26u64
+        for m in 0..26u64 {
+            s = s + log_e[m] * dct[row + m]
+        }
+        out.push(s)
+    }
+    out
+}
+
+@derive(Copy)
+priv struct EnvFrame {
+    t_ms: f64
+    db: f64
+    rms: f64
+}
+
+priv fn envelope_ms(channels: [Vec<f32>], sr: f64) -> Vec<EnvFrame> {
+    let nch = channels.len()
+    if nch == 0 {
+        return Vec.with_capacity(0)
+    }
+    let n = channels[0].len()
+    if n == 0u64 {
+        return Vec.with_capacity(0)
+    }
+    let hop_raw = js_round((5.0 * sr) / 1000.0).to_u64()
+    let hop: u64 = if hop_raw < 1u64 { 1u64 } else { hop_raw }
+    let win_raw = js_round((10.0 * sr) / 1000.0).to_u64()
+    let win: u64 = if win_raw < 1u64 { 1u64 } else { win_raw }
+    let prefixes: Vec<Vec<f64>> = Vec.with_capacity(nch)
+    for c in 0..nch {
+        let ch = channels[c]
+        let prefix: Vec<f64> = Vec.with_capacity(n + 1u64)
+        prefix.push(0.0)
+        let acc: f64 = 0.0
+        for i in 0..n {
+            let v = ch[i].to_f64()
+            acc = acc + v * v
+            prefix.push(acc)
+        }
+        prefixes.push(prefix)
+    }
+    let frames: Vec<EnvFrame> = Vec.with_capacity((n / hop) + 2u64)
+    let s: u64 = 0
+    while s < n {
+        let e = if s + win < n { s + win } else { n }
+        if e <= s {
+            break
+        }
+        let span = (e - s).to_f64()
+        let acc: f64 = 0.0
+        for c in 0..nch {
+            let p = prefixes[c]
+            acc = acc + (p[e] - p[s]) / span
+        }
+        acc = acc / nch.to_f64()
+        let rms = acc.sqrt()
+        let db = if rms > 0.0 { 20.0 * std.f64.log10(rms) } else { -120.0 }
+        let t_ms = ((s.to_f64() + span / 2.0) / sr) * 1000.0
+        frames.push(EnvFrame { t_ms, db, rms })
+        s += hop
+    }
+    frames
+}
+
+priv fn spectral_envelope(avg: [f64], sr: f64, win: u64) -> Vec<f64> {
+    let half_bins = win >> 1
+    let bands: u64 = 48
+    let f_hi = std.f64.min(16000.0, sr / 2.0)
+    let f_lo = std.f64.min(40.0, f_hi * 0.5)
+    let log_lo = std.f64.log2(std.f64.max(1.0, f_lo))
+    let log_hi = std.f64.log2(std.f64.max(f_lo * 1.01, f_hi))
+    let band_e: Vec<f64> = Vec.filled(bands, 0.0)
+    let denom = log_hi - log_lo
+    for k in 1..=half_bins {
+        let fr = (k.to_f64() * sr) / win.to_f64()
+        if fr < f_lo || fr > f_hi {
+            continue
+        }
+        let pos = ((std.f64.log2(fr) - log_lo) / denom) * (bands - 1u64).to_f64()
+        let i0_f = std.f64.floor(pos)
+        if !std.f64.is_finite(i0_f) {
+            continue
+        }
+        let i0 = i0_f.to_i64()
+        let i1_raw = i0 + 1i64
+        let i1: i64 = if i1_raw > 47i64 { 47i64 } else { i1_raw }
+        let frac = pos - i0_f
+        let v = avg[k]
+        if i0 >= 0i64 && i0 < 48i64 {
+            let idx = i0.to_u64()
+            band_e[idx] = band_e[idx] + v * (1.0 - frac)
+        }
+        if i1 >= 0i64 && i1 < 48i64 {
+            let idx = i1.to_u64()
+            band_e[idx] = band_e[idx] + v * frac
+        }
+    }
+    let max_e: f64 = 0.0
+    for i in 0..bands {
+        if band_e[i] > max_e {
+            max_e = band_e[i]
+        }
+    }
+    let zero: Vec<f64> = Vec.filled(12, 0.0)
+    if max_e <= 0.0 {
+        return zero
+    }
+    let sm: Vec<f64> = Vec.with_capacity(bands)
+    for i in 0..bands {
+        let sum: f64 = 0.0
+        let count: u64 = 0
+        for d in 0..5i64 {
+            let j = i.to_i64() + d - 2i64
+            if j >= 0i64 && j < 48i64 {
+                sum = sum + band_e[j.to_u64()]
+                count += 1u64
+            }
+        }
+        sm.push(sum / count.to_f64())
+    }
+    let log_e: Vec<f64> = Vec.with_capacity(bands)
+    let floor = max_e * 1e-5
+    for i in 0..bands {
+        log_e.push(std.f64.ln(std.f64.max(sm[i], floor)))
+    }
+    let mean_e: f64 = 0.0
+    for i in 0..bands {
+        mean_e = mean_e + log_e[i]
+    }
+    mean_e = mean_e / 48.0
+    for i in 0..bands {
+        log_e[i] = log_e[i] - mean_e
+    }
+    let out: Vec<f64> = Vec.with_capacity(12)
+    for k in 1..=12u64 {
+        let re: f64 = 0.0
+        let im: f64 = 0.0
+        for i in 0..bands {
+            let ang = (2.0 * std.f64.PI * k.to_f64() * i.to_f64()) / 48.0
+            let v = log_e[i]
+            re = re + v * std.f64.cos(ang)
+            im = im + v * std.f64.sin(ang)
+        }
+        out.push(r3(std.f64.hypot(re, im) / 48.0))
+    }
+    out
+}
+
+priv struct Frames {
+    all_power: Vec<f64>
+    active: Vec<u64>
+    active_starts: Vec<u64>
+}
+
+priv fn active_frames(audio: wav.Audio, win: u64, hop: u64, silent_floor: f64, n: u64) -> Result<Frames, str> {
+    let w: Vec<f64> = match spectral.hann(win) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let plan: spectral.FftPlan = spectral.fft_plan(win)?
+    let re: Vec<f64> = Vec.with_capacity(win)
+    let im: Vec<f64> = Vec.with_capacity(win)
+    let bins = (win >> 1) + 1u64
+    let starts: Vec<u64> = Vec.with_capacity((n / hop) + 2u64)
+    if n >= win {
+        let s: u64 = 0
+        while s + win <= n {
+            starts.push(s)
+            s += hop
+        }
+    } else {
+        starts.push(0)
+    }
+    let all_power: Vec<f64> = Vec.with_capacity(starts.len() * bins)
+    let frame_sums: Vec<f64> = Vec.with_capacity(starts.len())
+    let max_frame_power: f64 = 0.0
+    for si in 0..starts.len() {
+        let p = frame_power(audio.channels, starts[si], win, w, plan, mut re, mut im)?
+        let ps: f64 = 0.0
+        for k in 0..bins {
+            ps = ps + p[k]
+            all_power.push(p[k])
+        }
+        if ps > max_frame_power {
+            max_frame_power = ps
+        }
+        frame_sums.push(ps)
+    }
+    let active: Vec<u64> = Vec.with_capacity(starts.len())
+    let active_starts: Vec<u64> = Vec.with_capacity(starts.len())
+    for si in 0..starts.len() {
+        let ps = frame_sums[si]
+        if ps > 0.0 && ps >= max_frame_power * silent_floor {
+            active.push(si)
+            active_starts.push(starts[si])
+        }
+    }
+    .Ok(Frames { all_power, active, active_starts })
+}
+
+priv fn average_power(frames: Frames, bins: u64) -> Vec<f64> {
+    let avg: Vec<f64> = Vec.filled(bins, 0.0)
+    for ai in 0..frames.active.len() {
+        let base = frames.active[ai] * bins
+        for k in 0..bins {
+            avg[k] = avg[k] + frames.all_power[base + k]
+        }
+    }
+    avg
+}
+
+pub fn peaks(audio: wav.Audio) -> Result<std.json.Value, str> {
+    let n = validate_audio(audio)?
+    let found: Vec<spectral.Peak> = Vec.new<spectral.Peak>()
+    if n != 0u64 {
+        let frames = active_frames(audio, DEFAULT_WIN, DEFAULT_WIN / 4u64, DEFAULT_SILENT_FLOOR, n)?
+        if frames.active.len() != 0u64 {
+            let avg = average_power(frames, (DEFAULT_WIN >> 1) + 1u64)
+            found = match spectral.spectral_peaks(avg, audio.rate, 5u64) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+    .Ok(peaks_value(found))
+}
+
+pub fn fingerprint(audio: wav.Audio, args: std.json.Value) -> Result<std.json.Value, str> {
+    let opts = parse_fingerprint_options(args)?
+    let win = opts.0
+    let hop = opts.1
+    let silent_floor = opts.2
+    let n = validate_audio(audio)?
+    if n == 0u64 {
+        return .Ok(empty_fingerprint())
+    }
+    let sr = audio.rate.to_f64()
+    let bins = (win >> 1) + 1u64
+    let frames = active_frames(audio, win, hop, silent_floor, n)?
+    let active_n = frames.active.len()
+    if active_n == 0u64 {
+        return .Ok(empty_fingerprint())
+    }
+    let nch = audio.channels.len()
+    let nf = nch.to_f64()
+    let mono: Vec<f32> = Vec.filled(n, 0.0f32)
+    for c in 0..nch {
+        let ch = audio.channels[c]
+        for i in 0..n {
+            mono[i] = (mono[i].to_f64() + ch[i].to_f64() / nf).to_f32()
+        }
+    }
+    let harmonicity = estimate_harmonicity(mono, frames.active_starts.view_of(), win, sr, n)
+    let avg = average_power(frames, bins)
+    let half_bins = win >> 1
+    let f0: f64 = if harmonicity >= 0.15 {
+        let fmax = std.f64.min(sr / 2.0, 4000.0)
+        let pk: i64 = -1i64
+        let pp: f64 = 0.0
+        for k in 1..half_bins {
+            let fr = (k.to_f64() * sr) / win.to_f64()
+            if fr < 30.0 || fr > fmax {
+                continue
+            }
+            if avg[k] > pp {
+                pp = avg[k]
+                pk = k.to_i64()
+            }
+        }
+        if pk > 1i64 && pk < half_bins.to_i64() {
+            let pku = pk.to_u64()
+            let a = std.f64.ln(std.f64.max(avg[pku - 1u64], 1e-30))
+            let b = std.f64.ln(pp)
+            let c = std.f64.ln(std.f64.max(avg[pku + 1u64], 1e-30))
+            let den = a - 2.0 * b + c
+            let delta_raw = if den != 0.0 { (0.5 * (a - c)) / den } else { 0.0 }
+            let delta = if !std.f64.is_finite(delta_raw) || absf(delta_raw) > 0.5 { 0.0 } else { delta_raw }
+            ((pku.to_f64() + delta) * sr) / win.to_f64()
+        } else {
+            200.0
+        }
+    } else {
+        200.0
+    }
+    let dct = dct_matrix()
+    let sums: Vec<f64> = Vec.filled(13, 0.0)
+    let sums2: Vec<f64> = Vec.filled(13, 0.0)
+    for ai in 0..active_n {
+        let frame_idx = frames.active[ai]
+        let base = frame_idx * bins
+        let power: Vec<f64> = Vec.with_capacity(bins)
+        for k in 0..bins {
+            power.push(frames.all_power[base + k])
+        }
+        let c = mfcc13(power, f0, sr, win, dct)
+        for k in 0..13u64 {
+            sums[k] = sums[k] + c[k]
+            sums2[k] = sums2[k] + c[k] * c[k]
+        }
+    }
+    let count_f = active_n.to_f64()
+    let mean: Vec<f64> = Vec.with_capacity(13)
+    let stdv: Vec<f64> = Vec.with_capacity(13)
+    for k in 0..13u64 {
+        let mk = sums[k] / count_f
+        mean.push(r3(mk))
+        let variance = sums2[k] / count_f - mk * mk
+        stdv.push(r3(std.f64.sqrt(std.f64.max(0.0, variance))))
+    }
+    let envelope_shape = spectral_envelope(avg, sr, win)
+    let half = win >> 1
+    let centroid_sum: f64 = 0.0
+    let rolloff_sum: f64 = 0.0
+    let flat_sum: f64 = 0.0
+    let bright_sum: f64 = 0.0
+    let bright_hz = 4.0 * f0
+    for ai in 0..active_n {
+        let frame_idx = frames.active[ai]
+        let base = frame_idx * bins
+        let total: f64 = 0.0
+        let cnum: f64 = 0.0
+        for k in 1..=half {
+            let v = frames.all_power[base + k]
+            if v <= 0.0 {
+                continue
+            }
+            let fr = (k.to_f64() * sr) / win.to_f64()
+            total = total + v
+            cnum = cnum + fr * v
+        }
+        if total <= 0.0 {
+            continue
+        }
+        centroid_sum = centroid_sum + cnum / total
+        let cum: f64 = 0.0
+        let roll = sr / 2.0
+        for k in 1..=half {
+            cum = cum + frames.all_power[base + k]
+            if cum >= 0.85 * total {
+                roll = (k.to_f64() * sr) / win.to_f64()
+                break
+            }
+        }
+        rolloff_sum = rolloff_sum + roll
+        let log_sum: f64 = 0.0
+        let arith: f64 = 0.0
+        let eps = total * 1e-12
+        for k in 1..=half {
+            let v = frames.all_power[base + k] + eps
+            log_sum = log_sum + std.f64.ln(v)
+            arith = arith + v
+        }
+        let geo = std.f64.exp(log_sum / half.to_f64())
+        let flat_f = if arith > 0.0 {
+            clamp01(geo / (arith / half.to_f64()))
+        } else {
+            0.0
+        }
+        flat_sum = flat_sum + flat_f
+        let high: f64 = 0.0
+        for k in 1..=half {
+            if (k.to_f64() * sr) / win.to_f64() >= bright_hz {
+                high = high + frames.all_power[base + k]
+            }
+        }
+        bright_sum = bright_sum + high / total
+    }
+    let centroid_hz = centroid_sum / count_f
+    let rolloff_hz = rolloff_sum / count_f
+    let flatness = flat_sum / count_f
+    let brightness = bright_sum / count_f
+    let env = envelope_ms(audio.channels, sr)
+    let peak_idx: u64 = 0
+    let max_rms: f64 = 0.0
+    for i in 0..env.len() {
+        if env[i].rms > max_rms {
+            max_rms = env[i].rms
+            peak_idx = i
+        }
+    }
+    let attack_ms: f64 = 0.0
+    let decay_ms: f64 = 0.0
+    let modulation_depth: f64 = 0.0
+    if max_rms > 0.0 {
+        let first10: i64 = loop (i: u64 = 0) {
+            if i >= env.len() { break -1i64 }
+            if env[i].rms >= 0.1 * max_rms { break i.to_i64() }
+            continue(i + 1)
+        }
+        let first90: i64 = loop (i: u64 = 0) {
+            if i >= env.len() { break -1i64 }
+            if env[i].rms >= 0.9 * max_rms { break i.to_i64() }
+            continue(i + 1)
+        }
+        if first10 >= 0i64 && first90 >= first10 {
+            attack_ms = env[first90.to_u64()].t_ms - env[first10.to_u64()].t_ms
+        }
+        let start_peak: u64 = if first90 >= 0i64 { first90.to_u64() } else { peak_idx }
+        let decay_idx: i64 = loop (i: u64 = start_peak + 1u64) {
+            if i >= env.len() { break -1i64 }
+            if env[i].rms < 0.1 * max_rms { break i.to_i64() }
+            continue(i + 1)
+        }
+        if decay_idx >= 0i64 {
+            decay_ms = env[decay_idx.to_u64()].t_ms - env[start_peak].t_ms
+        }
+        let active_db: Vec<f64> = Vec.with_capacity(env.len())
+        for i in 0..env.len() {
+            if env[i].rms >= 0.05 * max_rms {
+                active_db.push(env[i].db)
+            }
+        }
+        if active_db.len() >= 2u64 {
+            active_db.sort_by(|a: f64, b: f64| -> Ordering {
+                if a < b { Ordering.Less }
+                else if a > b { Ordering.Greater }
+                else { Ordering.Equal }
+            })
+            let len = active_db.len()
+            let i05 = std.f64.floor(0.05 * (len - 1u64).to_f64()).to_u64()
+            let i95 = std.f64.floor(0.95 * (len - 1u64).to_f64()).to_u64()
+            modulation_depth = std.f64.max(0.0, active_db[i95] - active_db[i05])
+        }
+    }
+    let peaks: Vec<spectral.Peak> = match spectral.spectral_peaks(avg, audio.rate, 5u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let mo = std.json.object()
+    mo.push("mean", value_list(mean))
+    mo.push("std", value_list(stdv))
+    let o = std.json.object()
+    o.push("peaks", peaks_value(peaks))
+    o.push("mfcc", mo.finish())
+    o.push("fundamentalHz", std.json.Value.from_f64(r3(f0)))
+    o.push("centroidHz", std.json.Value.from_f64(r3(centroid_hz)))
+    o.push("rolloffHz", std.json.Value.from_f64(r3(rolloff_hz)))
+    o.push("flatness", std.json.Value.from_f64(r3(flatness)))
+    o.push("attackMs", std.json.Value.from_f64(r3(attack_ms)))
+    o.push("decayMs", std.json.Value.from_f64(r3(decay_ms)))
+    o.push("harmonicity", std.json.Value.from_f64(r3(harmonicity)))
+    o.push("brightness", std.json.Value.from_f64(r3(brightness)))
+    o.push("modulationDepth", std.json.Value.from_f64(r3(modulation_depth)))
+    o.push("spectralEnvelope", value_list(envelope_shape))
+    .Ok(o.finish())
+}
+
+priv struct FpData {
+    envelope: Vec<f64>
+    attack_ms: f64
+    decay_ms: f64
+    harmonicity: f64
+    flatness: f64
+    modulation_depth: f64
+    centroid_hz: f64
+}
+
+priv fn num_field(v: std.json.Value, key: str, label: str) -> Result<f64, str> {
+    let raw = match v.get_view(key) {
+        .Some(x) => x,
+        .None => return .Err("${label}.${key} is required"),
+    }
+    match raw.as_f64() {
+        .Some(x) => {
+            if !std.f64.is_finite(x) {
+                return .Err("${label}.${key} must be a finite number")
+            }
+            .Ok(x)
+        },
+        .None => .Err("${label}.${key} must be a finite number"),
+    }
+}
+
+priv fn optional_num_field(v: std.json.Value, key: str, label: str) -> Result<Option<f64>, str> {
+    match v.get_view(key) {
+        .Some(x) => {
+            if x.is_null() {
+                return .Ok(.None)
+            }
+            match x.as_f64() {
+                .Some(n) => {
+                    if !std.f64.is_finite(n) {
+                        return .Err("${label}.${key} must be a finite number")
+                    }
+                    .Ok(.Some(n))
+                },
+                .None => .Err("${label}.${key} must be a finite number"),
+            }
+        },
+        .None => .Ok(.None),
+    }
+}
+
+priv fn envelope_field(v: std.json.Value, label: str) -> Result<Vec<f64>, str> {
+    let raw = match v.get_view("spectralEnvelope") {
+        .Some(x) => x,
+        .None => return .Err("${label}.spectralEnvelope is required"),
+    }
+    match raw {
+        .List { items } => {
+            let out: Vec<f64> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                match items.get(i).as_f64() {
+                    .Some(x) => {
+                        if !std.f64.is_finite(x) {
+                            return .Err("${label}.spectralEnvelope must be a list of finite numbers")
+                        }
+                        out.push(x)
+                    },
+                    .None => return .Err("${label}.spectralEnvelope must be a list of finite numbers"),
+                }
+            }
+            .Ok(out)
+        },
+        _ => .Err("${label}.spectralEnvelope must be a list of finite numbers"),
+    }
+}
+
+priv fn parse_fp(v: std.json.Value, label: str) -> Result<FpData, str> {
+    if !v.is_object() {
+        return .Err("${label} must be a JSON object")
+    }
+    let envelope = envelope_field(v, label)?
+    let attack_ms = num_field(v, "attackMs", label)?
+    if attack_ms <= -10.0 {
+        return .Err("${label}.attackMs must be a finite number > -10")
+    }
+    let decay_ms = num_field(v, "decayMs", label)?
+    if decay_ms <= -10.0 {
+        return .Err("${label}.decayMs must be a finite number > -10")
+    }
+    let harmonicity = num_field(v, "harmonicity", label)?
+    let flatness = num_field(v, "flatness", label)?
+    let modulation_depth = num_field(v, "modulationDepth", label)?
+    let centroid_hz = (optional_num_field(v, "centroidHz", label)?) ?? 0.0
+    .Ok(FpData {
+        envelope: envelope,
+        attack_ms: attack_ms,
+        decay_ms: decay_ms,
+        harmonicity: harmonicity,
+        flatness: flatness,
+        modulation_depth: modulation_depth,
+        centroid_hz: centroid_hz,
+    })
+}
+
+priv fn distance_fp(a: FpData, b: FpData) -> f64 {
+    let ea = a.envelope
+    let eb = b.envelope
+    let count = std.num.max<u64>(std.num.max<u64>(ea.len(), eb.len()), 12u64)
+    let env_num: f64 = 0.0
+    let env_den: f64 = 0.0
+    for k in 0..count {
+        let w = 1.0 / (1.0 + 0.15 * k.to_f64())
+        let av = if k < ea.len() { ea[k] } else { 0.0 }
+        let bv = if k < eb.len() { eb[k] } else { 0.0 }
+        let d = av - bv
+        env_num = env_num + w * d * d
+        env_den = env_den + w
+    }
+    let envelope = if env_den > 0.0 { (env_num / env_den).sqrt() } else { 0.0 }
+    let attack = absf(std.f64.ln((a.attack_ms + 10.0) / (b.attack_ms + 10.0))) / 2.0
+    let decay = absf(std.f64.ln((a.decay_ms + 10.0) / (b.decay_ms + 10.0))) / 2.0
+    let harmonicity = absf(a.harmonicity - b.harmonicity)
+    let noisiness = absf(a.flatness - b.flatness) * 2.0
+    let modulation = absf(a.modulation_depth - b.modulation_depth) / 30.0
+    let acc = 0.293 * envelope * envelope
+        + 0.508 * harmonicity * harmonicity
+        + 0.095 * noisiness * noisiness
+        + 0.446 * modulation * modulation
+        + 0.02 * attack * attack
+        + 0.033 * decay * decay
+    let wsum = 0.293 + 0.508 + 0.095 + 0.446 + 0.02 + 0.033
+    r3(clamp01(2.0 * (acc / wsum).sqrt()))
+}
+
+pub fn distance(a: std.json.Value, b: std.json.Value) -> Result<f64, str> {
+    let fa = parse_fp(a, "a")?
+    let fb = parse_fp(b, "b")?
+    .Ok(distance_fp(fa, fb))
+}
+
+priv fn parse_threshold(args: std.json.Value) -> Result<f64, str> {
+    match args {
+        .Null => .Ok(DEFAULT_THRESHOLD),
+        .Object { .. } => {
+            match args.get_view("threshold") {
+                .Some(v) => {
+                    if v.is_null() {
+                        return .Ok(DEFAULT_THRESHOLD)
+                    }
+                    match v.as_f64() {
+                        .Some(x) => {
+                            if !std.f64.is_finite(x) || x < 0.0 {
+                                return .Err("threshold must be a finite number >= 0")
+                            }
+                            .Ok(x)
+                        },
+                        .None => .Err("threshold must be a finite number >= 0"),
+                    }
+                },
+                .None => .Ok(DEFAULT_THRESHOLD),
+            }
+        },
+        .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => .Err("args must be a JSON object"),
+    }
+}
+
+priv fn parse_intentional_pairs(args: std.json.Value, ids: [str]) -> Result<Vec<(str, str)>, str> {
+    let out: Vec<(str, str)> = Vec.new()
+    let raw: std.json.Value = args.get("intentionalPairs") ?? .Null
+    match raw {
+        .Null => .Ok(out),
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.get(i).clone()
+                if !item.is_object() {
+                    return .Err("Each intentional pair needs two different track IDs")
+                }
+                let a = (item.get("a") ?? .Null).as_str() ?? ""
+                let b = (item.get("b") ?? .Null).as_str() ?? ""
+                if a.len() == 0u64 || b.len() == 0u64 || a == b {
+                    return .Err("Each intentional pair needs two different track IDs")
+                }
+                let known_a: bool = false
+                let known_b: bool = false
+                for k in 0..ids.len() {
+                    if ids[k] == a { known_a = true }
+                    if ids[k] == b { known_b = true }
+                }
+                if !known_a || !known_b {
+                    return .Err("Each intentional pair needs two different track IDs")
+                }
+                out.push((a.clone(), b.clone()))
+            }
+            .Ok(out)
+        },
+        .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {
+            .Err("intentionalPairs must be a list of {a, b} track IDs")
+        },
+    }
+}
+
+priv struct PairData {
+    a: str
+    b: str
+    distance: f64
+    intentional: bool
+    silent: bool
+}
+
+pub fn palette(tracks: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> {
+    let threshold = parse_threshold(args)?
+    let items = match tracks {
+        .List { items } => items,
+        _ => return .Err("tracks must be a list of {id, fingerprint} objects"),
+    }
+    let ids: Vec<str> = Vec.with_capacity(items.len())
+    let fps: Vec<FpData> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let item = items.get(i).clone()
+        if !item.is_object() {
+            return .Err("tracks[${i}] must be a JSON object")
+        }
+        let id = match item.get_view("id") {
+            .Some(x) => match x.as_str() {
+                .Some(s) => s.clone(),
+                .None => return .Err("tracks[${i}].id must be a string"),
+            },
+            .None => return .Err("tracks[${i}].id is required"),
+        }
+        let fpv = match item.get_view("fingerprint") {
+            .Some(_) => item.get("fingerprint") ?? .Null,
+            .None => return .Err("tracks[${i}].fingerprint is required"),
+        }
+        let fp = parse_fp(fpv, "tracks[${i}].fingerprint")?
+        ids.push(id)
+        fps.push(fp)
+    }
+    let intentional = parse_intentional_pairs(args, ids)?
+    let pair_cap: u64 = if ids.len() >= 2u64 { (ids.len() * (ids.len() - 1u64)) / 2u64 } else { 0u64 }
+    let pairs: Vec<PairData> = Vec.with_capacity(pair_cap)
+    for i in 0..ids.len() {
+        for j in i + 1u64..ids.len() {
+            let d = distance_fp(fps[i], fps[j])
+            let is_silent = fps[i].centroid_hz == 0.0 || fps[j].centroid_hz == 0.0
+            let is_intentional: bool = false
+            for p in 0..intentional.len() {
+                let ia = intentional[p].0
+                let ib = intentional[p].1
+                if (ia == ids[i] && ib == ids[j]) || (ia == ids[j] && ib == ids[i]) {
+                    is_intentional = true
+                }
+            }
+            pairs.push(PairData {
+                a: ids[i].clone(),
+                b: ids[j].clone(),
+                distance: d,
+                intentional: is_intentional,
+                silent: is_silent,
+            })
+        }
+    }
+    pairs.sort_by(|x: PairData, y: PairData| -> Ordering {
+        if x.distance < y.distance { Ordering.Less }
+        else if x.distance > y.distance { Ordering.Greater }
+        else {
+            let c = std.text.cmp(x.a, y.a)
+            if c is .Less { Ordering.Less }
+            else if c is .Greater { Ordering.Greater }
+            else { std.text.cmp(x.b, y.b) }
+        }
+    })
+    let pairs_v: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let flagged_count: u64 = 0
+    for i in 0..pairs.len() {
+        let p = pairs[i]
+        let flagged = !p.intentional && !p.silent && p.distance < threshold
+        if flagged { flagged_count += 1u64 }
+        let distance_v: std.json.Value = if p.silent { .Null } else { std.json.Value.from_f64(p.distance) }
+        let flag_v: std.json.Value = if flagged { sv("too similar") } else { .Null }
+        let evidence: str = if p.silent { "insufficient signal" } else { "post-fader timbre" }
+        let o = std.json.object()
+        o.push("a", sv(p.a))
+        o.push("b", sv(p.b))
+        o.push("distance", distance_v)
+        o.push("flag", flag_v)
+        o.push("intentional", std.json.Value.Bool { value: p.intentional })
+        o.push("evidence", sv(evidence))
+        pairs_v.push(o.finish())
+    }
+    let track_v: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let seen: Vec<str> = Vec.new()
+    for i in 0..ids.len() {
+        let already: bool = false
+        for k in 0..seen.len() {
+            if seen[k] == ids[i] { already = true }
+        }
+        if !already {
+            seen.push(ids[i].clone())
+            track_v.push(sv(ids[i]))
+        }
+    }
+    let o = std.json.object()
+    o.push("threshold", std.json.Value.from_f64(threshold))
+    o.push("pairs", .List { items: pairs_v })
+    o.push("flagged", std.json.Value.from_u64(flagged_count))
+    o.push("tracks", .List { items: track_v })
+    o.push("interpretation", sv(PALETTE_INTERPRETATION))
+    .Ok(o.finish())
+}

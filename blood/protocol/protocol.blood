@@ -1,0 +1,768 @@
+namespace protocol
+
+pub const MAX_LINE_BYTES: u64 = 8388608
+priv const PROTOCOL: str = "2025-06-18"
+priv const MODERN_PROTOCOL: str = "2026-07-28"
+priv const INSTRUCTIONS: str = "Start with guide and workflow. Design a brief-specific signature voice with dsl (adapt patches, not verbatim at defaults) or a plugin; compile-check dsl then probe. Use stock effects for the mix; preflight before bounce, review after bounce, deliver last."
+
+pub enum Request {
+    Silent
+    Reply { text: str }
+    Call { id: std.json.Value, name: str, args: std.json.Value, modern: bool }
+}
+
+pub enum Media {
+    None
+    Audio { mime_type: str, data: str, text_only: bool }
+    Image { mime_type: str, data: str, text_only: bool }
+}
+
+priv fn vstr(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn vint(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+priv fn empty_object() -> std.json.Value {
+    std.json.object().finish()
+}
+
+priv fn get_member(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
+priv fn has_member(v: std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+priv fn str_member(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => match x {
+            .Str { value } => .Some(value.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn is_str_eq(v: std.json.Value, want: str) -> bool {
+    match v {
+        .Str { value } => value == want,
+        _ => false,
+    }
+}
+
+priv fn str_list(items: Vec<str>) -> std.json.Value {
+    let xs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for s in items {
+        xs.push(vstr(s))
+    }
+    .List { items: xs }
+}
+
+priv fn entries_of(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0
+            while i < n {
+                let k: str = keys.get(i).clone()
+                let x: std.json.Value = values.get(i).clone()
+                out.push((k, x))
+                i += 1
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn keys_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0
+            while i < n {
+                out.push(keys.get(i).clone())
+                i += 1
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn str_vec_has(xs: Vec<str>, want: str) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == want { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn join_strs(xs: Vec<str>, sep: str) -> str {
+    std.text.join(xs, sep)
+}
+
+priv fn reply_text(id: std.json.Value, modern: bool, move result: Result<std.json.Value, std.json.Value>, media: Media) -> str {
+    let env = std.json.object()
+    env.push("jsonrpc", vstr("2.0"))
+    env.push("id", id)
+    match result {
+        .Ok(v) => {
+            let content: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let text_item = std.json.object()
+            text_item.push("type", vstr("text"))
+            let text: str = match v {
+                .Str { value } => value.clone(),
+                _ => v.encode(),
+            }
+            text_item.push("text", .Str { value: text })
+            content.push(text_item.finish())
+            match media {
+                .Audio { mime_type, data, text_only } => {
+                    if !text_only {
+                        let item = std.json.object()
+                        item.push("type", vstr("audio"))
+                        item.push("mimeType", vstr(mime_type))
+                        item.push("data", vstr(data))
+                        content.push(item.finish())
+                    }
+                },
+                .Image { mime_type, data, text_only } => {
+                    if !text_only {
+                        let item = std.json.object()
+                        item.push("type", vstr("image"))
+                        item.push("mimeType", vstr(mime_type))
+                        item.push("data", vstr(data))
+                        content.push(item.finish())
+                    }
+                },
+                .None => (),
+            }
+            let r = std.json.object()
+            r.push("content", .List { items: content })
+            if v.is_object() {
+                r.push("structuredContent", v)
+            } else {
+                let s = std.json.object()
+                s.push("result", v)
+                r.push("structuredContent", s.finish())
+            }
+            if modern {
+                r.push("isError", .Bool { value: false })
+                r.push("resultType", vstr("complete"))
+            }
+            env.push("result", r.finish())
+        },
+        .Err(err) => {
+            let message: str = match get_member(err, "message") {
+                .Str { value } => value.clone(),
+                _ => "",
+            }
+            let extra: bool = match err {
+                .Object { keys, values } => {
+                    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                    let any_other: bool = loop (i: u64 = 0) {
+                        if i >= n { break false }
+                        let k: str = keys.get(i).clone()
+                        if k != "code" && k != "message" { break true }
+                        continue(i + 1)
+                    }
+                    let code: std.json.Value = get_member(err, "code")
+                    any_other || !is_str_eq(code, "ERROR")
+                },
+                _ => true,
+            }
+            let content: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let first = std.json.object()
+            first.push("type", vstr("text"))
+            first.push("text", vstr(message))
+            content.push(first.finish())
+            if extra {
+                let wrap = std.json.object()
+                wrap.push("error", err)
+                let second = std.json.object()
+                second.push("type", vstr("text"))
+                second.push("text", vstr(wrap.finish().encode()))
+                content.push(second.finish())
+            }
+            let r = std.json.object()
+            r.push("content", .List { items: content })
+            let structured = std.json.object()
+            structured.push("error", err)
+            r.push("structuredContent", structured.finish())
+            r.push("isError", .Bool { value: true })
+            if modern {
+                r.push("resultType", vstr("complete"))
+            }
+            env.push("result", r.finish())
+        },
+    }
+    env.finish().encode()
+}
+
+pub fn respond(id: std.json.Value, modern: bool, move result: Result<std.json.Value, std.json.Value>) -> str {
+    reply_text(id, modern, move result, Media.None)
+}
+
+pub fn respond_media(id: std.json.Value, modern: bool, move result: Result<std.json.Value, std.json.Value>, media_type: str, media_data: str, text_only: bool) -> str {
+    let media: Media = if media_type.starts_with("image/") {
+        Media.Image { mime_type: media_type.clone(), data: media_data.clone(), text_only }
+    } else {
+        Media.Audio { mime_type: media_type.clone(), data: media_data.clone(), text_only }
+    }
+    reply_text(id, modern, move result, media)
+}
+
+priv fn fail_text(id: std.json.Value, code: i64, message: str) -> str {
+    let env = std.json.object()
+    env.push("jsonrpc", vstr("2.0"))
+    env.push("id", id)
+    let e = std.json.object()
+    e.push("code", vint(code))
+    e.push("message", vstr(message))
+    env.push("error", e.finish())
+    env.finish().encode()
+}
+
+priv fn ok_text(id: std.json.Value, result: std.json.Value) -> str {
+    let env = std.json.object()
+    env.push("jsonrpc", vstr("2.0"))
+    env.push("id", id)
+    env.push("result", result)
+    env.finish().encode()
+}
+
+priv fn is_modern(params: std.json.Value) -> bool {
+    let meta = get_member(params, "_meta")
+    let ver = get_member(meta, "io.modelcontextprotocol/protocolVersion")
+    is_str_eq(ver, MODERN_PROTOCOL)
+}
+
+priv fn id_of(msg: std.json.Value) -> std.json.Value {
+    match msg.get_view("id") {
+        .Some(v) => match v {
+            .Str { .. } => v.to_owned(),
+            .Number { .. } => v.to_owned(),
+            _ => .Null,
+        },
+        .None => .Null,
+    }
+}
+
+pub fn request(line: str, tools: std.json.Value, version: str) -> Request {
+    if line.len() > MAX_LINE_BYTES {
+        return .Reply { text: fail_text(.Null, -32600, "Request line exceeds 8388608 bytes") }
+    }
+    if line.trim().is_empty() { return .Silent }
+    let parsed: std.json.Value = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => return .Reply { text: fail_text(.Null, -32700, "Parse error") } }
+    if !parsed.is_object() {
+        return .Reply { text: fail_text(.Null, -32600, "Invalid Request") }
+    }
+    let id: std.json.Value = id_of(parsed)
+    let jr = get_member(parsed, "jsonrpc")
+    let method_opt: Option<str> = str_member(parsed, "method")
+    if !is_str_eq(jr, "2.0") || method_opt.is_none() {
+        return .Reply { text: fail_text(id, -32600, "Invalid Request") }
+    }
+    if !has_member(parsed, "id") { return .Silent }
+    let method: str = method_opt.unwrap_or("")
+    let params: std.json.Value = get_member(parsed, "params")
+    let modern: bool = is_modern(params)
+    if method == "server/discover" {
+        let r = std.json.object()
+        let vers: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        vers.push(vstr(MODERN_PROTOCOL))
+        vers.push(vstr(PROTOCOL))
+        r.push("supportedVersions", .List { items: vers })
+        let caps = std.json.object()
+        let tools_caps = std.json.object()
+        caps.push("tools", tools_caps.finish())
+        r.push("capabilities", caps.finish())
+        r.push("instructions", vstr(INSTRUCTIONS))
+        r.push("ttlMs", vint(0))
+        r.push("cacheScope", vstr("private"))
+        r.push("resultType", vstr("complete"))
+        let meta = std.json.object()
+        let server = std.json.object()
+        server.push("name", vstr("soundloop"))
+        server.push("version", vstr(version))
+        meta.push("io.modelcontextprotocol/serverInfo", server.finish())
+        r.push("_meta", meta.finish())
+        return .Reply { text: ok_text(id, r.finish()) }
+    }
+    if method == "initialize" {
+        let r = std.json.object()
+        r.push("protocolVersion", vstr(PROTOCOL))
+        let caps = std.json.object()
+        let tools_caps = std.json.object()
+        caps.push("tools", tools_caps.finish())
+        r.push("capabilities", caps.finish())
+        let server = std.json.object()
+        server.push("name", vstr("soundloop"))
+        server.push("version", vstr(version))
+        r.push("serverInfo", server.finish())
+        r.push("instructions", vstr(INSTRUCTIONS))
+        return .Reply { text: ok_text(id, r.finish()) }
+    }
+    if method == "ping" {
+        let r = std.json.object()
+        if modern {
+            r.push("resultType", vstr("complete"))
+        }
+        return .Reply { text: ok_text(id, r.finish()) }
+    }
+    if method == "tools/list" {
+        let listed: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for (name, tool) in entries_of(tools) {
+            let t = std.json.object()
+            t.push("name", vstr(name))
+            if has_member(tool, "description") {
+                t.push("description", get_member(tool, "description"))
+            }
+            if has_member(tool, "inputSchema") {
+                t.push("inputSchema", get_member(tool, "inputSchema"))
+            }
+            listed.push(t.finish())
+        }
+        let r = std.json.object()
+        r.push("tools", .List { items: listed })
+        if modern {
+            r.push("ttlMs", vint(0))
+            r.push("cacheScope", vstr("private"))
+            r.push("resultType", vstr("complete"))
+        }
+        return .Reply { text: ok_text(id, r.finish()) }
+    }
+    if method == "tools/call" {
+        let name_opt: Option<str> = str_member(params, "name")
+        if name_opt.is_none() {
+            return .Reply { text: fail_text(id, -32602, "Invalid params: tool name required") }
+        }
+        let name: str = name_opt.unwrap_or("")
+        let args: std.json.Value = if has_member(params, "arguments") {
+            let a = get_member(params, "arguments")
+            if !a.is_object() {
+                return .Reply { text: fail_text(id, -32602, "Invalid params: arguments must be an object") }
+            }
+            a
+        } else {
+            empty_object()
+        }
+        if !has_member(tools, name) {
+            return .Reply { text: fail_text(id, -32602, "Unknown tool: ${name}") }
+        }
+        return .Call { id, name, args, modern }
+    }
+    .Reply { text: fail_text(id, -32601, "Method not found: ${method}") }
+}
+
+priv fn type_of(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .List { .. } => "array",
+        .Number { .. } => if is_safe_integer(v) { "integer" } else { "number" },
+        .Bool { .. } => "boolean",
+        .Str { .. } => "string",
+        .Object { .. } => "object",
+    }
+}
+
+priv fn is_safe_integer(v: std.json.Value) -> bool {
+    match v.as_f64() {
+        .Some(f) => {
+            if !std.f64.is_finite(f) { return false }
+            if f < -9007199254740991.0 || f > 9007199254740991.0 { return false }
+            let n: i64 = std.f64.to_i64(f)
+            f == n.to_f64()
+        },
+        .None => false,
+    }
+}
+
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn lower_str(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(lower_byte(s.byte(i)))
+        i += 1
+    }
+    out.into_str() ?? ""
+}
+
+pub fn closest(name: str, options: Vec<str>) -> Option<str> {
+    if name.len() > 128 { return .None }
+    let best: Option<str> = .None
+    let best_d: u64 = 0
+    let found: bool = false
+    let a: str = lower_str(name)
+    let oi: u64 = 0
+    while oi < options.len() {
+        let cand: str = options[oi].clone()
+        oi += 1
+        if cand.len() > 128 { continue }
+        let b: str = lower_str(cand)
+        let m: u64 = b.len()
+        let dp: buf<u64> = std.buf.new<u64>()
+        let j: u64 = 0
+        while j <= m {
+            dp.push(j)
+            j += 1
+        }
+        let i: u64 = 1
+        while i <= a.len() {
+            let prev: u64 = dp[0]
+            dp[0] = i
+            let jj: u64 = 1
+            while jj <= m {
+                let tmp: u64 = dp[jj]
+                let cost: u64 = if a.byte(i - 1) == b.byte(jj - 1) { 0 } else { 1 }
+                let v1: u64 = dp[jj] + 1
+                let v2: u64 = dp[jj - 1] + 1
+                let v3: u64 = prev + cost
+                let mut_best: u64 = std.num.min<u64>(v1, v2)
+                let cell: u64 = std.num.min<u64>(mut_best, v3)
+                dp[jj] = cell
+                prev = tmp
+                jj += 1
+            }
+            i += 1
+        }
+        let d: u64 = dp[m]
+        let longest: u64 = std.num.max<u64>(a.len(), b.len())
+        let cap: u64 = std.num.max<u64>(1, longest / 2)
+        if (!found || d < best_d) && d <= cap {
+            best_d = d
+            found = true
+            best = .Some(cand)
+        }
+    }
+    best
+}
+
+priv fn property_type(properties: std.json.Value, key: str) -> Option<str> {
+    let prop = get_member(properties, key)
+    str_member(prop, "type")
+}
+
+priv fn property_type_or_value(properties: std.json.Value, key: str) -> str {
+    match property_type(properties, key) {
+        .Some(t) => t,
+        .None => "value",
+    }
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c < '0' || c > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn is_integer_text(s: str) -> bool {
+    if s.starts_with("-") {
+        if s.len() < 2 { return false }
+        is_all_digits(s[1..s.len()])
+    } else {
+        is_all_digits(s)
+    }
+}
+
+priv fn round_text(f: f64) -> str {
+    if !std.f64.is_finite(f) { return "null" }
+    let r: f64 = std.f64.floor(f + 0.5)
+    if r >= -9007199254740991.0 && r <= 9007199254740991.0 {
+        return std.json.Value.from_i64(std.f64.to_i64(r)).encode()
+    }
+    std.json.Value.from_f64(r).encode()
+}
+
+priv fn entity_obj(kind: str, id: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("kind", vstr(kind))
+    o.push("id", vstr(id))
+    o.finish()
+}
+
+priv fn arg_entity(k: str, name: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("kind", vstr("argument"))
+    o.push("id", vstr(k))
+    o.push("tool", vstr(name))
+    o.finish()
+}
+
+priv fn err_base(code: str, message: str) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    o.push("code", vstr(code))
+    o.push("message", vstr(message))
+    o
+}
+
+priv fn err_unknown_command(name: str, tools: std.json.Value) -> std.json.Value {
+    let opts = keys_of(tools)
+    let hint = closest(name, opts)
+    let suggestion: str = match hint {
+        .Some(h) => "Did you mean ${h}?",
+        .None => "Run help (CLI) or tools/list (MCP) for tool names.",
+    }
+    let suggestions: Vec<str> = []
+    suggestions.push(suggestion)
+    let o = err_base("UNKNOWN_COMMAND", "Unknown command ${name}")
+    o.push("entity", entity_obj("command", name))
+    o.push("expected", vstr("a session tool or local command (run help)"))
+    o.push("suggestions", str_list(suggestions))
+    o.finish()
+}
+
+priv fn err_bad_arguments(v: std.json.Value) -> std.json.Value {
+    let o = err_base("BAD_ARGUMENTS", "Expected a JSON object")
+    o.push("expected", vstr("JSON object"))
+    o.push("actual", vstr(type_of(v)))
+    o.finish()
+}
+
+priv fn err_missing(name: str, first: str, missing: Vec<str>, properties: std.json.Value, required: Vec<str>, optional: Vec<str>) -> std.json.Value {
+    let o = err_base("MISSING_ARGUMENT", "Missing ${first}")
+    o.push("entity", arg_entity(first, name))
+    o.push("entities", str_list(missing))
+    let exp = std.json.object()
+    for key in missing {
+        exp.push(key, vstr(property_type_or_value(properties, key)))
+    }
+    o.push("expected", exp.finish())
+    let req_text: str = join_strs(required, ", ")
+    let suffix: str = if optional.len() > 0 {
+        "; optional: ${join_strs(optional, ", ")}"
+    } else {
+        ""
+    }
+    let suggestions: Vec<str> = []
+    suggestions.push("${name} requires ${req_text}${suffix}. Run help ${name} for the schema.")
+    o.push("suggestions", str_list(suggestions))
+    o.finish()
+}
+
+priv fn err_audio_alias(name: str) -> std.json.Value {
+    let msg: str = if name == "masking" {
+        "masking requires separate track taps, not a WAV ID. Omit audio; supply session and track IDs."
+    } else {
+        "phase requires separate track taps, not a WAV ID. Omit audio; supply session and track IDs."
+    }
+    let o = err_base("INVALID_ARGUMENT", msg)
+    o.push("entity", arg_entity("audio", name))
+    let suggestions: Vec<str> = ["Remove audio; pass tracks (masking) or a and b (phase)."]
+    o.push("suggestions", str_list(suggestions))
+    o.finish()
+}
+
+priv fn err_unknown_argument(name: str, k: str, properties: std.json.Value) -> std.json.Value {
+    let keys = keys_of(properties)
+    let hint = closest(k, keys)
+    let suggestion: str = match hint {
+        .Some(h) => "Rename ${k} to ${h}.",
+        .None => {
+            let accepted: str = if keys.len() > 0 { join_strs(keys, ", ") } else { "no arguments" }
+            "Remove ${k}; ${name} accepts ${accepted}."
+        },
+    }
+    let suggestions: Vec<str> = []
+    suggestions.push(suggestion)
+    let o = err_base("UNKNOWN_ARGUMENT", "Invalid argument ${k}")
+    o.push("entity", arg_entity(k, name))
+    o.push("expected", str_list(keys))
+    o.push("suggestions", str_list(suggestions))
+    o.finish()
+}
+
+priv fn err_invalid_type(name: str, k: str, v: std.json.Value, prop: std.json.Value, t: Option<str>, properties: std.json.Value) -> std.json.Value {
+    let o = err_base("INVALID_ARGUMENT", "Invalid argument ${k}")
+    o.push("entity", arg_entity(k, name))
+    match t {
+        .Some(tt) => o.push("expected", vstr(tt)),
+        .None => (),
+    }
+    o.push("actual", vstr(type_of(v)))
+    if has_member(prop, "description") {
+        match str_member(prop, "description") {
+            .Some(d) => o.push("description", vstr(d)),
+            .None => (),
+        }
+    }
+    let suggestion: str = match t {
+        .Some("integer") => match v {
+            .Str { value } => if is_integer_text(value) {
+                "Send ${k} as a number: ${value}, not \"${value}\"."
+            } else {
+                "Send ${k} as an integer."
+            },
+            .Number { .. } => "Use a whole number for ${k}, e.g. ${round_text(v.as_f64().unwrap_or(0.0))}.",
+            _ => "Send ${k} as an integer.",
+        },
+        .Some("array") => match v {
+            .Str { .. } => "Wrap ${k} in an array: [${v.encode()}].",
+            _ => "Send ${k} as a array.",
+        },
+        .Some(tt) => "Send ${k} as a ${tt}.",
+        .None => "Send ${k} as a undefined.",
+    }
+    let suggestions: Vec<str> = []
+    suggestions.push(suggestion)
+    o.push("suggestions", str_list(suggestions))
+    o.finish()
+}
+
+priv fn err_bad_kind(k: str, i: u64, row: std.json.Value) -> std.json.Value {
+    let id_text: str = if row.is_object() && has_member(row, "id") {
+        get_member(row, "id").encode()
+    } else {
+        "undefined"
+    }
+    let msg: str = "${k}[${i}] id=${id_text}: expected explicit kind (pattern, track, device, chain, send, return, bus, automation, asset, package)"
+    let o = err_base("BAD_KIND", msg)
+    let expected: Vec<str> = ["pattern", "track", "device", "chain", "send", "return", "bus", "automation", "asset", "package"]
+    let suggestions: Vec<str> = ["Give every replace/remove row an explicit kind."]
+    o.push("expected", str_list(expected))
+    o.push("suggestions", str_list(suggestions))
+    o.finish()
+}
+
+priv fn validate_type(t: Option<str>, v: std.json.Value) -> bool {
+    match t {
+        .Some("integer") => is_safe_integer(v),
+        .Some("array") => v.is_array(),
+        .Some("object") => v.is_object(),
+        .None => v.is_str() || v.is_object(),
+        .Some("string") => v.is_str(),
+        .Some("boolean") => v.is_bool(),
+        .Some("number") => v.is_number(),
+        .Some(_) => false,
+    }
+}
+
+pub fn validate(name: str, args: std.json.Value, tools: std.json.Value) -> Result<std.json.Value, std.json.Value> {
+    if !has_member(tools, name) {
+        return .Err(err_unknown_command(name, tools))
+    }
+    if !args.is_object() {
+        return .Err(err_bad_arguments(args))
+    }
+    let normalized: std.json.Value = if name == "compare" {
+        let had_audio: bool = has_member(args, "audio")
+        let had_other: bool = has_member(args, "other")
+        let had_a: bool = has_member(args, "a")
+        let had_b: bool = has_member(args, "b")
+        let a_val: std.json.Value = get_member(args, "a")
+        let b_val: std.json.Value = get_member(args, "b")
+        let ob = std.json.object()
+        for (k, v) in entries_of(args) {
+            if k != "a" && k != "b" {
+                ob.push(k, v)
+            }
+        }
+        if had_a && !had_audio {
+            ob.push("audio", a_val)
+        }
+        if had_b && !had_other {
+            ob.push("other", b_val)
+        }
+        ob.finish()
+    } else {
+        args.clone()
+    }
+    let tool = get_member(tools, name)
+    let schema = get_member(tool, "inputSchema")
+    let raw_props = get_member(schema, "properties")
+    let properties: std.json.Value = if raw_props.is_object() { raw_props } else { empty_object() }
+    let prop_keys = keys_of(properties)
+    let required: Vec<str> = if name == "compare" {
+        let r: Vec<str> = ["session", "audio", "other"]
+        r
+    } else {
+        match get_member(schema, "required") {
+            .List { items } => {
+                let r: Vec<str> = []
+                let i: u64 = 0
+                while i < items.len() {
+                    match items.get(i) {
+                        .Str { value } => r.push(value.clone()),
+                        _ => (),
+                    }
+                    i += 1
+                }
+                r
+            },
+            _ => [],
+        }
+    }
+    let optional: Vec<str> = []
+    for k in prop_keys {
+        if !str_vec_has(required, k) {
+            optional.push(k.clone())
+        }
+    }
+    let missing: Vec<str> = []
+    for key in required {
+        if !has_member(normalized, key) {
+            missing.push(key.clone())
+        }
+    }
+    if missing.len() > 0 {
+        let first: str = missing[0].clone()
+        return .Err(err_missing(name, first, missing, properties, required, optional))
+    }
+    for (k, v) in entries_of(normalized) {
+        if k == "audio" && (name == "masking" || name == "phase") {
+            return .Err(err_audio_alias(name))
+        }
+        if !has_member(properties, k) {
+            return .Err(err_unknown_argument(name, k, properties))
+        }
+        let prop = get_member(properties, k)
+        let t: Option<str> = property_type(properties, k)
+        if !validate_type(t, v) {
+            return .Err(err_invalid_type(name, k, v, prop, t, properties))
+        }
+        if name == "edit" && (k == "replace" || k == "remove") && v.is_array() {
+            match v {
+                .List { items } => {
+                    let i: u64 = 0
+                    while i < items.len() {
+                        let row: std.json.Value = items.get(i).clone()
+                        let ok_kind: bool = if row.is_object() {
+                            match str_member(row, "kind") {
+                                .Some(kind) => kind == "pattern" || kind == "track" || kind == "device" || kind == "chain" || kind == "send" || kind == "return" || kind == "bus" || kind == "automation" || kind == "asset" || kind == "package",
+                                .None => false,
+                            }
+                        } else {
+                            false
+                        }
+                        if !ok_kind {
+                            return .Err(err_bad_kind(k, i, row))
+                        }
+                        i += 1
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    .Ok(normalized)
+}

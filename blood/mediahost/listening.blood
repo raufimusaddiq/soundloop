@@ -1,0 +1,110 @@
+namespace mediahost
+
+priv fn window_past_end(from: u64, until: u64, frames: u64) -> str {
+    let expected = std.json.object()
+    expected.push("untilFrame", .Str { value: "<= ${frames}" })
+    let actual = std.json.object()
+    actual.push("fromFrame", std.json.Value.from_u64(from))
+    actual.push("untilFrame", std.json.Value.from_u64(until))
+    let suggestions: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    suggestions.push(.Str { value: "Choose earlier bars, set audioStartBar for an excerpt, or bounce the full master." })
+    let details = std.json.object()
+    details.push("expected", expected.finish())
+    details.push("actual", actual.finish())
+    details.push("suggestions", .List { items: suggestions })
+    "BAD_BAR_RANGE: Requested bars must fit the WAV; use a full, timeline-aligned bounce\u{1f}${details.finish().encode()}"
+}
+
+priv fn window_for(score: std.json.Value, audio: wav.Audio, args: std.json.Value, allow_whole: bool) -> Result<(u64, u64, u64), str> {
+    let grid = timing.parse(score)?
+    let first = if args.get_view("audioStartBar").is_none() { 1u64 } else { (args.get("audioStartBar") ?? .Null).as_u64() ?? 0 }
+    if first == 0 || first >= timing.MAX_TICK { return .Err("BAD_BAR_RANGE: Use 1-based bars with untilBar > fromBar (exclusive)") }
+    let origin = timing.bar_to_frame(grid, first, audio.rate)?
+    if audio.channels.is_empty() { return .Err("Expected a nonempty playback range") }
+    let count = audio.channels[0].len()
+    if allow_whole && args.get_view("fromBar").is_none() && args.get_view("untilBar").is_none() {
+        return .Ok((0, count, first))
+    }
+    let from = (args.get("fromBar") ?? .Null).as_u64() ?? 0
+    let until = (args.get("untilBar") ?? .Null).as_u64() ?? 0
+    if from < 1 || until <= from { return .Err("BAD_BAR_RANGE: Use 1-based bars with untilBar > fromBar (exclusive)") }
+    let span = timing.bar_frames(grid, from, until, audio.rate)?
+    if span.from_frame < origin { return .Err("BAD_BAR_RANGE: Requested bars precede the start of the WAV") }
+    if span.until_frame - origin > count { return .Err(window_past_end(span.from_frame - origin, span.until_frame - origin, count)) }
+    .Ok((span.from_frame - origin, span.until_frame - origin, first))
+}
+
+priv fn select_audio(audio: wav.Audio, from: u64, until: u64) -> Result<wav.Audio, str> {
+    if audio.channels.is_empty() || audio.channels.len() > 2 || audio.rate < 8000 || audio.rate > 192000 {
+        return .Err("Listening checks require mono or stereo at 8-192 kHz")
+    }
+    if from >= until { return .Err("Expected a nonempty playback range") }
+    let channels: Vec<Vec<f32>> = []
+    for channel in audio.channels {
+        if until > channel.len() { return .Err(window_past_end(from, until, channel.len())) }
+        channels.push(channel.slice(from, until))
+    }
+    .Ok(wav.Audio { rate: audio.rate, channels })
+}
+
+priv fn tool_listen(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    let session = need_str(home, args, "session")?
+    let id = need_str(home, args, "audio")?
+    check_digest(home, id, "audio")?
+    let (dir, head) = session_project(home, session)?
+    let revision = opt_str(home, args, "revision")? ?? head
+    if !paths.valid_digest(revision) { return .Err(err_code(home, "ERROR", "Invalid revision digest")) }
+    let score = match store.read(home, session, revision) {
+        .Ok(score) => score,
+        .Err(reason) => return .Err(err_value(home, reason)),
+    }
+    let (audio, _) = load_project_audio(home, dir, id, MAX_ANALYSIS_BYTES)?
+    let (from, until, first) = match window_for(score, audio, args, name == "translation") {
+        .Ok(range) => range,
+        .Err(reason) => return .Err(err_value(home, reason)),
+    }
+    let out = std.json.object()
+    out.push("revision", sval(revision))
+    out.push("audio", sval(id))
+    out.push("bpm", score.get("bpm") ?? .Null)
+    out.push("sampleRate", std.json.Value.from_u64(audio.rate))
+    out.push("audioStartBar", std.json.Value.from_u64(first))
+    let report = if name == "translation" {
+        let options = std.json.object()
+        options.push("fromFrame", std.json.Value.from_u64(from))
+        options.push("untilFrame", std.json.Value.from_u64(until))
+        if args.get_view("detailed").is_some() { options.push("detailed", args.get("detailed") ?? .Null) }
+        reference.translation(audio, options.finish())
+    } else {
+        let bed = match select_audio(audio, from, until) {
+            .Ok(part) => part,
+            .Err(reason) => return .Err(err_value(home, reason)),
+        }
+        let voice: Option<wav.Audio> = .None
+        if opt_str(home, args, "vocalAudio")? is .Some(other) {
+            if other == id { return .Err(err_value(home, "Use a separate isolated vocal WAV")) }
+            check_digest(home, other, "vocalAudio")?
+            let (stem, _) = load_project_audio(home, dir, other, MAX_ANALYSIS_BYTES)?
+            if stem.rate != audio.rate { return .Err(err_value(home, "Vocal and instrumental WAV sample rates must match")) }
+            voice = match select_audio(stem, from, until) {
+                .Ok(part) => .Some(part),
+                .Err(reason) => return .Err(err_value(home, reason)),
+            }
+            out.push("vocalAudio", sval(other))
+        }
+        out.push("fromFrame", std.json.Value.from_u64(from))
+        out.push("untilFrame", std.json.Value.from_u64(until))
+        vocal.space(bed, voice, args)
+    }
+    match report {
+        .Ok(.Object { keys, values }) => {
+            for i in 0..keys.len() { out.push(keys[i], values[i]) }
+        },
+        .Ok(_) => return .Err(err_value(home, "Expected analysis report")),
+        .Err(reason) => return .Err(err_value(home, reason)),
+    }
+    if progress.record(dir, revision, .Some(id), name, .Bool { value: true }) is .Err(reason) {
+        return .Err(err_value(home, reason))
+    }
+    .Ok(out.finish())
+}

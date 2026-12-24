@@ -1,0 +1,191 @@
+namespace renderer
+
+@derive(Copy, std.Show)
+priv struct StemEdit {
+    pitch: u64,
+    gain: u64,
+    send: u64,
+    master: u64,
+    key: u64,
+    bars: u64,
+    solo: u64,
+}
+
+priv fn st_parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn st_track(id: str, pattern: str, output: str, extra: str, repeats: u64) -> str {
+    "{\"id\":\"$id\",\"name\":\"$id\",\"output\":\"$output\",\"clips\":[{\"pattern\":\"$pattern\",\"at\":0,\"repeats\":$repeats,\"transpose\":0}]$extra}"
+}
+
+priv fn st_pattern(id: str, pitch: u64) -> str {
+    "{\"id\":\"$id\",\"length\":240,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":96,\"pitch\":$pitch,\"velocity\":100}]}"
+}
+
+priv fn st_score(edit: StemEdit) -> str {
+    let pitch = 50 + edit.pitch
+    let gain = edit.gain
+    let solo = if edit.solo == 1 { ",\"solo\":true" } else { "" }
+    let p0 = st_pattern("p0", pitch)
+    let p1 = st_pattern("p1", 57)
+    let p2 = st_pattern("p2", 64)
+    let t0 = st_track("t0", "p0", "mix", ",\"gainDb\":-$gain", edit.bars)
+    let t1 = st_track("t1", "p1", "mix", ",\"pan\":0.25", 1)
+    let t2 = st_track("t2", "p2", "premaster", solo, 1)
+    let send = edit.send + 3
+    let master = edit.master
+    let ratio = edit.key + 1
+    let dsl = "{\"id\":\"i1\",\"type\":\"dsl\",\"params\":{},\"source\":\"function voice(v,p,s,d){ return Math.sin(v.age*v.freq*6.28)*0.2*v.gate }\"}"
+    "{\"version\":1,\"bpm\":120,\"patterns\":[$p0,$p1,$p2],\"tracks\":[$t0,$t1,$t2],\"buses\":[{\"id\":\"mix\",\"name\":\"mix\",\"output\":\"premaster\"}],\"returns\":[{\"id\":\"wet\",\"output\":\"premaster\"}],\"sends\":[{\"id\":\"s\",\"from\":\"t0\",\"to\":\"wet\",\"gainDb\":-$send}],\"devices\":[{\"id\":\"i0\",\"type\":\"stock.synth\",\"params\":{}},$dsl,{\"id\":\"i2\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"c2\",\"type\":\"stock.compressor\",\"params\":{\"ratio\":$ratio},\"key\":{\"track\":\"t0\",\"tap\":\"postFader\"}},{\"id\":\"eq\",\"type\":\"stock.eq\",\"params\":{\"bellGainDb\":$master}},{\"id\":\"d\",\"type\":\"stock.delay\",\"params\":{}}],\"chains\":[{\"id\":\"c-t0\",\"owner\":\"t0\",\"order\":[\"i0\"]},{\"id\":\"c-t1\",\"owner\":\"t1\",\"order\":[\"i1\"]},{\"id\":\"c-t2\",\"owner\":\"t2\",\"order\":[\"i2\",\"c2\"]},{\"id\":\"c-wet\",\"owner\":\"wet\",\"order\":[\"d\"]},{\"id\":\"c-master\",\"owner\":\"master\",\"order\":[\"eq\"]}]}"
+}
+
+priv fn st_plan() -> std.json.Value {
+    st_parse("{\"sampleRate\":48000,\"fromFrame\":0,\"untilFrame\":6000,\"frames\":6000,\"tap\":\"master\"}")
+}
+
+priv fn st_bytes(audio: wav.Audio, mut out: std.bytes.Bytes) {
+    for channel in 0..audio.channels.len() {
+        for i in 0..audio.channels[channel].len() { out.push_u32_le(std.f32.to_bits(audio.channels[channel][i])) }
+    }
+}
+
+priv fn st_run(edits: Vec<StemEdit>, budget: u64, cached: bool) -> str needs { plugrun.Plugins } {
+    let out = std.bytes.Bytes.new()
+    let stems = cache.StemCache.new(budget)
+    for i in 0..edits.len() {
+        let score = st_parse(st_score(edits[i]))
+        let inputs = renderinputs.empty()
+        let result = if cached {
+            render_cached(score, st_plan(), inputs, mut stems)
+        } else {
+            render(score, st_plan(), inputs)
+        }
+        match result {
+            .Ok(audio) => st_bytes(audio, mut out),
+            .Err(e) => out.push_str(e),
+        }
+    }
+    identity.digest(out.view_of())
+}
+
+priv fn st_on_threads(edits: Vec<StemEdit>, budget: u64, threads: u64) -> str needs { std.tasks.Tasks, plugrun.Plugins } {
+    let out = std.bytes.Bytes.new()
+    let stems = cache.StemCache.new(budget)
+    for i in 0..edits.len() {
+        let inputs = renderinputs.empty()
+        match render_cached_threads(st_parse(st_score(edits[i])), st_plan(), inputs, mut stems, threads) {
+            .Ok(audio) => st_bytes(audio, mut out),
+            .Err(e) => out.push_str(e),
+        }
+    }
+    identity.digest(out.view_of())
+}
+
+priv fn st_edits(mut t: std.Tape) -> Vec<StemEdit> {
+    let edit = StemEdit { pitch: 0, gain: 6, send: 0, master: 1, key: 1, bars: 1, solo: 0 }
+    let out: Vec<StemEdit> = [edit, edit]
+    let count = 1 + t.uint_span(0, 3)
+    for _ in 0..count {
+        match t.uint_span(0, 6) {
+            0 => edit.pitch = t.uint_span(0, 3),
+            1 => edit.gain = t.uint_span(0, 8),
+            2 => edit.send = t.uint_span(0, 2),
+            3 => edit.master = t.uint_span(0, 3),
+            4 => edit.key = t.uint_span(0, 2),
+            5 => edit.bars = 1 + t.uint_span(0, 1),
+            _ => edit.solo = t.uint_span(0, 1),
+        }
+        out.push(edit)
+    }
+    out
+}
+
+@derive(std.Show)
+priv struct StemCase {
+    edits: Vec<StemEdit>,
+    budget: u64,
+}
+
+test "native-stem-cache-renders-equal-cold-renders" {
+    provide { plugrun.Unavailable } {
+    verify.compare<StemCase, str>(
+        .{ name: "stems", seed: 7u64, trials: 24u64 },
+        |mut t: std.Tape| -> StemCase {
+            let budget: [u64; 3] = [33554432, 60000, 130000]
+            StemCase { edits: st_edits(mut t), budget: budget[t.uint_span(0, 2)] }
+        },
+        |case: StemCase| -> str { st_run(case.edits, case.budget, true) },
+        |case: StemCase| -> str { st_run(case.edits, case.budget, false) },
+    )
+    }
+}
+
+test "native-stem-cache-reuses-unchanged-tracks" {
+    provide { plugrun.Unavailable } {
+    let edit = StemEdit { pitch: 0, gain: 6, send: 0, master: 1, key: 1, bars: 1, solo: 0 }
+    let stems = cache.StemCache.default()
+    let inputs = renderinputs.empty()
+    let first = render_cached(st_parse(st_score(edit)), st_plan(), inputs, mut stems)
+    if first is .Err(why) { std.test.fail_msg(why) }
+    assert stems.resident_bytes() > 0
+    edit.gain = 2
+    edit.master = 3
+    let handles: Vec<u64> = []
+    let ready = match prepare(st_parse(st_score(edit)), st_plan(), ["master"], [], inputs, false, mut handles) {
+        .Ok(x) => x,
+        .Err(_) => { assert false; return },
+    }
+    let lanes = plan_lanes(st_parse(st_score(edit)), ready, mut stems)
+    let hit: Vec<str> = []
+    for i in 0..lanes.len() {
+        if lanes[i].hit { hit.push(ready.nodes[i].id.clone()) }
+    }
+    assert hit.contains("t0") && hit.contains("t1") && !hit.contains("t2")
+    edit.pitch = 3
+    let next = match prepare(st_parse(st_score(edit)), st_plan(), ["master"], [], inputs, false, mut handles) {
+        .Ok(x) => x,
+        .Err(_) => { assert false; return },
+    }
+    let after = plan_lanes(st_parse(st_score(edit)), next, mut stems)
+    for i in 0..after.len() {
+        if next.nodes[i].id == "t0" || next.nodes[i].id == "t2" { assert !after[i].hit }
+        if next.nodes[i].id == "t1" { assert after[i].hit }
+        if next.nodes[i].id == "master" { assert !after[i].hit && !after[i].capture }
+    }
+    }
+}
+
+test "native-stem-cache-is-bit-identical-on-1-3-and-8-threads" {
+    provide { plugrun.Unavailable } {
+    let base = StemEdit { pitch: 0, gain: 6, send: 0, master: 1, key: 1, bars: 1, solo: 0 }
+    let edits: Vec<StemEdit> = [base, base]
+    base.pitch = 2
+    edits.push(base)
+    base.gain = 1
+    base.send = 2
+    edits.push(base)
+    base.master = 3
+    edits.push(base)
+    base.key = 2
+    edits.push(base)
+    base.solo = 1
+    edits.push(base)
+    base.solo = 0
+    base.bars = 2
+    edits.push(base)
+    edits.push(base)
+    for i in 0..edits.len() {
+        let inputs = renderinputs.empty()
+        if render(st_parse(st_score(edits[i])), st_plan(), inputs) is .Err(why) { std.test.fail_msg(why) }
+    }
+    let cold = st_run(edits, 33554432, false)
+    provide { std.tasks.PoolTasks } {
+        for budget in [33554432u64, 60000] {
+            for threads in [1u64, 3, 8] {
+                assert st_on_threads(edits, budget, threads) == cold
+            }
+        }
+    }
+    }
+}

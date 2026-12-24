@@ -1,0 +1,281 @@
+namespace vocal
+
+priv fn vecf(vals: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(vals.len())
+    for i in 0..vals.len() { out.push(vals[i]) }
+    out
+}
+
+priv fn sine(rate: u64, hz: f64, amp: f64, seconds: f64) -> Vec<f32> {
+    let n = std.f64.round(rate.to_f64() * seconds).to_u64()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = i.to_f64() / rate.to_f64()
+        out.push((amp * std.f64.sin(2.0 * std.f64.PI * hz * t)).to_f32())
+    }
+    out
+}
+
+priv fn mono_audio(rate: u64, samples: Vec<f32>) -> wav.Audio {
+    let chans: Vec<Vec<f32>> = Vec.new()
+    chans.push(samples.clone())
+    wav.Audio { rate, channels: chans }
+}
+
+priv fn stereo_audio(rate: u64, left: Vec<f32>, right: Vec<f32>) -> wav.Audio {
+    let chans: Vec<Vec<f32>> = Vec.new()
+    chans.push(left.clone())
+    chans.push(right.clone())
+    wav.Audio { rate, channels: chans }
+}
+
+priv fn ok_json(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => { std.test.fail_msg("unexpected error: ${e.clone()}"); std.json.Value.Null }
+    }
+}
+
+priv fn err_text(r: Result<std.json.Value, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => { std.test.fail_msg("expected an error"); "" }
+    }
+}
+
+priv fn num_at(v: std.json.Value, key: str) -> f64 {
+    let x = v.get(key) ?? .Null
+    x.as_f64() ?? -99999.0
+}
+
+priv fn opt_num_at(v: std.json.Value, key: str) -> Option<f64> {
+    let x = v.get(key) ?? .Null
+    x.as_f64()
+}
+
+priv fn pj(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn close(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+test "native-vocal-analyze-pitch-sibilance-and-schema" {
+    let sr: u64 = 8000
+    let tone = sine(sr, 220.0, 0.4, 0.6)
+    let a = mono_audio(sr, tone)
+    let out = ok_json(analyze(a, .None, std.json.Value.Null))
+    assert (out.get("kind") ?? .Null).as_str() is .Some("estimate")
+    assert num_at(out, "sampleRate") == 8000.0
+    assert close(num_at(out, "durationMs"), 600.0, 1e-9)
+    let pitch = out.get("pitch") ?? .Null
+    assert num_at(pitch, "activeFrames") > 10.0
+    let ratio = opt_num_at(pitch, "voicedRatio") ?? 0.0
+    assert ratio > 0.8
+    let f0 = opt_num_at(pitch, "medianF0Hz") ?? 0.0
+    assert close(f0, 220.0, 6.0)
+    let note = pitch.get("medianNote") ?? .Null
+    assert (note.get("name") ?? .Null).as_str() is .Some("A3")
+    assert num_at(note, "midi") == 57.0
+    let vib = pitch.get("vibrato") ?? .Null
+    assert (vib.get("detected") ?? .Null).as_bool() is .Some(false)
+    let sib = out.get("sibilance") ?? .Null
+    assert num_at(sib, "eventCount") == 0.0
+    assert opt_num_at(sib, "peakIndexDb").is_some()
+    let v = opt_num_at(sib, "peakIndexDb") ?? 99.0
+    assert v <= -6.0
+    assert (out.get("intelligibility") ?? .Null) is .Null
+    let findings = out.get("findings") ?? .Null
+    assert findings.len() == 0
+    let rules = out.get("rules") ?? .Null
+    assert rules.len() == 7
+}
+
+test "native-vocal-sibilance-threshold-override-and-events" {
+    let sr: u64 = 16000
+    let n = 8000
+    let xs: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = i.to_f64() / 16000.0
+        let body = 0.25 * std.f64.sin(2.0 * std.f64.PI * 300.0 * t)
+        let high = if i >= 3200 && i < 6400 { 0.35 * std.f64.sin(2.0 * std.f64.PI * 7000.0 * t) } else { 0.0 }
+        xs.push((body + high).to_f32())
+    }
+    let a = mono_audio(sr, xs)
+    let out = ok_json(analyze(a, .None, std.json.Value.Null))
+    let sib = out.get("sibilance") ?? .Null
+    assert num_at(sib, "eventCount") > 0.0
+    assert opt_num_at(sib, "peakIndexDb").is_some()
+    let pk = opt_num_at(sib, "peakIndexDb") ?? -99.0
+    assert pk > -6.0
+    let sg = sib.get("suggestion") ?? .Null
+    assert (sg.get("device") ?? .Null).as_str() is .Some("stock.deesser")
+    let pr = sg.get("params") ?? .Null
+    let freq = num_at(pr, "freqHz")
+    assert freq >= 3000.0 && freq <= 12000.0
+    assert num_at(pr, "ratio") == 4.0
+    let findings = out.get("findings") ?? .Null
+    let first = findings.at(0) ?? .Null
+    assert (first.get("id") ?? .Null).as_str() is .Some("vocal-sibilance")
+    let f_rules = first.get("rules") ?? .Null
+    let main = f_rules.at(0) ?? .Null
+    assert num_at(main, "threshold") == -6.0
+    let high_args = pj("{\"sibilanceThresholdDb\": 40}")
+    let out_high = ok_json(analyze(a, .None, high_args))
+    let sib_high = out_high.get("sibilance") ?? .Null
+    assert num_at(sib_high, "thresholdDb") == 40.0
+    assert num_at(sib_high, "eventCount") == 0.0
+    let out_low = ok_json(analyze(a, .None, pj("{\"sibilanceThresholdDb\": -30}")))
+    let sib_low = out_low.get("sibilance") ?? .Null
+    assert num_at(sib_low, "eventCount") > 0.0
+}
+
+test "native-vocal-bed-masking-adds-intelligibility-and-finding" {
+    let sr: u64 = 8000
+    let vocal_s = sine(sr, 1200.0, 0.05, 0.5)
+    let bed_s = sine(sr, 1200.0, 0.4, 0.5)
+    let v = mono_audio(sr, vocal_s)
+    let b = mono_audio(sr, bed_s)
+    let out = ok_json(analyze(v, .Some(b), std.json.Value.Null))
+    let i = out.get("intelligibility") ?? .Null
+    assert !(i is .Null)
+    assert opt_num_at(i, "maskedShare").is_some()
+    let ms = opt_num_at(i, "maskedShare") ?? 0.0
+    assert ms > 0.5
+    assert opt_num_at(i, "vocalToBedDb").is_some()
+    let vtb = opt_num_at(i, "vocalToBedDb") ?? 99.0
+    assert vtb < 0.0
+    let bands = i.get("maskedBands") ?? .Null
+    assert bands.len() > 0
+    let first_band = bands.at(0) ?? .Null
+    let chz = num_at(first_band, "centerHz")
+    assert chz >= 500.0 && chz <= 2000.0
+    let cut = num_at(first_band, "suggestedBedCutDb")
+    assert cut <= -2.0 && cut >= -8.0
+    assert opt_num_at(first_band, "maskedShare").is_some()
+    let msb = opt_num_at(first_band, "maskedShare") ?? 0.0
+    assert msb >= 0.5
+    let carve = i.get("carve") ?? .Null
+    assert carve.len() == bands.len()
+    let findings = out.get("findings") ?? .Null
+    let saw_mask = false
+    match findings {
+        .List { items } => {
+            for k in 0..items.len() {
+                if (items.get(k).get("id") ?? .Null).as_str() is .Some("vocal-masking") { saw_mask = true }
+            }
+        }
+        _ => {}
+    }
+    assert saw_mask
+    let empty_bed = mono_audio(sr, Vec.new<f32>())
+    let out_empty = ok_json(analyze(v, .Some(empty_bed), std.json.Value.Null))
+    assert (out_empty.get("intelligibility") ?? .Null) is .Null
+}
+
+test "native-vocal-space-center-side-and-vocal-comparison" {
+    let sr: u64 = 8000
+    let x = sine(sr, 1000.0, 0.4, 0.35)
+    let y: Vec<f32> = Vec.with_capacity(x.len())
+    for i in 0..x.len() { y.push(-x[i]) }
+    let center = ok_json(space(stereo_audio(sr, x, x), .None, std.json.Value.Null))
+    assert num_at(center, "lowHz") == 250.0
+    assert num_at(center, "highHz") == 4000.0
+    assert opt_num_at(center, "centerShareOfBand").is_some()
+    let cs = opt_num_at(center, "centerShareOfBand") ?? 0.0
+    assert close(cs, 1.0, 1e-3)
+    assert opt_num_at(center, "centerDbfs").is_some()
+    assert opt_num_at(center, "centerBandShareOfMix").is_some()
+    let cb = opt_num_at(center, "centerBandShareOfMix") ?? 0.0
+    assert cb > 0.9
+    let wins = center.get("windows") ?? .Null
+    assert wins.len() == 2
+    assert (center.get("vocalAgainstBed") ?? .Null) is .Null
+    let side = ok_json(space(stereo_audio(sr, x, y), .None, std.json.Value.Null))
+    assert opt_num_at(side, "centerShareOfBand").is_some()
+    let sc = opt_num_at(side, "centerShareOfBand") ?? 99.0
+    assert sc == 0.0
+    assert (side.get("centerDbfs") ?? .Null) is .Null
+    let quiet: Vec<f32> = Vec.with_capacity(x.len())
+    for i in 0..x.len() { quiet.push(x[i] / 10.0) }
+    let cmp_center = ok_json(space(stereo_audio(sr, x, x), .Some(mono_audio(sr, quiet)), std.json.Value.Null))
+    let vb = cmp_center.get("vocalAgainstBed") ?? .Null
+    assert !(vb is .Null)
+    assert opt_num_at(vb, "atRiskShare").is_some()
+    let ar = opt_num_at(vb, "atRiskShare") ?? 0.0
+    assert ar > 0.95
+    assert (vb.get("observation") ?? .Null).as_str() is .Some("likely masked")
+    let ev = vb.get("evidence") ?? .Null
+    assert ev.len() == 2
+    let cmp_side = ok_json(space(stereo_audio(sr, x, y), .Some(mono_audio(sr, quiet)), std.json.Value.Null))
+    let vbs = cmp_side.get("vocalAgainstBed") ?? .Null
+    assert opt_num_at(vbs, "atRiskShare").is_some()
+    let ar2 = opt_num_at(vbs, "atRiskShare") ?? 99.0
+    assert ar2 == 0.0
+    let custom = ok_json(space(stereo_audio(sr, x, x), .None, pj("{\"lowHz\": 500, \"highHz\": 2000}")))
+    assert num_at(custom, "lowHz") == 500.0
+    assert num_at(custom, "highHz") == 2000.0
+}
+
+test "native-vocal-errors-and-bounds" {
+    let sr: u64 = 8000
+    let empty = mono_audio(sr, Vec.new<f32>())
+    let e1 = err_text(analyze(empty, .None, std.json.Value.Null))
+    assert e1 == "Expected nonempty vocal audio"
+    let nochan: wav.Audio = wav.Audio { rate: sr, channels: Vec.new<Vec<f32>>() }
+    let e2 = err_text(analyze(nochan, .None, std.json.Value.Null))
+    assert e2 == "Expected nonempty vocal audio"
+    let zero_rate = mono_audio(0, sine(sr, 220.0, 0.2, 0.1))
+    let e3 = err_text(analyze(zero_rate, .None, std.json.Value.Null))
+    assert e3 == "Expected nonempty vocal audio"
+    let bad_args = err_text(analyze(mono_audio(sr, sine(sr, 220.0, 0.2, 0.1)), .None, std.json.Value.from_u64(4)))
+    assert bad_args == "args must be a JSON object"
+    let bad_th = err_text(analyze(mono_audio(sr, sine(sr, 220.0, 0.2, 0.1)), .None, pj("{\"sibilanceThresholdDb\": \"loud\"}")))
+    assert bad_th == "sibilanceThresholdDb must be a finite number"
+    let nan_sig: Vec<f32> = vecf([0.0, std.f32.NAN, 0.0])
+    let e4 = err_text(analyze(mono_audio(sr, nan_sig), .None, std.json.Value.Null))
+    assert e4 == "audio samples must be finite"
+    let x = sine(sr, 1000.0, 0.4, 0.3)
+    let e5 = err_text(space(stereo_audio(sr, x, x), .None, pj("{\"lowHz\": 10}")))
+    assert e5 == "Choose a vocal band from 20 Hz to Nyquist at least one FFT bin wide"
+    let e6 = err_text(space(stereo_audio(sr, x, x), .None, pj("{\"highHz\": 9000}")))
+    assert e6 == "Choose a vocal band from 20 Hz to Nyquist at least one FFT bin wide"
+    let mismatch: wav.Audio = stereo_audio(sr, x, vecf([0.0]))
+    let e7 = err_text(space(mismatch, .None, std.json.Value.Null))
+    assert e7 == "channels must have equal length"
+    let r0 = mono_audio(0, x)
+    let e8 = err_text(space(r0, .None, std.json.Value.Null))
+    assert e8 == "sampleRate must be a positive integer"
+    let v48 = mono_audio(48000, sine(48000, 220.0, 0.2, 0.1))
+    let b44 = mono_audio(44100, sine(44100, 220.0, 0.2, 0.1))
+    let e9 = err_text(analyze(v48, .Some(b44), std.json.Value.Null))
+    assert e9 == "Vocal and bed require matching sample rates"
+    let s48 = stereo_audio(48000, sine(48000, 1000.0, 0.4, 0.1), sine(48000, 1000.0, 0.4, 0.1))
+    let sb44 = mono_audio(44100, sine(44100, 220.0, 0.2, 0.1))
+    let e11 = err_text(space(s48, .Some(sb44), std.json.Value.Null))
+    assert e11 == "Vocal and instrumental WAV sample rates must match"
+}
+test "native-vocal-finding-writes-whole-numbers-without-a-fraction" {
+    let sr: u64 = 8000
+    let v = mono_audio(sr, sine(sr, 1200.0, 0.05, 0.5))
+    let b = mono_audio(sr, sine(sr, 1200.0, 0.4, 0.5))
+    let out = ok_json(analyze(v, .Some(b), std.json.Value.Null))
+    let findings = out.get("findings") ?? .Null
+    let seen = false
+    match findings {
+        .List { items } => {
+            for k in 0..items.len() {
+                if (items.get(k).get("id") ?? .Null).as_str() is .Some("vocal-masking") {
+                    let text: str = (items.get(k).get("observation") ?? .Null).as_str() ?? ""
+                    assert !text.contains(".0%")
+                    assert !text.contains(".0 Hz")
+                    seen = true
+                }
+            }
+        }
+        _ => {}
+    }
+    assert seen
+}

@@ -1,0 +1,1001 @@
+namespace dsp
+
+priv const MAX_SOURCE_BYTES: u64 = 32768
+priv const MAX_DEPTH: u64 = 128
+priv const MAX_CHAIN: u64 = 160
+
+priv struct Parser {
+    src: str,
+    scan_pos: u64,
+    scan_line: u64,
+    scan_col: u64,
+    scan_u: u64,
+    tok: Tok,
+    prev_end: u64,
+    prev_end_line: u64,
+    prev_end_col: u64,
+    depth: u64,
+    last_paren: bool,
+}
+
+priv fn Parser.bump(mut p: Parser) fails { DslFail } {
+    let pe = p.tok.end
+    let pel = p.tok.end_line
+    let pec = p.tok.end_col
+    let t = next_token(p.src, p.scan_pos, p.scan_line, p.scan_col, p.scan_u)?
+    let e = t.next_pos
+    let el = t.end_line
+    let ec = t.end_col
+    p.scan_pos = e
+    p.scan_line = el
+    p.scan_col = ec
+    p.scan_u = t.end
+    p.prev_end = pe
+    p.prev_end_line = pel
+    p.prev_end_col = pec
+    p.tok = t
+}
+
+priv fn parser_init(src: str) -> Parser fails { DslFail } {
+    let p = Parser {
+        src: src.clone(),
+        scan_pos: 0,
+        scan_line: 1,
+        scan_col: 0,
+        scan_u: 0,
+        tok: tok_dummy(),
+        prev_end: 0,
+        prev_end_line: 1,
+        prev_end_col: 0,
+        depth: 0,
+        last_paren: false,
+    }
+    p.bump()?
+    p
+}
+
+priv fn depth_exceeded(p: Parser, message: str) -> DslFail {
+    mk_fail(p.tok.line, p.tok.col + 1, message, "")
+}
+
+priv fn enter_depth(mut p: Parser) fails { DslFail } {
+    if p.depth >= MAX_DEPTH {
+        fail depth_exceeded(p, "Syntax nesting exceeds depth limit")
+    }
+    p.depth += 1
+}
+
+priv fn leave_depth(mut p: Parser) {
+    if p.depth > 0 { p.depth -= 1 }
+}
+
+priv fn tok_is_punct(p: Parser, s: str) -> bool {
+    match p.tok.kind {
+        .Punct => p.tok.text == s,
+        .Eof | .Ident | .Number | .Str | .Keyword => false,
+    }
+}
+
+priv fn tok_is_kw(p: Parser, s: str) -> bool {
+    match p.tok.kind {
+        .Keyword => p.tok.text == s,
+        .Eof | .Ident | .Number | .Str | .Punct => false,
+    }
+}
+
+priv fn tok_unexpected(p: Parser) -> DslFail {
+    let msg: str = match p.tok.kind {
+        .Eof => "Unexpected end of input",
+        .Number => "Unexpected number",
+        .Str => "Unexpected string",
+        .Ident => "Unexpected identifier '${p.tok.text}'",
+        .Keyword => if p.tok.text == "let" || p.tok.text == "await" || p.tok.text == "async" || p.tok.text == "of" { "Unexpected identifier '${p.tok.text}'" } else { "Unexpected token '${p.tok.text}'" },
+        .Punct => if p.tok.text.is_empty() { "Unexpected token" } else { "Unexpected token '${p.tok.text}'" },
+    }
+    mk_fail(p.tok.line, p.tok.col + 1, msg, "")
+}
+
+priv fn binding_fail(p: Parser, message: str, hint: str) -> DslFail {
+    let pattern = tok_is_punct(p, "{") || tok_is_punct(p, "[") || tok_is_punct(p, "...")
+    if pattern && !message.is_empty() { return mk_fail(p.tok.line, p.tok.col + 1, message, hint) }
+    if p.tok.kind is TokKind.Keyword { return mk_fail(p.tok.line, p.tok.col + 1, "Unexpected keyword '${p.tok.text}'", "") }
+    tok_unexpected(p)
+}
+
+priv fn expect_punct(mut p: Parser, s: str) fails { DslFail } {
+    if !tok_is_punct(p, s) { fail tok_unexpected(p) }
+    p.bump()?
+}
+
+priv fn expect_kw(mut p: Parser, s: str) fails { DslFail } {
+    if !tok_is_kw(p, s) { fail tok_unexpected(p) }
+    p.bump()?
+}
+
+priv fn jloc_obj(line: u64, col: u64, end_line: u64, end_col: u64) -> std.json.Value {
+    let o = std.json.object()
+    let s = std.json.object()
+    s.push("line", jnum_u(line))
+    s.push("column", jnum_u(col))
+    let e = std.json.object()
+    e.push("line", jnum_u(end_line))
+    e.push("column", jnum_u(end_col))
+    o.push("start", s.finish())
+    o.push("end", e.finish())
+    o.finish()
+}
+
+priv fn node_header(ty: str, start: u64, line: u64, col: u64, end: u64, end_line: u64, end_col: u64) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    o.push("type", jstr(ty))
+    o.push("start", jnum_u(start))
+    o.push("end", jnum_u(end))
+    o.push("loc", jloc_obj(line, col, end_line, end_col))
+    o
+}
+
+priv fn make_ident(name: str, start: u64, end: u64, line: u64, col: u64, end_line: u64, end_col: u64) -> std.json.Value {
+    let o = node_header("Identifier", start, line, col, end, end_line, end_col)
+    o.push("name", jstr(name))
+    o.finish()
+}
+
+priv fn make_literal_num(val: f64, raw: str, start: u64, end: u64, line: u64, col: u64, end_line: u64, end_col: u64) -> std.json.Value {
+    let o = node_header("Literal", start, line, col, end, end_line, end_col)
+    o.push("value", jnum_f(val))
+    o.push("raw", jstr(raw))
+    o.finish()
+}
+
+priv fn make_literal_str(val: str, raw: str, start: u64, end: u64, line: u64, col: u64, end_line: u64, end_col: u64) -> std.json.Value {
+    let o = node_header("Literal", start, line, col, end, end_line, end_col)
+    o.push("value", jstr(val))
+    o.push("raw", jstr(raw))
+    o.finish()
+}
+
+priv fn make_literal_bool(val: bool, raw: str, start: u64, end: u64, line: u64, col: u64, end_line: u64, end_col: u64) -> std.json.Value {
+    let o = node_header("Literal", start, line, col, end, end_line, end_col)
+    o.push("value", jbool(val))
+    o.push("raw", jstr(raw))
+    o.finish()
+}
+
+priv fn make_literal_null(raw: str, start: u64, end: u64, line: u64, col: u64, end_line: u64, end_col: u64) -> std.json.Value {
+    let o = node_header("Literal", start, line, col, end, end_line, end_col)
+    o.push("value", std.json.Value.Null)
+    o.push("raw", jstr(raw))
+    o.finish()
+}
+
+priv fn declaration_kind(p: Parser) -> str {
+    if tok_is_kw(p, "class") { return "ClassDeclaration" }
+    if tok_is_kw(p, "import") { return "ImportDeclaration" }
+    if tok_is_kw(p, "debugger") { return "DebuggerStatement" }
+    if tok_is_kw(p, "with") { return "WithStatement" }
+    ""
+}
+
+priv fn parse_program(mut p: Parser) -> std.json.Value fails { DslFail } {
+    let src_end = utf16_span(p.src, 0, p.src.len())
+    let body: buf<std.json.Value> = jlist_start()
+    while !(p.tok.kind is TokKind.Eof) {
+        let kind = declaration_kind(p)
+        if !kind.is_empty() {
+            fail mk_fail(p.tok.line, p.tok.col + 1, "unsupported top-level statement ($kind)", "top-level allows only const params/state/delays/tables/polyphony and function declarations")
+        }
+        let st = parse_stmt(mut p)?
+        body.push(st)
+    }
+    let end_line = p.tok.line
+    let end_col = p.tok.col
+    let o = node_header("Program", 0, 1, 0, src_end, end_line, end_col)
+    o.push("body", jlist_finish(move body))
+    o.push("sourceType", jstr("script"))
+    o.finish()
+}
+
+priv fn parse_block(mut p: Parser) -> std.json.Value fails { DslFail } {
+    let start = p.tok.start
+    let line = p.tok.line
+    let col = p.tok.col
+    expect_punct(mut p, "{")?
+    let body: buf<std.json.Value> = jlist_start()
+    while !tok_is_punct(p, "}") {
+        if p.tok.kind is TokKind.Eof { fail tok_unexpected(p) }
+        let st = parse_stmt(mut p)?
+        body.push(st)
+    }
+    let end = p.tok.end
+    let end_line = p.tok.end_line
+    let end_col = p.tok.end_col
+    expect_punct(mut p, "}")?
+    let o = node_header("BlockStatement", start, line, col, end, end_line, end_col)
+    o.push("body", jlist_finish(move body))
+    o.finish()
+}
+
+priv fn consume_semi(mut p: Parser) fails { DslFail } {
+    if tok_is_punct(p, ";") {
+        p.bump()?
+        return
+    }
+    if tok_is_punct(p, "}") || p.tok.kind is TokKind.Eof || p.tok.nl_before { return }
+    fail tok_unexpected(p)
+}
+
+priv fn parse_var_decl(mut p: Parser, consume_end: bool) -> std.json.Value fails { DslFail } {
+    let start = p.tok.start
+    let line = p.tok.line
+    let col = p.tok.col
+    let kind = p.tok.text.clone()
+    p.bump()?
+    let decls: buf<std.json.Value> = jlist_start()
+    let more: bool = true
+    while more {
+        let id_start = p.tok.start
+        let id_line = p.tok.line
+        let id_col = p.tok.col
+        let id_end = p.tok.end
+        let id_end_line = p.tok.end_line
+        let id_end_col = p.tok.end_col
+        if !(p.tok.kind is TokKind.Ident) {
+            fail binding_fail(p, "declaration must bind a plain identifier", "destructuring is not allowed")
+        }
+        let nm = p.tok.text.clone()
+        p.bump()?
+        let id_node = make_ident(nm, id_start, id_end, id_line, id_col, id_end_line, id_end_col)
+        if kind == "const" && !tok_is_punct(p, "=") {
+            fail mk_fail(id_line, id_end_col + 1, "Missing initializer in const declaration", "")
+        }
+        let init: std.json.Value = std.json.Value.Null
+        let d_end = id_end
+        let d_end_line = id_end_line
+        let d_end_col = id_end_col
+        if tok_is_punct(p, "=") {
+            p.bump()?
+            init = parse_assignment(mut p)?
+            d_end = p.prev_end
+            d_end_line = p.prev_end_line
+            d_end_col = p.prev_end_col
+        }
+        let do_ = node_header("VariableDeclarator", id_start, id_line, id_col, d_end, d_end_line, d_end_col)
+        do_.push("id", id_node)
+        do_.push("init", init)
+        decls.push(do_.finish())
+        more = false
+        if tok_is_punct(p, ",") {
+            p.bump()?
+            more = true
+        }
+    }
+    if consume_end { consume_semi(mut p)? }
+    let end = p.prev_end
+    let end_line = p.prev_end_line
+    let end_col = p.prev_end_col
+    let o = node_header("VariableDeclaration", start, line, col, end, end_line, end_col)
+    o.push("declarations", jlist_finish(move decls))
+    o.push("kind", jstr(kind))
+    o.finish()
+}
+
+priv fn parse_params(mut p: Parser) -> buf<std.json.Value> fails { DslFail } {
+    expect_punct(mut p, "(")?
+    let params: buf<std.json.Value> = jlist_start()
+    if tok_is_punct(p, ")") {
+        p.bump()?
+        return params
+    }
+    let more: bool = true
+    while more {
+        if !(p.tok.kind is TokKind.Ident) {
+            fail binding_fail(p, "function parameters must be plain identifiers", "defaults, destructuring and rest are not allowed")
+        }
+        let st = p.tok.start
+        let ln = p.tok.line
+        let cl = p.tok.col
+        let en = p.tok.end
+        let el = p.tok.end_line
+        let ec = p.tok.end_col
+        let nm = p.tok.text.clone()
+        p.bump()?
+        if tok_is_punct(p, "=") {
+            fail mk_fail(p.tok.line, p.tok.col + 1, "function parameters must be plain identifiers", "defaults, destructuring and rest are not allowed")
+        }
+        params.push(make_ident(nm, st, en, ln, cl, el, ec))
+        more = false
+        if tok_is_punct(p, ",") {
+            p.bump()?
+            if tok_is_punct(p, ")") { more = false } else { more = true }
+        }
+    }
+    expect_punct(mut p, ")")?
+    params
+}
+
+priv fn parse_function_decl(mut p: Parser) -> std.json.Value fails { DslFail } {
+    let start = p.tok.start
+    let line = p.tok.line
+    let col = p.tok.col
+    p.bump()?
+    if tok_is_punct(p, "*") {
+        fail mk_fail(line, col + 1, "async/generator functions are not allowed in DSP code", "")
+    }
+    if !(p.tok.kind is TokKind.Ident) {
+        fail binding_fail(p, "", "")
+    }
+    let id_st = p.tok.start
+    let id_ln = p.tok.line
+    let id_cl = p.tok.col
+    let id_en = p.tok.end
+    let id_el = p.tok.end_line
+    let id_ec = p.tok.end_col
+    let nm = p.tok.text.clone()
+    p.bump()?
+    let id = make_ident(nm, id_st, id_en, id_ln, id_cl, id_el, id_ec)
+    let params = parse_params(mut p)?
+    let body = parse_block(mut p)?
+    let end = p.prev_end
+    let end_line = p.prev_end_line
+    let end_col = p.prev_end_col
+    let o = node_header("FunctionDeclaration", start, line, col, end, end_line, end_col)
+    o.push("id", id)
+    o.push("expression", jbool(false))
+    o.push("generator", jbool(false))
+    o.push("async", jbool(false))
+    o.push("params", jlist_finish(move params))
+    o.push("body", body)
+    o.finish()
+}
+
+priv fn parse_return(mut p: Parser) -> std.json.Value fails { DslFail } {
+    let start = p.tok.start
+    let line = p.tok.line
+    let col = p.tok.col
+    p.bump()?
+    let arg: std.json.Value = std.json.Value.Null
+    if !(tok_is_punct(p, ";") || tok_is_punct(p, "}") || p.tok.kind is TokKind.Eof || p.tok.nl_before) {
+        arg = parse_assignment(mut p)?
+    }
+    consume_semi(mut p)?
+    let end = p.prev_end
+    let end_line = p.prev_end_line
+    let end_col = p.prev_end_col
+    let o = node_header("ReturnStatement", start, line, col, end, end_line, end_col)
+    o.push("argument", arg)
+    o.finish()
+}
+
+priv fn parse_if(mut p: Parser) -> std.json.Value fails { DslFail } {
+    let start = p.tok.start
+    let line = p.tok.line
+    let col = p.tok.col
+    p.bump()?
+    expect_punct(mut p, "(")?
+    let cond = parse_assignment(mut p)?
+    expect_punct(mut p, ")")?
+    let consequent = parse_stmt(mut p)?
+    let alternate: std.json.Value = std.json.Value.Null
+    if tok_is_kw(p, "else") {
+        p.bump()?
+        alternate = parse_stmt(mut p)?
+    }
+    let end = p.prev_end
+    let end_line = p.prev_end_line
+    let end_col = p.prev_end_col
+    let o = node_header("IfStatement", start, line, col, end, end_line, end_col)
+    o.push("test", cond)
+    o.push("consequent", consequent)
+    o.push("alternate", alternate)
+    o.finish()
+}
+
+priv fn parse_for(mut p: Parser) -> std.json.Value fails { DslFail } {
+    let start = p.tok.start
+    let line = p.tok.line
+    let col = p.tok.col
+    p.bump()?
+    expect_punct(mut p, "(")?
+    let init: std.json.Value = std.json.Value.Null
+    if tok_is_punct(p, ";") {
+        p.bump()?
+    } else if tok_is_kw(p, "const") || tok_is_kw(p, "let") || tok_is_kw(p, "var") {
+        init = parse_var_decl(mut p, false)?
+        expect_punct(mut p, ";")?
+    } else {
+        init = parse_assignment(mut p)?
+        expect_punct(mut p, ";")?
+    }
+    let cond: std.json.Value = std.json.Value.Null
+    if tok_is_punct(p, ";") {
+        p.bump()?
+    } else {
+        cond = parse_assignment(mut p)?
+        expect_punct(mut p, ";")?
+    }
+    let update: std.json.Value = std.json.Value.Null
+    if tok_is_punct(p, ")") {
+        p.bump()?
+    } else {
+        update = parse_assignment(mut p)?
+        expect_punct(mut p, ")")?
+    }
+    let body = parse_stmt(mut p)?
+    let end = p.prev_end
+    let end_line = p.prev_end_line
+    let end_col = p.prev_end_col
+    let o = node_header("ForStatement", start, line, col, end, end_line, end_col)
+    o.push("init", init)
+    o.push("test", cond)
+    o.push("update", update)
+    o.push("body", body)
+    o.finish()
+}
+
+priv fn parse_stmt(mut p: Parser) -> std.json.Value fails { DslFail } {
+    enter_depth(mut p)?
+    let st = parse_stmt_inner(mut p)?
+    leave_depth(mut p)
+    st
+}
+
+priv fn parse_stmt_inner(mut p: Parser) -> std.json.Value fails { DslFail } {
+    if tok_is_punct(p, "{") { return parse_block(mut p)? }
+    if tok_is_punct(p, ";") {
+        let start = p.tok.start
+        let line = p.tok.line
+        let col = p.tok.col
+        let end = p.tok.end
+        let end_line = p.tok.end_line
+        let end_col = p.tok.end_col
+        p.bump()?
+        let o = node_header("EmptyStatement", start, line, col, end, end_line, end_col)
+        return o.finish()
+    }
+    if tok_is_kw(p, "const") || tok_is_kw(p, "let") || tok_is_kw(p, "var") {
+        return parse_var_decl(mut p, true)?
+    }
+    if tok_is_kw(p, "function") { return parse_function_decl(mut p)? }
+    if tok_is_kw(p, "return") { return parse_return(mut p)? }
+    if tok_is_kw(p, "if") { return parse_if(mut p)? }
+    if tok_is_kw(p, "for") { return parse_for(mut p)? }
+    if tok_is_kw(p, "while") || tok_is_kw(p, "do") {
+        fail mk_fail(p.tok.line, p.tok.col + 1, "while loops are not allowed in DSP code", "use a fixed small for loop: for (let i = 0; i < N; i++) with N <= 64")
+    }
+    if tok_is_kw(p, "break") {
+        fail mk_fail(p.tok.line, p.tok.col + 1, "break is not allowed in DSP code", "for loops are unrolled; write an if or a helper")
+    }
+    if tok_is_kw(p, "continue") {
+        fail mk_fail(p.tok.line, p.tok.col + 1, "continue is not allowed in DSP code", "for loops are unrolled; write an if or a helper")
+    }
+    if tok_is_kw(p, "switch") {
+        fail mk_fail(p.tok.line, p.tok.col + 1, "switch is not allowed in DSP code", "use if / else if / else")
+    }
+    if tok_is_kw(p, "throw") || tok_is_kw(p, "try") || tok_is_kw(p, "catch") || tok_is_kw(p, "finally") {
+        fail mk_fail(p.tok.line, p.tok.col + 1, "exceptions are not allowed in DSP code", "")
+    }
+    if tok_is_kw(p, "async") {
+        fail mk_fail(p.tok.line, p.tok.col + 1, "async/generator functions are not allowed in DSP code", "")
+    }
+    if tok_is_kw(p, "export") {
+        fail mk_fail(p.tok.line, p.tok.col + 1, "Exports aren't available. Return the result instead.", "")
+    }
+    let kind = declaration_kind(p)
+    if !kind.is_empty() { fail mk_fail(p.tok.line, p.tok.col + 1, "unsupported statement ($kind)", "") }
+    let start = p.tok.start
+    let line = p.tok.line
+    let col = p.tok.col
+    let expr = parse_assignment(mut p)?
+    consume_semi(mut p)?
+    let end = p.prev_end
+    let end_line = p.prev_end_line
+    let end_col = p.prev_end_col
+    let o = node_header("ExpressionStatement", start, line, col, end, end_line, end_col)
+    o.push("expression", expr)
+    o.finish()
+}
+
+priv fn binary_prec(op: str) -> u64 {
+    if op == "||" || op == "??" { return 1 }
+    if op == "&&" { return 2 }
+    if op == "|" { return 3 }
+    if op == "^" { return 4 }
+    if op == "&" { return 5 }
+    if op == "==" || op == "!=" || op == "===" || op == "!==" { return 6 }
+    if op == "<" || op == ">" || op == "<=" || op == ">=" || op == "in" || op == "instanceof" { return 7 }
+    if op == "<<" || op == ">>" || op == ">>>" { return 8 }
+    if op == "+" || op == "-" { return 9 }
+    if op == "*" || op == "/" || op == "%" { return 10 }
+    if op == "**" { return 11 }
+    0
+}
+
+priv fn is_op_token(p: Parser) -> bool {
+    match p.tok.kind {
+        .Punct => binary_prec(p.tok.text) > 0,
+        .Keyword => p.tok.text == "in" || p.tok.text == "instanceof",
+        .Eof | .Ident | .Number | .Str => false,
+    }
+}
+
+priv fn parse_binary(mut p: Parser, min_prec: u64) -> std.json.Value fails { DslFail } {
+    let start = p.tok.start
+    let line = p.tok.line
+    let col = p.tok.col
+    let starts_unary = tok_is_punct(p, "+") || tok_is_punct(p, "-") || tok_is_punct(p, "!") || tok_is_punct(p, "~") || tok_is_kw(p, "typeof") || tok_is_kw(p, "void") || tok_is_kw(p, "delete") || tok_is_punct(p, "++") || tok_is_punct(p, "--")
+    let left = parse_unary(mut p)?
+    let logical_fam: u8 = 0u8
+    let built: bool = false
+    let chain: u64 = 0u64
+    while is_op_token(p) {
+        let op = p.tok.text.clone()
+        let prec = binary_prec(op)
+        if prec < min_prec { break }
+        if op == "**" && starts_unary {
+            fail mk_fail(p.tok.line, p.tok.col + 1, "Unary expression cannot be the left operand of ** without parentheses", "")
+        }
+        let is_log = op == "&&" || op == "||" || op == "??"
+        let op_fam: u8 = if op == "??" { 2u8 } else { 1u8 }
+        if is_log && logical_fam != 0u8 && logical_fam != op_fam {
+            fail mk_fail(p.tok.line, p.tok.col + 1, "Cannot mix ?? with && or || without parentheses", "")
+        }
+        p.bump()?
+        enter_depth(mut p)?
+        let right = if op == "**" { parse_binary(mut p, prec)? } else { parse_binary(mut p, prec + 1)? }
+        leave_depth(mut p)
+        let right_paren = p.last_paren
+        if is_log && !right_paren && jtype(right) == "LogicalExpression" {
+            let rop = jstr_of(jfield(right, "operator"))
+            let rfam: u8 = if rop == "??" { 2u8 } else { 1u8 }
+            if rfam != op_fam {
+                fail mk_fail(p.tok.line, p.tok.col + 1, "Cannot mix ?? with && or || without parentheses", "")
+            }
+        }
+        let end = p.prev_end
+        let end_line = p.prev_end_line
+        let end_col = p.prev_end_col
+        let ty: str = if is_log { "LogicalExpression" } else { "BinaryExpression" }
+        let o = node_header(ty, start, line, col, end, end_line, end_col)
+        o.push("left", left)
+        o.push("operator", jstr(op))
+        o.push("right", right)
+        left = o.finish()
+        if is_log { logical_fam = op_fam } else { logical_fam = 0u8 }
+        built = true
+        starts_unary = false
+        chain += 1
+        if chain > MAX_CHAIN { fail depth_exceeded(p, "Expression chain exceeds depth limit") }
+    }
+    if built { p.last_paren = false }
+    left
+}
+
+priv fn node_start(v: std.json.Value) -> u64 {
+    match std.json.Value.as_u64(jfield(v, "start")) {
+        .Some(x) => x,
+        .None => 0u64,
+    }
+}
+
+priv fn node_end(v: std.json.Value) -> u64 {
+    match std.json.Value.as_u64(jfield(v, "end")) {
+        .Some(x) => x,
+        .None => 0u64,
+    }
+}
+
+priv fn node_line(v: std.json.Value) -> u64 {
+    jloc_line(v)
+}
+
+priv fn node_col(v: std.json.Value) -> u64 {
+    let c = jloc_col(v)
+    if c > 0 { c - 1 } else { 0 }
+}
+
+priv fn node_end_line(v: std.json.Value) -> u64 {
+    jloc_end_line(v)
+}
+
+priv fn node_end_col(v: std.json.Value) -> u64 {
+    jloc_end_col(v)
+}
+
+priv fn is_assign_op(p: Parser) -> bool {
+    if !(p.tok.kind is TokKind.Punct) { return false }
+    let op = p.tok.text
+    op == "=" || op == "+=" || op == "-=" || op == "*=" || op == "/=" || op == "%=" || op == "**=" || op == "<<=" || op == ">>=" || op == ">>>=" || op == "&=" || op == "|=" || op == "^="
+}
+
+priv fn closure_fail(p: Parser) -> DslFail {
+    mk_fail(p.tok.line, p.tok.col + 1, "closures are not allowed in DSP code", "closures are not allowed in DSP code — use a top-level helper function with numeric parameters")
+}
+
+priv fn parse_property_key(mut p: Parser) -> std.json.Value fails { DslFail } {
+    let st = p.tok.start
+    let ln = p.tok.line
+    let cl = p.tok.col
+    let en = p.tok.end
+    let el = p.tok.end_line
+    let ec = p.tok.end_col
+    if p.tok.kind is TokKind.Ident {
+        let nm = p.tok.text.clone()
+        p.bump()?
+        return make_ident(nm, st, en, ln, cl, el, ec)
+    }
+    if p.tok.kind is TokKind.Keyword {
+        let nm = p.tok.text.clone()
+        p.bump()?
+        return make_ident(nm, st, en, ln, cl, el, ec)
+    }
+    if p.tok.kind is TokKind.Str {
+        let val = p.tok.text.clone()
+        let raw = p.tok.raw.clone()
+        p.bump()?
+        return make_literal_str(val, raw, st, en, ln, cl, el, ec)
+    }
+    if p.tok.kind is TokKind.Number {
+        let val = p.tok.num
+        let raw = p.tok.raw.clone()
+        p.bump()?
+        return make_literal_num(val, raw, st, en, ln, cl, el, ec)
+    }
+    fail tok_unexpected(p)
+}
+
+priv fn parse_object_literal(mut p: Parser) -> std.json.Value fails { DslFail } {
+    let start = p.tok.start
+    let line = p.tok.line
+    let col = p.tok.col
+    expect_punct(mut p, "{")?
+    let props: buf<std.json.Value> = jlist_start()
+    while !tok_is_punct(p, "}") {
+        if p.tok.kind is TokKind.Eof { fail tok_unexpected(p) }
+        let ks = p.tok.start
+        let kl = p.tok.line
+        let kc = p.tok.col
+        let key = parse_property_key(mut p)?
+        if !tok_is_punct(p, ":") {
+            if !tok_is_punct(p, ",") && !tok_is_punct(p, "}") && !tok_is_punct(p, "(") && !tok_is_punct(p, "=") { fail tok_unexpected(p) }
+            fail mk_fail(p.tok.line, p.tok.col + 1, "object entries must be plain key: value pairs", "computed keys, methods and shorthand are not allowed")
+        }
+        p.bump()?
+        let value = parse_assignment(mut p)?
+        let ve = node_end(value)
+        let vel = node_end_line(value)
+        let vec = node_end_col(value)
+        let prop = node_header("Property", ks, kl, kc, ve, vel, vec)
+        prop.push("key", key)
+        prop.push("value", value)
+        prop.push("kind", jstr("init"))
+        prop.push("method", jbool(false))
+        prop.push("shorthand", jbool(false))
+        prop.push("computed", jbool(false))
+        props.push(prop.finish())
+        if tok_is_punct(p, ",") {
+            p.bump()?
+        } else {
+            break
+        }
+    }
+    let end = p.tok.end
+    let end_line = p.tok.end_line
+    let end_col = p.tok.end_col
+    expect_punct(mut p, "}")?
+    let o = node_header("ObjectExpression", start, line, col, end, end_line, end_col)
+    o.push("properties", jlist_finish(move props))
+    o.finish()
+}
+
+priv fn parse_array_literal(mut p: Parser) -> std.json.Value fails { DslFail } {
+    let start = p.tok.start
+    let line = p.tok.line
+    let col = p.tok.col
+    expect_punct(mut p, "[")?
+    let elems: buf<std.json.Value> = jlist_start()
+    while !tok_is_punct(p, "]") {
+        if p.tok.kind is TokKind.Eof { fail tok_unexpected(p) }
+        if tok_is_punct(p, ",") { fail tok_unexpected(p) }
+        let e = parse_assignment(mut p)?
+        elems.push(e)
+        if tok_is_punct(p, ",") {
+            p.bump()?
+        } else {
+            break
+        }
+    }
+    let end = p.tok.end
+    let end_line = p.tok.end_line
+    let end_col = p.tok.end_col
+    expect_punct(mut p, "]")?
+    let o = node_header("ArrayExpression", start, line, col, end, end_line, end_col)
+    o.push("elements", jlist_finish(move elems))
+    o.finish()
+}
+
+priv fn parse_postfix(mut p: Parser) -> std.json.Value fails { DslFail } {
+    let out: std.json.Value = parse_primary(mut p)?
+    let updating: bool = true
+    let chain: u64 = 0u64
+    while updating {
+        if tok_is_punct(p, ".") {
+            p.bump()?
+            if !(p.tok.kind is TokKind.Ident || p.tok.kind is TokKind.Keyword) {
+                fail tok_unexpected(p)
+            }
+            let pst = p.tok.start
+            let pln = p.tok.line
+            let pcl = p.tok.col
+            let pen = p.tok.end
+            let pel = p.tok.end_line
+            let pec = p.tok.end_col
+            let pnm = p.tok.text.clone()
+            p.bump()?
+            let prop = make_ident(pnm, pst, pen, pln, pcl, pel, pec)
+            let o = node_header("MemberExpression", node_start(out), node_line(out), node_col(out), pen, pel, pec)
+            o.push("object", out)
+            o.push("property", prop)
+            o.push("computed", jbool(false))
+            o.push("optional", jbool(false))
+            out = o.finish()
+            p.last_paren = false
+            chain += 1
+            if chain > MAX_CHAIN { fail depth_exceeded(p, "Postfix chain exceeds depth limit") }
+        } else if tok_is_punct(p, "[") {
+            p.bump()?
+            let prop = parse_assignment(mut p)?
+            let end = p.tok.end
+            let end_line = p.tok.end_line
+            let end_col = p.tok.end_col
+            expect_punct(mut p, "]")?
+            let o = node_header("MemberExpression", node_start(out), node_line(out), node_col(out), end, end_line, end_col)
+            o.push("object", out)
+            o.push("property", prop)
+            o.push("computed", jbool(true))
+            o.push("optional", jbool(false))
+            out = o.finish()
+            p.last_paren = false
+            chain += 1
+            if chain > MAX_CHAIN { fail depth_exceeded(p, "Postfix chain exceeds depth limit") }
+        } else if tok_is_punct(p, "(") {
+            p.bump()?
+            let args: buf<std.json.Value> = jlist_start()
+            while !tok_is_punct(p, ")") {
+                if p.tok.kind is TokKind.Eof { fail tok_unexpected(p) }
+                if tok_is_punct(p, "...") {
+                    fail mk_fail(p.tok.line, p.tok.col + 1, "spread arguments are not allowed in DSP code", "")
+                }
+                let a = parse_assignment(mut p)?
+                args.push(a)
+                if tok_is_punct(p, ",") {
+                    p.bump()?
+                } else {
+                    break
+                }
+            }
+            let end = p.tok.end
+            let end_line = p.tok.end_line
+            let end_col = p.tok.end_col
+            expect_punct(mut p, ")")?
+            let o = node_header("CallExpression", node_start(out), node_line(out), node_col(out), end, end_line, end_col)
+            o.push("callee", out)
+            o.push("arguments", jlist_finish(move args))
+            o.push("optional", jbool(false))
+            out = o.finish()
+            p.last_paren = false
+            chain += 1
+            if chain > MAX_CHAIN { fail depth_exceeded(p, "Postfix chain exceeds depth limit") }
+        } else if (tok_is_punct(p, "++") || tok_is_punct(p, "--")) && !p.tok.nl_before {
+            let op = p.tok.text.clone()
+            let end = p.tok.end
+            let end_line = p.tok.end_line
+            let end_col = p.tok.end_col
+            if !(jtype(out) == "Identifier" || jtype(out) == "MemberExpression") {
+                fail mk_fail(p.tok.line, p.tok.col + 1, "Invalid left-hand side expression in postfix operation", "")
+            }
+            p.bump()?
+            let o = node_header("UpdateExpression", node_start(out), node_line(out), node_col(out), end, end_line, end_col)
+            o.push("operator", jstr(op))
+            o.push("argument", out)
+            o.push("prefix", jbool(false))
+            out = o.finish()
+            p.last_paren = false
+            chain += 1
+            if chain > MAX_CHAIN { fail depth_exceeded(p, "Postfix chain exceeds depth limit") }
+        } else if tok_is_punct(p, "?.") {
+            fail mk_fail(p.tok.line, p.tok.col + 1, "optional calls are not allowed in DSP code", "")
+        } else {
+            updating = false
+        }
+    }
+    out
+}
+
+priv fn parse_primary(mut p: Parser) -> std.json.Value fails { DslFail } {
+    p.last_paren = false
+    if p.tok.kind is TokKind.Number {
+        let val = p.tok.num
+        let raw = p.tok.raw.clone()
+        let st = p.tok.start
+        let en = p.tok.end
+        let ln = p.tok.line
+        let cl = p.tok.col
+        let el = p.tok.end_line
+        let ec = p.tok.end_col
+        p.bump()?
+        return make_literal_num(val, raw, st, en, ln, cl, el, ec)
+    }
+    if p.tok.kind is TokKind.Str {
+        let val = p.tok.text.clone()
+        let raw = p.tok.raw.clone()
+        let st = p.tok.start
+        let en = p.tok.end
+        let ln = p.tok.line
+        let cl = p.tok.col
+        let el = p.tok.end_line
+        let ec = p.tok.end_col
+        p.bump()?
+        return make_literal_str(val, raw, st, en, ln, cl, el, ec)
+    }
+    if tok_is_kw(p, "true") || tok_is_kw(p, "false") {
+        let val = tok_is_kw(p, "true")
+        let raw = p.tok.text.clone()
+        let st = p.tok.start
+        let en = p.tok.end
+        let ln = p.tok.line
+        let cl = p.tok.col
+        let el = p.tok.end_line
+        let ec = p.tok.end_col
+        p.bump()?
+        return make_literal_bool(val, raw, st, en, ln, cl, el, ec)
+    }
+    if tok_is_kw(p, "null") {
+        let raw = p.tok.text.clone()
+        let st = p.tok.start
+        let en = p.tok.end
+        let ln = p.tok.line
+        let cl = p.tok.col
+        let el = p.tok.end_line
+        let ec = p.tok.end_col
+        p.bump()?
+        return make_literal_null(raw, st, en, ln, cl, el, ec)
+    }
+    if p.tok.kind is TokKind.Ident {
+        let nm = p.tok.text.clone()
+        let st = p.tok.start
+        let en = p.tok.end
+        let ln = p.tok.line
+        let cl = p.tok.col
+        let el = p.tok.end_line
+        let ec = p.tok.end_col
+        p.bump()?
+        if tok_is_punct(p, "=>") { fail closure_fail(p) }
+        return make_ident(nm, st, en, ln, cl, el, ec)
+    }
+    if tok_is_punct(p, "(") {
+        p.bump()?
+        let inner = parse_assignment(mut p)?
+        expect_punct(mut p, ")")?
+        if tok_is_punct(p, "=>") { fail closure_fail(p) }
+        p.last_paren = true
+        return inner
+    }
+    if tok_is_punct(p, "[") { return parse_array_literal(mut p)? }
+    if tok_is_punct(p, "{") { return parse_object_literal(mut p)? }
+    if tok_is_kw(p, "class") { fail mk_fail(p.tok.line, p.tok.col + 1, "ClassExpression is not allowed in DSP code", "") }
+    if tok_is_kw(p, "function") { fail closure_fail(p) }
+    if tok_is_kw(p, "new") { fail mk_fail(p.tok.line, p.tok.col + 1, "NewExpression is not allowed in DSP code", "") }
+    if tok_is_kw(p, "this") { fail mk_fail(p.tok.line, p.tok.col + 1, "ThisExpression is not allowed in DSP code", "") }
+    fail tok_unexpected(p)
+}
+
+priv fn parse_unary(mut p: Parser) -> std.json.Value fails { DslFail } {
+    enter_depth(mut p)?
+    let node = parse_unary_inner(mut p)?
+    leave_depth(mut p)
+    node
+}
+
+priv fn parse_unary_inner(mut p: Parser) -> std.json.Value fails { DslFail } {
+    let is_update = tok_is_punct(p, "++") || tok_is_punct(p, "--")
+    let is_unary = tok_is_punct(p, "+") || tok_is_punct(p, "-") || tok_is_punct(p, "!") || tok_is_punct(p, "~") || tok_is_kw(p, "typeof") || tok_is_kw(p, "void") || tok_is_kw(p, "delete")
+    if is_unary {
+        let start = p.tok.start
+        let line = p.tok.line
+        let col = p.tok.col
+        let op = p.tok.text.clone()
+        p.bump()?
+        let arg = parse_unary(mut p)?
+        let end = node_end(arg)
+        let end_line = node_end_line(arg)
+        let end_col = node_end_col(arg)
+        let o = node_header("UnaryExpression", start, line, col, end, end_line, end_col)
+        o.push("operator", jstr(op))
+        o.push("prefix", jbool(true))
+        o.push("argument", arg)
+        p.last_paren = false
+        return o.finish()
+    }
+    if is_update {
+        let start = p.tok.start
+        let line = p.tok.line
+        let col = p.tok.col
+        let op = p.tok.text.clone()
+        p.bump()?
+        let arg = parse_unary(mut p)?
+        if !(jtype(arg) == "Identifier" || jtype(arg) == "MemberExpression") {
+            fail mk_fail(line, col + 1, "Invalid left-hand side expression in prefix operation", "")
+        }
+        let end = node_end(arg)
+        let end_line = node_end_line(arg)
+        let end_col = node_end_col(arg)
+        let o = node_header("UpdateExpression", start, line, col, end, end_line, end_col)
+        o.push("operator", jstr(op))
+        o.push("argument", arg)
+        o.push("prefix", jbool(true))
+        p.last_paren = false
+        return o.finish()
+    }
+    parse_postfix(mut p)?
+}
+
+priv fn parse_conditional(mut p: Parser) -> std.json.Value fails { DslFail } {
+    let start = p.tok.start
+    let line = p.tok.line
+    let col = p.tok.col
+    let test_node = parse_binary(mut p, 1)?
+    if !tok_is_punct(p, "?") { return test_node }
+    p.bump()?
+    let consequent = parse_assignment(mut p)?
+    expect_punct(mut p, ":")?
+    let alternate = parse_assignment(mut p)?
+    let end = node_end(alternate)
+    let end_line = node_end_line(alternate)
+    let end_col = node_end_col(alternate)
+    let o = node_header("ConditionalExpression", start, line, col, end, end_line, end_col)
+    o.push("test", test_node)
+    o.push("consequent", consequent)
+    o.push("alternate", alternate)
+    p.last_paren = false
+    o.finish()
+}
+
+priv fn parse_assignment(mut p: Parser) -> std.json.Value fails { DslFail } {
+    enter_depth(mut p)?
+    let node = parse_assignment_inner(mut p)?
+    leave_depth(mut p)
+    node
+}
+
+priv fn parse_assignment_inner(mut p: Parser) -> std.json.Value fails { DslFail } {
+    let left = parse_conditional(mut p)?
+    if tok_is_punct(p, "=>") { fail closure_fail(p) }
+    if !is_assign_op(p) { return left }
+    if !(jtype(left) == "Identifier" || jtype(left) == "MemberExpression") {
+        fail fail_node(left, "Invalid left-hand side in assignment", "")
+    }
+    let op = p.tok.text.clone()
+    p.bump()?
+    let right = parse_assignment(mut p)?
+    let end = node_end(right)
+    let end_line = node_end_line(right)
+    let end_col = node_end_col(right)
+    let o = node_header("AssignmentExpression", node_start(left), node_line(left), node_col(left), end, end_line, end_col)
+    o.push("operator", jstr(op))
+    o.push("left", left)
+    o.push("right", right)
+    p.last_paren = false
+    o.finish()
+}
+
+pub fn parse(source: str) -> Result<std.json.Value, str> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return .Err(render_fail(mk_fail(1, 1, "Source exceeds 32768 byte limit", "")))
+    }
+    let src = source.replace("\r\n", "\n").replace("\r", "\n")
+    try {
+        let p = parser_init(src)?
+        let prog = parse_program(mut p)?
+        .Ok(prog)
+    } catch { e => .Err(render_fail(e)) }
+}

@@ -1,0 +1,770 @@
+namespace preflight
+
+pub const MAX_SECTION_BARS: u64 = 1024
+pub const MAX_INTENTS: u64 = 256
+pub const MAX_TICK: u64 = 268435455
+pub const MAX_SAFE_INTEGER_F64: f64 = 9007199254740991.0
+
+priv struct RuleMeta {
+    id: str,
+    tools: Vec<str>,
+    metric: str,
+    unit: str,
+    comparison: str,
+    threshold: f64,
+    minimum_mean_db: Option<f64>,
+    minimum_prominence_db: Option<f64>,
+    minimum_signal_dbfs: Option<f64>,
+    minimum_relative_db: Option<f64>,
+    reason: str,
+    check: str,
+}
+
+priv struct SectionStart {
+    bar: u64,
+    role: Option<str>,
+}
+
+priv fn split_tools(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= text.len() {
+        if i == text.len() || text.byte(i) == 44u8 {
+            out.push(text[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn mk_rule(id: str, tools: str, metric: str, unit: str, comparison: str, threshold: f64, reason: str, check: str) -> RuleMeta {
+    RuleMeta {
+        id: id.clone(),
+        tools: split_tools(tools),
+        metric: metric.clone(),
+        unit: unit.clone(),
+        comparison: comparison.clone(),
+        threshold: threshold,
+        minimum_mean_db: .None,
+        minimum_prominence_db: .None,
+        minimum_signal_dbfs: .None,
+        minimum_relative_db: .None,
+        reason: reason.clone(),
+        check: check.clone(),
+    }
+}
+
+priv fn all_rules() -> Vec<RuleMeta> {
+    let rules: Vec<RuleMeta> = []
+    rules.push(mk_rule("impact.gap", "impact,review", "gapMs", "ms", ">=", 50.0, "A quiet run (below gapThresholdDbfs = max(-60, active baseline RMS - 20 dB)) ends at the boundary and inflates raw downbeat deltas.", "Judge sustained change with baseline.full.barLiftDb, not downbeat.full.deltaDb."))
+    rules.push(mk_rule("impact.noBaseline", "impact,review", "baseline.full.before", "RMS dBFS", "<", std.f64.NEG_INFINITY, "The baseline window has no measurable signal.", "Increase baselineBars or check the audioStartBar alignment."))
+    rules.push(mk_rule("impact.silentDestination", "impact,review", "bars.full.after", "RMS dBFS", "<", std.f64.NEG_INFINITY, "The destination bar is digital silence.", "Check routing, mutes and the WAV range; silence may be intended."))
+    rules.push(mk_rule("impact.noBarLift", "impact,review", "bars.full.deltaDb", "dB", "<=", 0.0, "The destination bar is no louder than the preceding bar.", "If a lift was intended, compare arrangement density and contribution; otherwise pass an intent."))
+    rules.push(mk_rule("impact.noAttackLift", "impact,review", "downbeat.full.deltaDb", "dB", "<=", 0.0, "The 30 ms after the downbeat is no louder than the 55 ms before it.", "Check the downbeat hit, pre-boundary tails and sidechain timing."))
+    rules.push(mk_rule("impact.noBassAttackLift", "impact,review", "downbeat.low.deltaDb", "dB", "<=", 0.0, "Below 120 Hz the downbeat does not rise over the preceding 55 ms.", "Check bass tails, buildup low end and kick/bass entries."))
+    rules.push(mk_rule("impact.liftExpected", "impact,review", "baseline.full.barLiftDb", "dB", "<=", 0.0, "Intent lift: the destination bar is not louder than the active baseline.", "Add energy, density or register, or reconsider the intent."))
+    rules.push(mk_rule("impact.liftAttackExpected", "impact,review", "baseline.full.attackLiftDb", "dB", "<=", 0.0, "Intent lift: the downbeat attack is not louder than the active baseline.", "Check the entrance hit and pre-boundary tails."))
+    rules.push(mk_rule("impact.contrastExpected", "impact,review", "maxBandChangeDb", "dB", "|x|<", 1.5, "Intent contrast: no band (full, low, mid, high) changes by at least the threshold against the active baseline.", "Change level, register, density or spectrum at the boundary, or use arrangement to compare parts."))
+    rules.push(mk_rule("impact.reductionExpected", "impact,review", "baseline.full.barLiftDb", "dB", ">", -1.0, "Intent reduction/breakdown: the destination bar is not at least 1 dB quieter than the active baseline.", "Thin the arrangement or lower levels if a reduction was intended; check that the right bar was selected."))
+    rules.push(mk_rule("impact.sustainExpected", "impact,review", "baseline.full.barLiftDb", "dB", "|x|>=", 3.0, "Intent sustain: the level jumps across the boundary although continuity was intended.", "Check for unintended entries, exits or automation steps at this bar."))
+    rules.push(mk_rule("impact.releaseExpected", "impact,review", "baseline.full.barLiftDb", "dB", ">", 1.5, "Intent release: energy rises after the boundary instead of easing or holding.", "Check for an unintended entrance or fader step; a release may still keep its downbeat."))
+    rules.push(mk_rule("master.peakGainReduction", "master", "gainReduction.maxDb", "dB", ">", 6.0, "The limiter's largest block gain reduction is high; peaks may flatten audibly.", "Audition the loudest passage; lower targetLufs or reduce the peak sources before the limiter."))
+    rules.push(RuleMeta { minimum_mean_db: .Some(2.0), ..mk_rule("master.sustainedLimiting", "master", "gainReduction.activeShare", "share", ">=", 0.5, "The limiter reduces gain (>0.1 dB) in at least half of all render blocks while mean reduction is at least 2 dB.", "Compare with a lower target or with bus compression earlier; listen for pumping and lost punch.") })
+    rules.push(RuleMeta { minimum_mean_db: .Some(3.0), ..mk_rule("master.sustainedCompression", "master", "compressor.activeShare", "share", ">=", 0.5, "A master-chain compressor reduces gain in at least half of the blocks while mean reduction is at least 3 dB.", "Check threshold, ratio and release; confirm the density is deliberate.") })
+    rules.push(mk_rule("master.crestLoss", "master", "crestLossDb", "dB", ">=", 3.0, "Whole-signal crest factor (sample peak minus RMS) fell by at least the threshold from premaster to master.", "Audition drums and accents before and after; the loss may be acceptable for the material."))
+    rules.push(mk_rule("master.transientLoss", "master", "transientLossDb.median", "dB", ">=", 2.0, "In the most transient premaster windows, the local peak-to-RMS ratio fell by at least the threshold after mastering.", "Audition the listed windows; lower targetLufs, raise the ceiling or shape transients before the limiter."))
+    rules.push(mk_rule("master.tonalShift", "master", "centroid.ratio - 1", "ratio", "|x|>=", 0.1, "Spectral centroid moved by at least 10% between premaster and master (|ratio - 1|).", "Check saturation or EQ on the master chain."))
+    rules.push(mk_rule("translation.cancelled", "translation,review", "rmsDbfs", "RMS dBFS", "<", std.f64.NEG_INFINITY, "The playback profile cancels the signal to digital silence.", "Check polarity and mid/side processing."))
+    rules.push(RuleMeta { minimum_prominence_db: .Some(12.0), ..mk_rule("translation.monoTone", "mix,master,translation,review", "sustainedToneDbfs", "RMS dBFS", ">=", -20.0, "A sustained narrow peak exceeds the level and local prominence thresholds. A solo can do this intentionally.", "Compare the named frequency and window at matched level. Check source dynamics and doubling before changing the master.") })
+    rules.push(mk_rule("translation.loss", "translation,review", "levelChangeDb", "dB", "<", -6.0, "Unmatched RMS falls by more than the threshold under this playback profile.", "Compare the foreground with audition on the same profile; loss outside the playback band can be intentional."))
+    rules.push(RuleMeta { minimum_signal_dbfs: .Some(-60.0), minimum_relative_db: .Some(-30.0), ..mk_rule("translation.monoBass", "translation,review", "monoBassLossDb", "dB", "<", -6.0, "Below 120 Hz, mono fold-down falls by more than the threshold while original bass exceeds the level gate; broadband RMS can still pass.", "Check polarity and stereo processing below 120 Hz; sum bass and kick to mono and compare phase.") })
+    rules.push(mk_rule("masking.directional", "masking", "atRiskShare", "share", ">=", 0.25, "At least a quarter of the target's ERB-band energy sits below the estimated masked threshold of the other part.", "Check the more exposed part with contribution; consider register, timing or spectral separation."))
+    rules.push(mk_rule("masking.similarity", "masking", "similarity", "0..1", ">=", 0.35, "Normalized spectral overlap while both parts sound is high.", "Check separation by ear; overlap is not proof of masking."))
+    rules.push(mk_rule("audibility.masked", "audibility,contribution,vocalSpace", "atRiskShare", "share", ">=", 0.75, "Most of the target energy is below the estimated masking threshold.", "Compare the most and least masked windows. Check timing, overlapping registers and downstream gain."))
+    rules.push(mk_rule("audibility.quiet", "audibility,contribution,vocalSpace", "relativeToRestDb", "dB", "<", -24.0, "The target is quiet relative to the remaining signal.", "Check send and track level during an active phrase. A quiet part in an open register can still be audible."))
+    rules.push(mk_rule("review.dcOffset", "review", "channelMean", "linear", "|x|>=", 0.005, "A channel mean departs from zero.", "Probe excitation, waveshaping and releases; remove DC at its source."))
+    rules.push(mk_rule("review.headroom", "review", "truePeakDbtp", "dBTP", ">", 0.0, "True peak exceeds 0 dBTP.", "Check loud inserts and gain staging before setting a delivery ceiling."))
+    rules.push(mk_rule("review.lowConcentration", "review", "lowShare", "share", ">=", 0.75, "Most spectral power sits below 250 Hz.", "Check band leaders and upper partials of the foreground; may be deliberate."))
+    rules.push(mk_rule("review.sharedStereo", "review", "correlation", "-1..1", ">=", 0.9, "The two channels are strongly correlated.", "A centered mix can be intentional; compare against mono if width matters."))
+    rules.push(mk_rule("reference.toneBand", "reference,review", "tone.bands.smoothedDeltaDb", "dB", "|x|>=", 2.5, "A run of 1/3-octave bands differs from the reference by at least the threshold (level-normalized, 3-tap smoothed); reported as an EQ hint.", "Find the source layers in that range with mix.bandLeaders before equalizing; keep the difference if it is the intent of this mix."))
+    rules.push(mk_rule("reference.toneBandStrong", "reference,review", "eqHint.measuredDeltaDb", "dB", "|x|>=", 5.0, "The mean band difference of an EQ hint is large; the finding is raised from context to investigate.", "Audition the range against the reference at matched loudness."))
+    rules.push(mk_rule("reference.plr", "reference,review", "dynamics.deltaPlrDb", "dB", "|x|>=", 1.5, "Peak-to-loudness ratio (true peak - integrated LUFS) differs from the reference by at least the threshold.", "Compare limiter and bus-compressor gain reduction, and transients, before changing loudness."))
+    rules.push(mk_rule("reference.plrDense", "reference,review", "dynamics.deltaPlrDb", "dB", "<=", -3.0, "The mix is markedly denser (lower PLR) than the reference; the finding is raised to investigate.", "Check limiter gain reduction and transient loss with master and transients."))
+    rules.push(mk_rule("reference.subCorrelation", "reference,review", "stereo.zones.sub.correlation", "-1..1", "<", 0.85, "Below 120 Hz the channels are not strongly correlated (one of two width conditions).", "Check mono translation of bass and kick."))
+    rules.push(mk_rule("reference.subSideToMid", "reference,review", "stereo.zones.sub.sideToMidDb", "dB", ">", -12.0, "Below 120 Hz side energy is within the threshold of mid energy (one of two width conditions).", "Check for stereo widening, chorus or panned low parts."))
+    rules.push(mk_rule("reference.subWiderThanRef", "reference,review", "stereo.zones.sub.deltaCorrelation", "-1..1", "<", -0.1, "Below 120 Hz the mix correlation is lower than the reference by more than the threshold. Required together with a width condition.", "Compare the sub range of both files in mono."))
+    rules.push(mk_rule("reference.subOutOfPhase", "reference,review", "stereo.zones.sub.correlation", "-1..1", "<", 0.5, "Sub correlation is low enough that mono playback can cancel bass; a triggered sub-width finding is raised to repair.", "Sum the sub range to mono and check polarity with phase."))
+    rules.push(mk_rule("reference.zoneWidth", "reference,review", "stereo.zones.deltaSideToMidDb", "dB", "|x|>=", 6.0, "Side/mid ratio in a zone above 120 Hz differs from the reference by at least the threshold.", "Compare pan pairs, wideners and the room return in this range by ear."))
+    rules.push(mk_rule("reference.arcContrast", "reference,review", "arc.deltaContrastDb", "dB", "|x|>=", 3.0, "The spread of the 16-point short-term loudness arc differs from the reference by at least the threshold.", "Compare section energy with fingerprint; a different arc is a structural choice, not an error."))
+    rules.push(mk_rule("reference.arcShape", "reference,review", "arc.envelopeCorrelation", "-1..1", "<", 0.3, "The normalized-time loudness envelopes of mix and reference are weakly correlated.", "Different forms produce different arcs; compare only if the forms are meant to match."))
+    rules.push(mk_rule("vocal.sibilance", "vocal,review", "sibilance.peakIndexDb", "dB", ">", -6.0, "A 4-10 kHz frame exceeds the voiced-body reference by more than the threshold (overridable with sibilanceThresholdDb).", "Try stock.deesser with the suggested settings in listen mode, or automate the sibilant syllables."))
+    rules.push(mk_rule("vocal.sibilanceStrong", "vocal,review", "sibilance.peakIndexDb", "dB", ">=", 6.0, "The strongest sibilant burst is well above the voiced body; the finding is raised to repair.", "Audition the listed events; check that de-essing does not lisp the consonants."))
+    rules.push(mk_rule("vocal.maskedBand", "vocal,review", "intelligibility.band.maskedShare", "share", ">=", 0.5, "Within 1-5 kHz, at least half of a band's vocal energy (bands with >= 3% of vocal energy) sits below the bed's masking threshold.", "Carve the bed at the listed frequencies (dynamic EQ keyed by the vocal) or move the competing part."))
+    rules.push(mk_rule("vocal.maskedShare", "vocal,review", "intelligibility.maskedShare", "share", ">=", 0.5, "At least half of all 1-5 kHz vocal energy is masked; the finding is raised to investigate.", "Confirm with contribution and masking on the vocal track."))
+    rules.push(mk_rule("vocal.unvoiced", "vocal,review", "pitch.voicedRatio", "share", "<", 0.2, "Few active frames are pitched; pitch metrics are unreliable.", "The stem may be spoken, whispered, heavily effected or not a lead vocal."))
+    rules.push(mk_rule("vocal.pitchDrift", "vocal,review", "pitch.driftCentsPerSecond", "cents/s", ">=", 15.0, "The median slope of sustained voiced runs is high.", "Compare against the intended melody; scoops and slides also read as drift."))
+    rules.push(mk_rule("vocal.pitchSpread", "vocal,review", "pitch.stabilityCents", "cents", ">=", 30.0, "The median spread of sustained voiced runs is wide.", "Compare against the intended melody; vibrato and ornaments widen the spread."))
+    rules.push(mk_rule("section.setupPeak", "section,review", "peakDbfs", "dBFS", ">", -1.0, "A section judged as setup (intro/breakdown/outro/interlude role, a quiet intent or expectLift:false) peaks near full scale.", "Check which element peaks; headroom here leaves room for later lifts. A loud setup can be deliberate."))
+    rules.push(mk_rule("section.liftLoudness", "section,review", "deltaLufs", "LU", "<", 1.0, "A section expected to lift is less than the threshold louder than the comparison section (one of three lift axes).", "Add level or density, or mark the plateau with expectLift:false or an intent."))
+    rules.push(mk_rule("section.liftBrightness", "section,review", "centroidRatio - 1", "ratio", "<", 0.05, "A section expected to lift is less than 5% brighter (spectral centroid) than the comparison section (one of three lift axes).", "Consider brighter or denser upper parts if a lift was intended."))
+    rules.push(mk_rule("section.liftWidth", "section,review", "deltaSideToMidDb", "dB", "<", 1.0, "A section expected to lift is less than the threshold wider (side/mid) than the comparison section (one of three lift axes).", "Consider wider layers if a lift was intended; width is optional."))
+    rules.push(mk_rule("section.prepBuild", "section,review", "lastQuarterMinusFirstQuarterDb", "dB", "<", 1.0, "Before a section expected to lift, level rises by less than the threshold from the first to the last quarter (one of two preparation cues).", "A ramp (filter, level, density) is one way to prepare; a deliberate pull-back is another."))
+    rules.push(mk_rule("section.prepPullback", "section,review", "lastTenthMinusSectionDb", "dB", ">", -6.0, "Before a section expected to lift, the final tenth does not drop by the threshold below the section level (one of two preparation cues).", "If a flat approach is intended, set intent sustain or expectLift:false on the next section."))
+    rules
+}
+
+priv fn json_str(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+priv fn json_num(value: f64) -> std.json.Value {
+    if !std.f64.is_finite(value) { return .Null }
+    if value == 0.0 { return std.json.Value.from_i64(0) }
+    if std.f64.trunc(value) == value && value >= -MAX_SAFE_INTEGER_F64 && value <= MAX_SAFE_INTEGER_F64 {
+        return std.json.Value.from_i64(value.to_i64())
+    }
+    std.json.Value.from_f64(value)
+}
+
+priv fn push_optional_num(mut out: std.json.ObjectBuilder, key: str, value: Option<f64>) {
+    match value {
+        .Some(v) => out.push(key, json_num(v)),
+        .None => {}
+    }
+}
+
+priv fn rule_json(r: RuleMeta) -> std.json.Value {
+    let out = std.json.object()
+    if r.id == "translation.monoBass" {
+        push_optional_num(mut out, "minimumRelativeDb", r.minimum_relative_db)
+    }
+    out.push("id", json_str(r.id.clone()))
+    let tool_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for tool in r.tools {
+        tool_items.push(json_str(tool.clone()))
+    }
+    out.push("tools", .List { items: move tool_items })
+    out.push("metric", json_str(r.metric.clone()))
+    out.push("unit", json_str(r.unit.clone()))
+    out.push("comparison", json_str(r.comparison.clone()))
+    if std.f64.is_finite(r.threshold) {
+        out.push("threshold", json_num(r.threshold))
+    } else {
+        out.push("threshold", .Null)
+    }
+    out.push("reason", json_str(r.reason.clone()))
+    out.push("check", json_str(r.check.clone()))
+    push_optional_num(mut out, "minimumMeanDb", r.minimum_mean_db)
+    push_optional_num(mut out, "minimumProminenceDb", r.minimum_prominence_db)
+    push_optional_num(mut out, "minimumSignalDbfs", r.minimum_signal_dbfs)
+    if r.id != "translation.monoBass" {
+        push_optional_num(mut out, "minimumRelativeDb", r.minimum_relative_db)
+    }
+    if !std.f64.is_finite(r.threshold) {
+        out.push("condition", json_str("no measurable signal"))
+    }
+    out.finish()
+}
+
+pub fn rules(args: std.json.Value) -> Result<std.json.Value, str> {
+    let tool: Option<str> = match args {
+        .Null => .None,
+        .Str { value } => if value.len() > 0 { .Some(value.clone()) } else { .None },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let last_i: u64 = 0
+            let has_tool: bool = false
+            for i in 0..n {
+                if keys.get(i) == "tool" {
+                    has_tool = true
+                    last_i = i
+                } else {
+                    return .Err("INVALID_ARGUMENT: rules accepts only the optional tool field")
+                }
+            }
+            if has_tool {
+                match values.get(last_i) {
+                    .Str { value } => if value.len() > 0 { .Some(value.clone()) } else { .None },
+                    _ => return .Err("INVALID_ARGUMENT: rules tool must be a string"),
+                }
+            } else {
+                .None
+            }
+        },
+        _ => return .Err("INVALID_ARGUMENT: rules accepts optional tool string"),
+    }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for r in move all_rules() {
+        let keep: bool = match tool {
+            .Some(name) => {
+                let hit: bool = false
+                for t in r.tools {
+                    if t == name { hit = true }
+                }
+                hit
+            },
+            .None => true,
+        }
+        if keep { items.push(rule_json(r)) }
+    }
+    .Ok(.List { items: move items })
+}
+
+pub fn blocked(assessment: std.json.Value) -> bool {
+    match assessment {
+        .Bool { value } => !value,
+        .Object { .. } => {
+            let keys: [str; 2] = ["ok", "pass"]
+            for key in keys {
+                match assessment.get_view(key) {
+                    .Some(v) => if v is .Bool { value: false } { return true },
+                    .None => {}
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn member_opt(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = n
+            while i > 0 {
+                i -= 1
+                if keys.get(i) == key { return .Some(values.get(i).clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn shown_json(value: Option<std.json.Value>) -> str {
+    match value {
+        .Some(v) => v.encode(),
+        .None => "undefined",
+    }
+}
+
+priv fn quoted_str(text: str) -> str {
+    json_str(text.clone()).encode()
+}
+
+priv fn parse_digits(text: str) -> Option<u64> {
+    if text.len() == 0 { return .None }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        if n > 900719925474099u64 { return .None }
+        n = n * 10u64 + (b - 48u8).to_u64()
+        if n > 9007199254740991u64 { return .None }
+    }
+    .Some(n)
+}
+
+priv fn safe_bar_number(value: std.json.Value) -> Option<u64> {
+    match value.as_f64() {
+        .Some(x) => if std.f64.is_finite(x) && std.f64.trunc(x) == x && x >= 0.0 && x <= MAX_SAFE_INTEGER_F64 {
+            .Some(x.to_u64())
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_bar_candidate(value: std.json.Value) -> Option<u64> {
+    match value {
+        .Number { .. } => safe_bar_number(value),
+        .Str { value: text } => parse_digits(text),
+        _ => .None,
+    }
+}
+
+priv fn intent_error(where: str, shown: str) -> Result<str, str> {
+    .Err("BAD_INTENT: ${where} must be one of lift, contrast, reduction, sustain, release, breakdown; got ${shown}")
+}
+
+priv fn parse_intent_value(value: Option<std.json.Value>, where: str) -> Result<str, str> {
+    match value {
+        .Some(v) => match v {
+            .Str { value: text } => {
+                let key: str = text.trim().lower()
+                if key == "lift" || key == "contrast" || key == "reduction" || key == "sustain" || key == "release" {
+                    return .Ok(key)
+                }
+                if key == "breakdown" { return .Ok("reduction") }
+                intent_error(where, v.encode())
+            },
+            _ => intent_error(where, v.encode()),
+        },
+        .None => intent_error(where, "undefined"),
+    }
+}
+
+priv fn set_intent(mut bars: Vec<u64>, mut intents: Vec<str>, bar: u64, intent: str) {
+    for i in 0..bars.len() {
+        if bars[i] == bar {
+            intents[i] = intent.clone()
+            return
+        }
+    }
+    bars.push(bar)
+    intents.push(intent.clone())
+}
+
+priv fn js_array_index(key: str) -> Option<u64> {
+    if key.len() == 0 { return .None }
+    if key.len() > 1 && key.byte(0) == 48u8 { return .None }
+    match parse_digits(key) {
+        .Some(n) => if n <= 4294967294u64 { .Some(n) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn intents_json(mut bars: Vec<u64>, mut intents: Vec<str>) -> std.json.Value {
+    let n: u64 = bars.len()
+    let a: u64 = 1
+    while a < n {
+        let b: u64 = a
+        while b > 0 {
+            if bars[b - 1] > bars[b] {
+                let tmp_bar: u64 = bars[b - 1]
+                bars[b - 1] = bars[b]
+                bars[b] = tmp_bar
+                let tmp_intent: str = intents[b - 1].clone()
+                intents[b - 1] = intents[b].clone()
+                intents[b] = tmp_intent
+                b -= 1
+            } else {
+                break
+            }
+        }
+        a += 1
+    }
+    let out = std.json.object()
+    for i in 0..bars.len() {
+        let key: str = "${bars[i]}"
+        out.push(key, json_str(intents[i].clone()))
+    }
+    out.finish()
+}
+
+priv fn parse_intents_value(value: std.json.Value) -> Result<std.json.Value, str> {
+    match value {
+        .List { items } => {
+            let count: u64 = items.len()
+            if count > MAX_INTENTS { return .Err("BAD_INTENT: sectionIntents accepts at most 256 bars") }
+            let bars: Vec<u64> = []
+            let intents: Vec<str> = []
+            for i in 0..count {
+                let row: std.json.Value = items.get(i)
+                let bar_value: Option<std.json.Value> = match row.clone() {
+                    .Object { .. } => member_opt(row.clone(), "bar"),
+                    _ => .None,
+                }
+                let bar: Option<u64> = match bar_value.clone() {
+                    .Some(v) => parse_bar_candidate(v),
+                    .None => .None,
+                }
+                let bar_num: u64 = match bar {
+                    .Some(b) => if b >= 2 { b } else {
+                        return .Err("BAD_INTENT: sectionIntents bar ${shown_json(bar_value)} must be an integer >= 2 (a transition into that bar)")
+                    },
+                    .None => return .Err("BAD_INTENT: sectionIntents bar ${shown_json(bar_value)} must be an integer >= 2 (a transition into that bar)"),
+                }
+                let intent_opt: Option<std.json.Value> = match row.clone() {
+                    .Object { .. } => member_opt(row.clone(), "intent"),
+                    _ => .None,
+                }
+                let where: str = "sectionIntents[${bar_num}]"
+                let intent: str = parse_intent_value(intent_opt, where)?
+                set_intent(mut bars, mut intents, bar_num, intent)
+            }
+            .Ok(intents_json(mut bars, mut intents))
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ukeys: Vec<str> = []
+            let uvals: Vec<std.json.Value> = []
+            for i in 0..n {
+                let k: str = keys.get(i)
+                let v: std.json.Value = values.get(i)
+                let hit: bool = false
+                for j in 0..ukeys.len() {
+                    if ukeys[j] == k {
+                        uvals[j] = v.clone()
+                        hit = true
+                        break
+                    }
+                }
+                if !hit {
+                    ukeys.push(k.clone())
+                    uvals.push(v.clone())
+                }
+            }
+            if ukeys.len() > MAX_INTENTS { return .Err("BAD_INTENT: sectionIntents accepts at most 256 bars") }
+            let bars: Vec<u64> = []
+            let intents: Vec<str> = []
+            let idx_values: Vec<u64> = []
+            let idx_pos: Vec<u64> = []
+            let rest_pos: Vec<u64> = []
+            for i in 0..ukeys.len() {
+                let k: str = ukeys[i].clone()
+                match js_array_index(k) {
+                    .Some(idx) => {
+                        idx_values.push(idx)
+                        idx_pos.push(i)
+                        let a: u64 = idx_values.len() - 1
+                        let b: u64 = a
+                        while b > 0 {
+                            if idx_values[b - 1] > idx_values[b] {
+                                idx_values.swap(b - 1, b)
+                                idx_pos.swap(b - 1, b)
+                                b -= 1
+                            } else {
+                                break
+                            }
+                        }
+                    },
+                    .None => rest_pos.push(i),
+                }
+            }
+            let order: Vec<u64> = idx_pos
+            for p in rest_pos {
+                order.push(p)
+            }
+            for p in order {
+                let k: str = ukeys[p].clone()
+                let shown: str = quoted_str(k.clone())
+                let parsed: Option<u64> = parse_digits(k.clone())
+                let bar_num: u64 = match parsed {
+                    .Some(b) => if b >= 2 { b } else {
+                        return .Err("BAD_INTENT: sectionIntents bar ${shown} must be an integer >= 2 (a transition into that bar)")
+                    },
+                    .None => return .Err("BAD_INTENT: sectionIntents bar ${shown} must be an integer >= 2 (a transition into that bar)"),
+                }
+                let where: str = "sectionIntents[${bar_num}]"
+                let intent: str = parse_intent_value(.Some(uvals[p].clone()), where)?
+                set_intent(mut bars, mut intents, bar_num, intent)
+            }
+            .Ok(intents_json(mut bars, mut intents))
+        },
+        _ => .Err("BAD_INTENT: sectionIntents must be an object like {\"21\":\"breakdown\"}"),
+    }
+}
+
+priv fn is_known_arg(name: str) -> bool {
+    for known in ["session", "revision", "source", "fromBar", "untilBar", "againstBar", "sectionBars", "detailed", "audio", "textOnly", "reference", "vocal", "bed", "format", "summaryOnly", "includeDawproject", "quietSection", "intent", "bar", "profile"] {
+        if name == known { return true }
+    }
+    false
+}
+
+pub fn intents(args: std.json.Value) -> Result<std.json.Value, str> {
+    match args {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let has_section: bool = false
+            let section_value: std.json.Value = .Null
+            let has_known: bool = false
+            let has_numeric: bool = false
+            for i in 0..n {
+                let k: str = keys.get(i)
+                if k == "sectionIntents" {
+                    has_section = true
+                    section_value = values.get(i).clone()
+                } else if parse_digits(k) is .Some(_) {
+                    has_numeric = true
+                } else if is_known_arg(k) {
+                    has_known = true
+                }
+            }
+            if has_section {
+                if has_numeric {
+                    return .Err("BAD_INTENT: sectionIntents cannot mix a sectionIntents field with bar keys")
+                }
+                return parse_intents_value(section_value)
+            }
+            if !has_numeric && has_known {
+                return .Ok(std.json.object().finish())
+            }
+            parse_intents_value(.Object { keys: keys.clone(), values: values.clone() })
+        },
+        other => parse_intents_value(other),
+    }
+}
+
+priv fn current_section_role(value: std.json.Value) -> Option<str> {
+    match value {
+        .Object { .. } => match member_opt(value, "role") {
+            .Some(.Str { value: role }) => .Some(role),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn valid_role(role: str) -> bool {
+    if role.len() < 1 || role.len() > 64 { return false }
+    let first: u8 = role.byte(0)
+    if first < 97u8 || first > 122u8 { return false }
+    for i in 1..role.len() {
+        let b: u8 = role.byte(i)
+        let ok: bool = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn section_bar_error(total_bars: u64) -> str {
+    "sectionBars must start at 1 and increase through bar ${total_bars} (max 1024 starts)"
+}
+
+priv fn normalize_section_bars(raw: std.json.Value, total_bars: u64) -> Result<Vec<SectionStart>, str> {
+    let items: buf<std.json.Value> = match raw {
+        .List { items } => items,
+        _ => return .Err(section_bar_error(total_bars)),
+    }
+    let count: u64 = items.len()
+    if count == 0 || count > MAX_SECTION_BARS { return .Err(section_bar_error(total_bars)) }
+    let out: Vec<SectionStart> = []
+    for i in 0..count {
+        let row: std.json.Value = items.get(i)
+        let bar: Option<u64> = match row.clone() {
+            .Number { .. } => safe_bar_number(row.clone()),
+            .Object { .. } => match member_opt(row.clone(), "bar") {
+                .Some(v) => match v {
+                    .Number { .. } => safe_bar_number(v),
+                    _ => .None,
+                },
+                .None => .None,
+            },
+            _ => .None,
+        }
+        let bar_num: u64 = match bar {
+            .Some(b) => b,
+            .None => return .Err(section_bar_error(total_bars)),
+        }
+        if bar_num < 1 || bar_num > total_bars { return .Err(section_bar_error(total_bars)) }
+        if i > 0 && bar_num <= out[i - 1].bar { return .Err(section_bar_error(total_bars)) }
+        let role: Option<str> = current_section_role(row)
+        match role {
+            .Some(r) => if !valid_role(r.clone()) {
+                return .Err("sectionBars role must match ^[a-z][a-z0-9-]{0,63}$, got ${quoted_str(r)}")
+            },
+            .None => {}
+        }
+        out.push(SectionStart { bar: bar_num, role: role })
+    }
+    if out[0].bar != 1 { return .Err(section_bar_error(total_bars)) }
+    .Ok(out)
+}
+
+priv fn parse_total_bars(value: std.json.Value) -> Result<u64, str> {
+    match value.as_f64() {
+        .Some(x) => if std.f64.is_finite(x) && std.f64.trunc(x) == x && x >= 1.0 && x <= MAX_TICK.to_f64() {
+            .Ok(x.to_u64())
+        } else {
+            .Err("INVALID_ARGUMENT: totalBars must be an integer in 1..${MAX_TICK}")
+        },
+        .None => .Err("INVALID_ARGUMENT: totalBars must be an integer in 1..${MAX_TICK}"),
+    }
+}
+
+pub fn section_ranges(args: std.json.Value) -> Result<std.json.Value, str> {
+    let raw_bars: Option<std.json.Value> = .None
+    let total_value: Option<std.json.Value> = .None
+    match args {
+        .List { .. } => raw_bars = .Some(args.clone()),
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i)
+                if k == "sectionBars" {
+                    if raw_bars is .Some(_) { return .Err("CONFLICT: duplicate sectionBars field") }
+                    raw_bars = .Some(values.get(i).clone())
+                } else if k == "bars" {
+                    if raw_bars is .Some(_) { return .Err("CONFLICT: provide sectionBars or bars, not both") }
+                    raw_bars = .Some(values.get(i).clone())
+                } else if k == "totalBars" {
+                    total_value = .Some(values.get(i).clone())
+                }
+            }
+        },
+        _ => return .Err("INVALID_ARGUMENT: section_ranges expects sectionBars list or args object"),
+    }
+    let bars_value: std.json.Value = match raw_bars {
+        .Some(v) => v,
+        .None => return .Err("INVALID_ARGUMENT: sectionBars is required"),
+    }
+    let total_bars: u64 = match total_value {
+        .Some(v) => parse_total_bars(v)?,
+        .None => MAX_TICK,
+    }
+    let starts: Vec<SectionStart> = normalize_section_bars(bars_value, total_bars)?
+    let ranges: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..starts.len() {
+        let out = std.json.object()
+        out.push("fromBar", std.json.Value.from_u64(starts[i].bar))
+        let until: u64 = if i + 1 < starts.len() { starts[i + 1].bar } else { total_bars + 1 }
+        out.push("untilBar", std.json.Value.from_u64(until))
+        match starts[i].role {
+            .Some(role) => out.push("role", json_str(role.clone())),
+            .None => {}
+        }
+        ranges.push(out.finish())
+    }
+    .Ok(.List { items: move ranges })
+}
+
+priv fn priority_code(value: Option<std.json.Value>) -> u8 {
+    match value {
+        .Some(v) => match v.as_str() {
+            .Some(text) => match text {
+                "repair" => 1u8,
+                "investigate" => 2u8,
+                "context" => 3u8,
+                _ => 0u8,
+            },
+            .None => 0u8,
+        },
+        .None => 0u8,
+    }
+}
+
+priv fn push_finding(value: std.json.Value, mut priorities: Vec<u8>, mut values: Vec<std.json.Value>) -> Result<(), str> {
+    match value {
+        .Object { .. } => {
+            let priority_value: Option<std.json.Value> = member_opt(value.clone(), "priority")
+            let code: u8 = priority_code(priority_value.clone())
+            if code == 0 {
+                return .Err("BAD_FINDING: finding priority must be repair, investigate or context; got ${shown_json(priority_value)}")
+            }
+            priorities.push(code)
+            values.push(value.clone())
+            .Ok(())
+        },
+        _ => .Err("BAD_FINDING: finding must be an object with priority"),
+    }
+}
+
+priv fn has_report_shape(report: std.json.Value) -> bool {
+    if member_opt(report.clone(), "findings") is .Some(_) { return true }
+    if member_opt(report.clone(), "reference") is .Some(_) { return true }
+    if member_opt(report.clone(), "vocal") is .Some(_) { return true }
+    if member_opt(report.clone(), "report") is .Some(_) { return true }
+    if member_opt(report.clone(), "lists") is .Some(_) { return true }
+    false
+}
+
+priv fn collect_list(items: buf<std.json.Value>, mut priorities: Vec<u8>, mut values: Vec<std.json.Value>) -> Result<(), str> {
+    let n: u64 = items.len()
+    for i in 0..n {
+        let item: std.json.Value = items.get(i)
+        match item.clone() {
+            .List { items: nested } => collect_list(nested, mut priorities, mut values)?,
+            .Object { .. } => {
+                if member_opt(item.clone(), "priority") is .Some(_) {
+                    push_finding(item, mut priorities, mut values)?
+                } else if has_report_shape(item.clone()) {
+                    collect_report_object(item, mut priorities, mut values)?
+                } else {
+                    push_finding(item, mut priorities, mut values)?
+                }
+            },
+            _ => return .Err("BAD_FINDING: finding must be an object with priority"),
+        }
+    }
+    .Ok(())
+}
+
+priv fn collect_nested(container: std.json.Value, mut priorities: Vec<u8>, mut values: Vec<std.json.Value>) -> Result<(), str> {
+    match container {
+        .Null => .Ok(()),
+        .List { items } => collect_list(items, mut priorities, mut values),
+        .Object { .. } => collect_report_object(container, mut priorities, mut values),
+        _ => .Err("INVALID_ARGUMENT: nested report must hold findings"),
+    }
+}
+
+priv fn collect_report_object(report: std.json.Value, mut priorities: Vec<u8>, mut values: Vec<std.json.Value>) -> Result<(), str> {
+    if member_opt(report.clone(), "priority") is .Some(_) {
+        return push_finding(report, mut priorities, mut values)
+    }
+    let has_any: bool = false
+    match member_opt(report.clone(), "findings") {
+        .Some(f) => {
+            has_any = true
+            match f {
+                .List { items } => collect_list(items, mut priorities, mut values)?,
+                _ => return .Err("INVALID_ARGUMENT: report findings must be a list"),
+            }
+        },
+        .None => {}
+    }
+    match member_opt(report.clone(), "reference") {
+        .Some(ref_report) => {
+            has_any = true
+            collect_nested(ref_report, mut priorities, mut values)?
+        },
+        .None => {}
+    }
+    match member_opt(report.clone(), "vocal") {
+        .Some(vocal_report) => {
+            has_any = true
+            collect_nested(vocal_report, mut priorities, mut values)?
+        },
+        .None => {}
+    }
+    match member_opt(report.clone(), "report") {
+        .Some(nested_report) => {
+            has_any = true
+            collect_nested(nested_report, mut priorities, mut values)?
+        },
+        .None => {}
+    }
+    match member_opt(report.clone(), "lists") {
+        .Some(lists) => {
+            has_any = true
+            match lists {
+                .List { items } => collect_list(items, mut priorities, mut values)?,
+                _ => return .Err("INVALID_ARGUMENT: report lists must be a list"),
+            }
+        },
+        .None => {}
+    }
+    if !has_any {
+        return .Err("INVALID_ARGUMENT: rank expects a findings list or a report with findings")
+    }
+    .Ok(())
+}
+
+pub fn rank(args: std.json.Value) -> Result<std.json.Value, str> {
+    let priorities: Vec<u8> = []
+    let values: Vec<std.json.Value> = []
+    match args {
+        .List { items } => collect_list(items, mut priorities, mut values)?,
+        .Object { .. } => {
+            if member_opt(args.clone(), "priority") is .Some(_) {
+                push_finding(args, mut priorities, mut values)?
+            } else {
+                collect_report_object(args, mut priorities, mut values)?
+            }
+        },
+        _ => return .Err("INVALID_ARGUMENT: rank expects a findings list or a report object"),
+    }
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for p in 1..=3u8 {
+        for i in 0..values.len() {
+            if priorities[i] == p { out.push(values[i].clone()) }
+        }
+    }
+    .Ok(.List { items: move out })
+}

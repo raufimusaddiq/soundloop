@@ -1,0 +1,804 @@
+namespace metering
+
+pub const K_WEIGHTING_VERSION: u64 = 2
+pub const K_WEIGHTING_MIN_RATE: u64 = 8000
+pub const TRUE_PEAK_VERSION: u64 = 2
+pub const TRUE_PEAK_METHOD: str = "ITU-R BS.1770 4x oversampling, 128-tap polyphase FIR (32 taps/phase, Kaiser-windowed sinc beta 8), end padded with silence"
+pub const MAX_RATE: u64 = 1_000_000
+pub const DYNAMICS_MAX_WINDOWS: u64 = 64
+pub const DYNAMICS_MIN_WINDOW_MS: f64 = 100.0
+pub const DYNAMICS_ACTIVE_DB: f64 = 0.1
+pub const DYNAMICS_FIELDS: [str; 4] = ["startMs", "grDb", "atMs", "triggerMs"]
+pub const DYNAMICS_METHOD: str = "Windows partition the selection (<=64, >=100 ms). grDb is the strongest reduction in the window, atMs the output moment that carried it and triggerMs the input moment that demanded it (limiter: the inter-sample peak centre; compressor: loudest detector sample in that block), all latency-aligned to the score timeline relative to the selection start. Only windows above 0.1 dB are listed."
+pub const MAX_NON_FINITE_FINDINGS: u64 = 256
+pub const MAX_ERROR_RECORDS: u64 = 256
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn r3(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    if x == 0.0 { return 0.0 }
+    if abs_f64(x) >= 1e21 { return x }
+    std.num.parse_f64(std.text.fmt_f64_fixed(x, 3u64)) ?? x
+}
+
+priv fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+priv fn round3_js(x: f64) -> f64 {
+    js_round(x * 1000.0) / 1000.0
+}
+
+priv fn r2(x: f64) -> f64 {
+    js_round(x * 100.0) / 100.0
+}
+
+priv fn r1(x: f64) -> f64 {
+    js_round(x * 10.0) / 10.0
+}
+
+priv fn to_l(z: f64) -> f64 {
+    -0.691 + 10.0 * std.f64.log10(std.f64.max(z, 1e-30))
+}
+
+priv fn sval(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn nval(x: f64) -> std.json.Value {
+    std.json.Value.from_f64(x)
+}
+
+priv fn uval(x: u64) -> std.json.Value {
+    std.json.Value.from_u64(x)
+}
+
+priv fn bval(x: bool) -> std.json.Value {
+    std.json.Value.Bool { value: x }
+}
+
+priv fn unk_measure(reason: str) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("kind", sval("unknown"))
+    o.push("reason", sval(reason))
+    o.finish()
+}
+
+priv fn measured_measure(value: f64, unit: str, method: str) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("kind", sval("measured"))
+    o.push("value", nval(value))
+    o.push("unit", sval(unit))
+    o.push("method", sval(method))
+    o.finish()
+}
+
+priv fn measured_evidence(value: f64, unit: str, method: str, evidence: u64) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("kind", sval("measured"))
+    o.push("value", nval(value))
+    o.push("unit", sval(unit))
+    o.push("method", sval(method))
+    o.push("evidence", uval(evidence))
+    o.finish()
+}
+
+priv fn value_list(items: Vec<f64>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        out.push(nval(items[i]))
+    }
+    .List { items: out }
+}
+
+priv struct ChannelState {
+    sx1: f64
+    sx2: f64
+    sy1: f64
+    sy2: f64
+    hx1: f64
+    hx2: f64
+    hy1: f64
+    hy2: f64
+    lufs_ring: Vec<f64>
+    lufs_sum: f64
+    st_ring: Vec<f64>
+    st_sum: f64
+}
+
+priv fn empty_channel() -> ChannelState {
+    ChannelState {
+        sx1: 0.0, sx2: 0.0, sy1: 0.0, sy2: 0.0,
+        hx1: 0.0, hx2: 0.0, hy1: 0.0, hy2: 0.0,
+        lufs_ring: Vec.new<f64>(), lufs_sum: 0.0,
+        st_ring: Vec.new<f64>(), st_sum: 0.0,
+    }
+}
+
+priv fn init_channel(mut s: ChannelState, block: u64, st_block: u64) {
+    if s.lufs_ring.len() == 0 {
+        s.lufs_ring = Vec.filled(block, 0.0)
+        s.st_ring = Vec.filled(st_block, 0.0)
+    }
+}
+
+priv fn feed_channel(
+    mut s: ChannelState, x: f64, k: u64,
+    block: u64, st_block: u64,
+    shelf: levels.KWeightingStage, hp: levels.KWeightingStage,
+) {
+    let sv = shelf.b0 * x + shelf.b1 * s.sx1 + shelf.b2 * s.sx2 - shelf.a1 * s.sy1 - shelf.a2 * s.sy2
+    s.sx2 = s.sx1
+    s.sx1 = x
+    s.sy2 = s.sy1
+    s.sy1 = sv
+    let y = hp.b0 * sv + hp.b1 * s.hx1 + hp.b2 * s.hx2 - hp.a1 * s.hy1 - hp.a2 * s.hy2
+    s.hx2 = s.hx1
+    s.hx1 = sv
+    s.hy2 = s.hy1
+    s.hy1 = y
+    let sq = y * y
+    let slot = k % block
+    s.lufs_sum += sq - s.lufs_ring[slot]
+    s.lufs_ring[slot] = sq
+    let st_slot = k % st_block
+    s.st_sum += sq - s.st_ring[st_slot]
+    s.st_ring[st_slot] = sq
+}
+
+priv struct NonFiniteFinding {
+    node: str
+    device: str
+    frame: u64
+}
+
+priv struct ErrorRecord {
+    code: str
+    message: str
+    frame: u64
+}
+
+pub struct TelemetryAcc {
+    pub type_name: str
+    pub blocks: u64
+    pub active_blocks: u64
+    keys: Vec<str>
+    max_vals: Vec<f64>
+    sum_vals: Vec<f64>
+}
+
+pub fn new_telemetry_acc(type_name: str) -> TelemetryAcc {
+    TelemetryAcc {
+        type_name: type_name.clone(), blocks: 0, active_blocks: 0,
+        keys: Vec.new<str>(), max_vals: Vec.new<f64>(), sum_vals: Vec.new<f64>(),
+    }
+}
+
+priv fn telemetry_key_index(a: TelemetryAcc, key: str) -> Option<u64> {
+    for i in 0..a.keys.len() {
+        if a.keys[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn telemetry_add_value(mut a: TelemetryAcc, key: str, x: f64) {
+    match telemetry_key_index(a, key) {
+        .Some(i) => {
+            if x > a.max_vals[i] { a.max_vals[i] = x }
+            a.sum_vals[i] += x
+        },
+        .None => {
+            a.keys.push(key.clone())
+            a.max_vals.push(x)
+            a.sum_vals.push(x)
+        },
+    }
+}
+
+pub fn TelemetryAcc.add(mut a: TelemetryAcc, telemetry: std.json.Value) -> Result<(), str> {
+    match telemetry {
+        .Object { keys: ks, values: vs } => {
+            a.blocks += 1
+            let count = std.num.min<u64>(ks.len(), vs.len())
+            for i in 0..count {
+                let k: str = ks[i].clone()
+                let v: std.json.Value = vs[i].clone()
+                if v.is_number() {
+                    match v.as_f64() {
+                        .Some(x) => {
+                            if !std.f64.is_finite(x) { continue }
+                            telemetry_add_value(mut a, k, x)
+                            if k == "gainReductionDb" && x > DYNAMICS_ACTIVE_DB {
+                                a.active_blocks += 1
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+            .Ok(())
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            .Err("INVALID_INPUT: telemetry must be a JSON object")
+        },
+    }
+}
+
+pub fn TelemetryAcc.merge_device(mut a: TelemetryAcc, telemetry: std.json.Value) -> Result<(), str> {
+    match telemetry {
+        .Object { keys: ks, values: vs } => {
+            let blocks = (telemetry.get("blocks") ?? .Null).as_u64() ?? 0u64
+            let active = (telemetry.get("activeBlocks") ?? .Null).as_u64() ?? 0u64
+            match (telemetry.get("type") ?? .Null).as_str() {
+                .Some(t) => { if t.len() > 0 && a.type_name.len() == 0 { a.type_name = t } },
+                .None => {},
+            }
+            let max_obj = telemetry.get("max") ?? .Null
+            match max_obj {
+                .Object { keys: mks, values: mvs } => {
+                    let mcount = std.num.min<u64>(mks.len(), mvs.len())
+                    for i in 0..mcount {
+                        let k: str = mks[i].clone()
+                        let v: std.json.Value = mvs[i].clone()
+                        if v.is_number() {
+                            match v.as_f64() {
+                                .Some(x) => {
+                                    if !std.f64.is_finite(x) { continue }
+                                    match telemetry_key_index(a, k) {
+                                        .Some(j) => { if x > a.max_vals[j] { a.max_vals[j] = x } },
+                                        .None => {
+                                            a.keys.push(k.clone())
+                                            a.max_vals.push(x)
+                                            a.sum_vals.push(0.0)
+                                        },
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    }
+                },
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+            }
+            let mean_obj = telemetry.get("mean") ?? .Null
+            match mean_obj {
+                .Object { keys: mks, values: mvs } => {
+                    let mcount = std.num.min<u64>(mks.len(), mvs.len())
+                    for i in 0..mcount {
+                        let k: str = mks[i].clone()
+                        let v: std.json.Value = mvs[i].clone()
+                        if v.is_number() {
+                            match v.as_f64() {
+                                .Some(x) => {
+                                    if !std.f64.is_finite(x) { continue }
+                                    match telemetry_key_index(a, k) {
+                                        .Some(j) => { a.sum_vals[j] += x * blocks.to_f64() },
+                                        .None => {
+                                            a.keys.push(k.clone())
+                                            a.max_vals.push(x)
+                                            a.sum_vals.push(x * blocks.to_f64())
+                                        },
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    }
+                },
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+            }
+            let _ = ks
+            let _ = vs
+            a.blocks += blocks
+            a.active_blocks += active
+            .Ok(())
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            .Err("INVALID_INPUT: telemetry must be a JSON object")
+        },
+    }
+}
+
+pub fn TelemetryAcc.to_json(a: TelemetryAcc) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("type", sval(a.type_name))
+    o.push("blocks", uval(a.blocks))
+    o.push("activeBlocks", uval(a.active_blocks))
+    o.push("activeShare", nval(if a.blocks > 0 { round3_js(a.active_blocks.to_f64() / a.blocks.to_f64()) } else { 0.0 }))
+    let mx: std.json.ObjectBuilder = std.json.object()
+    let mn: std.json.ObjectBuilder = std.json.object()
+    let denom = std.num.max<u64>(1, a.blocks).to_f64()
+    for i in 0..a.keys.len() {
+        mx.push(a.keys[i], nval(a.max_vals[i]))
+        mn.push(a.keys[i], nval(round3_js(a.sum_vals[i] / denom)))
+    }
+    o.push("max", mx.finish())
+    o.push("mean", mn.finish())
+    o.finish()
+}
+
+@derive(Copy)
+pub struct DynamicsPlan {
+    pub frames: u64
+    pub window_frames: u64
+    pub count: u64
+    pub sample_rate: u64
+}
+
+priv fn min_window_frames(rate: u64) -> u64 {
+    let raw = js_round((DYNAMICS_MIN_WINDOW_MS * rate.to_f64()) / 1000.0)
+    let n = if raw < 1.0 { 1u64 } else { raw.to_u64() }
+    n
+}
+
+priv fn plan_raw(frames: u64, rate: u64) -> DynamicsPlan {
+    let min_frames = min_window_frames(rate)
+    let by_budget = if frames == 0 { 0u64 } else { (frames - 1u64) / DYNAMICS_MAX_WINDOWS + 1u64 }
+    let window_frames = std.num.max<u64>(min_frames, std.num.max<u64>(1u64, by_budget))
+    let count = if frames == 0 { 0u64 } else { (frames - 1u64) / window_frames + 1u64 }
+    DynamicsPlan { frames, window_frames, count, sample_rate: rate }
+}
+
+pub fn dynamics_plan(frames: u64, rate: u64) -> Result<DynamicsPlan, str> {
+    if rate == 0u64 { return .Err("INVALID_INPUT: dynamics sample rate must be positive") }
+    if rate > MAX_RATE { return .Err("INVALID_INPUT: dynamics sample rate exceeds supported maximum") }
+    .Ok(plan_raw(frames, rate))
+}
+
+pub struct DynamicsWindows {
+    plan: DynamicsPlan
+    key: Option<str>
+    db: Vec<f32>
+    at: Vec<i64>
+    trigger: Vec<i64>
+}
+
+pub fn DynamicsWindows.new(plan: DynamicsPlan) -> DynamicsWindows {
+    DynamicsWindows {
+        plan,
+        key: .None,
+        db: Vec.filled(plan.count, 0.0f32),
+        at: Vec.filled(plan.count, 0i64),
+        trigger: Vec.filled(plan.count, 0i64),
+    }
+}
+
+pub fn DynamicsWindows.keyed(plan: DynamicsPlan, key: str) -> DynamicsWindows {
+    DynamicsWindows {
+        plan,
+        key: .Some(key.clone()),
+        db: Vec.filled(plan.count, 0.0f32),
+        at: Vec.filled(plan.count, 0i64),
+        trigger: Vec.filled(plan.count, 0i64),
+    }
+}
+
+pub fn DynamicsWindows.bytes(plan: DynamicsPlan) -> u64 {
+    plan.count * 12u64
+}
+
+pub fn DynamicsWindows.record(mut w: DynamicsWindows, db: f64, at: i64, trigger: i64) {
+    if !(db > 0.0) { return }
+    if at < 0i64 { return }
+    let at_u = at.to_u64()
+    if at_u >= w.plan.frames { return }
+    let wi = at_u / w.plan.window_frames
+    if wi >= w.plan.count { return }
+    if db <= w.db[wi].to_f64() { return }
+    w.db[wi] = db.to_f32()
+    w.at[wi] = at
+    w.trigger[wi] = trigger
+}
+
+priv fn ms_of(frames: i64, rate: u64) -> f64 {
+    r1((frames.to_f64() * 1000.0) / rate.to_f64())
+}
+
+priv fn ms_of_u(frames: u64, rate: u64) -> f64 {
+    r1((frames.to_f64() * 1000.0) / rate.to_f64())
+}
+
+priv fn dynamics_rows_value(plan: DynamicsPlan, db: Vec<f32>, at: Vec<i64>, trigger: Vec<i64>, key: Option<str>) -> std.json.Value {
+    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for wi in 0..plan.count {
+        let d = db[wi].to_f64()
+        if d < DYNAMICS_ACTIVE_DB { continue }
+        let row: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        row.push(nval(ms_of_u(wi * plan.window_frames, plan.sample_rate)))
+        row.push(nval(r2(d)))
+        row.push(nval(ms_of(at[wi], plan.sample_rate)))
+        row.push(nval(ms_of(trigger[wi], plan.sample_rate)))
+        rows.push(.List { items: row })
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("durationMs", nval(ms_of_u(plan.frames, plan.sample_rate)))
+    o.push("windowMs", nval(ms_of_u(plan.window_frames, plan.sample_rate)))
+    o.push("windows", uval(plan.count))
+    match key {
+        .Some(k) => o.push("key", sval(k)),
+        .None => {},
+    }
+    o.push("rows", .List { items: rows })
+    o.finish()
+}
+
+pub fn DynamicsWindows.to_json(w: DynamicsWindows) -> std.json.Value {
+    dynamics_rows_value(w.plan, w.db, w.at, w.trigger, w.key)
+}
+
+pub struct Meter {
+    rate: u64
+    lufs_block: u64
+    lufs_hop: u64
+    st_block: u64
+    st_hop: u64
+    kw_on: bool
+    shelf: levels.KWeightingStage
+    hp: levels.KWeightingStage
+    frames: u64
+    sample_count: u64
+    blocks: u64
+    channels: u64
+    sample_peak: f64
+    sum_squares: f64
+    clip_count: u64
+    powers: Vec<f64>
+    st_powers: Vec<f64>
+    tp_left: levels.TruePeakMeter
+    tp_right: levels.TruePeakMeter
+    left_state: ChannelState
+    right_state: ChannelState
+    findings: Vec<NonFiniteFinding>
+    errors: Vec<ErrorRecord>
+    telemetry: TelemetryAcc
+    dynamics: std.json.Value
+    finished: bool
+    cached: std.json.Value
+}
+
+pub fn open(rate: u64) -> Result<Meter, str> {
+    if rate == 0u64 {
+        return .Err("INVALID_INPUT: metering sample rate must be positive")
+    }
+    if rate > MAX_RATE {
+        return .Err("INVALID_INPUT: metering sample rate exceeds supported maximum")
+    }
+    let sr = rate.to_f64()
+    let lufs_block = std.num.max<u64>(1u64, std.f64.floor(0.4 * sr).to_u64())
+    let lufs_hop = std.num.max<u64>(1u64, lufs_block / 4u64)
+    let st_block = std.num.max<u64>(1u64, js_round(3.0 * sr).to_u64())
+    let st_hop = std.num.max<u64>(1u64, js_round(0.1 * sr).to_u64())
+    let zero_stage = levels.KWeightingStage { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 }
+    let (kw_on, shelf, hp) = match levels.k_weighting_coefficients(rate) {
+        .Some(c) => (true, c.shelf, c.hp),
+        .None => (false, zero_stage, zero_stage),
+    }
+    .Ok(Meter {
+        rate,
+        lufs_block,
+        lufs_hop,
+        st_block,
+        st_hop,
+        kw_on,
+        shelf,
+        hp,
+        frames: 0,
+        sample_count: 0,
+        blocks: 0,
+        channels: 0,
+        sample_peak: 0.0,
+        sum_squares: 0.0,
+        clip_count: 0,
+        powers: Vec.new<f64>(),
+        st_powers: Vec.new<f64>(),
+        tp_left: levels.TruePeakMeter.new(),
+        tp_right: levels.TruePeakMeter.new(),
+        left_state: empty_channel(),
+        right_state: empty_channel(),
+        findings: Vec.new<NonFiniteFinding>(),
+        errors: Vec.new<ErrorRecord>(),
+        telemetry: new_telemetry_acc(""),
+        dynamics: .Null,
+        finished: false,
+        cached: .Null,
+    })
+}
+
+priv fn add_error(mut m: Meter, code: str, message: str, frame: u64) {
+    if m.errors.len() >= MAX_ERROR_RECORDS { return }
+    m.errors.push(ErrorRecord { code: code.clone(), message: message.clone(), frame })
+}
+
+pub fn record_error(mut m: Meter, code: str, message: str, frame: u64) {
+    add_error(mut m, code, message, frame)
+}
+
+pub fn report_nonfinite(mut m: Meter, node: str, device: str, frame: u64) {
+    for i in 0..m.findings.len() {
+        if m.findings[i].node == node && m.findings[i].device == device { return }
+    }
+    if m.findings.len() >= MAX_NON_FINITE_FINDINGS { return }
+    m.findings.push(NonFiniteFinding { node: node.clone(), device: device.clone(), frame })
+}
+
+pub fn set_type(mut m: Meter, type_name: str) {
+    m.telemetry.type_name = type_name.clone()
+}
+
+pub fn push(mut m: Meter, block: signal.Block) -> Result<(), str> {
+    if m.finished {
+        return .Err("INVALID_INPUT: meter already finished")
+    }
+    let left_n = block.left.len()
+    let right_n = block.right.len()
+    if left_n == 0 && right_n == 0 { return .Ok(()) }
+    let mono = right_n == 0
+    if !mono && right_n != left_n {
+        let msg = "INVALID_INPUT: channels must have equal length"
+        add_error(mut m, "INVALID_INPUT", msg, m.frames)
+        return .Err(msg)
+    }
+    for i in 0..left_n {
+        if !std.f32.is_finite(block.left[i]) {
+            let frame = m.frames + i
+            let msg = "NON_FINITE_AUDIO: Non-finite left sample at frame ${frame}"
+            add_error(mut m, "NON_FINITE_AUDIO", msg, frame)
+            report_nonfinite(mut m, "tap", "input", frame)
+            return .Err(msg)
+        }
+        if !mono && !std.f32.is_finite(block.right[i]) {
+            let frame = m.frames + i
+            let msg = "NON_FINITE_AUDIO: Non-finite right sample at frame ${frame}"
+            add_error(mut m, "NON_FINITE_AUDIO", msg, frame)
+            report_nonfinite(mut m, "tap", "input", frame)
+            return .Err(msg)
+        }
+    }
+    let chans = if mono { 1u64 } else { 2u64 }
+    if m.channels == 0u64 {
+        m.channels = chans
+    } else if m.channels != chans {
+        let msg = "INVALID_INPUT: channel layout must not change between blocks"
+        add_error(mut m, "INVALID_INPUT", msg, m.frames)
+        return .Err(msg)
+    }
+    if m.kw_on {
+        init_channel(mut m.left_state, m.lufs_block, m.st_block)
+        if chans == 2u64 { init_channel(mut m.right_state, m.lufs_block, m.st_block) }
+    }
+    let _ = m.tp_left.push(block.left.view_of()) ?? ()
+    if chans == 2u64 {
+        let _ = m.tp_right.push(block.right.view_of()) ?? ()
+    }
+    let shelf = m.shelf
+    let hp = m.hp
+    let kw_on = m.kw_on
+    let lufs_block = m.lufs_block
+    let lufs_hop = m.lufs_hop
+    let st_block = m.st_block
+    let st_hop = m.st_hop
+    let base = m.frames
+    for i in 0..left_n {
+        let k = base + i
+        let x = block.left[i].to_f64()
+        let ax = abs_f64(x)
+        if ax > m.sample_peak { m.sample_peak = ax }
+        if ax > 1.0 { m.clip_count += 1 }
+        m.sum_squares += x * x
+        m.sample_count += 1
+        if kw_on { feed_channel(mut m.left_state, x, k, lufs_block, st_block, shelf, hp) }
+        if chans == 2u64 {
+            let xr = block.right[i].to_f64()
+            let axr = abs_f64(xr)
+            if axr > m.sample_peak { m.sample_peak = axr }
+            if axr > 1.0 { m.clip_count += 1 }
+            m.sum_squares += xr * xr
+            m.sample_count += 1
+            if kw_on { feed_channel(mut m.right_state, xr, k, lufs_block, st_block, shelf, hp) }
+        }
+        if kw_on && k + 1u64 >= lufs_block && (k + 1u64 - lufs_block) % lufs_hop == 0u64 {
+            let p = m.left_state.lufs_sum
+            if chans == 2u64 { p += m.right_state.lufs_sum }
+            m.powers.push(p / lufs_block.to_f64())
+        }
+        if kw_on && k + 1u64 >= st_block && (k + 1u64 - st_block) % st_hop == 0u64 {
+            let p = m.left_state.st_sum
+            if chans == 2u64 { p += m.right_state.st_sum }
+            m.st_powers.push(p / st_block.to_f64())
+        }
+    }
+    m.frames += left_n
+    m.blocks += 1
+    .Ok(())
+}
+
+pub fn push_dynamics(mut m: Meter, windows: std.json.Value) -> Result<(), str> {
+    if m.finished { return .Err("INVALID_INPUT: meter already finished") }
+    if !windows.is_object() {
+        let msg = "INVALID_INPUT: dynamics windows must be a JSON object"
+        add_error(mut m, "INVALID_INPUT", msg, m.frames)
+        return .Err(msg)
+    }
+    m.dynamics = windows.clone()
+    .Ok(())
+}
+
+pub fn push_telemetry(mut m: Meter, telemetry: std.json.Value) -> Result<(), str> {
+    if m.finished { return .Err("INVALID_INPUT: meter already finished") }
+    if !telemetry.is_object() {
+        let msg = "INVALID_INPUT: telemetry must be a JSON object"
+        add_error(mut m, "INVALID_INPUT", msg, m.frames)
+        return .Err(msg)
+    }
+    let windows = telemetry.get("windows") ?? .Null
+    if windows.is_object() {
+        m.dynamics = windows
+    }
+    let has_blocks = (telemetry.get("blocks") ?? .Null).as_u64() is .Some
+    let has_max = (telemetry.get("max") ?? .Null).is_object()
+    let has_mean = (telemetry.get("mean") ?? .Null).is_object()
+    if has_blocks && (has_max || has_mean) {
+        match m.telemetry.merge_device(telemetry) {
+            .Ok(_) => {},
+            .Err(e) => {
+                add_error(mut m, "INVALID_INPUT", e, m.frames)
+                return .Err(e)
+            },
+        }
+    } else {
+        if m.telemetry.type_name.len() == 0 {
+            match (telemetry.get("type") ?? .Null).as_str() {
+                .Some(t) => { m.telemetry.type_name = t },
+                .None => {},
+            }
+        }
+        match m.telemetry.add(telemetry) {
+            .Ok(_) => {},
+            .Err(e) => {
+                add_error(mut m, "INVALID_INPUT", e, m.frames)
+                return .Err(e)
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn findings_json(m: Meter) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..m.findings.len() {
+        let o: std.json.ObjectBuilder = std.json.object()
+        o.push("node", sval(m.findings[i].node))
+        o.push("device", sval(m.findings[i].device))
+        o.push("frame", uval(m.findings[i].frame))
+        items.push(o.finish())
+    }
+    .List { items }
+}
+
+priv fn errors_json(m: Meter) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..m.errors.len() {
+        let o: std.json.ObjectBuilder = std.json.object()
+        o.push("code", sval(m.errors[i].code))
+        o.push("message", sval(m.errors[i].message))
+        o.push("frame", uval(m.errors[i].frame))
+        items.push(o.finish())
+    }
+    .List { items }
+}
+
+pub fn finish(mut m: Meter) -> std.json.Value {
+    if m.finished { return m.cached.clone() }
+    m.finished = true
+    let n = m.frames
+    let tp_left = m.tp_left.finish()
+    let true_peak = tp_left
+    if m.channels == 2u64 {
+        let tp_right = m.tp_right.finish()
+        if tp_right > true_peak { true_peak = tp_right }
+    }
+    let lufs_json = unk_measure("no_samples")
+    if n > 0u64 {
+        if !m.kw_on {
+            lufs_json = unk_measure("sample_rate_too_low")
+        } else if m.powers.len() == 0 {
+            lufs_json = unk_measure("too_short")
+        } else {
+            let z_abs = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+            let kept_count: u64 = 0
+            let kept_sum: f64 = 0.0
+            for i in 0..m.powers.len() {
+                let p = m.powers[i]
+                if p >= z_abs {
+                    kept_count += 1
+                    kept_sum += p
+                }
+            }
+            if kept_count == 0u64 {
+                lufs_json = unk_measure("below_gate")
+            } else {
+                let mean = kept_sum / kept_count.to_f64()
+                let z_rel = std.f64.pow(10.0, (to_l(mean) - 10.0 + 0.691) / 10.0)
+                let gated_count: u64 = 0
+                let gated_sum: f64 = 0.0
+                for i in 0..m.powers.len() {
+                    let p = m.powers[i]
+                    if p >= z_abs && p >= z_rel {
+                        gated_count += 1
+                        gated_sum += p
+                    }
+                }
+                if gated_count == 0u64 {
+                    lufs_json = unk_measure("below_gate")
+                } else {
+                    let value = to_l(gated_sum / gated_count.to_f64())
+                    if !std.f64.is_finite(value) {
+                        lufs_json = unk_measure("filter_unstable")
+                    } else {
+                        lufs_json = measured_evidence(r3(value), "LUFS", "BS.1770-4 gated", gated_count)
+                    }
+                }
+            }
+        }
+    }
+    let true_peak_json = if n == 0u64 {
+        unk_measure("no_samples")
+    } else if true_peak > 0.0 {
+        measured_measure(r3(20.0 * std.f64.log10(true_peak)), "dBTP", TRUE_PEAK_METHOD)
+    } else {
+        unk_measure("silence")
+    }
+    let rms_value: Option<f64> = if m.sample_count > 0u64 && m.sum_squares > 0.0 {
+        .Some(r3(10.0 * std.f64.log10(m.sum_squares / m.sample_count.to_f64())))
+    } else {
+        .None
+    }
+    let rms_json = match rms_value {
+        .Some(v) => measured_measure(v, "dBFS", "whole-signal RMS"),
+        .None => unk_measure("silence"),
+    }
+    let peak_db: Option<f64> = if m.sample_peak > 0.0 { .Some(20.0 * std.f64.log10(m.sample_peak)) } else { .None }
+    let crest_json = match (rms_value, peak_db) {
+        (.Some(rv), .Some(pv)) => measured_measure(r3(pv - rv), "dB", "sample peak minus RMS"),
+        (_, _) => unk_measure("silence"),
+    }
+    let lra = if m.st_powers.len() > 0 {
+        levels.lra_from_powers(m.st_powers.view_of())
+    } else { 0.0 }
+    let sample_peak_json: std.json.Value = if m.sample_peak > 0.0 {
+        nval(r3(20.0 * std.f64.log10(m.sample_peak)))
+    } else {
+        .Null
+    }
+    let telemetry_json: std.json.Value = if m.telemetry.blocks > 0u64 || m.telemetry.type_name.len() > 0 {
+        m.telemetry.to_json()
+    } else {
+        .Null
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("sampleRate", uval(m.rate))
+    o.push("frames", uval(n))
+    o.push("sampleCount", uval(m.sample_count))
+    o.push("blocks", uval(m.blocks))
+    o.push("channels", uval(m.channels))
+    o.push("lufs", lufs_json)
+    o.push("truePeakDbtp", true_peak_json)
+    o.push("rmsDbfs", rms_json)
+    o.push("crestDb", crest_json)
+    o.push("lraLu", nval(lra))
+    o.push("samplePeakDbfs", sample_peak_json)
+    o.push("clip", bval(m.clip_count > 0u64))
+    o.push("clipCount", uval(m.clip_count))
+    o.push("truePeak", nval(true_peak))
+    o.push("samplePeak", nval(m.sample_peak))
+    o.push("nonFinite", findings_json(m))
+    o.push("errors", errors_json(m))
+    o.push("telemetry", telemetry_json)
+    o.push("dynamics", m.dynamics)
+    let out = o.finish()
+    m.cached = out.clone()
+    out
+}

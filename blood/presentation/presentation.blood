@@ -1,0 +1,133 @@
+namespace presentation
+
+priv fn text(item: std.json.Value, key: str) -> str {
+    (item.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn section_bars(score: std.json.Value) -> Option<std.json.Value> {
+    let sections = score.get("sections") ?? .Null
+    if !sections.is_array() || sections.len() == 0 { return .None }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..sections.len() {
+        let section = sections.at(i) ?? .Null
+        items.push(section.get("startBar") ?? .Null)
+    }
+    .Some(.List { items: items })
+}
+
+priv fn render_stems(home: str, dir: str, score: std.json.Value, max_seconds: Option<std.json.Value>) -> Result<Vec<packaging.Stem>, str> needs { std.sys.Fs, plugrun.Plugins } {
+    let inputs = renderinputs.collect(home, dir, score, 48000u64)?
+    let pa: std.json.ObjectBuilder = std.json.object()
+    match max_seconds {
+        .Some(v) => pa.push("maxSeconds", v),
+        .None => {},
+    }
+    let plan = planner.plan(score, pa.finish(), inputs)?
+    let frames: u64 = (plan.get("frames") ?? .Null).as_u64() ?? 0u64
+    let sample_rate: u64 = (plan.get("sampleRate") ?? .Null).as_u64() ?? 48000u64
+    let tracks = score.get("tracks") ?? .Null
+    if tracks.len() * frames * 8u64 > 1024u64 * 1024u64 * 1024u64 {
+        return .Err("dawproject: stems exceed 1 GiB; pass a smaller maxSeconds")
+    }
+    let ids: Vec<str> = Vec.with_capacity<str>(tracks.len())
+    for i in 0..tracks.len() { ids.push(text(tracks.at(i) ?? .Null, "id")) }
+    let room = renderer.retention(plan, inputs)?
+    let stems: Vec<packaging.Stem> = Vec.with_capacity<packaging.Stem>(ids.len())
+    let at = 0u64
+    while at < ids.len() {
+        let stop = std.num.min<u64>(ids.len(), at + room)
+        let batch = renderer.collect(score, plan, ids[at..stop], inputs)?
+        for k in 0..batch.len() {
+            let encoded = wav.encode(batch[k], "float32")?
+            stems.push(packaging.Stem { track_id: ids[at + k].clone(), wav: encoded, frames: frames, sample_rate: sample_rate })
+        }
+        at = stop
+    }
+    .Ok(stems)
+}
+
+pub fn sheet(home: str, args: std.json.Value, mut attachment: Vec<u8>) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    attachment.clear()
+    let session = text(args, "session")
+    let revision = store.head(home, session)?
+    let dir = paths.session_dir(std.path.join(home, "sessions"), session)?
+    let id = text(args, "audio")
+    if !paths.valid_digest(id) { return .Err("BAD_AUDIO_ID: Expected audio digest") }
+    let audio = libraries.read_audio(dir, id)?
+    if audio.channels.is_empty() || audio.channels[0].is_empty() || audio.channels.len() > 2 {
+        return .Err("Review requires nonempty mono or stereo audio")
+    }
+    let score = store.read(home, session, revision)?
+    let grid = perceptionhost.fingerprint_bars(score, audio, section_bars(score))?
+    let options = std.json.object()
+    options.push("sections", grid.get("sections") ?? .Null)
+    let opts = options.finish()
+    let (report, svg, png) = visual.report_and_sheet(audio, opts)?
+    let vector = libraries.publish(dir, svg, "svg")?
+    let image = libraries.publish(dir, png.view_of(), "png")?
+    let marker = std.json.object()
+    marker.push("png", image.get("id") ?? .Null)
+    progress.record(dir, revision, .Some(id.clone()), "sheet", marker.finish())?
+    let response = std.json.object()
+    response.push("id", vector.get("id") ?? .Null)
+    response.push("name", vector.get("name") ?? .Null)
+    response.push("png", image)
+    response.push("waveform", report.get("waveform") ?? .Null)
+    response.push("spectrogram", report.get("spectrogram") ?? .Null)
+    response.push("revision", .Str { value: revision })
+    response.push("audio", .Str { value: id })
+    attachment = png
+    .Ok(response.finish())
+}
+
+pub fn dawproject(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env, plugrun.Plugins } {
+    let session = text(args, "session")
+    let head = store.head(home, session)?
+    let revision = (args.get("revision") ?? .Null).as_str() ?? head
+    if !paths.valid_digest(revision) { return .Err("ERROR: Invalid revision digest") }
+    let dir = paths.session_dir(std.path.join(home, "sessions"), session)?
+    let score = store.read(home, session, revision)?
+    let locks = score.get("packages") ?? std.json.Value.List { items: std.buf.new<std.json.Value>() }
+    let credits = samplesets.attributions(cataloghost.registry()?, locks)?
+    let notices: Vec<str> = []
+    for i in 0..credits.len() {
+        let notice = text(credits.at(i) ?? .Null, "attribution")
+        if !notice.is_empty() { notices.push(notice) }
+    }
+    let include_stems: bool = (args.get("includeStems") ?? .Null).as_bool() == .Some(true)
+    let max_seconds: Option<std.json.Value> = .None
+    match args.get_view("maxSeconds") {
+        .Some(v) => {
+            let owned: std.json.Value = v.to_owned()
+            if !(owned is .Number { .. }) {
+                return .Err("INVALID_ARGUMENT: Invalid argument maxSeconds")
+            }
+            if include_stems { max_seconds = .Some(owned) }
+        },
+        .None => {},
+    }
+    let opts = std.json.object()
+    opts.push("revision", .Str { value: revision.clone() })
+    opts.push("title", args.get("title") ?? .Str { value: session })
+    if !notices.is_empty() { opts.push("comment", .Str { value: std.text.join(notices, "; ") }) }
+    for key in ["artist", "includeStems"] {
+        if args.get_view(key).is_some() { opts.push(key, args.get(key) ?? .Null) }
+    }
+    let (bytes, summary) = if include_stems {
+        let stems = render_stems(home, dir.clone(), score, max_seconds)?
+        packaging.export_with_stems(score, opts.finish(), move stems)?
+    } else {
+        packaging.export(score, opts.finish())?
+    }
+    let check = summary.get("verification") ?? .Null
+    if (check.get("valid") ?? .Null).as_bool() != .Some(true) { return .Err("DAWPROJECT_INVALID: archive verification failed") }
+    let artifact = libraries.publish(dir, bytes.view_of(), "dawproject")?
+    let result = std.json.object()
+    result.push("revision", .Str { value: revision })
+    result.push("id", artifact.get("id") ?? .Null)
+    result.push("name", artifact.get("name") ?? .Null)
+    if summary is .Object { keys, values } {
+        for i in 0..keys.len() { result.push(keys[i], values[i]) }
+    }
+    .Ok(result.finish())
+}

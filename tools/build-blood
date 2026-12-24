@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mode=()
+case ${1:-} in
+  --dev) mode=(--dev); shift ;;
+  -h|--help) echo 'Usage: tools/build-blood [--dev]'; exit 0 ;;
+esac
+[[ $# == 0 ]] || { echo 'Usage: tools/build-blood [--dev]' >&2; exit 1; }
+tools/blood-deps --check
+tools/lint-blood
+out="$PWD/artifacts"
+mkdir -p "$out"
+stage=$(mktemp -d "$out/build.XXXXXXXX")
+hostwork=$(mktemp -d "$out/hosts.XXXXXXXX")
+trap 'rm -rf -- "$stage" "$hostwork"' EXIT
+(cd blood && blood build application.main ${mode[@]+"${mode[@]}"} -o "$stage/soundloop")
+mkdir -p "$hostwork/blood"
+cp -a blood/claphost blood/vsthost "$hostwork/blood/"
+printf 'Workspace { members: ["claphost", "vsthost"] }\n' > "$hostwork/blood/workspace.blood"
+(cd "$hostwork/blood" && blood build claphost ${mode[@]+"${mode[@]}"} -o "$stage/clap-host" && blood build vsthost ${mode[@]+"${mode[@]}"} -o "$stage/vst3-host")
+"$stage/soundloop" version --json
+mv -f "$stage/soundloop" "$out/soundloop-blood"
+mv -f "$stage/clap-host" "$out/clap-host"
+mv -f "$stage/vst3-host" "$out/vst3-host"

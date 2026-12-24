@@ -1,0 +1,121 @@
+namespace sessions
+
+pub fn handles(name: str) -> bool {
+    name == "sfz.import" || name == "generate" || name == "pack" || name == "unpack" || name == "import" || name == "asset.adopt" || name == "create" || name == "edit" || name == "script" || name == "restore"
+}
+
+priv fn field(value: std.json.Value, name: str) -> str {
+    (value.get(name) ?? .Null).as_str() ?? ""
+}
+
+priv fn evaluate(source: str, score: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Clock } {
+    match scripting.execute(source, score, .Null) {
+        .Ok(value) => .Ok(value),
+        .Err(reason) => .Err(errors.project(reason, "")),
+    }
+}
+
+priv fn plain_refusal(home: str, refusal: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    if field(refusal, "code") != "INVALID_MIX" || !plugcheck.installed(home) { return refusal.clone() }
+    errors.public_error("ERROR", field(refusal, "message"), "", .Null)
+}
+
+priv fn add_warnings(home: str, score: std.json.Value, mut result: std.json.ObjectBuilder) needs { std.sys.Fs } {
+    if !plugcheck.has_plugins(score) || !plugcheck.installed(home) { return }
+    let warnings: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for line in planner.mix_warnings(home, score) { warnings.push(.Str { value: line.clone() }) }
+    if warnings.len() > 0u64 { result.push("warnings", .List { items: warnings }) }
+}
+
+priv fn edit(home: str, args: std.json.Value, mut memo: dspcheck.Memo) -> Result<std.json.Value, std.json.Value> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, plugrun.Plugins } {
+    let pending: transaction.Pending = transaction.prepare(home, args)?
+    let plugged: bool = plugcheck.has_plugins(pending.candidate)
+    if plugged { plugcheck.check(home, pending.candidate, mut memo)? }
+    let candidate: std.json.Value = if plugged { pending.candidate.clone() } else { .Null }
+    let revision: str = match transaction.finish(home, move pending, mut memo) {
+        .Ok(id) => id,
+        .Err(refusal) => return .Err(plain_refusal(home, refusal)),
+    }
+    let result = std.json.object()
+    result.push("revision", .Str { value: revision })
+    add_warnings(home, candidate, mut result)
+    .Ok(result.finish())
+}
+
+priv fn create(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, plugrun.Plugins } {
+    let supplied = args.get_view("source").is_some()
+    let score = if supplied {
+        evaluate(field(args, "source"), .Null)?
+    } else {
+        std.json.Value.parse("{\"version\":1,\"bpm\":128,\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"patterns\":[]}") ?? .Null
+    }
+    if !score.is_object() { return .Err(errors.project("Expected score object", "")) }
+    let session = match paths.new_id() {
+        .Ok(id) => id,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    if plugcheck.has_plugins(score) {
+        transaction.validate_shape(score)?
+        plugcheck.check(home, score, mut dspcheck.Memo.new())?
+    }
+    let revision = match transaction.create(home, session, score) {
+        .Ok(id) => id,
+        .Err(refusal) => return .Err(plain_refusal(home, refusal)),
+    }
+    let result = std.json.object()
+    result.push("session", .Str { value: session })
+    result.push("revision", .Str { value: revision })
+    if supplied {
+        result.push("next", .Str { value: "Run preflight with a PsychoScript check for the brief. Follow workflow; status tracks progress." })
+    }
+    add_warnings(home, score, mut result)
+    .Ok(result.finish())
+}
+
+priv fn script_edit(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock } {
+    let session = field(args, "session")
+    let base = field(args, "base")
+    if base.is_empty() { return .Err(errors.project("BAD_REVISION: revision ${base} is not a digest", "")) }
+    let current = match store.read(home, session, base) {
+        .Ok(score) => score,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    let candidate = evaluate(field(args, "source"), current)?
+    let .Object { keys, values } = candidate else {
+        return .Err(errors.project("Expected edit object", ""))
+    }
+    let edit = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key != "session" && key != "base" && key != "requestId" {
+            edit.push(key, values[i])
+        }
+    }
+    edit.push("session", .Str { value: session })
+    edit.push("base", .Str { value: base })
+    edit.push("requestId", args.get("requestId") ?? .Null)
+    protocol.validate("edit", edit.finish(), catalog.describe().get("tools") ?? .Null)
+}
+
+pub fn call_memo(home: str, name: str, args: std.json.Value, mut memo: dspcheck.Memo) -> Result<std.json.Value, std.json.Value> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, plugrun.Plugins } {
+    if name != "edit" { return call(home, name, args) }
+    edit(home, args, mut memo)
+}
+
+pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, plugrun.Plugins } {
+    if name == "sfz.import" { return import_sfz(home, args) }
+    if name == "generate" { return generate(home, args) }
+    if name == "create" { return create(home, args) }
+    if name == "pack" { return pack(home, args) }
+    if name == "unpack" { return unpack(home, field(args, "path")) }
+    if name == "import" || name == "asset.adopt" { return import_media(home, args, name == "import") }
+    if name == "edit" { return edit(home, args, mut dspcheck.Memo.new()) }
+    if name == "script" { return edit(home, script_edit(home, args)?, mut dspcheck.Memo.new()) }
+    let revision = match name {
+        "restore" => transaction.restore(home, args)?,
+        _ => return .Err(errors.project("UNKNOWN_COMMAND: Unknown command $name", "")),
+    }
+    let result = std.json.object()
+    result.push("revision", .Str { value: revision })
+    .Ok(result.finish())
+}

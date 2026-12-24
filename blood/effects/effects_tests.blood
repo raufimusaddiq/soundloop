@@ -1,0 +1,836 @@
+namespace effects
+
+priv fn must(r: Result<(), str>) {
+    match r {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+}
+
+priv fn ok_device(kind: str, json: str, rate: u64) -> Device {
+    let p = std.json.Value.parse(json) ?? .Null
+    match open(kind, p, rate) {
+        .Ok(d) => d
+        .Err(_) => {
+            assert false
+            Device { kind: 0, rate: rate, p: Vec.new(), st: Vec.new(), dl: Vec.new(), dr: Vec.new(), fir: Vec.new(), flags: 0 }
+        }
+    }
+}
+
+priv fn close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn ok_planned(kind: str, json: str, rate: u64, ms: f64) -> Device {
+    let p = std.json.Value.parse(json) ?? .Null
+    match open_with_latency(kind, p, rate, ms) {
+        .Ok(d) => d
+        .Err(_) => {
+            assert false
+            Device { kind: 0, rate: rate, p: Vec.new(), st: Vec.new(), dl: Vec.new(), dr: Vec.new(), fir: Vec.new(), flags: 0 }
+        }
+    }
+}
+
+priv fn eq_energy_events(mut d: Device, freq_hz: f64, n: u64, move events: Vec<signal.Automation>) -> f64 {
+    let b = signal.silence(n)
+    for i in 0..n {
+        let v = (std.f64.sin(2.0 * std.f64.PI * freq_hz * i.to_f64() / 48000.0) * 0.5).to_f32()
+        b.left[i] = v
+        b.right[i] = v
+    }
+    match process(mut d, mut b, signal.Context { events: events }) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let start = n / 2
+    let mut_e = 0.0
+    for i in start..n {
+        let x = b.left[i].to_f64()
+        mut_e += x * x
+    }
+    mut_e
+}
+
+priv fn eq_energy(mut d: Device, freq_hz: f64, n: u64) -> f64 {
+    let ev = Vec.with_capacity<signal.Automation>(0)
+    eq_energy_events(mut d, freq_hz, n, move ev)
+}
+
+test "native-errors-and-param-defaults" {
+    let bad = std.json.Value.parse("{}") ?? .Null
+    assert open("stock.nope", bad, 48000).is_err()
+    assert open("stock.gain", bad, 0).is_err()
+    let gain = ok_device("stock.gain", "{\"trimDb\":99,\"width\":-2,\"mono\":true,\"invertL\":true}", 48000)
+    let b = signal.silence(2)
+    b.left[0] = 0.25
+    b.right[0] = -0.25
+    b.left[1] = 1.0
+    b.right[1] = 0.5
+    must(process(mut gain, mut b, signal.Context {}))
+    assert close(b.left[0].to_f64(), 0.0, 1e-7)
+    assert close(b.right[0].to_f64(), 0.0, 1e-7)
+    assert close(b.left[1].to_f64(), -0.75, 1e-7)
+    assert close(b.right[1].to_f64(), 0.75, 1e-7)
+    assert latency(gain) == 0
+    let tel = telemetry(gain)
+    assert close(tel.get("gainDb")?.as_f64() ?? 0.0, 0.0, 1e-12)
+    assert close(tel.get("peak")?.as_f64() ?? 0.0, 0.75, 1e-7)
+    let mism = signal.silence(2)
+    mism.left.push(0.0)
+    assert process(mut gain, mut mism, signal.Context {}).is_err()
+}
+
+test "native-gain-width-polarity-and-split" {
+    let params = "{\"trimDb\":-6.0,\"fadeDb\":-0.0,\"width\":1.5,\"invertL\":true,\"invertR\":false}"
+    let whole = ok_device("stock.gain", params, 48000)
+    let split = ok_device("stock.gain", params, 48000)
+    let b1 = signal.silence(4)
+    b1.left[0] = 1.0
+    b1.right[0] = 0.0
+    b1.left[1] = 0.5
+    b1.right[1] = -0.25
+    b1.left[2] = -0.75
+    b1.right[2] = 0.75
+    b1.left[3] = 0.1
+    b1.right[3] = 0.2
+    let b2 = signal.silence(4)
+    for i in 0..4u64 {
+        b2.left[i] = b1.left[i]
+        b2.right[i] = b1.right[i]
+    }
+    must(process(mut whole, mut b1, signal.Context {}))
+    let h1 = signal.silence(2)
+    let h2 = signal.silence(2)
+    for i in 0..2u64 {
+        h1.left[i] = b2.left[i]
+        h1.right[i] = b2.right[i]
+        h2.left[i] = b2.left[i + 2]
+        h2.right[i] = b2.right[i + 2]
+    }
+    must(process(mut split, mut h1, signal.Context {}))
+    must(process(mut split, mut h2, signal.Context {}))
+    let trim = std.f64.pow(10.0, -6.0 / 20.0)
+    for i in 0..4u64 {
+        let x = b2.left[i].to_f64()
+        let y = b2.right[i].to_f64()
+        let m = (x + y) / 2.0
+        let s = ((x - y) / 2.0) * 1.5
+        let ex = (-(m + s)) * trim
+        let ey = (m - s) * trim
+        assert close(b1.left[i].to_f64(), ex, 1e-6)
+        assert close(b1.right[i].to_f64(), ey, 1e-6)
+        let got_l = if i < 2u64 { h1.left[i] } else { h2.left[i - 2] }
+        let got_r = if i < 2u64 { h1.right[i] } else { h2.right[i - 2] }
+        assert close(got_l.to_f64(), ex, 1e-6)
+        assert close(got_r.to_f64(), ey, 1e-6)
+    }
+}
+
+test "native-bitcrusher-hold-and-mix" {
+    let d = ok_device("stock.bitcrusher", "{\"bits\":2,\"downsample\":2,\"mix\":0.5}", 48000)
+    let b = signal.silence(5)
+    let xs: [f64; 5] = [0.6, 0.2, -0.75, -0.25, 1.4]
+    for i in 0..5u64 {
+        b.left[i] = xs[i].to_f32()
+        b.right[i] = (-xs[i]).to_f32()
+    }
+    must(process(mut d, mut b, signal.Context {}))
+    let q0 = 0.5
+    let q2 = -0.5
+    assert close(b.left[0].to_f64(), 0.6 * 0.5 + q0 * 0.5, 1e-6)
+    assert close(b.left[1].to_f64(), 0.2 * 0.5 + q0 * 0.5, 1e-6)
+    assert close(b.left[2].to_f64(), -0.75 * 0.5 + q2 * 0.5, 1e-6)
+    assert close(b.left[3].to_f64(), -0.25 * 0.5 + q2 * 0.5, 1e-6)
+    assert close(b.left[4].to_f64(), 1.4 * 0.5 + 1.0 * 0.5, 1e-6)
+    assert close(b.right[0].to_f64(), -0.6 * 0.5 - q0 * 0.5, 1e-6)
+    reset(mut d)
+    let b2 = signal.silence(2)
+    b2.left[0] = 0.2
+    b2.left[1] = 0.6
+    must(process(mut d, mut b2, signal.Context {}))
+    assert close(b2.left[0].to_f64(), 0.2 * 0.5, 1e-6)
+    assert close(b2.left[1].to_f64(), 0.6 * 0.5, 1e-6)
+}
+
+test "native-filter-design-bypass-and-split" {
+    let bypass = ok_device("stock.filter", "{\"mix\":0,\"driveDb\":6,\"mode\":\"lp24\"}", 48000)
+    let b = signal.silence(3)
+    b.left[0] = 0.5
+    b.right[0] = -0.25
+    b.left[1] = 0.125
+    b.right[1] = 0.75
+    must(process(mut bypass, mut b, signal.Context {}))
+    assert close(b.left[0].to_f64(), 0.5, 1e-7)
+    assert close(b.right[0].to_f64(), -0.25, 1e-7)
+    assert close(b.left[1].to_f64(), 0.125, 1e-7)
+    assert close(b.right[1].to_f64(), 0.75, 1e-7)
+
+    let params = "{\"mode\":\"lp\",\"cutoffHz\":1000,\"q\":0.707,\"driveDb\":0,\"mix\":1}"
+    let d1 = ok_device("stock.filter", params, 48000)
+    let d2 = ok_device("stock.filter", params, 48000)
+    let whole = signal.silence(64)
+    whole.left[0] = 1.0
+    whole.right[0] = -0.5
+    let a = signal.silence(32)
+    let c = signal.silence(32)
+    for i in 0..32u64 {
+        a.left[i] = whole.left[i]
+        a.right[i] = whole.right[i]
+        c.left[i] = whole.left[i + 32]
+        c.right[i] = whole.right[i + 32]
+    }
+    must(process(mut d1, mut whole, signal.Context {}))
+    must(process(mut d2, mut a, signal.Context {}))
+    must(process(mut d2, mut c, signal.Context {}))
+    let w = 2.0 * std.f64.PI * 1000.0 / 48000.0
+    let cw = std.f64.cos(w)
+    let al = std.f64.sin(w) / (2.0 * 0.707)
+    let b0 = ((1.0 - cw) / 2.0) / (1.0 + al)
+    assert close(whole.left[0].to_f64(), b0, 1e-7)
+    assert close(whole.right[0].to_f64(), -0.5 * b0, 1e-7)
+    for i in 0..32u64 {
+        assert close(whole.left[i].to_f64(), a.left[i].to_f64(), 1e-7)
+        assert close(whole.right[i].to_f64(), a.right[i].to_f64(), 1e-7)
+        assert close(whole.left[i + 32].to_f64(), c.left[i].to_f64(), 1e-7)
+        assert close(whole.right[i + 32].to_f64(), c.right[i].to_f64(), 1e-7)
+    }
+    reset(mut d1)
+    let imp = signal.silence(64)
+    imp.left[0] = 1.0
+    imp.right[0] = -0.5
+    must(process(mut d1, mut imp, signal.Context {}))
+    for i in 0..64u64 {
+        assert close(imp.left[i].to_f64(), whole.left[i].to_f64(), 1e-7)
+        assert close(imp.right[i].to_f64(), whole.right[i].to_f64(), 1e-7)
+    }
+}
+
+test "native-filter-modes-drive-and-automation" {
+    let modes = ["lp", "hp", "bp", "notch", "lp24"]
+    for m in modes {
+        let json = "{\"mode\":\"${m}\",\"cutoffHz\":1200,\"q\":1.2,\"driveDb\":6,\"lfoDepth\":0.25,\"lfoRateHz\":2,\"mix\":1}"
+        let d = ok_device("stock.filter", json, 48000)
+        let b = signal.silence(128)
+        for i in 0..128u64 {
+            b.left[i] = std.f64.sin(0.1 * i.to_f64()).to_f32()
+            b.right[i] = std.f64.cos(0.07 * i.to_f64()).to_f32()
+        }
+        let before = signal.silence(128)
+        for i in 0..128u64 {
+            before.left[i] = b.left[i]
+            before.right[i] = b.right[i]
+        }
+        must(process(mut d, mut b, signal.Context {}))
+        let mut_energy = 0.0
+        for i in 0..128u64 {
+            assert std.f32.is_finite(b.left[i]) && std.f32.is_finite(b.right[i])
+            mut_energy += std.f64.abs(b.left[i].to_f64() - before.left[i].to_f64())
+        }
+        assert mut_energy > 0.0
+    }
+    let d = ok_device("stock.filter", "{\"mode\":\"lp\",\"cutoffHz\":1000,\"q\":0.707,\"driveDb\":0,\"mix\":1}", 48000)
+    let b = signal.silence(4)
+    b.left[0] = 0.5
+    let ev = Vec.with_capacity<signal.Automation>(1)
+    ev.push(signal.Automation { offset: 2, parameter: "cutoffHz", value: 8000.0 })
+    must(process(mut d, mut b, signal.Context { events: ev }))
+    assert std.f32.is_finite(b.left[3])
+    let ev2 = Vec.with_capacity<signal.Automation>(1)
+    ev2.push(signal.Automation { offset: 0, parameter: "time", value: 1.0 })
+    assert process(mut d, mut b, signal.Context { events: ev2 }).is_err()
+}
+
+test "native-saturation-modes-latency-and-reset" {
+    let zero = ok_device("stock.saturation", "{\"mix\":0,\"oversample\":1}", 48000)
+    let b = signal.silence(4)
+    b.left[0] = 0.25
+    b.right[0] = -0.5
+    b.left[1] = -0.125
+    b.right[1] = 0.75
+    must(process(mut zero, mut b, signal.Context {}))
+    assert close(b.left[0].to_f64(), 0.25, 1e-7)
+    assert close(b.right[0].to_f64(), -0.5, 1e-7)
+    assert close(b.left[1].to_f64(), -0.125, 1e-7)
+    assert close(b.right[1].to_f64(), 0.75, 1e-7)
+    assert latency(zero) == 0
+
+    let delay2 = ok_device("stock.saturation", "{\"mix\":0,\"oversample\":2}", 48000)
+    assert latency(delay2) == 24
+    let imp = signal.silence(80)
+    imp.left[0] = 1.0
+    imp.right[0] = -1.0
+    must(process(mut delay2, mut imp, signal.Context {}))
+    assert close(imp.left[24].to_f64(), 1.0, 1e-7)
+    assert close(imp.right[24].to_f64(), -1.0, 1e-7)
+    assert close(imp.left[23].to_f64(), 0.0, 1e-7)
+    let legacy = ok_device("stock.saturation", "{\"oversample\":true}", 48000)
+    assert latency(legacy) == 24
+    let legacy0 = ok_device("stock.saturation", "{\"oversample\":false}", 48000)
+    assert latency(legacy0) == 0
+    let os4 = ok_device("stock.saturation", "{\"oversample\":4}", 48000)
+    assert latency(os4) == 36
+
+    let hard = ok_device("stock.saturation", "{\"mode\":\"hard\",\"driveDb\":6,\"toneHz\":20000,\"mix\":1,\"oversample\":1}", 48000)
+    let h = signal.silence(1)
+    h.left[0] = 0.25
+    must(process(mut hard, mut h, signal.Context {}))
+    let drive = std.f64.pow(10.0, 6.0 / 20.0)
+    let s0 = 0.25 * drive
+    let clipped = if s0 > 1.0 { 1.0 } else { s0 }
+    let tk = 1.0 - std.f64.exp((-2.0 * std.f64.PI * 20000.0) / 48000.0)
+    let tone = tk * clipped
+    let expected = clipped + 0.4 * (clipped - tone)
+    assert close(h.left[0].to_f64(), expected, 1e-6)
+
+    let tube = ok_device("stock.saturation", "{\"mode\":\"tube\",\"driveDb\":6,\"mix\":1,\"oversample\":1}", 48000)
+    let split = ok_device("stock.saturation", "{\"mode\":\"tube\",\"driveDb\":6,\"mix\":1,\"oversample\":1}", 48000)
+    let w = signal.silence(40)
+    let p1 = signal.silence(17)
+    let p2 = signal.silence(23)
+    for i in 0..40u64 {
+        let v = std.f64.sin(0.13 * i.to_f64()).to_f32()
+        w.left[i] = v
+        w.right[i] = -v
+        if i < 17u64 {
+            p1.left[i] = v
+            p1.right[i] = -v
+        } else {
+            p2.left[i - 17u64] = v
+            p2.right[i - 17u64] = -v
+        }
+    }
+    must(process(mut tube, mut w, signal.Context {}))
+    must(process(mut split, mut p1, signal.Context {}))
+    must(process(mut split, mut p2, signal.Context {}))
+    for i in 0..40u64 {
+        let got = if i < 17u64 { p1.left[i] } else { p2.left[i - 17u64] }
+        assert close(w.left[i].to_f64(), got.to_f64(), 1e-6)
+        assert std.f32.is_finite(w.left[i])
+    }
+    reset(mut tube)
+    let again = signal.silence(40)
+    for i in 0..40u64 {
+        let v = std.f64.sin(0.13 * i.to_f64()).to_f32()
+        again.left[i] = v
+        again.right[i] = -v
+    }
+    must(process(mut tube, mut again, signal.Context {}))
+    for i in 0..40u64 {
+        assert close(again.left[i].to_f64(), w.left[i].to_f64(), 1e-6)
+    }
+    let tel = telemetry(tube)
+    assert tel.get("mode")?.as_u64() == .Some(0)
+    assert tel.get("oversample")?.as_u64() == .Some(1)
+    assert tel.get("latencyFrames")?.as_u64() == .Some(0)
+}
+
+test "native-tape-latency-idle-tone-and-noise" {
+    let base = ok_device("stock.tape", "{}", 48000)
+    assert latency(base) == 0
+    let driven = ok_device("stock.tape", "{\"driveDb\":9}", 48000)
+    assert latency(driven) == 96
+    let mod = ok_device("stock.tape", "{\"wowDepthMs\":2,\"flutterDepthMs\":1}", 48000)
+    assert latency(mod) == 240
+    let noised = ok_device("stock.tape", "{\"hissLevel\":0.2}", 48000)
+    assert latency(noised) == 96
+    let moved = ok_device("stock.tape", "{\"wowDepthMs\":2,\"wowRateHz\":1,\"driveDb\":9}", 48000)
+    assert latency(moved) == 192
+
+    let lp = ok_device("stock.tape", "{\"toneHz\":1000}", 48000)
+    let imp = signal.silence(2)
+    imp.left[0] = 1.0
+    must(process(mut lp, mut imp, signal.Context {}))
+    let tk = 1.0 - std.f64.exp((-2.0 * std.f64.PI * 1000.0) / 48000.0)
+    assert close(imp.left[0].to_f64(), tk, 1e-6)
+    assert close(imp.right[0].to_f64(), 0.0, 1e-7)
+
+    let noise = ok_device("stock.tape", "{\"hissLevel\":0.5,\"toneHz\":20000,\"driveDb\":0}", 48000)
+    let nb = signal.silence(3)
+    must(process(mut noise, mut nb, signal.Context {}))
+    let seed1 = (19088743u64 * 1664525u64 + 1013904223u64) & 0xffffffffu64
+    let expected = (seed1.to_f64() / 2147483648.0 - 1.0) * 0.5
+    assert close(nb.left[0].to_f64(), expected.to_f32().to_f64(), 1e-7)
+    assert nb.left[0] != nb.right[0]
+
+    let wow = ok_device("stock.tape", "{\"wowDepthMs\":0.0001,\"driveDb\":0,\"toneHz\":20000}", 48000)
+    let delay = signal.silence(130)
+    delay.left[4] = 0.5
+    must(process(mut wow, mut delay, signal.Context {}))
+    let mut_peak_i = 0u64
+    let mut_peak_v = 0.0
+    for i in 0..130u64 {
+        if std.f64.abs(delay.left[i].to_f64()) > mut_peak_v {
+            mut_peak_v = std.f64.abs(delay.left[i].to_f64())
+            mut_peak_i = i
+        }
+    }
+    assert mut_peak_i >= 99u64 && mut_peak_i <= 101u64
+    let tk2 = 1.0 - std.f64.exp((-2.0 * std.f64.PI * 20000.0) / 48000.0)
+    assert close(mut_peak_v, 0.5 * tk2, 0.002)
+
+    let whole = ok_device("stock.tape", "{\"driveDb\":3,\"wowDepthMs\":0.5,\"flutterDepthMs\":0.2,\"hissLevel\":0.05}", 48000)
+    let split = ok_device("stock.tape", "{\"driveDb\":3,\"wowDepthMs\":0.5,\"flutterDepthMs\":0.2,\"hissLevel\":0.05}", 48000)
+    let w = signal.silence(64)
+    let a = signal.silence(20)
+    let c = signal.silence(44)
+    for i in 0..64u64 {
+        let v = std.f64.sin(0.11 * i.to_f64()).to_f32()
+        w.left[i] = v
+        w.right[i] = -v
+        if i < 20u64 {
+            a.left[i] = v
+            a.right[i] = -v
+        } else {
+            c.left[i - 20u64] = v
+            c.right[i - 20u64] = -v
+        }
+    }
+    must(process(mut whole, mut w, signal.Context {}))
+    must(process(mut split, mut a, signal.Context {}))
+    must(process(mut split, mut c, signal.Context {}))
+    for i in 0..64u64 {
+        let got = if i < 20u64 { a.left[i] } else { c.left[i - 20u64] }
+        assert close(w.left[i].to_f64(), got.to_f64(), 1e-6)
+    }
+    reset(mut whole)
+    let w2 = signal.silence(64)
+    for i in 0..64u64 {
+        w2.left[i] = std.f64.sin(0.11 * i.to_f64()).to_f32()
+        w2.right[i] = (-std.f64.sin(0.11 * i.to_f64())).to_f32()
+    }
+    must(process(mut whole, mut w2, signal.Context {}))
+    for i in 0..64u64 {
+        assert close(w2.left[i].to_f64(), w.left[i].to_f64(), 1e-6)
+    }
+}
+
+test "native-eq-min-phase-split-reset-and-ms-isolation" {
+    let params = "{\"hpHz\":100,\"lpHz\":8000,\"bellGainDb\":4,\"bellHz\":1200,\"band1Type\":\"bell\",\"band1Hz\":2500,\"band1GainDb\":-3,\"band1Q\":1.2,\"band2Type\":\"tilt\",\"band2Hz\":700,\"band2GainDb\":3}"
+    let whole = ok_device("stock.eq", params, 48000)
+    let split = ok_device("stock.eq", params, 48000)
+    let w = signal.silence(180)
+    let a = signal.silence(71)
+    let c = signal.silence(109)
+    for i in 0..180u64 {
+        let v = (std.f64.sin(0.07 * i.to_f64()) * 0.6 + std.f64.cos(0.31 * i.to_f64()) * 0.2).to_f32()
+        let r = (std.f64.cos(0.11 * i.to_f64()) * 0.4).to_f32()
+        w.left[i] = v
+        w.right[i] = r
+        if i < 71u64 {
+            a.left[i] = v
+            a.right[i] = r
+        } else {
+            c.left[i - 71u64] = v
+            c.right[i - 71u64] = r
+        }
+    }
+    must(process(mut whole, mut w, signal.Context {}))
+    must(process(mut split, mut a, signal.Context {}))
+    must(process(mut split, mut c, signal.Context {}))
+    for i in 0..180u64 {
+        let gl = if i < 71u64 { a.left[i] } else { c.left[i - 71u64] }
+        let gr = if i < 71u64 { a.right[i] } else { c.right[i - 71u64] }
+        assert close(w.left[i].to_f64(), gl.to_f64(), 1e-6)
+        assert close(w.right[i].to_f64(), gr.to_f64(), 1e-6)
+    }
+    let before_r = w.right[90]
+    reset(mut whole)
+    let w2 = signal.silence(180)
+    for i in 0..180u64 {
+        w2.left[i] = (std.f64.sin(0.07 * i.to_f64()) * 0.6 + std.f64.cos(0.31 * i.to_f64()) * 0.2).to_f32()
+        w2.right[i] = (std.f64.cos(0.11 * i.to_f64()) * 0.4).to_f32()
+    }
+    must(process(mut whole, mut w2, signal.Context {}))
+    for i in 0..180u64 {
+        assert close(w2.left[i].to_f64(), w.left[i].to_f64(), 1e-7)
+        assert close(w2.right[i].to_f64(), w.right[i].to_f64(), 1e-7)
+    }
+    assert w2.right[90] == before_r
+
+    let side_band = ok_device("stock.eq", "{\"band1Type\":\"bell\",\"band1Hz\":1000,\"band1GainDb\":6,\"band1Q\":1,\"band1Channel\":\"side\"}", 48000)
+    let side_only = signal.silence(256)
+    for i in 0..256u64 {
+        let v = std.f64.sin(0.09 * i.to_f64()).to_f32()
+        side_only.left[i] = v
+        side_only.right[i] = -v
+    }
+    must(process(mut side_band, mut side_only, signal.Context {}))
+    let mid_band = ok_device("stock.eq", "{\"band1Type\":\"bell\",\"band1Hz\":1000,\"band1GainDb\":6,\"band1Q\":1,\"band1Channel\":\"mid\"}", 48000)
+    let mid_only = signal.silence(256)
+    for i in 0..256u64 {
+        let v = std.f64.sin(0.09 * i.to_f64()).to_f32()
+        mid_only.left[i] = v
+        mid_only.right[i] = v
+    }
+    must(process(mut mid_band, mut mid_only, signal.Context {}))
+    for i in 10..256u64 {
+        assert close(side_only.left[i].to_f64(), -side_only.right[i].to_f64(), 1e-6)
+    }
+}
+
+test "native-eq-dynamic-sidechain" {
+    let params = "{\"band1Type\":\"bell\",\"band1Hz\":1000,\"band1GainDb\":0,\"band1Q\":1,\"band1DynThresholdDb\":-30,\"band1DynRangeDb\":12,\"band1DynAttackMs\":1,\"band1DynReleaseMs\":50,\"band1DynSidechain\":true}"
+    let d1 = ok_device("stock.eq", params, 48000)
+    let d2 = ok_device("stock.eq", params, 48000)
+    let x1 = signal.silence(512)
+    let x2 = signal.silence(512)
+    let loud_sc = signal.silence(512)
+    let quiet_sc = signal.silence(512)
+    for i in 0..512u64 {
+        let v = (std.f64.sin(0.05 * i.to_f64()) * 0.1).to_f32()
+        x1.left[i] = v
+        x1.right[i] = v
+        x2.left[i] = v
+        x2.right[i] = v
+        let lv = (std.f64.sin(2.0 * std.f64.PI * 1000.0 * i.to_f64() / 48000.0) * 0.8).to_f32()
+        loud_sc.left[i] = lv
+        loud_sc.right[i] = lv
+    }
+    must(process(mut d1, mut x1, signal.Context { sidechain: .Some(loud_sc) }))
+    must(process(mut d2, mut x2, signal.Context { sidechain: .Some(quiet_sc) }))
+    let mut_diff = 0.0
+    for i in 0..512u64 {
+        mut_diff += std.f64.abs(x1.left[i].to_f64() - x2.left[i].to_f64())
+    }
+    assert mut_diff > 0.01
+    let tel = telemetry(d1)
+    assert (tel.get("dynReductionDb")?.as_f64() ?? 0.0) > 1.0
+    let bad_sc = signal.silence(10)
+    assert process(mut d2, mut x2, signal.Context { sidechain: .Some(bad_sc) }).is_err()
+    let bad_ev = Vec.with_capacity<signal.Automation>(2)
+    bad_ev.push(signal.Automation { offset: 5, parameter: "bellGainDb", value: 2.0 })
+    bad_ev.push(signal.Automation { offset: 2, parameter: "bellGainDb", value: 3.0 })
+    assert process(mut d2, mut x2, signal.Context { events: bad_ev }).is_err()
+    let unknown_ev = Vec.with_capacity<signal.Automation>(1)
+    unknown_ev.push(signal.Automation { offset: 0, parameter: "bogus", value: 1.0 })
+    assert process(mut d2, mut x2, signal.Context { events: unknown_ev }).is_err()
+    let phase_ev = Vec.with_capacity<signal.Automation>(1)
+    phase_ev.push(signal.Automation { offset: 0, parameter: "phaseMode", value: 1.0 })
+    assert process(mut d2, mut x2, signal.Context { events: phase_ev }).is_err()
+}
+
+test "native-eq-linear-phase-latency-and-routing" {
+    let d = ok_device("stock.eq", "{\"phaseMode\":\"linear\",\"bellGainDb\":6,\"bellHz\":1000,\"bellQ\":1}", 48000)
+    assert latency(d) == 1536
+    let n = 2304u64
+    let l = signal.silence(n)
+    l.left[100] = 1.0
+    must(process(mut d, mut l, signal.Context {}))
+    let at = 100u64 + 1536u64
+    let mut_peak_i = 0u64
+    let mut_peak = 0.0
+    for i in 0..n {
+        if std.f64.abs(l.left[i].to_f64()) > mut_peak {
+            mut_peak = std.f64.abs(l.left[i].to_f64())
+            mut_peak_i = i
+        }
+    }
+    assert mut_peak_i == at
+    assert mut_peak > 0.9
+    assert l.left[at - 32].to_f64().abs() > 1e-4
+    for k in 1..64u64 {
+        assert close(l.left[at - k].to_f64(), l.left[at + k].to_f64(), 5e-3)
+    }
+    for i in 0..n {
+        assert close(l.right[i].to_f64(), 0.0, 1e-6)
+    }
+    let ms = ok_device("stock.eq", "{\"phaseMode\":\"linear\",\"band1Type\":\"bell\",\"band1Hz\":1000,\"band1GainDb\":6,\"band1Q\":1,\"band1Channel\":\"side\"}", 48000)
+    let s = signal.silence(2048)
+    for i in 0..2048u64 {
+        let v = std.f64.sin(0.13 * i.to_f64()).to_f32()
+        s.left[i] = v
+        s.right[i] = v
+    }
+    must(process(mut ms, mut s, signal.Context {}))
+    for i in 0..2048u64 {
+        assert close(s.left[i].to_f64(), s.right[i].to_f64(), 1e-4)
+    }
+    reset(mut d)
+    let again = signal.silence(n)
+    again.left[100] = 1.0
+    must(process(mut d, mut again, signal.Context {}))
+    for i in 0..n {
+        assert close(again.left[i].to_f64(), l.left[i].to_f64(), 1e-7)
+    }
+}
+
+test "native-saturation-oversampling-phase-and-split" {
+    for os in [2u64, 4u64] {
+        let params = if os == 2u64 {
+            "{\"mode\":\"tape\",\"driveDb\":0,\"toneHz\":20000,\"oversample\":2}"
+        } else {
+            "{\"mode\":\"tape\",\"driveDb\":0,\"toneHz\":20000,\"oversample\":4}"
+        }
+        let d = ok_device("stock.saturation", params, 48000)
+        let lat = latency(d)
+        assert lat == if os == 2u64 { 24u64 } else { 36u64 }
+        let n = 240u64
+        let b = signal.silence(n)
+        b.left[100] = 0.001f32
+        b.right[100] = 0.001f32
+        must(process(mut d, mut b, signal.Context {}))
+        let mut_pk = 0.0
+        let mut_at = 0u64
+        for i in 0..n {
+            let v = std.f64.abs(b.left[i].to_f64())
+            if v > mut_pk {
+                mut_pk = v
+                mut_at = i
+            }
+            assert std.f32.is_finite(b.left[i])
+        }
+        assert mut_at == 100u64 + lat
+        assert mut_pk > 0.0
+        for k in 1..8u64 {
+            let dl = std.f64.abs(b.left[mut_at - k].to_f64())
+            let dr = std.f64.abs(b.left[mut_at + k].to_f64())
+            assert std.f64.abs(dl - dr) < mut_pk * 0.35
+        }
+    }
+    let params = "{\"mode\":\"soft\",\"driveDb\":18,\"toneHz\":4000,\"oversample\":4,\"mix\":0.7}"
+    let whole = ok_device("stock.saturation", params, 48000)
+    let split = ok_device("stock.saturation", params, 48000)
+    let n = 180u64
+    let w = signal.silence(n)
+    let a = signal.silence(73)
+    let c = signal.silence(n - 73)
+    for i in 0..n {
+        let v = (std.f64.sin(0.09 * i.to_f64()) * 0.8).to_f32()
+        w.left[i] = v
+        w.right[i] = -v
+        if i < 73u64 {
+            a.left[i] = v
+            a.right[i] = -v
+        } else {
+            c.left[i - 73u64] = v
+            c.right[i - 73u64] = -v
+        }
+    }
+    must(process(mut whole, mut w, signal.Context {}))
+    must(process(mut split, mut a, signal.Context {}))
+    must(process(mut split, mut c, signal.Context {}))
+    for i in 0..n {
+        let got = if i < 73u64 { a.left[i] } else { c.left[i - 73u64] }
+        assert close(w.left[i].to_f64(), got.to_f64(), 1e-6)
+    }
+}
+
+test "native-eq-slope-numeric-response-and-automation" {
+    let hp12 = ok_device("stock.eq", "{\"hpHz\":1000,\"hpSlope\":12}", 48000)
+    let hp24 = ok_device("stock.eq", "{\"hpHz\":1000,\"hpSlope\":24}", 48000)
+    let hp_str = ok_device("stock.eq", "{\"hpHz\":1000,\"hpSlope\":\"24\"}", 48000)
+    let e_hp12 = eq_energy(mut hp12, 250.0, 2048)
+    let e_hp24 = eq_energy(mut hp24, 250.0, 2048)
+    let e_hp_str = eq_energy(mut hp_str, 250.0, 2048)
+    assert e_hp24 < e_hp12 * 0.25
+    assert close(e_hp_str, e_hp12, e_hp12 * 1e-6)
+
+    let lp12 = ok_device("stock.eq", "{\"lpHz\":2000,\"lpSlope\":12}", 48000)
+    let lp24 = ok_device("stock.eq", "{\"lpHz\":2000,\"lpSlope\":24}", 48000)
+    let e_lp12 = eq_energy(mut lp12, 6000.0, 2048)
+    let e_lp24 = eq_energy(mut lp24, 6000.0, 2048)
+    assert e_lp24 < e_lp12 * 0.25
+
+    let hp_a = ok_device("stock.eq", "{\"hpHz\":1000,\"hpSlope\":12}", 48000)
+    let hp_ev12 = Vec.with_capacity<signal.Automation>(1)
+    hp_ev12.push(signal.Automation { offset: 0, parameter: "hpSlope", value: 12.0 })
+    let e_hp_ev12 = eq_energy_events(mut hp_a, 250.0, 2048, move hp_ev12)
+    assert close(e_hp_ev12, e_hp12, e_hp12 * 1e-6)
+    let hp_b = ok_device("stock.eq", "{\"hpHz\":1000,\"hpSlope\":12}", 48000)
+    let hp_ev24 = Vec.with_capacity<signal.Automation>(1)
+    hp_ev24.push(signal.Automation { offset: 0, parameter: "hpSlope", value: 24.0 })
+    let e_hp_ev24 = eq_energy_events(mut hp_b, 250.0, 2048, move hp_ev24)
+    assert e_hp_ev24 < e_hp12 * 0.25
+
+    let lp_a = ok_device("stock.eq", "{\"lpHz\":2000,\"lpSlope\":24}", 48000)
+    let lp_ev12 = Vec.with_capacity<signal.Automation>(1)
+    lp_ev12.push(signal.Automation { offset: 0, parameter: "lpSlope", value: 12.0 })
+    let e_lp_ev12 = eq_energy_events(mut lp_a, 6000.0, 2048, move lp_ev12)
+    assert e_lp_ev12 > e_lp24 * 4.0
+    let lp_b = ok_device("stock.eq", "{\"lpHz\":2000,\"lpSlope\":12}", 48000)
+    let lp_ev24 = Vec.with_capacity<signal.Automation>(1)
+    lp_ev24.push(signal.Automation { offset: 0, parameter: "lpSlope", value: 24.0 })
+    let e_lp_ev24 = eq_energy_events(mut lp_b, 6000.0, 2048, move lp_ev24)
+    assert e_lp_ev24 < e_lp12 * 0.25
+
+    let band12 = ok_device("stock.eq", "{\"band1Type\":\"lp\",\"band1Hz\":2000,\"band1Slope\":\"12\"}", 48000)
+    let band24 = ok_device("stock.eq", "{\"band1Type\":\"lp\",\"band1Hz\":2000,\"band1Slope\":\"24\"}", 48000)
+    let band_num = ok_device("stock.eq", "{\"band1Type\":\"lp\",\"band1Hz\":2000,\"band1Slope\":24}", 48000)
+    let e_b12 = eq_energy(mut band12, 6000.0, 2048)
+    let e_b24 = eq_energy(mut band24, 6000.0, 2048)
+    let e_bnum = eq_energy(mut band_num, 6000.0, 2048)
+    assert e_b24 < e_b12 * 0.25
+    assert close(e_bnum, e_b12, e_b12 * 1e-6)
+}
+
+test "native-eq-linear-unchanged-events-keep-delay-history" {
+    let params = "{\"phaseMode\":\"linear\",\"hpSlope\":24,\"bellGainDb\":6,\"bellHz\":1000,\"bellQ\":1,\"band1Type\":\"bell\",\"band1Hz\":2000,\"band1GainDb\":3,\"band1Q\":1.2,\"band1DynThresholdDb\":-30,\"band1DynRangeDb\":6,\"band1DynAttackMs\":10,\"band1DynReleaseMs\":120,\"band1DynSidechain\":false}"
+    let d_ref = ok_device("stock.eq", params, 48000)
+    let d_ev = ok_device("stock.eq", params, 48000)
+    assert latency(d_ref) == 1536
+    let first_ref = signal.silence(600)
+    first_ref.left[0] = 1.0
+    first_ref.right[0] = -0.5
+    let first_ev = signal.silence(600)
+    first_ev.left[0] = 1.0
+    first_ev.right[0] = -0.5
+    must(process(mut d_ref, mut first_ref, signal.Context {}))
+    must(process(mut d_ev, mut first_ev, signal.Context {}))
+    let both = Vec.with_capacity<signal.Automation>(10)
+    both.push(signal.Automation { offset: 300, parameter: "bellGainDb", value: 6.0 })
+    both.push(signal.Automation { offset: 300, parameter: "bellHz", value: 1000.0 })
+    both.push(signal.Automation { offset: 300, parameter: "hpSlope", value: 24.0 })
+    both.push(signal.Automation { offset: 300, parameter: "lpSlope", value: 12.0 })
+    both.push(signal.Automation { offset: 300, parameter: "band1GainDb", value: 3.0 })
+    both.push(signal.Automation { offset: 300, parameter: "band1DynThresholdDb", value: -30.0 })
+    both.push(signal.Automation { offset: 300, parameter: "band1DynRangeDb", value: 6.0 })
+    both.push(signal.Automation { offset: 300, parameter: "band1DynAttackMs", value: 10.0 })
+    both.push(signal.Automation { offset: 300, parameter: "band1DynReleaseMs", value: 120.0 })
+    both.push(signal.Automation { offset: 300, parameter: "band1DynSidechain", value: 0.0 })
+    let second_ref = signal.silence(1024)
+    let second_ev = signal.silence(1024)
+    second_ref.left[50] = 0.25
+    second_ref.right[50] = -0.25
+    second_ev.left[50] = 0.25
+    second_ev.right[50] = -0.25
+    must(process(mut d_ref, mut second_ref, signal.Context {}))
+    must(process(mut d_ev, mut second_ev, signal.Context { events: both }))
+    for i in 0..1024u64 {
+        assert close(second_ev.left[i].to_f64(), second_ref.left[i].to_f64(), 1e-7)
+        assert close(second_ev.right[i].to_f64(), second_ref.right[i].to_f64(), 1e-7)
+    }
+}
+
+test "native-tape-fixed-latency-hint-and-set-param" {
+    let fixed = ok_device("stock.tape", "{\"wowDepthMs\":2,\"wowRateHz\":0.05,\"toneHz\":20000}", 48000)
+    assert latency(fixed) == 192
+    must(set_param(mut fixed, "wowDepthMs", 4.0))
+    assert latency(fixed) == 192
+    let b = signal.silence(340)
+    b.left[0] = 1.0
+    b.right[0] = 1.0
+    must(process(mut fixed, mut b, signal.Context {}))
+    let mut_pk = 0.0
+    let mut_at = 0u64
+    for i in 0..340u64 {
+        let v = std.f64.abs(b.left[i].to_f64())
+        if v > mut_pk { mut_pk = v; mut_at = i }
+    }
+    assert mut_at >= 190u64 && mut_at <= 194u64
+    assert mut_pk > 0.5
+
+    let planned = ok_planned("stock.tape", "{\"wowRateHz\":0.05}", 48000, 9.0)
+    assert latency(planned) == 432
+    must(set_param(mut planned, "wowDepthMs", 3.0))
+    assert latency(planned) == 432
+    let p = signal.silence(512)
+    p.left[0] = 1.0
+    p.right[0] = 1.0
+    must(process(mut planned, mut p, signal.Context {}))
+    let mut_pk2 = 0.0
+    let mut_at2 = 0u64
+    for i in 0..512u64 {
+        let v = std.f64.abs(p.left[i].to_f64())
+        if v > mut_pk2 { mut_pk2 = v; mut_at2 = i }
+    }
+    assert mut_at2 >= 430u64 && mut_at2 <= 434u64
+    assert mut_pk2 > 0.5
+
+    let base_json = std.json.Value.parse("{}") ?? .Null
+    assert open_with_latency("stock.tape", base_json, 48000, -1.0).is_err()
+    assert open_with_latency("stock.tape", base_json, 48000, std.f64.NAN).is_err()
+    assert set_param(mut fixed, "wowDepthMs", std.f64.INFINITY).is_err()
+    assert set_param(mut fixed, "notAParam", 1.0).is_err()
+    let g = ok_device("stock.gain", "{}", 48000)
+    assert set_param(mut g, "trimDb", 6.0).is_ok()
+    assert set_param(mut g, "trimDb", std.f64.NAN).is_err()
+}
+
+test "native-saturation-allocates-nothing-after-warm-up" {
+    let d = ok_device("stock.saturation", "{\"oversample\":2}", 48000)
+    let b = signal.silence(256)
+    for i in 0..256 {
+        b.left[i] = 0.25
+        b.right[i] = -0.25
+    }
+    let quiet = signal.Context {}
+    must(process(mut d, mut b, quiet))
+    let before = std.perf.heap_allocs()
+    for _ in 0..8 { must(process(mut d, mut b, quiet)) }
+    assert std.perf.heap_allocs() == before
+}
+
+priv fn fx_split_input(n: u64) -> (Vec<f32>, Vec<f32>) {
+    let l: Vec<f32> = Vec.with_capacity<f32>(n)
+    let r: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let x: f64 = std.f64.sin(0.13 * i.to_f64()) * 0.6 + std.f64.sin(0.031 * i.to_f64() * i.to_f64()) * 0.2
+        l.push(x.to_f32())
+        r.push((-x * 0.75).to_f32())
+    }
+    (l, r)
+}
+
+priv fn fx_slice(l: Vec<f32>, r: Vec<f32>, at: u64, n: u64) -> signal.Block {
+    let b: signal.Block = signal.silence(n)
+    for i in 0..n {
+        b.left[i] = l[at + i]
+        b.right[i] = r[at + i]
+    }
+    b
+}
+
+priv fn fx_run_block(mut d: Device, mut b: signal.Block) -> bool {
+    match process(mut d, mut b, signal.Context {}) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn fx_split_ok(kind: str, params: str, mut t: std.Tape) -> bool {
+    let n: u64 = 96u64
+    let pair = fx_split_input(n)
+    let whole = ok_device(kind, params, 48000u64)
+    let split = ok_device(kind, params, 48000u64)
+    let full = fx_slice(pair.0, pair.1, 0u64, n)
+    if !fx_run_block(mut whole, mut full) { return false }
+    let got_l: Vec<f32> = Vec.with_capacity<f32>(n)
+    let got_r: Vec<f32> = Vec.with_capacity<f32>(n)
+    let at: u64 = 0u64
+    while at < n {
+        let remain: u64 = n - at
+        let take: u64 = std.num.min<u64>(remain, 1u64 + std.Draw.draw<u8>(mut t).to_u64() % 17u64)
+        let part = fx_slice(pair.0, pair.1, at, take)
+        if !fx_run_block(mut split, mut part) { return false }
+        for i in 0..take {
+            got_l.push(part.left[i])
+            got_r.push(part.right[i])
+        }
+        at += take
+    }
+    for i in 0..n {
+        if std.f64.abs(full.left[i].to_f64() - got_l[i].to_f64()) > 1e-6 { return false }
+        if std.f64.abs(full.right[i].to_f64() - got_r[i].to_f64()) > 1e-6 { return false }
+    }
+    true
+}
+
+test "native-verify-effects-eq-any-block-size-equals-one-pass" {
+    verify.property(name: "effects_eq_blocks", seed: 501u64, trials: 48u64) { mut t =>
+        fx_split_ok("stock.eq", "{\"band1Type\":\"bell\",\"band1Hz\":1000,\"band1GainDb\":6,\"band1Q\":1}", mut t)
+    }
+}
+
+test "native-verify-effects-filter-any-block-size-equals-one-pass" {
+    verify.property(name: "effects_filter_blocks", seed: 502u64, trials: 48u64) { mut t =>
+        fx_split_ok("stock.filter", "{\"mode\":\"lp\",\"cutoffHz\":1000,\"q\":0.707,\"driveDb\":0,\"mix\":1}", mut t)
+    }
+}
+
+test "native-verify-effects-saturation-any-block-size-equals-one-pass" {
+    verify.property(name: "effects_saturation_blocks", seed: 503u64, trials: 48u64) { mut t =>
+        fx_split_ok("stock.saturation", "{\"mode\":\"tube\",\"driveDb\":6,\"mix\":1,\"oversample\":1}", mut t)
+    }
+}

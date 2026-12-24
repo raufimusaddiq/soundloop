@@ -1,0 +1,226 @@
+namespace paths;
+
+priv layer BytesRandom: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let fixed: Vec<u8> = [0u8, 15u8, 165u8, 255u8, 16u8, 11u8]
+        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+        for i in 0..n {
+            if i < fixed.len() { out.push(fixed[i]) } else { out.push(0u8) }
+        }
+        out
+    }
+}
+
+priv layer ShortRandom: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let take: u64 = if n > 5u64 { 5u64 } else { n }
+        Vec.filled<u8>(take, 1u8)
+    }
+}
+
+priv layer FailRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+priv fn err_of(r: Result<str, str>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.clone(),
+    }
+}
+
+test "native-valid-id-matches-session-safe-word-regex" {
+    assert paths.valid_id("a")
+    assert paths.valid_id("9")
+    assert paths.valid_id("s-0123456789ab")
+    assert paths.valid_id("A_b-C9")
+    assert !paths.valid_id("")
+    assert !paths.valid_id("-abc")
+    assert !paths.valid_id("_abc")
+    assert paths.valid_id("abc-")
+    assert !paths.valid_id("a/b")
+    assert !paths.valid_id("a\\b")
+    assert !paths.valid_id("a b")
+    assert !paths.valid_id("a.b")
+    assert !paths.valid_id("..")
+    assert !paths.valid_id("é")
+    assert !paths.valid_id("a\nb")
+    assert !paths.valid_id("a\0b")
+}
+
+test "native-valid-digest-is-exactly-64-lowercase-hex" {
+    let zero: str = "0000000000000000000000000000000000000000000000000000000000000000"
+    let full: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert paths.valid_digest(zero)
+    assert paths.valid_digest(full)
+    assert !paths.valid_digest("")
+    assert !paths.valid_digest(zero[0..63])
+    assert !paths.valid_digest("${zero}0")
+    assert !paths.valid_digest("0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !paths.valid_digest("0123456789abcdeg0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !paths.valid_digest("${zero} ")
+}
+
+test "native-new-id-uses-random-six-bytes-and-emits-s-prefixed-lowercase-hex" {
+    let id: str = provide { BytesRandom } {
+        match paths.new_id() {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); "" },
+        }
+    }
+    assert id == "s-000fa5ff100b"
+    assert paths.valid_id(id)
+    assert id.len() == 14
+    let fixed: str = provide { std.sys.Random.Fixed } {
+        match paths.new_id() {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); "" },
+        }
+    }
+    let expected_hex: str = std.enc.hex_str(std.rand.stream_bytes(0u64, 6u64).view_of())
+    assert fixed == "s-${expected_hex}"
+    assert paths.valid_id(fixed)
+    let again: str = provide { std.sys.Random.Fixed } {
+        match paths.new_id() {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); "" },
+        }
+    }
+    assert fixed == again
+}
+
+test "native-new-id-errors-cleanly-on-random-failure-or-short-read" {
+    let failed: str = provide { FailRandom } { err_of(paths.new_id()) }
+    assert failed.starts_with("RANDOM_FAILED:")
+    assert !failed.contains("/")
+    let short: str = provide { ShortRandom } { err_of(paths.new_id()) }
+    assert short.starts_with("RANDOM_FAILED:")
+    assert !short.contains("/")
+    let zero: str = provide { std.sys.Random.Fixed } {
+        match paths.new_id() {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); "" },
+        }
+    }
+    assert zero != "s-000000000000"
+}
+
+test "native-session-dir-resolves-existing-project-directory-without-creating-missing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root/s-abc")?
+        std.sys.write_text("/root/s-abc/project.json", "{}")?
+        let got: str = match paths.session_dir("/root", "s-abc") {
+            .Ok(p) => p,
+            .Err(e) => { std.test.fail_msg(e); "" },
+        }
+        assert got == "/root/s-abc"
+        let missing: str = err_of(paths.session_dir("/root", "s-missing"))
+        assert missing.starts_with("UNKNOWN_SESSION:")
+        assert !std.sys.Fs.exists("/root/s-missing")?
+        let no_root: str = err_of(paths.session_dir("/absent", "s-abc"))
+        assert no_root == "UNKNOWN_SESSION: no session s-abc"
+        assert !std.sys.Fs.exists("/absent")?
+        let absent_root: str = err_of(paths.session_dir("/absent", "absent"))
+        assert absent_root == "UNKNOWN_SESSION: no session absent"
+        let bad_id: str = err_of(paths.session_dir("/root", "../invalid"))
+        assert bad_id == "BAD_ID: session id must be one path-safe word, got \"../invalid\""
+        let bad_root: str = err_of(paths.session_dir("", "s-abc"))
+        assert bad_root.starts_with("INVALID_ROOT:")
+        std.sys.write_text("/file", "x")?
+        let file_root: str = err_of(paths.session_dir("/file", "s-abc"))
+        assert file_root.starts_with("INVALID_ROOT:")
+        let file_session: str = err_of(paths.session_dir("/root", "plain"))
+        assert file_session.starts_with("UNKNOWN_SESSION:")
+        std.sys.write_text("/root/plain", "x")?
+        let not_dir: str = err_of(paths.session_dir("/root", "plain"))
+        assert not_dir.starts_with("NOT_DIR:")
+        std.sys.Fs.make_dir_all("/root/no-manifest")?
+        let dir_only: str = err_of(paths.session_dir("/root", "no-manifest"))
+        assert dir_only == "NO_PROJECT: no project at /root/no-manifest"
+    }
+}
+
+test "native-session-dir-rejects-symlinked-session-manifest-and-escaped-components" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/outside/s-real")?
+        std.sys.write_text("/outside/s-real/project.json", "{}")?
+        std.sys.Fs.make_dir_all("/root")?
+        std.sys.Fs.symlink("/outside/s-real", "/root/bad-link")?
+        let linked: str = err_of(paths.session_dir("/root", "bad-link"))
+        assert linked.starts_with("SYMLINK:")
+        assert !linked.contains("/root")
+        assert !linked.contains("/outside")
+        std.sys.Fs.make_dir_all("/root/good")?
+        std.sys.Fs.symlink("/outside/s-real/project.json", "/root/good/project.json")?
+        let manifest: str = err_of(paths.session_dir("/root", "good"))
+        assert manifest.starts_with("SYMLINK:")
+        assert !manifest.contains("/root")
+        assert !manifest.contains("/outside")
+        let nul_root: str = err_of(paths.session_dir("/root\0bad", "s-abc"))
+        assert nul_root.starts_with("INVALID_ROOT:")
+        assert !nul_root.contains("/root")
+        std.sys.Fs.symlink("/outside", "/linked-root")?
+        let via_root: str = match paths.session_dir("/linked-root", "s-real") {
+            .Ok(p) => p,
+            .Err(e) => { std.test.fail_msg(e); "" },
+        }
+        assert via_root == "/outside/s-real"
+    }
+}
+
+test "native-local-input-helpers-enforce-byte-caps-and-utf8-boundaries" {
+    assert paths.MAX_LOCAL_INPUT == 8_388_608u64
+    let ok: str = match paths.local_input_text([97u8, 195, 169], 3u64) {
+        .Ok(s) => s,
+        .Err(e) => { std.test.fail_msg(e); "" },
+    }
+    assert ok == "aé"
+    let empty: str = match paths.local_input_text([], 0u64) {
+        .Ok(s) => s,
+        .Err(e) => { std.test.fail_msg(e); "" },
+    }
+    assert empty == ""
+    let over: str = err_of(paths.local_input_text([97u8, 98], 1u64))
+    assert over == "USAGE: Input exceeds 8 MiB"
+    let bad: str = match paths.local_input_text([97u8, 255u8], 4u64) {
+        .Ok(s) => s,
+        .Err(e) => { std.test.fail_msg(e); "" },
+    }
+    assert bad == "a\u{FFFD}"
+    assert paths.utf16_cut("aé", 1u64) == 1
+    assert paths.utf16_cut("aé", 2u64) == 3
+    assert paths.utf16_cut("aé", 0u64) == 0
+    assert paths.utf16_cut("😀x", 3u64) == 5
+    assert paths.utf16_cut("😀x", 2u64) == 4
+    assert paths.utf16_cut("😀x", 1u64) == 0
+}
+test "native-session-dir-read-errors-match-boundaries-rpc-fixture" {
+    provide { std.sys.SystemFs } {
+        let text: str = std.sys.Fs.read_text("../fixtures/blood/boundaries.json")?
+        let root: std.json.Value = std.json.Value.parse(text) ?? .Null
+        let rpc: std.json.Value = root.get("rpc") ?? .Null
+        let matched: u64 = 0u64
+        match rpc {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let entry: std.json.Value = items.get(i).clone()
+                    let line: str = (entry.get("line") ?? .Null).as_str() ?? ""
+                    if !line.contains("\"name\":\"read\"") { continue }
+                    let call: std.json.Value = std.json.Value.parse(line) ?? .Null
+                    let session: str = (((call.get("params") ?? .Null).get("arguments") ?? .Null).get("session") ?? .Null).as_str() ?? ""
+                    let error: std.json.Value = (((entry.get("response") ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null).get("error") ?? .Null
+                    let code: str = (error.get("code") ?? .Null).as_str() ?? ""
+                    let message: str = (error.get("message") ?? .Null).as_str() ?? ""
+                    let sessions_root: str = if session == "../invalid" { "../fixtures/blood" } else { "../fixtures/blood/no-such-sessions" }
+                    let got: str = err_of(paths.session_dir(sessions_root, session))
+                    assert got == "${code}: ${message}"
+                    matched += 1u64
+                }
+            },
+            _ => { assert false },
+        }
+        assert matched == 2u64
+    }
+}

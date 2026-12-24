@@ -1,0 +1,332 @@
+namespace dspcheck_tests
+
+priv fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn jtxt(v: std.json.Value) -> str {
+    v.as_str() ?? ""
+}
+
+priv fn jint(v: std.json.Value) -> u64 {
+    v.as_u64() ?? 0
+}
+
+priv fn jflt(v: std.json.Value) -> f64 {
+    v.as_f64() ?? 0.0
+}
+
+priv fn jlist_at(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) ?? .Null
+}
+
+priv fn jlen(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        .Object { keys, values } => std.num.min<u64>(keys.len(), values.len()),
+        _ => 0,
+    }
+}
+
+priv fn run_desc(source: str) -> std.json.Value needs { std.test.Asserts } {
+    match dspcheck.describe(source) {
+        .Ok(v) => v.clone(),
+        .Err(e) => { std.test.fail_msg(e); .Null },
+    }
+}
+
+priv fn meta_of(res: std.json.Value) -> std.json.Value {
+    let ks: buf<str> = std.buf.new<str>()
+    let vs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match res {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k = keys.get(i).clone()
+                if k != "ok" && k != "work" && k != "memoryBytes" {
+                    ks.push(k)
+                    vs.push(values.get(i).clone())
+                }
+            }
+        },
+        _ => {}
+    }
+    std.json.Value.Object { keys: ks, values: vs }
+}
+
+priv fn err_of(source: str) -> std.json.Value needs { std.test.Asserts } {
+    let res = run_desc(source)
+    assert !(jget(res, "ok").as_bool() ?? true)
+    jget(res, "error")
+}
+
+priv fn assert_err(source: str, line: u64, col: u64, message: str, hint: str) needs { std.test.Asserts } {
+    let err = err_of(source)
+    assert jint(jget(err, "line")) == line
+    assert jint(jget(err, "col")) == col
+    assert jtxt(jget(err, "message")) == message
+    assert jtxt(jget(err, "hint")) == hint
+}
+
+test "native-dspcheck-fixture-all-26-patches-and-12-rejections" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("../fixtures/blood/dsp.json")?
+        let fixture = std.json.Value.parse(text)?
+        let patches = jget(fixture, "patches")
+        assert jlen(patches) == 26
+        for i in 0..jlen(patches) {
+            let row = jlist_at(patches, i)
+            let name = jtxt(jget(row, "name"))
+            let source = catalog.patch_source(name) ?? ""
+            assert source.len() > 0
+            let sb = std.bytes.of_str(source)
+            let source_hash = std.enc.hex_32(std.crypto.sha256(sb.view_of()))
+            assert source_hash == jtxt(jget(row, "sourceHash"))
+            let res = run_desc(source)
+            assert jget(res, "ok").as_bool() ?? false
+            let meta_hash = identity.digest(identity.canonical(meta_of(res)))
+            assert meta_hash == jtxt(jget(row, "descriptionHash"))
+            let work = jget(res, "work")
+            let exp_work = jget(row, "work")
+            assert jint(jget(work, "perFrameOps")) == jint(jget(exp_work, "perFrameOps"))
+            assert jint(jget(work, "spawnOps")) == jint(jget(exp_work, "spawnOps"))
+            assert jint(jget(work, "limit")) == 50000
+            assert (jflt(jget(work, "usage")) - jflt(jget(exp_work, "usage"))).abs() < 1e-12
+            assert jint(jget(res, "memoryBytes")) == jint(jget(row, "memoryBytes"))
+            let warning = jget(work, "warning")
+            assert warning.is_null()
+        }
+        let invalid = jget(fixture, "invalid")
+        assert jlen(invalid) == 12
+        for i in 0..jlen(invalid) {
+            let row = jlist_at(invalid, i)
+            let source = jtxt(jget(row, "source"))
+            let err = err_of(source)
+            assert jint(jget(err, "line")) == jint(jget(row, "line"))
+            assert jint(jget(err, "col")) == jint(jget(row, "col"))
+            assert jtxt(jget(err, "message")) == jtxt(jget(row, "message"))
+            assert jtxt(jget(err, "hint")) == jtxt(jget(row, "hint"))
+        }
+    }
+}
+
+test "native-dspcheck-metadata-params-state-arrays-delays-polyphony" {
+    let src = "const params = { gain: { default: 0.5, min: 0, max: 1, unit: \"x\" } }\nconst polyphony = 2\nconst state = { phase: 0, bank: [0, 1] }\nconst delays = { echo: 8 }\nfunction voice(v, p, s, d) { s.phase = fract(s.phase + v.freq / v.sr); return Math.sin(s.phase * 6.283) * p.gain }"
+    let res = run_desc(src)
+    assert jget(res, "ok").as_bool() ?? false
+    assert jtxt(jget(res, "kind")) == "instrument"
+    assert !(jget(res, "stereoVoice").as_bool() ?? true)
+    assert jint(jget(res, "polyphony")) == 2
+    let params = jget(res, "params")
+    assert jlen(params) == 1
+    let p0 = jlist_at(params, 0)
+    assert jtxt(jget(p0, "name")) == "gain"
+    assert jflt(jget(p0, "default")) == 0.5
+    assert jflt(jget(p0, "min")) == 0.0
+    assert jflt(jget(p0, "max")) == 1.0
+    assert jtxt(jget(p0, "unit")) == "x"
+    let state = jget(res, "state")
+    assert jlen(state) == 3
+    assert jtxt(jlist_at(state, 0)) == "phase"
+    assert jtxt(jlist_at(state, 1)) == "bank[0]"
+    assert jtxt(jlist_at(state, 2)) == "bank[1]"
+    let arrays = jget(res, "stateArrays")
+    assert jint(jget(arrays, "bank")) == 2
+    assert jint(jget(jget(res, "delays"), "echo")) == 8
+    let work = jget(res, "work")
+    assert jint(jget(work, "spawnOps")) == 64 + 2 * 6 + 3 * 2 + 14 + (4 + 8)
+    assert jint(jget(res, "memoryBytes")) > 0
+}
+
+test "native-dspcheck-voice-stereo-and-effect" {
+    let stereo = run_desc("function voice(v, p, s, d) { return [0.1, -0.1] }")
+    assert jtxt(jget(stereo, "kind")) == "instrument"
+    assert jget(stereo, "stereoVoice").as_bool() ?? false
+    let mono = run_desc("function voice(v, p, s, d) { if (v.age < 0.5) { return 0.1 } else { return 0.2 } }")
+    assert jtxt(jget(mono, "kind")) == "instrument"
+    assert !(jget(mono, "stereoVoice").as_bool() ?? true)
+    let fx = run_desc("function process(inL, inR, p, s, d, ctx) { return [inL, inR] }")
+    assert jtxt(jget(fx, "kind")) == "effect"
+    assert jint(jget(fx, "polyphony")) == 8
+    assert jint(jget(fx, "memoryBytes")) == 114816
+    let work = jget(fx, "work")
+    assert jint(jget(work, "spawnOps")) == 0
+    assert jint(jget(work, "perFrameOps")) > 8
+}
+
+test "native-dspcheck-tables-builtin-inline-object-asset" {
+    let builtin = run_desc("const tables = { wt: \"builtin:glass_bell\" }\nfunction voice(v, p, s, d, t) { return readTable(t.wt, 0.25) }")
+    let tables = jget(builtin, "tables")
+    assert jlen(tables) == 1
+    let t0 = jlist_at(tables, 0)
+    assert jtxt(jget(t0, "kind")) == "builtin"
+    assert jtxt(jget(t0, "ref")) == "builtin:glass_bell"
+    assert jint(jget(t0, "frames")) == 8
+    assert jint(jget(t0, "length")) == 16384
+    let inline_t = run_desc("const tables = { wt: [0, 1, -1, 0] }\nfunction voice(v, p, s, d, t) { return readTable(t.wt, 0.25) }")
+    let it = jlist_at(jget(inline_t, "tables"), 0)
+    assert jtxt(jget(it, "kind")) == "inline"
+    assert jint(jget(it, "frames")) == 1
+    assert jint(jget(it, "length")) == 4
+    let framed = run_desc("const tables = { wt: { data: [0, 1, 0, -1], frames: 2 } }\nfunction voice(v, p, s, d, t) { return readTable2D(t.wt, 0.5, 0.25) }")
+    let ft = jlist_at(jget(framed, "tables"), 0)
+    assert jtxt(jget(ft, "kind")) == "inline"
+    assert jint(jget(ft, "frames")) == 2
+    assert jint(jget(ft, "length")) == 4
+    let asset = run_desc("const tables = { wt: \"asset:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\" }\nfunction voice(v, p, s, d, t) { return readTable(t.wt, 0.25) }")
+    let at0 = jlist_at(jget(asset, "tables"), 0)
+    assert jtxt(jget(at0, "kind")) == "asset"
+    assert jtxt(jget(at0, "ref")) == "asset:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert jint(jget(at0, "frames")) == 1
+    assert jget(at0, "length").is_null()
+    assert_err("const tables = { wt: \"builtin:nope\" }\nfunction voice(v, p, s, d) { return 0 }", 1, 22, "table \"wt\": \"builtin:nope\" is not a table reference", "use \"builtin:<analog_morph|vocal_formant|glass_bell>\" or \"asset:<64-hex sha256>\"")
+    let bad_frames = err_of("const tables = { wt: { data: [0, 1], frames: 1025 } }\nfunction voice(v, p, s, d) { return 0 }")
+    assert jtxt(jget(bad_frames, "message")) == "table \"wt\" frames must be an integer in 1..1024"
+}
+
+test "native-dspcheck-params-state-delays-validation" {
+    let bad_def = err_of("const params = { x: { default: 2, min: 0, max: 1 } }\nfunction voice(v, p, s, d) { return p.x }")
+    assert jtxt(jget(bad_def, "message")) == "param \"x\" default 2 is outside 0..1"
+    assert jtxt(jget(bad_def, "hint")) == "set default within min..max"
+    let bad_order = err_of("const params = { x: { default: 0, min: 3, max: 1 } }\nfunction voice(v, p, s, d) { return p.x }")
+    assert jtxt(jget(bad_order, "message")) == "param \"x\" min 3 exceeds max 1"
+    let bad_field = err_of("const params = { x: { default: 0, min: 0, max: 1, odd: 2 } }\nfunction voice(v, p, s, d) { return p.x }")
+    assert jtxt(jget(bad_field, "message")) == "unknown param field \"odd\""
+    let bad_state = err_of("const state = { bank: [0, 1] }\nfunction voice(v, p, s, d) { s.bank[2] = 0; return 0 }")
+    assert jtxt(jget(bad_state, "message")) == "s.bank index must be an integer in 0..1"
+    let bad_delay = err_of("const delays = { q: 9000000 }\nfunction voice(v, p, s, d) { return 0 }")
+    assert jtxt(jget(bad_delay, "message")) == "delay \"q\" (9000000 samples) exceeds the 16 MB DSP memory budget"
+    let bad_poly = err_of("const polyphony = 33\nfunction voice(v, p, s, d) { return 0 }")
+    assert jtxt(jget(bad_poly, "message")) == "polyphony must be an integer in 1..32"
+    let calc_poly = run_desc("const polyphony = 1 + 2\nfunction voice(v, p, s, d) { return 0 }")
+    assert jint(jget(calc_poly, "polyphony")) == 3
+}
+
+test "native-dspcheck-source-bounds-syntax-and-malicious" {
+    let huge: str = "function voice(v, p, s, d) { return 0 }"
+    while huge.len() <= 32768 {
+        huge.push("      ")
+    }
+    let e = err_of(huge)
+    assert jint(jget(e, "line")) == 1
+    assert jint(jget(e, "col")) == 1
+    assert jtxt(jget(e, "message")).starts_with("DSP source is ")
+    assert jtxt(jget(e, "hint")) == "keep patches under 32 KB"
+    let syn = err_of("function voice(")
+    std.test.assert_eq("truncated source", syn.encode(), r#"{"line":1,"col":16,"message":"Unexpected end of input. Code must be plain JavaScript written as a program body.","hint":"check the syntax (PsychoScript JavaScript subset)"}"#)
+    let rec = err_of("function f(x) { return f(x) }\nfunction voice(v, p, s, d) { return f(1) }")
+    assert jtxt(jget(rec, "message")) == "recursive call to helper \"f\""
+    assert jtxt(jget(rec, "hint")).starts_with("recursion is not allowed in DSP code")
+    let cyc = err_of("function a(x) { return b(x) }\nfunction b(x) { return a(x) }\nfunction voice(v, p, s, d) { return a(1) }")
+    assert jtxt(jget(cyc, "message")).starts_with("cyclic helper call: ")
+    let nested = err_of("function voice(v, p, s, d) { function f(x) { return x } return f(1) }")
+    assert jtxt(jget(nested, "message")) == "nested functions are not allowed in DSP code"
+    let prop = err_of("function voice(v, p, s, d) { return process.exit(0) }")
+    assert jtxt(jget(prop, "message")) == "only Math.* and built-in DSP functions can be called with property syntax"
+    let unknown_param = err_of("const params = { gain: { default: 0, min: 0, max: 1 } }\nfunction voice(v, p, s, d) { return p.gian }")
+    assert jtxt(jget(unknown_param, "message")) == "unknown param \"gian\""
+    assert jtxt(jget(unknown_param, "hint")) == "did you mean \"gain\"?"
+    let unknown_state = err_of("const state = { phase: 0 }\nfunction voice(v, p, s, d) { return s.phasee }")
+    assert jtxt(jget(unknown_state, "message")) == "unknown state \"phasee\""
+    assert jtxt(jget(unknown_state, "hint")) == "did you mean \"phase\"?"
+    let const_assign = err_of("function voice(v, p, s, d) { const x = 1; x = 2; return x }")
+    assert jtxt(jget(const_assign, "message")) == "cannot assign to const \"x\""
+    let loop_assign = err_of("function voice(v, p, s, d) { let x = 0; for (let i = 0; i < 3; i++) { i = 2; x += 1 } return x }")
+    assert jtxt(jget(loop_assign, "message")) == "for loop counter \"i\" cannot be assigned inside the loop body"
+    let str_lit = err_of("function voice(v, p, s, d) { return \"x\" }")
+    assert jtxt(jget(str_lit, "message")) == "strings are not allowed in DSP expressions"
+}
+
+test "native-dspcheck-work-and-memory-limits" {
+    let calls: str = ""
+    for i in 0..90 {
+        if i > 0 { calls.push("+") }
+        calls.push("h(1)")
+    }
+    let heavy = "function h(x) { for (let i = 0; i < 64; i++) { x = x + 1 } return x }\nfunction process(l, r, p, s, d, ctx) { return [${calls}, r] }"
+    let warn_res = run_desc(heavy)
+    let work = jget(warn_res, "work")
+    let per = jint(jget(work, "perFrameOps"))
+    assert per >= 40000
+    assert per < 50000
+    let usage = jflt(jget(work, "usage"))
+    assert (usage - per.to_f64() / 50000.0).abs() < 1e-15
+    assert jtxt(jget(work, "warning")).contains("ops/sample limit")
+    let calls2: str = ""
+    for i in 0..160 {
+        if i > 0 { calls2.push("+") }
+        calls2.push("h(1)")
+    }
+    let too_heavy = "function h(x) { for (let i = 0; i < 64; i++) { x = x + 1 } return x }\nfunction process(l, r, p, s, d, ctx) { return [${calls2}, r] }"
+    let heavy_err = err_of(too_heavy)
+    assert jtxt(jget(heavy_err, "message")).starts_with("DSP patch expands to ~")
+    assert jtxt(jget(heavy_err, "hint")) == "reduce helper calls, unrolled for loops, polyphony, state, or delay max samples"
+    let mem_err = err_of("const delays = { a: 2000000, b: 2000000 }\nfunction voice(v, p, s, d) { return 0 }")
+    std.test.assert_eq("oversized delays", mem_err.encode(), r#"{"line":2,"col":1,"message":"DSP patch expands to ~2000499 operations per sample (8 voices), limit is 50000","hint":"reduce helper calls, unrolled for loops, polyphony, state, or delay max samples"}"#)
+    let many: str = "const tables = {"
+    for i in 0..70 {
+        if i > 0 { many.push(",") }
+        many.push(" t${i}: \"builtin:analog_morph\"")
+    }
+    many.push(" }\nfunction voice(v, p, s, d, t) { return 0 }")
+    let table_mem = err_of(many)
+    assert jtxt(jget(table_mem, "message")).contains("exceeds the 16 MB limit")
+}
+
+test "native-dspcheck-non-executable-metadata-only" {
+    let res = run_desc("const params = { gain: { default: 0.25, min: 0, max: 1 } }\nfunction voice(v, p, s, d) { return p.gain * (v.age < 0.01 ? 1 : 0) }")
+    assert jget(res, "ok").as_bool() ?? false
+    assert jget(res, "bytes").is_null()
+    assert jget(res, "module").is_null()
+    assert jget(res, "layout").is_null()
+    let bad = run_desc("function voice(v, p, s, d) { return process.exit(0) }")
+    assert !(jget(bad, "ok").as_bool() ?? true)
+}
+
+test "native-dspcheck-syntax-errors-match-recorded-legacy" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let cases = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/dsp_syntax.json")?)?.get("cases")?
+        assert cases.len() == 62
+        let mismatches = ""
+        for i in 0..cases.len() {
+            let item = cases.at(i)?
+            let actual = err_of(jtxt(item.get("source")?)).encode()
+            let expected = item.get("error")?.encode()
+            if actual != expected {
+                std.sys.Stdio.eprintln("GOT $actual WANT $expected")
+                mismatches.push("$i ")
+            }
+        }
+        if !mismatches.is_empty() { std.test.fail_msg("mismatched cases $mismatches") }
+    }
+}
+
+priv fn shown(result: Result<std.json.Value, str>) -> str {
+    match result {
+        .Ok(value) => value.encode(),
+        .Err(reason) => reason.clone(),
+    }
+}
+
+test "native-dspcheck-remembered-descriptions-match-fresh-ones" {
+    verify.compare<Vec<str>, Vec<str>>(
+        .{ name: "dsl-memo", seed: 13u64, trials: 40u64 },
+        |mut t: std.Tape| -> Vec<str> {
+            let sources: [str; 4] = ["return input", "const g = param(\"g\", 1, 0, 2)\nreturn input * g", "return nope", ""]
+            let out: Vec<str> = []
+            for _ in 0..t.uint_span(1, 6) { out.push(sources[t.uint_span(0, 3)].clone()) }
+            out
+        },
+        |sources: Vec<str>| -> Vec<str> {
+            let memo = dspcheck.Memo.new()
+            let out: Vec<str> = []
+            for i in 0..sources.len() { out.push(shown(dspcheck.describe_memo(mut memo, sources[i]))) }
+            out
+        },
+        |sources: Vec<str>| -> Vec<str> {
+            let out: Vec<str> = []
+            for i in 0..sources.len() { out.push(shown(dspcheck.describe(sources[i]))) }
+            out
+        },
+    )
+}

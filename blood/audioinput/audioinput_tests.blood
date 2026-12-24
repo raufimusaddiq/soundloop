@@ -1,0 +1,220 @@
+namespace audioinput_tests
+
+priv fn wav_mono(rate: u64, xs: [f32]) -> Vec<u8> {
+    let ch: Vec<f32> = Vec.new()
+    for x in xs { ch.push(x) }
+    let chans: Vec<Vec<f32>> = Vec.new()
+    chans.push(ch)
+    let a = wav.Audio { rate: rate, channels: chans }
+    match wav.encode(a, "float32") {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new()
+        },
+    }
+}
+
+priv fn stereo_wav(rate: u64, ls: [f32], rs: [f32]) -> Vec<u8> {
+    let l: Vec<f32> = Vec.new()
+    let r: Vec<f32> = Vec.new()
+    for x in ls { l.push(x) }
+    for x in rs { r.push(x) }
+    let chans: Vec<Vec<f32>> = Vec.new()
+    chans.push(l)
+    chans.push(r)
+    let a = wav.Audio { rate: rate, channels: chans }
+    match wav.encode(a, "float32") {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new()
+        },
+    }
+}
+
+priv fn score_value(extra: str) -> std.json.Value {
+    let text = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[]${extra}}"
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn track_value(clips_json: str) -> std.json.Value {
+    let text = "{\"id\":\"trk\",\"name\":\"T\",\"clips\":[],\"audioClips\":[${clips_json}]}"
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn assets_one(key: str, bytes: [u8]) -> std.json.Value {
+    let enc = std.enc.base64_str(bytes, std.enc.Base64.Standard)
+    let text = "{\"${key}\":\"${enc}\"}"
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn ok_block(r: Result<signal.Block, str>) -> signal.Block {
+    match r {
+        .Ok(b) => b.clone(),
+        .Err(_) => {
+            assert false
+            signal.silence(0)
+        },
+    }
+}
+
+priv fn err_block(r: Result<signal.Block, str>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.clone(),
+    }
+}
+
+priv fn close(a: f32, b: f32) -> bool {
+    std.f64.abs(a.to_f64() - b.to_f64()) < 1e-6
+}
+
+priv fn all_finite(b: signal.Block) -> bool {
+    for i in 0..b.left.len() {
+        if !std.f32.is_finite(b.left[i]) || !std.f32.is_finite(b.right[i]) { return false }
+    }
+    true
+}
+
+test "native-layer-frame-anchor-fades-reverse-and-window" {
+    let w = wav_mono(4u64, [1.0f32, 2.0, 3.0, 4.0])
+    let assets = assets_one("a", w.view_of())
+    let score = score_value("")
+    let track = track_value("{\"id\":\"c\",\"asset\":\"a\",\"anchor\":{\"frame\":0},\"fadeCurve\":\"linear\",\"fadeInFrames\":2}")
+    let b = ok_block(audioinput.layer_audio(track, score, 4u64, assets, 1u64, 4u64))
+    assert b.left.len() == 3u64
+    assert b.right.len() == 3u64
+    assert close(b.left[0u64], 1.0f32)
+    assert close(b.left[1u64], 3.0f32)
+    assert close(b.left[2u64], 4.0f32)
+    assert close(b.right[0u64], 1.0f32)
+    let rev = track_value("{\"id\":\"c\",\"asset\":\"a\",\"anchor\":{\"frame\":0},\"fadeCurve\":\"linear\",\"fadeInFrames\":2,\"reverse\":true}")
+    let br = ok_block(audioinput.layer_audio(rev, score, 4u64, assets, 0u64, 4u64))
+    assert br.left.len() == 4u64
+    assert close(br.left[0u64], 0.0f32)
+    assert close(br.left[1u64], 1.5f32)
+    assert close(br.left[2u64], 2.0f32)
+    assert close(br.left[3u64], 1.0f32)
+    let fo = track_value("{\"id\":\"c\",\"asset\":\"a\",\"anchor\":{\"frame\":0},\"fadeCurve\":\"linear\",\"fadeOutFrames\":2}")
+    let bf = ok_block(audioinput.layer_audio(fo, score, 4u64, assets, 0u64, 4u64))
+    assert close(bf.left[0u64], 1.0f32)
+    assert close(bf.left[1u64], 2.0f32)
+    assert close(bf.left[2u64], 1.5f32)
+    assert close(bf.left[3u64], 0.0f32)
+}
+
+test "native-source-trim-native-rate-and-channel-duplication" {
+    let xs: Vec<f32> = Vec.filled(64u64, 1.0f32)
+    let w = wav_mono(2u64, xs.view_of())
+    let assets = assets_one("a", w.view_of())
+    let score = score_value("")
+    let track = track_value("{\"id\":\"c\",\"asset\":\"a\",\"anchor\":{\"frame\":0},\"sourceStartFrame\":32,\"sourceEndFrame\":64}")
+    let b = ok_block(audioinput.layer_audio(track, score, 4u64, assets, 0u64, 4u64))
+    assert b.left.len() == 4u64
+    assert close(b.left[0u64], 1.0f32)
+    assert close(b.left[3u64], 1.0f32)
+    assert close(b.left[0u64], b.right[0u64])
+    let past = track_value("{\"id\":\"c\",\"asset\":\"a\",\"anchor\":{\"frame\":0},\"sourceEndFrame\":100}")
+    assert err_block(audioinput.layer_audio(past, score, 4u64, assets, 0u64, 4u64)) == "audio clip c: sourceEndFrame 100 is past the end of the asset"
+    let ws = stereo_wav(4u64, [0.25f32, 0.25, 0.25, 0.25], [-0.5f32, -0.5, -0.5, -0.5])
+    let assets_s = assets_one("a", ws.view_of())
+    let plain = track_value("{\"id\":\"c\",\"asset\":\"a\",\"anchor\":{\"frame\":0}}")
+    let bs = ok_block(audioinput.layer_audio(plain, score, 4u64, assets_s, 0u64, 4u64))
+    assert close(bs.left[0u64], 0.25f32)
+    assert close(bs.right[0u64], -0.5f32)
+}
+
+test "native-lane-comp-priority-and-crossfade" {
+    let wa = wav_mono(100u64, [1.0f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    let wb = wav_mono(100u64, [2.0f32, 2.0, 2.0, 2.0])
+    let assets_json = "{\"a\":\"${std.enc.base64_str(wa.view_of(), std.enc.Base64.Standard)}\",\"b\":\"${std.enc.base64_str(wb.view_of(), std.enc.Base64.Standard)}\"}"
+    let assets = std.json.Value.parse(assets_json) ?? .Null
+    let score = score_value("")
+    let track = track_value("{\"id\":\"c1\",\"asset\":\"a\",\"anchor\":{\"frame\":0},\"sourceEndFrame\":8},{\"id\":\"c2\",\"asset\":\"b\",\"anchor\":{\"frame\":2},\"sourceEndFrame\":4,\"lane\":1}")
+    let b = ok_block(audioinput.layer_audio(track, score, 100u64, assets, 0u64, 8u64))
+    assert b.left.len() == 8u64
+    assert close(b.left[0u64], 1.0f32)
+    assert close(b.left[4u64], 2.0f32)
+    assert close(b.left[7u64], 1.0f32)
+    let e = std.f64.sin(std.f64.PI / 4.0).to_f32()
+    assert close(b.left[2u64], e * 3.0f32)
+    let low = track_value("{\"id\":\"c1\",\"asset\":\"a\",\"anchor\":{\"frame\":0},\"sourceEndFrame\":8,\"lane\":2},{\"id\":\"c2\",\"asset\":\"b\",\"anchor\":{\"frame\":2},\"sourceEndFrame\":4,\"lane\":1}")
+    let bl = ok_block(audioinput.layer_audio(low, score, 100u64, assets, 0u64, 8u64))
+    assert close(bl.left[0u64], 1.0f32)
+    assert close(bl.left[4u64], 1.0f32)
+}
+
+test "native-warp-target-ticks-markers-reverse-and-validation" {
+    let w = wav_mono(480u64, [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8])
+    let assets = assets_one("a", w.view_of())
+    let score = score_value("")
+    let plain = track_value("{\"id\":\"c\",\"asset\":\"a\",\"anchor\":{\"frame\":0},\"warp\":{\"mode\":\"repitch\",\"pitchSt\":12}}")
+    let bp = ok_block(audioinput.layer_audio(plain, score, 480u64, assets, 0u64, 4u64))
+    assert bp.left.len() == 4u64
+    assert all_finite(bp)
+    let uniform = track_value("{\"id\":\"c\",\"asset\":\"a\",\"anchor\":{\"frame\":0},\"sourceEndFrame\":8,\"warp\":{\"mode\":\"repitch\",\"targetTicks\":240}}")
+    let bu = ok_block(audioinput.layer_audio(uniform, score, 480u64, assets, 0u64, 60u64))
+    assert bu.left.len() == 60u64
+    assert all_finite(bu)
+    let marked = track_value("{\"id\":\"c\",\"asset\":\"a\",\"anchor\":{\"frame\":0},\"sourceEndFrame\":8,\"warp\":{\"mode\":\"repitch\",\"targetTicks\":240,\"warpMarkers\":[{\"sourceSec\":0.004,\"beat\":0.05},{\"sourceSec\":0.012,\"beat\":0.125}]}}")
+    let bm = ok_block(audioinput.layer_audio(marked, score, 480u64, assets, 0u64, 60u64))
+    assert bm.left.len() == 60u64
+    assert all_finite(bm)
+    let differs = false
+    for i in 0..60u64 {
+        if !close(bu.left[i], bm.left[i]) { differs = true }
+    }
+    assert differs
+    let too_far = track_value("{\"id\":\"c\",\"asset\":\"a\",\"anchor\":{\"tick\":268435455},\"warp\":{\"mode\":\"repitch\",\"targetTicks\":1}}")
+    let err = err_block(audioinput.layer_audio(too_far, score, 480u64, assets, 0u64, 4u64))
+    assert err == "audio clip c: warp target tick exceeds 268435455"
+}
+
+test "native-streamer-repeated-reads-and-errors" {
+    let w = wav_mono(4u64, [1.0f32, 2.0, 3.0, 4.0])
+    let assets = assets_one("a", w.view_of())
+    let score = score_value("")
+    let track = track_value("{\"id\":\"c\",\"asset\":\"a\",\"anchor\":{\"frame\":0}}")
+    let compiled = audioinput.compile(track, score, 4u64, assets)
+    let s = match compiled {
+        .Ok(Option.Some(st)) => st,
+        _ => {
+            assert false
+            return
+        },
+    }
+    let a = ok_block(audioinput.AudioTrackStreamer.read(s, 0u64, 2u64))
+    let b = ok_block(audioinput.AudioTrackStreamer.read(s, 2u64, 4u64))
+    let a2 = ok_block(audioinput.AudioTrackStreamer.read(s, 0u64, 2u64))
+    assert a.left.len() == 2u64
+    assert b.left.len() == 2u64
+    assert close(a.left[0u64], 1.0f32)
+    assert close(b.left[1u64], 4.0f32)
+    assert close(a.left[0u64], a2.left[0u64])
+    assert close(a.left[1u64], a2.left[1u64])
+    let whole = ok_block(audioinput.layer_audio(track, score, 4u64, assets, 0u64, 4u64))
+    assert close(whole.left[0u64], a.left[0u64])
+    assert close(whole.left[1u64], a.left[1u64])
+    assert close(whole.left[2u64], b.left[0u64])
+    assert close(whole.left[3u64], b.left[1u64])
+    let missing = track_value("{\"id\":\"c\",\"asset\":\"missing\",\"anchor\":{\"frame\":0}}")
+    assert err_block(audioinput.layer_audio(missing, score, 4u64, assets, 0u64, 4u64)) == "Missing audio asset missing for clip c on track trk"
+    let bad64: std.json.Value = std.json.Value.parse("{\"a\":\"%%%\"}") ?? .Null
+    assert err_block(audioinput.layer_audio(track, score, 4u64, bad64, 0u64, 4u64)) == "asset a is not valid base64"
+    assert err_block(audioinput.layer_audio(track, score, 0u64, assets, 0u64, 4u64)) == "sampleRate must be an integer in 1..384000"
+    assert err_block(audioinput.layer_audio(track, score, 4u64, assets, 4u64, 2u64)) == "until frame 2 must be at or after from frame 4"
+    assert err_block(audioinput.layer_audio(track, score, 4u64, assets, 0u64, audioinput.MAX_FRAMES + 1u64)) == "layer window 33554433 frames exceeds maximum 33554432"
+    let empty = track_value("")
+    let be = ok_block(audioinput.layer_audio(empty, score, 4u64, assets, 1u64, 4u64))
+    assert be.left.len() == 3u64
+    assert close(be.left[0u64], 0.0f32)
+    let bad_container = assets_one("a", "abc")
+    let ec = err_block(audioinput.layer_audio(track, score, 4u64, bad_container, 0u64, 4u64))
+    assert ec.contains("unsupported audio container")
+    let entries: Vec<audioinput.AssetEntry> = Vec.new()
+    entries.push(audioinput.AssetEntry { key: "a", bytes: w.clone() })
+    let bt = ok_block(audioinput.layer_audio_assets(track, score, 4u64, entries.view_of(), 0u64, 4u64))
+    assert close(bt.left[0u64], 1.0f32)
+    assert close(bt.left[3u64], 4.0f32)
+}

@@ -1,0 +1,39 @@
+namespace codec
+
+test "native-codec-roundtrip-or-explicit-unavailability" {
+    let binary = provide { std.sys.SystemEnv } { std.sys.Env.var("SOUNDLOOP_TEST_FFMPEG") ?? "" }
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess } {
+        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG", binary)
+        let left: Vec<f32> = []
+        let right: Vec<f32> = []
+        for i in 0..24000 {
+            let t = i.to_f64() / 48000.0
+            let envelope = std.f64.sin(t * 6.283185307179586)
+            left.push((0.13 * envelope * std.f64.sin(t * (440.0 + 1271.0 * t) * 6.283185307179586)).to_f32())
+            right.push((0.10 * envelope * std.f64.sin(t * (389.0 + 697.0 * t) * 6.283185307179586)).to_f32())
+        }
+        let audio = wav.Audio { rate: 48000, channels: [left, right] }
+        for format in ["aac","mp3"] {
+            let cfg = std.json.Value.parse("{\"format\":\"$format\",\"ceilingDbtp\":-1,\"targetLufs\":-16}")?
+            if binary.is_empty() {
+                let .Err(message) = encode(audio, cfg) else { assert false; return }
+                assert message.starts_with("FFMPEG_UNAVAILABLE:")
+                continue
+            }
+            match encode(audio, cfg) {
+                .Err(e) => std.test.fail_msg("$format: $e"),
+                .Ok((bytes, report)) => {
+                    assert report.get("format")?.as_str() == .Some(format.clone())
+                    let checks = report.get("checks")?
+                    for key in ["timing", "loudness", "truePeak"] { assert checks.get(key)?.as_bool() == .Some(true) }
+                    assert (report.get("truePeakDbtp")?.as_f64() ?? 0.0) <= -1.0
+                    assert std.f64.abs((report.get("integratedLufs")?.as_f64() ?? 0.0) + 16.0) <= 0.5
+                    assert report.get("passed")?.as_bool() == .Some(true)
+                    assert report.get("byteLength")?.as_u64() == .Some(bytes.len())
+                    assert bytes.len() > 0
+                    assert (report.get("attempts")?.as_u64() ?? 7) <= 6
+                },
+            }
+        }
+    }
+}

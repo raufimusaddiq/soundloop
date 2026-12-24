@@ -1,0 +1,194 @@
+namespace perceptionhost
+
+priv fn approx_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { value } => match b {
+            .Bool { value: bv } => value == bv,
+            _ => false,
+        },
+        .Str { value } => match b {
+            .Str { value: bv } => value == bv,
+            _ => false,
+        },
+        .Number { .. } => match b {
+            .Number { .. } => {
+                let x = a.as_f64() ?? 0.0
+                let y = b.as_f64() ?? 0.0
+                if x == y { return true }
+                let diff = if x > y { x - y } else { y - x }
+                let scale = std.f64.max(if x < 0.0 { -x } else { x }, if y < 0.0 { -y } else { y })
+                diff <= scale * 1e-6
+            },
+            _ => false,
+        },
+        .List { items } => match b {
+            .List { items: bitems } => {
+                if items.len() != bitems.len() { return false }
+                for i in 0..items.len() {
+                    if !approx_equal(items.get(i).clone(), bitems.get(i).clone()) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Object { keys, values } => match b {
+            .Object { keys: bkeys, values: bvalues } => {
+                if keys.len() != bkeys.len() { return false }
+                for i in 0..keys.len() {
+                    if keys[i] != bkeys[i] { return false }
+                    if !approx_equal(values.get(i).clone(), bvalues.get(i).clone()) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+priv fn check_tool(home: str, tool: str, args: std.json.Value, expected: std.json.Value) needs { std.sys.Fs, std.test.Asserts, plugrun.Plugins } {
+    match call(home, tool, args) {
+        .Ok(value) => {
+            if !approx_equal(value, expected) {
+                std.test.fail_msg("${tool} mismatch: ${value.encode()}")
+            }
+        },
+        .Err(e) => std.test.fail_msg("${tool} error: ${e}"),
+    }
+}
+
+priv fn norm_session(text: str) -> str {
+    let at: u64 = text.find("/sessions/") ?? text.len()
+    if at >= text.len() { return text.clone() }
+    let rest: str = text[at + 10u64..text.len()].clone()
+    let end: u64 = rest.find("/") ?? rest.len()
+    let out: str = text[0..at + 10u64].clone()
+    out.push("X")
+    out.push(rest[end..rest.len()].clone())
+    out
+}
+
+priv fn check_error(home: str, tool: str, args: std.json.Value, expected: str) needs { std.sys.Fs, std.test.Asserts, plugrun.Plugins } {
+    match call(home, tool, args) {
+        .Ok(value) => std.test.fail_msg("${tool} unexpectedly succeeded: ${value.encode()}"),
+        .Err(e) => {
+            if e != expected {
+                let normalized: str = norm_session(e.replace(home, "<home>"))
+                if normalized != norm_session(expected.clone()) {
+                    std.test.fail_msg("${tool} error mismatch: got [${e}] want [${expected}]")
+                }
+            }
+        },
+    }
+}
+
+priv fn formula_wav() -> Vec<u8> needs { std.test.Asserts } {
+    let frames: u64 = 9600u64
+    let rate: u64 = 8000u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(44u64 + frames * 2u64)
+    let tag: [u8; 4] = ['R', 'I', 'F', 'F']
+    for x in tag { b.push_byte(x) }
+    b.push_u32_le((36u64 + frames * 2u64).to_u32())
+    let wave: [u8; 4] = ['W', 'A', 'V', 'E']
+    for x in wave { b.push_byte(x) }
+    let fmt: [u8; 4] = ['f', 'm', 't', ' ']
+    for x in fmt { b.push_byte(x) }
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(rate.to_u32())
+    b.push_u32_le((rate * 2u64).to_u32())
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    let data: [u8; 4] = ['d', 'a', 't', 'a']
+    for x in data { b.push_byte(x) }
+    b.push_u32_le((frames * 2u64).to_u32())
+    for i in 0..frames {
+        let x: f64 = 12000.0 * std.f64.sin(2.0 * std.f64.PI * 220.0 * i.to_f64() / rate.to_f64())
+        let v: i64 = x.to_i64()
+        let u: u16 = (v & 65535i64).to_u64().to_u16()
+        b.push_u16_le(u)
+    }
+    b.into_vec()
+}
+
+test "native-perceptionhost-fixture" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let data = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/perceptionhost.json")?)?
+        let score = data.get("score")?
+        let revision = match store.create(home, "test", score) {
+            .Ok(r) => r,
+            .Err(e) => { std.test.fail_msg("create: ${e}"); return },
+        }
+        let expected_revision = data.get("revision")?.as_str() ?? ""
+        if revision != expected_revision {
+            std.test.fail_msg("revision mismatch: ${revision} != ${expected_revision}")
+        }
+        let dir = std.path.join(std.path.join(home, "sessions"), "test")
+        let wav_bytes: Vec<u8> = formula_wav()
+        let want_audio: str = data.get("audioId")?.as_str() ?? ""
+        let got_hash: str = std.enc.hex_32(std.crypto.sha256(wav_bytes.view_of()))
+        if got_hash != want_audio { std.test.fail_msg("audio generator hash mismatch: ${got_hash}") }
+        let artifact = match libraries.publish(dir, wav_bytes, "wav") {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg("publish: ${e}"); return },
+        }
+        let audio = artifact.get("id")?.as_str() ?? ""
+        if audio != (data.get("audioId")?.as_str() ?? "") {
+            std.test.fail_msg("audio id mismatch: ${audio}")
+        }
+        let expected = data.get("expected")?
+        let layers_args = std.json.Value.parse("{\"session\":\"test\"}")?
+        let arrangement_args = std.json.Value.parse("{\"session\":\"test\",\"fromBar\":1,\"untilBar\":2,\"againstBar\":2}")?
+        let masking_args = std.json.Value.parse("{\"session\":\"test\",\"fromBar\":1,\"untilBar\":2}")?
+        let impact_args = std.json.Value.parse("{\"session\":\"test\",\"audio\":\"${audio}\",\"bar\":2}")?
+        let transients_args = std.json.Value.parse("{\"session\":\"test\",\"audio\":\"${audio}\",\"track\":\"lead\",\"fromBar\":1,\"untilBar\":3}")?
+        let audition_args = std.json.Value.parse("{\"session\":\"test\",\"audio\":\"${audio}\",\"fromBar\":1,\"untilBar\":2}")?
+        let fingerprint_args = std.json.Value.parse("{\"session\":\"test\",\"audio\":\"${audio}\"}")?
+        let timbre_args = std.json.Value.parse("{\"session\":\"test\"}")?
+        let palette_args = std.json.Value.parse("{\"session\":\"test\",\"intentionalPairs\":[{\"a\":\"lead\",\"b\":\"bass\"}]}")?
+        check_tool(home, "layers", layers_args, expected.get("layers") ?? .Null)
+        check_tool(home, "arrangement", arrangement_args, expected.get("arrangement") ?? .Null)
+        check_tool(home, "masking", masking_args, expected.get("masking") ?? .Null)
+        check_tool(home, "impact", impact_args, expected.get("impact") ?? .Null)
+        check_tool(home, "transients", transients_args, expected.get("transients") ?? .Null)
+        check_tool(home, "audition", audition_args, expected.get("audition") ?? .Null)
+        check_tool(home, "fingerprint", fingerprint_args, expected.get("fingerprint") ?? .Null)
+        check_tool(home, "timbre", timbre_args, expected.get("timbre") ?? .Null)
+        check_tool(home, "palette", palette_args, expected.get("palette") ?? .Null)
+        let errors_list = data.get("errors")?
+        for i in 0..errors_list.len() {
+            let item = errors_list.at(i) ?? .Null
+            let tool = item.get("tool")?.as_str() ?? ""
+            check_error(home, tool, item.get("args")?, item.get("error")?.as_str() ?? "")
+        }
+    }
+    }
+}
+
+test "native-perceptionhost-validation" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let empty = std.json.Value.parse("{}")?
+        check_error(home.path(), "layers", .Null, "BAD_ARGUMENTS: Expected a JSON object")
+        check_error(home.path(), "layers", empty, "MISSING_ARGUMENT: Missing session")
+        let extra = std.json.Value.parse("{\"session\":\"s\",\"bogus\":1}")?
+        check_error(home.path(), "layers", extra, "UNKNOWN_ARGUMENT: Invalid argument bogus")
+        let wrong_type = std.json.Value.parse("{\"session\":\"s\",\"fromBar\":\"1\"}")?
+        check_error(home.path(), "layers", wrong_type, "INVALID_ARGUMENT: Invalid argument fromBar")
+        let no_bar = std.json.Value.parse("{\"session\":\"s\",\"audio\":\"x\"}")?
+        check_error(home.path(), "impact", no_bar, "MISSING_ARGUMENT: Missing bar")
+        let tap = std.json.Value.parse("{\"session\":\"s\",\"fromBar\":1,\"untilBar\":2,\"audio\":\"x\"}")?
+        check_error(home.path(), "masking", tap, "INVALID_ARGUMENT: masking requires separate track taps, not a WAV ID. Omit audio; supply session and track IDs.")
+        let no_track = std.json.Value.parse("{\"session\":\"s\",\"audio\":\"x\",\"fromBar\":1,\"untilBar\":2}")?
+        check_error(home.path(), "transients", no_track, "MISSING_ARGUMENT: Missing track")
+        check_error(home.path(), "nope", empty, "UNKNOWN_COMMAND: Unknown command nope")
+    }
+    }
+}

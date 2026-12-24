@@ -1,0 +1,421 @@
+namespace rules
+
+const PREP_ROLES: [str; 2] = ["prechorus", "bridge"]
+
+priv fn is_prep_role(role: str) -> bool {
+    for i in 0..PREP_ROLES.len() { if PREP_ROLES[i] == role { return true } }
+    false
+}
+
+priv fn db_of(x: f64) -> f64 {
+    20.0 * std.f64.log10(if x > 1e-9 { x } else { 1e-9 })
+}
+
+priv fn f1(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return 0.0 }
+    let neg: bool = x < 0.0
+    let a: f64 = if neg { -x } else { x }
+    let scaled: f64 = std.f64.floor(a * 10.0 + 0.5) / 10.0
+    if neg && scaled != 0.0 { -scaled } else { scaled }
+}
+
+priv fn f1_str(x: f64) -> str {
+    let v: f64 = f1(x)
+    let s: str = ""
+    if v == std.f64.trunc(v) && v >= -9007199254740991.0 && v <= 9007199254740991.0 {
+        s.push_i64(v.to_i64())
+        s.push(".0")
+        return s
+    }
+    s.push_f64_shortest(v)
+    s
+}
+
+priv fn opt_f1_str(opt: Option<f64>, suffix: str) -> str {
+    match opt {
+        .Some(v) => "${f1_str(v)}${suffix}",
+        .None => "n/a",
+    }
+}
+
+priv fn int_str(x: i64) -> str {
+    let s: str = ""
+    s.push_i64(x)
+    s
+}
+
+priv fn sec_num(section: std.json.Value, key: str) -> Option<f64> {
+    match jv(section, key, NIL) {
+        .Number { .. } => jv(section, key, NIL).as_f64(),
+        _ => .None,
+    }
+}
+
+priv fn sec_int(section: std.json.Value, key: str) -> Option<i64> {
+    match jv(section, key, NIL) {
+        .Number { .. } => match jv(section, key, NIL).as_f64() {
+            .Some(x) => if std.f64.is_finite(x) && x == std.f64.trunc(x) { .Some(x.to_i64()) } else { .None },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn rms_range(channels: Vec<Vec<f32>>, from: u64, n: u64, a: f64, b: f64) -> f64 {
+    let start: u64 = from + std.f64.floor(a * n.to_f64()).to_u64()
+    let stop: u64 = from + std.f64.floor(b * n.to_f64()).to_u64()
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for c in 0..channels.len() {
+        let ch: Vec<f32> = channels[c].clone()
+        let mut_i: u64 = start
+        while mut_i < stop && mut_i < ch.len() {
+            let v: f64 = ch[mut_i].to_f64()
+            sum = sum + v * v
+            count += 1
+            mut_i += 1
+        }
+    }
+    if count > 0 { db_of(std.f64.sqrt(sum / count.to_f64())) } else { -180.0 }
+}
+
+struct SecStats {
+    peak_dbfs: f64,
+    width_db: Option<f64>,
+    whole: f64,
+    head: f64,
+    tail: f64,
+    last10: f64,
+    first25: f64,
+    last25: f64,
+    valid: bool,
+}
+
+priv fn section_stats(channels: Vec<Vec<f32>>, sr: f64, s: std.json.Value) -> SecStats {
+    let len0: u64 = if channels.len() > 0 { channels[0].len() } else { 0 }
+    let from_ms: f64 = sec_num(s, "fromMs") ?? 0.0
+    let to_ms: f64 = sec_num(s, "toMs") ?? 0.0
+    let fraw: f64 = round_f64(from_ms * sr / 1000.0)
+    let traw: f64 = round_f64(to_ms * sr / 1000.0)
+    let from: u64 = if fraw > 0.0 { fraw.to_u64() } else { 0 }
+    let to: u64 = if traw < 0.0 { 0 } else if traw.to_u64() < len0 { traw.to_u64() } else { len0 }
+    let n: u64 = if to > from { to - from } else { 0 }
+    if n.to_f64() < sr / 2.0 {
+        return SecStats { peak_dbfs: -180.0, width_db: .None, whole: -180.0, head: -180.0, tail: -180.0,
+            last10: -180.0, first25: -180.0, last25: -180.0, valid: false }
+    }
+    let mut_peak: f64 = 0.0
+    let mid: f64 = 0.0
+    let side: f64 = 0.0
+    let mut_i: u64 = from
+    while mut_i < to {
+        for c in 0..channels.len() {
+            let v: f64 = abs_f_d(if mut_i < channels[c].len() { channels[c][mut_i].to_f64() } else { 0.0 })
+            if v > mut_peak { mut_peak = v }
+        }
+        if channels.len() == 2 {
+            let l: f64 = channels[0][mut_i].to_f64()
+            let r: f64 = channels[1][mut_i].to_f64()
+            let m: f64 = (l + r) / 2.0
+            let sd: f64 = (l - r) / 2.0
+            mid = mid + m * m
+            side = side + sd * sd
+        }
+        mut_i += 1
+    }
+    let width_db: Option<f64> = if channels.len() == 2 && mid > 0.0 {
+        let ratio: f64 = if side > 1e-18 { side } else { 1e-18 } / mid
+        .Some(10.0 * std.f64.log10(ratio))
+    } else {
+        .None
+    }
+    SecStats {
+        peak_dbfs: db_of(mut_peak),
+        width_db: width_db,
+        whole: rms_range(channels.clone(), from, n, 0.0, 1.0),
+        head: rms_range(channels.clone(), from, n, 0.0, 0.2),
+        tail: rms_range(channels.clone(), from, n, 0.8, 1.0),
+        last10: rms_range(channels.clone(), from, n, 0.9, 1.0),
+        first25: rms_range(channels.clone(), from, n, 0.0, 0.25),
+        last25: rms_range(channels.clone(), from, n, 0.75, 1.0),
+        valid: true,
+    }
+}
+
+priv fn abs_f_d(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn round_f64(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+priv fn judge_local(book_value: std.json.Value, id: str, value: Option<f64>) -> std.json.Value {
+    match judge_rule(book_value, id, value, false, .None) {
+        .Ok(v) => v,
+        .Err(_) => .Null,
+    }
+}
+
+priv fn rule_status(e: std.json.Value) -> str {
+    match jv(e, "status", NIL) {
+        .Str { value } => value.clone(),
+        _ => "unknown",
+    }
+}
+
+priv fn rule_id(e: std.json.Value) -> str {
+    jtext(jv(e, "rule", NIL))
+}
+
+priv fn make_context(expect: str, source: str) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("expectation", make_expectation(expect, source))
+    o.finish()
+}
+
+priv fn make_expectation(expect: str, source: str) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("expect", .Str { value: expect.clone() })
+    o.push("source", .Str { value: source.clone() })
+    o.finish()
+}
+
+pub fn critique_section_roles(channels: Vec<Vec<f32>>, sr: f64, sections_value: std.json.Value, opts: std.json.Value) -> Result<std.json.Value, str> {
+    if !(sections_value is .List { .. }) { return .Err("INVALID_ARGUMENT: sections must be an array") }
+    if !std.f64.is_finite(sr) || sr <= 0.0 { return .Err("INVALID_ARGUMENT: sample rate must be positive") }
+    let sections: Vec<view std.json.Value> = json_rows(sections_value.clone())
+    let book_value: std.json.Value = book()?
+    let stats: Vec<SecStats> = Vec.new()
+    for i in 0..sections.len() {
+        stats.push(section_stats(channels, sr, sections[i].clone()))
+    }
+    let expectations: Vec<std.json.Value> = Vec.new()
+    for i in 0..sections.len() {
+        let prev: std.json.Value = if i > 0 { sections[i - 1].to_owned() } else { .Null }
+        expectations.push(section_expectation(sections[i].clone(), prev, opts))
+    }
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..sections.len() {
+        let s: view std.json.Value = sections[i]
+        let st: SecStats = stats[i].clone()
+        let role: str = jtext(jv(s, "role", NIL))
+        let expect: str = jtext(jv(expectations[i].clone(), "expect", NIL))
+        let source: str = jtext(jv(expectations[i].clone(), "source", NIL))
+        if !st.valid || (role.len() == 0 && source == "default") { continue }
+        let label: str = if role.len() > 0 { role.clone() } else { "section" }
+        let from_bar: Option<i64> = sec_int(s.clone(), "fromBar")
+        let idx_str: str = int_str(i.to_i64() + 1)
+        let id_bar: str = match from_bar {
+            .Some(b) => int_str(b),
+            .None => idx_str,
+        }
+        let id: str = "section-${label}-${id_bar}"
+        let mut_where: str = if from_bar is .Some {
+            "${label} at bar ${int_str(from_bar ?? 0)}"
+        } else {
+            let ms: f64 = sec_num(s.clone(), "fromMs") ?? 0.0
+            let r: f64 = std.f64.round(ms)
+            let rs: str = ""
+            rs.push_i64(r.to_i64())
+            "${label} at ${rs} ms"
+        }
+        if expect == "setup" {
+            let peak: std.json.Value = judge_local(book_value, "section.setupPeak", .Some(st.peak_dbfs))
+            let exit_db: f64 = st.tail - st.head
+            let exit: str = if st.last10 <= -50.0 { "decays to near silence" }
+                else if exit_db <= -3.0 { "fades" }
+                else if exit_db >= 3.0 { "rises" }
+                else { "holds its level" }
+            let status: str = if rule_status(peak.clone()) == "warn" { "warn" } else { "pass" }
+            let src_label: str = if source == "role" { "role default" } else { source.clone() };
+            let evidence: str = "${mut_where}: low energy not penalized (${src_label}); peak ${f1_str(st.peak_dbfs)} dBFS; ending ${exit} (last fifth ${f1_str(exit_db)} dB vs first fifth, final tenth ${f1_str(st.last10)} dBFS)"
+            let suggestion: str = if status == "warn" {
+                "Leave headroom here so the next lift has somewhere to go; check which element peaks."
+            } else {
+                "Setup sections may stay quiet; only a near-full-scale peak is flagged. The ending is described, not judged."
+            }
+            let o: std.json.ObjectBuilder = std.json.object()
+            o.push("id", .Str { value: id })
+            o.push("status", .Str { value: status })
+            o.push("evidence", .Str { value: evidence })
+            o.push("suggestion", .Str { value: suggestion })
+            let rules_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            rules_arr.push(peak)
+            o.push("rules", .List { items: rules_arr })
+            let ctx_o: std.json.ObjectBuilder = std.json.object()
+            ctx_o.push("expectation", make_expectation(expect.clone(), source.clone()))
+            ctx_o.push("peakDbfs", .Number { value: std.json.Number { text: std.json.encode(f1(st.peak_dbfs)) } })
+            ctx_o.push("exit", .Str { value: exit })
+            ctx_o.push("exitDb", .Number { value: std.json.Number { text: std.json.encode(f1(exit_db)) } })
+            ctx_o.push("finalTenthDbfs", .Number { value: std.json.Number { text: std.json.encode(f1(st.last10)) } })
+            o.push("context", ctx_o.finish())
+            out.push(o.finish())
+        } else if expect == "lift" {
+            let found_opt: Option<i64> = .None
+            let k: i64 = i.to_i64() - 1
+            let mut_k: i64 = k
+            while mut_k >= 0 {
+                let ku: u64 = mut_k.to_u64()
+                let ex: str = jtext(jv(expectations[ku].clone(), "expect", NIL))
+                if ex != "lift" && stats[ku].valid {
+                    found_opt = .Some(mut_k)
+                    break
+                }
+                mut_k = mut_k - 1
+            }
+            match found_opt {
+                .None => {
+                    let ctx: std.json.Value = make_context(expect.clone(), source.clone())
+                    let o: std.json.ObjectBuilder = std.json.object()
+                    o.push("id", .Str { value: id })
+                    o.push("status", .Str { value: "unknown" })
+                    o.push("evidence", .Str { value: "${mut_where}: lift expected (${source}) but no preceding section without a lift expectation to compare".clone() })
+                    o.push("suggestion", .Str { value: "Supply sectionBars or score sections for the sections before this one." })
+                    o.push("context", ctx)
+                    out.push(o.finish())
+                },
+                .Some(j) => {
+                    let ju: u64 = j.to_u64()
+                    let b: view std.json.Value = sections[ju]
+                    let bs: SecStats = stats[ju].clone()
+                    let s_lufs: Option<f64> = sec_num(s.clone(), "lufs")
+                    let b_lufs: Option<f64> = sec_num(b.clone(), "lufs")
+                    let dyn_opt: Option<f64> = match (s_lufs, b_lufs) {
+                        (.Some(a), .Some(bv)) => .Some(a - bv),
+                        _ => .None,
+                    }
+                    let s_cent: Option<f64> = sec_num(s.clone(), "centroidHz")
+                    let b_cent: Option<f64> = sec_num(b.clone(), "centroidHz")
+                    let spec_opt: Option<f64> = match (s_cent, b_cent) {
+                        (.Some(a), .Some(bv)) => if a != 0.0 && bv != 0.0 { .Some(a / bv - 1.0) } else { .None },
+                        _ => .None,
+                    }
+                    let wide_opt: Option<f64> = match (st.width_db, bs.width_db) {
+                        (.Some(a), .Some(bv)) => .Some(a - bv),
+                        _ => .None,
+                    }
+                    let r0: std.json.Value = judge_local(book_value, "section.liftLoudness", dyn_opt)
+                    let r1: std.json.Value = judge_local(book_value, "section.liftBrightness", spec_opt)
+                    let r2: std.json.Value = judge_local(book_value, "section.liftWidth", wide_opt)
+                    let rules_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    rules_arr.push(r0.clone())
+                    rules_arr.push(r1.clone())
+                    rules_arr.push(r2.clone())
+                    let axes: [str; 3] = ["dynamic", "spectral", "stereo"]
+                    let rules_vec: [std.json.Value; 3] = [r0, r1, r2]
+                    let lifts: Vec<str> = Vec.new()
+                    for ai in 0..3 {
+                        if rule_status(rules_vec[ai].clone()) == "pass" { lifts.push(axes[ai].clone()) }
+                    }
+                    let status: str = all_warn(.List { items: rules_arr.clone() })
+                    let b_role: str = jtext(jv(b.clone(), "role", NIL))
+                    let b_label: str = if b_role.len() > 0 { b_role.clone() } else { "section" }
+                    let b_bar: Option<i64> = sec_int(b.clone(), "fromBar")
+                    let b_where: str = match b_bar {
+                        .Some(bb) => "${b_label} at bar ${int_str(bb)}",
+                        .None => b_label.clone(),
+                    }
+                    let lifts_txt: str = if lifts.len() > 0 {
+                        "; lift: ${join_strings(lifts.clone(), "+")}"
+                    } else if status == "warn" {
+                        "; no lift on any measured axis"
+                    } else {
+                        "; lift unmeasurable"
+                    }
+                    let centroid_txt: str = match spec_opt {
+                        .Some(v) => "${f1_str(v * 100.0)}%",
+                        .None => "n/a",
+                    }
+                    let evidence: str = "${mut_where} vs ${b_where} (lift expected from ${source}): loudness ${opt_f1_str(dyn_opt, " dB")}, centroid ${centroid_txt}, width ${opt_f1_str(wide_opt, " dB")}${lifts_txt}"
+                    let suggestion: str = if status == "warn" {
+                        "Add contrast over the previous section (level, brighter or denser top end, or width), or declare the plateau with expectLift:false or sectionIntents sustain."
+                    } else {
+                        ""
+                    }
+                    let o: std.json.ObjectBuilder = std.json.object()
+                    o.push("id", .Str { value: id })
+                    o.push("status", .Str { value: status })
+                    o.push("evidence", .Str { value: evidence })
+                    o.push("suggestion", .Str { value: suggestion })
+                    o.push("rules", .List { items: rules_arr })
+                    let ctx_o: std.json.ObjectBuilder = std.json.object()
+                    ctx_o.push("expectation", make_expectation(expect.clone(), source.clone()))
+                    let cw: std.json.ObjectBuilder = std.json.object()
+                    match b_role.len() {
+                        0 => cw.push("role", .Null),
+                        _ => cw.push("role", .Str { value: b_role.clone() }),
+                    }
+                    match b_bar {
+                        .Some(bb) => cw.push("fromBar", std.json.Value.from_i64(bb)),
+                        .None => cw.push("fromBar", .Null),
+                    }
+                    ctx_o.push("comparedWith", cw.finish())
+                    ctx_o.push("lifts", json_str_list(lifts))
+                    o.push("context", ctx_o.finish())
+                    out.push(o.finish())
+                },
+            }
+        } else if is_prep_role(role.clone()) {
+            if i + 1 >= sections.len() { continue }
+            let next: std.json.Value = expectations[i + 1].clone()
+            let next_expect: str = jtext(jv(next.clone(), "expect", NIL))
+            let build: f64 = st.last25 - st.first25
+            let pull: f64 = st.last10 - st.whole
+            let r0: std.json.Value = judge_local(book_value, "section.prepBuild", .Some(build))
+            let r1: std.json.Value = judge_local(book_value, "section.prepPullback", .Some(pull))
+            let rules_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            rules_arr.push(r0.clone())
+            rules_arr.push(r1.clone())
+            let ctx_o: std.json.ObjectBuilder = std.json.object()
+            ctx_o.push("expectation", make_expectation(expect.clone(), source.clone()))
+            ctx_o.push("next", next.clone())
+            ctx_o.push("buildDb", .Number { value: std.json.Number { text: std.json.encode(f1(build)) } })
+            ctx_o.push("pullDb", .Number { value: std.json.Number { text: std.json.encode(f1(pull)) } })
+            let o: std.json.ObjectBuilder = std.json.object()
+            o.push("id", .Str { value: id })
+            if next_expect != "lift" {
+                o.push("status", .Str { value: "pass" })
+                o.push("evidence", .Str { value: "${mut_where}: next section is not expected to lift (${jtext(jv(next.clone(), "source", NIL))}); preparation not judged; ${f1_str(build)} dB across the section".clone() })
+                o.push("suggestion", .Str { value: "" })
+            } else {
+                let status: str = all_warn(.List { items: rules_arr.clone() })
+                let detail: str = if status == "pass" {
+                    if rule_status(r0.clone()) == "pass" { "; building" } else { "; pulls back before the next section" }
+                } else {
+                    "; flat into the next section"
+                }
+                let suggestion: str = if status == "warn" {
+                    "The next section is expected to lift. A ramp (filter, level, density) or a deliberate pull-back can prepare it; if a flat approach is intended, mark the next section with sustain or expectLift:false."
+                } else {
+                    ""
+                }
+                o.push("status", .Str { value: status })
+                o.push("evidence", .Str { value: "${mut_where}: ${f1_str(build)} dB across the section, final tenth ${f1_str(pull)} dB vs section level${detail}".clone() })
+                o.push("suggestion", .Str { value: suggestion })
+            }
+            o.push("rules", .List { items: rules_arr })
+            o.push("context", ctx_o.finish())
+            out.push(o.finish())
+        } else if source == "intent" || source == "expectLift" {
+            let declared: str = if source == "intent" {
+                let bar: i64 = from_bar ?? 0
+                let iv: str = match intent_lookup(opts, bar) {
+                    .Some(v) => v,
+                    .None => "",
+                }
+                "intent ${iv}"
+            } else {
+                "expectLift is false"
+            }
+            let o: std.json.ObjectBuilder = std.json.object()
+            o.push("id", .Str { value: id })
+            o.push("status", .Str { value: "pass" })
+            o.push("evidence", .Str { value: "${mut_where}: ${declared}; lift not required".clone() })
+            o.push("suggestion", .Str { value: "" })
+            o.push("context", make_context(expect.clone(), source.clone()))
+            out.push(o.finish())
+        }
+    }
+    .Ok(.List { items: out })
+}

@@ -1,0 +1,427 @@
+namespace notation
+
+priv fn make_root() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix("notation")?
+}
+
+priv fn jparse(text: str) -> std.json.Value needs { std.test.Asserts } {
+    let out: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            std.test.fail_msg("invalid test JSON")
+            .Null
+        },
+    }
+    out
+}
+
+priv fn fixture_projects() -> std.json.Value needs { std.sys.Fs, std.test.Asserts } {
+    let text: str = try {
+        std.sys.Fs.read_text("../fixtures/blood/projects.json")?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            std.test.fail_msg("missing projects fixture")
+            return .Null
+        },
+    }
+    jparse(text)
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
+priv fn at(v: std.json.Value, i: u64) -> std.json.Value {
+    match v.at_view(i) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
+priv fn txt(v: std.json.Value, key: str) -> str {
+    field(v, key).as_str() ?? ""
+}
+
+priv fn ok(r: Result<std.json.Value, std.json.Value>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg("unexpected error: ${e.encode()}")
+            .Null
+        },
+    }
+}
+
+priv fn err(r: Result<std.json.Value, std.json.Value>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => {
+            std.test.fail_msg("expected error, got: ${v.encode()}")
+            .Null
+        },
+        .Err(e) => e.clone(),
+    }
+}
+
+priv fn empty_args() -> std.json.Value {
+    std.json.object().finish()
+}
+
+priv fn args1(key: str, value: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push(key, .Str { value: value.clone() })
+    o.finish()
+}
+
+priv fn args2(k1: str, v1: str, k2: str, v2: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push(k1, .Str { value: v1.clone() })
+    o.push(k2, .Str { value: v2.clone() })
+    o.finish()
+}
+
+priv fn args3(k1: str, v1: str, k2: str, v2: str, k3: str, v3: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push(k1, .Str { value: v1.clone() })
+    o.push(k2, .Str { value: v2.clone() })
+    o.push(k3, .Str { value: v3.clone() })
+    o.finish()
+}
+
+priv fn zero_digest() -> str {
+    "0000000000000000000000000000000000000000000000000000000000000000"
+}
+
+priv fn assert_err_code(e: std.json.Value, code: str, message: str, home: str) needs { std.test.Asserts } {
+    assert txt(e, "code") == code
+    assert txt(e, "message") == message
+    assert !e.encode().contains(home)
+}
+
+test "native-notation-handles-seven-commands" {
+    let names: [str] = ["list", "close", "read", "snapshot", "diff", "graph", "midi"]
+    for i in 0..names.len {
+        assert handles(names[i])
+    }
+    assert !handles("create")
+    assert !handles("edit")
+    assert !handles("inspect")
+    assert !handles("")
+}
+
+test "native-notation-fixtures-read-graph-diff-midi-list" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = td.path()
+        let root: std.json.Value = fixture_projects()
+        let projects: std.json.Value = field(root, "projects")
+        assert projects.len() == 2u64
+        for i in 0..projects.len() {
+            let p: std.json.Value = at(projects, i)
+            let name: str = txt(p, "name")
+            let score_val: std.json.Value = field(p, "score")
+            match store.create(home, name, score_val) {
+                .Ok(rev) => assert rev == txt(p, "revision"),
+                .Err(e) => {
+                    std.test.fail_msg("store.create failed: ${e}")
+                    assert false
+                },
+            }
+        }
+        let listed: std.json.Value = ok(call(home, "list", empty_args()))
+        assert listed.encode() == "[\"drop\",\"house\"]"
+        for i in 0..projects.len() {
+            let p: std.json.Value = at(projects, i)
+            let name: str = txt(p, "name")
+            let rev: str = txt(p, "revision")
+            let score_val: std.json.Value = field(p, "score")
+            match session_dir(home, name) {
+                .Ok(d) => assert d.ends_with("/sessions/${name}"),
+                .Err(e) => {
+                    std.test.fail_msg("session_dir failed: ${e.encode()}")
+                    assert false
+                },
+            }
+            let rd: std.json.Value = ok(call(home, "read", args1("session", name)))
+            assert txt(rd, "revision") == rev
+            assert identity.canonical(field(rd, "score")) == identity.canonical(score_val)
+            let rd_rev: std.json.Value = ok(call(home, "read", args2("session", name, "revision", rev)))
+            assert txt(rd_rev, "revision") == rev
+            let sn: std.json.Value = ok(call(home, "snapshot", args2("session", name, "name", "original")))
+            assert txt(sn, "revision") == rev
+            let rd_snap: std.json.Value = ok(call(home, "read", args2("session", name, "snapshot", "original")))
+            assert txt(rd_snap, "revision") == rev
+            assert identity.canonical(field(rd_snap, "score")) == identity.canonical(score_val)
+            let gr: std.json.Value = ok(call(home, "graph", args1("session", name)))
+            assert gr.encode() == field(p, "graph").encode()
+            let gr_rev: std.json.Value = ok(call(home, "graph", args2("session", name, "revision", rev)))
+            assert gr_rev.encode() == field(p, "graph").encode()
+            let midi_res: std.json.Value = ok(call(home, "midi", args1("session", name)))
+            let midi_hash: str = txt(p, "midiHash")
+            assert txt(midi_res, "revision") == rev
+            assert txt(midi_res, "id") == midi_hash
+            assert txt(midi_res, "name") == "exports/${midi_hash}.mid"
+            let export_path: str = std.path.join(std.path.join(std.path.join(home, "sessions"), name), "exports/${midi_hash}.mid")
+            let bytes: Vec<u8> = try {
+                std.sys.Fs.read(export_path)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.test.fail_msg("export missing")
+                    Vec.new<u8>()
+                },
+            }
+            assert bytes.len() == (field(p, "midiBytes").as_u64() ?? 0u64)
+            assert identity.digest(bytes.view_of()) == midi_hash
+            let mutation: std.json.Value = field(p, "mutation")
+            let next_score: std.json.Value = match changes.apply(score_val, mutation) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    std.test.fail_msg("changes.apply failed: ${e}")
+                    .Null
+                },
+            }
+            let next_rev: str = match store.commit(home, name, rev, "mutation-1", mutation, next_score) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    std.test.fail_msg("store.commit failed: ${e}")
+                    ""
+                },
+            }
+            assert next_rev == txt(p, "next")
+            let df: std.json.Value = ok(call(home, "diff", args3("session", name, "before", rev, "after", next_rev)))
+            assert df.encode() == field(p, "diff").encode()
+            let midi_rev: std.json.Value = ok(call(home, "midi", args2("session", name, "revision", rev)))
+            assert txt(midi_rev, "id") == midi_hash
+        }
+        let closed: std.json.Value = ok(call(home, "close", args1("session", "house")))
+        assert closed.encode() == "{\"closed\":\"house\"}"
+        let listed2: std.json.Value = ok(call(home, "list", empty_args()))
+        assert listed2.encode() == "[\"drop\",\"house\"]"
+        let rd2: std.json.Value = ok(call(home, "read", args1("session", "house")))
+        assert txt(rd2, "revision").len() == 64u64
+    }
+}
+
+test "native-notation-errors-bad-ids-and-selectors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = td.path()
+        let root: std.json.Value = fixture_projects()
+        let p: std.json.Value = at(field(root, "projects"), 0u64)
+        let name: str = txt(p, "name")
+        let rev: str = txt(p, "revision")
+        let score_val: std.json.Value = field(p, "score")
+        match store.create(home, name, score_val) {
+            .Ok(v) => assert v == rev,
+            .Err(e) => {
+                std.test.fail_msg("store.create failed: ${e}")
+                assert false
+            },
+        }
+        let e_bad_args: std.json.Value = err(call(home, "read", .Bool { value: true }))
+        assert_err_code(e_bad_args, "BAD_ARGUMENTS", "Expected a JSON object", home)
+        let e_missing: std.json.Value = err(call(home, "read", empty_args()))
+        assert_err_code(e_missing, "MISSING_ARGUMENT", "Missing session", home)
+        let bad_type_args = std.json.object()
+        bad_type_args.push("session", .Number { value: std.json.Number { text: "7" } })
+        let e_bad_type: std.json.Value = err(call(home, "read", bad_type_args.finish()))
+        assert_err_code(e_bad_type, "INVALID_ARGUMENT", "Invalid argument session", home)
+        let bad_key = std.json.object()
+        bad_key.push("session", .Str { value: name.clone() })
+        bad_key.push("bogus", .Bool { value: true })
+        let e_unknown_key: std.json.Value = err(call(home, "read", bad_key.finish()))
+        assert_err_code(e_unknown_key, "UNKNOWN_ARGUMENT", "Invalid argument bogus", home)
+        let e_bad_id: std.json.Value = err(call(home, "read", args1("session", "../invalid")))
+        assert_err_code(e_bad_id, "BAD_ID", "session id must be one path-safe word, got \"../invalid\"", home)
+        let e_absent: std.json.Value = err(call(home, "read", args1("session", "absent")))
+        assert_err_code(e_absent, "UNKNOWN_SESSION", "no session absent", home)
+        assert field(e_absent, "suggestions").len() == 1u64
+        let both: std.json.Value = err(call(home, "read", args3("session", name, "snapshot", "original", "revision", rev)))
+        assert_err_code(both, "ERROR", "Choose snapshot or revision, not both", home)
+        let e_bad_rev: std.json.Value = err(call(home, "read", args2("session", name, "revision", "abc")))
+        assert_err_code(e_bad_rev, "ERROR", "Invalid revision digest", home)
+        let e_no_rev: std.json.Value = err(call(home, "read", args2("session", name, "revision", zero_digest())))
+        assert txt(e_no_rev, "code") == "UNKNOWN_REVISION"
+        assert txt(e_no_rev, "message") == "no revision ${zero_digest()}"
+        assert !e_no_rev.encode().contains(home)
+        let e_empty_rev: std.json.Value = err(call(home, "read", args2("session", name, "revision", "")))
+        assert_err_code(e_empty_rev, "ERROR", "Invalid revision digest", home)
+        let e_no_snap: std.json.Value = err(call(home, "read", args2("session", name, "snapshot", "missing")))
+        assert_err_code(e_no_snap, "UNKNOWN_SNAPSHOT", "no snapshot missing", home)
+        assert txt(e_no_snap, "head") == rev
+        let e_blank_snap: std.json.Value = err(call(home, "snapshot", args2("session", name, "name", "   ")))
+        assert_err_code(e_blank_snap, "BAD_NAME", "invalid snapshot name", home)
+        let e_missing_name: std.json.Value = err(call(home, "snapshot", args1("session", name)))
+        assert_err_code(e_missing_name, "MISSING_ARGUMENT", "Missing name", home)
+        let e_close_absent: std.json.Value = err(call(home, "close", args1("session", "absent")))
+        assert_err_code(e_close_absent, "UNKNOWN_SESSION", "no session absent", home)
+        let e_close_bad: std.json.Value = err(call(home, "close", args1("session", "../invalid")))
+        assert txt(e_close_bad, "code") == "BAD_ID"
+        let e_diff_bad: std.json.Value = err(call(home, "diff", args3("session", name, "before", "xyz", "after", rev)))
+        assert txt(e_diff_bad, "code") == "BAD_REVISION"
+        let e_diff_unknown: std.json.Value = err(call(home, "diff", args3("session", name, "before", rev, "after", zero_digest())))
+        assert txt(e_diff_unknown, "code") == "UNKNOWN_REVISION"
+        let e_graph_bad: std.json.Value = err(call(home, "graph", args2("session", name, "revision", "xyz")))
+        assert_err_code(e_graph_bad, "ERROR", "Invalid revision digest", home)
+        let e_midi_bad: std.json.Value = err(call(home, "midi", args2("session", name, "revision", "xyz")))
+        assert_err_code(e_midi_bad, "ERROR", "Invalid revision digest", home)
+        let e_unknown_cmd: std.json.Value = err(call(home, "explode", args1("session", name)))
+        assert_err_code(e_unknown_cmd, "UNKNOWN_COMMAND", "Unknown command explode", home)
+        let e_dir_bad: std.json.Value = match session_dir(home, "../invalid") {
+            .Ok(_) => .Null,
+            .Err(e) => e,
+        }
+        assert txt(e_dir_bad, "code") == "BAD_ID"
+    }
+}
+
+test "native-notation-graph-offline-online-and-invalid-routing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = td.path()
+        let root: std.json.Value = fixture_projects()
+        let p: std.json.Value = at(field(root, "projects"), 0u64)
+        let name: str = txt(p, "name")
+        let score_val: std.json.Value = field(p, "score")
+        match store.create(home, name, score_val) {
+            .Ok(_) => {},
+            .Err(e) => {
+                std.test.fail_msg("store.create failed: ${e}")
+                assert false
+            },
+        }
+        let offline_graph: std.json.Value = ok(call(home, "graph", args1("session", name)))
+        assert field(offline_graph, "offline").as_bool() == .Some(true)
+        let warnings: std.json.Value = field(offline_graph, "warnings")
+        assert warnings.len() == 1u64
+        assert at(warnings, 0u64).as_str() == .Some("offline: no plugin inventory; plugin metadata not verified")
+        let plugins_dir: str = std.path.join(home, "plugins")
+        try {
+            std.sys.Fs.make_dir_all(plugins_dir)?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        let inv: std.bytes.Bytes = std.bytes.Bytes.new()
+        inv.push_str("{\"version\":1,\"plugins\":[]}")
+        try {
+            std.sys.Fs.write(std.path.join(plugins_dir, "inventory.json"), inv.into_vec())?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        let online_graph: std.json.Value = ok(call(home, "graph", args1("session", name)))
+        assert field(online_graph, "offline").is_null()
+        assert field(online_graph, "warnings").is_null()
+        let bad_score: std.json.Value = jparse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"output\":\"missing-bus\"}]}")
+        match store.create(home, "bad", bad_score) {
+            .Ok(_) => {},
+            .Err(e) => {
+                std.test.fail_msg("store.create failed: ${e}")
+                assert false
+            },
+        }
+        let e_graph: std.json.Value = err(call(home, "graph", args1("session", "bad")))
+        assert txt(e_graph, "code") == "ERROR"
+        assert txt(e_graph, "message").contains("missing node missing-bus")
+        assert !e_graph.encode().contains(home)
+        let no_project_dir: str = std.path.join(std.path.join(home, "sessions"), "ghost")
+        try {
+            std.sys.Fs.make_dir_all(no_project_dir)?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        let e_no_project: std.json.Value = err(call(home, "read", args1("session", "ghost")))
+        assert txt(e_no_project, "code") == "NO_PROJECT"
+        assert !e_no_project.encode().contains(home)
+    }
+}
+
+test "native-notation-midi-track-limit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = td.path()
+        let tracks: str = ""
+        for i in 0..17u64 {
+            if i > 0u64 { tracks.push(",") }
+            tracks.push("{\"id\":\"t${i}\",\"name\":\"T${i}\",\"clips\":[]}")
+        }
+        let score_val: std.json.Value = jparse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[${tracks}]}")
+        match store.create(home, "many", score_val) {
+            .Ok(_) => {},
+            .Err(e) => {
+                std.test.fail_msg("store.create failed: ${e}")
+                assert false
+            },
+        }
+        let e: std.json.Value = err(call(home, "midi", args1("session", "many")))
+        assert txt(e, "code") == "MIDI_TRACK_LIMIT"
+        assert txt(e, "message").contains("at most 16 tracks")
+        assert !e.encode().contains(home)
+    }
+}
+
+test "generated-notation-odd-scores-never-trap" (seed: u64, mut t: std.Tape) {
+    let bpm = t.uint_span(30u64, 300u64)
+    let plen = t.uint_span(1u64, 960u64)
+    let at_pick = t.uint_span(0u64, 4u64)
+    let max_at = 268435455u64 - plen
+    let at = if at_pick == 0u64 { 0u64 } else if at_pick == 1u64 { max_at } else { t.uint_span(0u64, max_at) }
+    let frozen_pick = t.uint_span(0u64, 4u64)
+    let frozen = if frozen_pick == 0u64 {
+        "null"
+    } else if frozen_pick == 1u64 {
+        "{\"pattern\":\"p\",\"endTick\":100.5,\"bakedTailMs\":1e308}"
+    } else if frozen_pick == 2u64 {
+        "{\"pattern\":\"p\",\"endTick\":1e308,\"bakedTailMs\":\"abc\"}"
+    } else if frozen_pick == 3u64 {
+        "{\"pattern\":\"p\",\"endTick\":null,\"bakedTailMs\":[100]}"
+    } else {
+        "\"x\""
+    }
+    let clip_pick = t.uint_span(0u64, 4u64)
+    let clips = if clip_pick == 0u64 {
+        "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"tick\":0},\"sourceEndFrame\":4800}"
+    } else if clip_pick == 1u64 {
+        "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"tick\":268435455},\"warp\":{\"mode\":\"beats\",\"targetTicks\":268435455}}"
+    } else if clip_pick == 2u64 {
+        "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"frame\":9007199254739991},\"sourceEndFrame\":2000}"
+    } else if clip_pick == 3u64 {
+        "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"tick\":0},\"warp\":{\"mode\":\"beats\",\"targetTicks\":2000,\"warpMarkers\":[{\"sourceSec\":0.1,\"beat\":500000000}]}}"
+    } else {
+        "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"tick\":0},\"warp\":{\"mode\":\"repitch\",\"pitchSt\":-12}}"
+    }
+    let text = "{\"version\":1,\"bpm\":${bpm},\"tempoMap\":[{\"atTick\":0,\"bpm\":${bpm}},{\"atTick\":3840,\"bpm\":${bpm},\"curve\":\"linear\"}],\"patterns\":[{\"id\":\"p\",\"length\":${plen},\"notes\":[{\"id\":\"n\",\"at\":0,\"pitch\":60,\"duration\":${plen},\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":${at},\"repeats\":1,\"transpose\":0}],\"audioClips\":[${clips}],\"frozen\":${frozen}}]}"
+    let sc: std.json.Value = std.json.Value.parse(text) ?? .Null
+    assert score.validate(sc).is_ok()
+    let _ = routing.graph(sc)
+    match score.expand(sc) {
+        .Ok(expanded) => {
+            let _ = midi.encode(sc, expanded)
+        },
+        .Err(_) => {},
+    }
+}
+
+test "native-notation-edge-score-read-graph-midi-never-trap" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = td.path()
+        let sc: std.json.Value = jparse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":480,\"notes\":[{\"id\":\"n\",\"at\":0,\"pitch\":60,\"duration\":240,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}],\"audioClips\":[{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"tick\":268435445},\"warp\":{\"mode\":\"beats\",\"targetTicks\":100}}],\"frozen\":{\"pattern\":\"p\",\"endTick\":100.5,\"bakedTailMs\":1e308}}]}")
+        match store.create(home, "edge", sc) {
+            .Ok(_) => {},
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let args = args1("session", "edge")
+        let rd: std.json.Value = ok(call(home, "read", args))
+        assert txt(rd, "revision").len() == 64u64
+        let _ = call(home, "graph", args1("session", "edge"))
+        let _ = call(home, "midi", args1("session", "edge"))
+    }
+}

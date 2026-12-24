@@ -1,0 +1,32 @@
+namespace no_comments
+
+priv fn location(source: str, offset: u64) -> str {
+    let line: u64 = 1
+    let start: u64 = 0
+    for i in 0..offset {
+        let b = source.byte(i)
+        if b == '\r' || b == '\n' {
+            if b != '\n' || i == 0 || source.byte(i - 1) != '\r' { line += 1 }
+            start = i + 1
+        }
+    }
+    "$line:${offset - start + 1}"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let status: u8 = 0
+        for path in std.os.args() {
+            let contents: Option<str> = try std.sys.Fs.read_text(path)
+            let .Some(source) = contents else {
+                std.sys.Stdio.eprintln("$path: cannot read Blood source")
+                return 2
+            }
+            if comment_offset(source) is .Some(at) {
+                std.sys.Stdio.eprintln("$path:${location(source, at)}: no-comments: remove the comment from Blood source")
+                status = 1
+            }
+        }
+        status
+    }
+}

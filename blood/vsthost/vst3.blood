@@ -1,0 +1,461 @@
+namespace vsthost
+
+pub const K_RESULT_OK: i32 = 0
+pub const K_RESULT_TRUE: i32 = 0
+pub const K_RESULT_FALSE: i32 = 1
+pub const K_NO_INTERFACE: i32 = -1
+pub const K_INVALID_ARGUMENT: i32 = 2
+pub const K_NOT_IMPLEMENTED: i32 = 3
+pub const K_OUT_OF_MEMORY: i32 = 6
+
+pub const K_AUDIO: i32 = 0
+pub const K_EVENT: i32 = 1
+pub const K_INPUT: i32 = 0
+pub const K_OUTPUT: i32 = 1
+pub const K_MAIN: i32 = 0
+pub const K_AUX: i32 = 1
+pub const K_SAMPLE32: i32 = 0
+pub const K_OFFLINE: i32 = 2
+pub const K_SPEAKER_MONO: u64 = 1u64 << 19
+pub const K_SPEAKER_STEREO: u64 = 3u64
+
+pub const K_PLAYING: u32 = 1u32 << 1
+pub const K_PROJECT_TIME_MUSIC_VALID: u32 = 1u32 << 9
+pub const K_TEMPO_VALID: u32 = 1u32 << 10
+pub const K_BAR_POSITION_VALID: u32 = 1u32 << 11
+pub const K_TIME_SIG_VALID: u32 = 1u32 << 13
+pub const K_CONT_TIME_VALID: u32 = 1u32 << 17
+
+pub const K_CAN_AUTOMATE: i32 = 1
+pub const K_IS_READ_ONLY: i32 = 1 << 1
+pub const K_IS_HIDDEN: i32 = 1 << 4
+
+pub const MAX_BUSES: u64 = 16
+pub const MAX_OUT_BUSES: i32 = 8
+pub const MAX_FRAMES_CAP: u64 = 65536
+pub const MAX_CLASSES: i32 = 256
+pub const MAX_PARAMS: i32 = 4096
+pub const MAX_LINE: u64 = 349_528u64 + 64 * 1024
+pub const STATE_MAX_BYTES: u64 = 64 * 1024 * 1024
+pub const STATE_INLINE_MAX: u64 = 256 * 1024
+pub const STATE_B64_MAX: u64 = 4 * ((STATE_INLINE_MAX + 2) / 3)
+
+pub const IID_ICOMPONENT: [u8; 16] = [0xE8, 0x31, 0xFF, 0x31, 0xF2, 0xD5, 0x43, 0x01, 0x92, 0x8E, 0xBB, 0xEE, 0x25, 0x69, 0x78, 0x02]
+pub const IID_IAUDIOPROCESSOR: [u8; 16] = [0x42, 0x04, 0x3F, 0x99, 0xB7, 0xDA, 0x45, 0x3C, 0xA5, 0x69, 0xE7, 0x9D, 0x9A, 0xAE, 0xC3, 0x3D]
+pub const IID_IEDITCONTROLLER: [u8; 16] = [0xDC, 0xD7, 0xBB, 0xE3, 0x77, 0x42, 0x44, 0x8D, 0xA8, 0x74, 0xAA, 0xCC, 0x97, 0x9C, 0x75, 0x9E]
+pub const IID_IMIDIMAPPING: [u8; 16] = [0xDF, 0x0F, 0xF9, 0xF7, 0x49, 0xB7, 0x46, 0x69, 0xB6, 0x3A, 0xB7, 0x32, 0x7A, 0xDB, 0xF5, 0xE5]
+pub const IID_IPLUGINFACTORY2: [u8; 16] = [0x00, 0x07, 0xB6, 0x50, 0xF2, 0x4B, 0x4C, 0x0B, 0xA4, 0x64, 0xED, 0xB9, 0xF0, 0x0B, 0x2A, 0xBB]
+pub const IID_IPLUGINFACTORY3: [u8; 16] = [0x45, 0x55, 0xA2, 0xAB, 0xC1, 0x23, 0x4E, 0x57, 0x9B, 0x12, 0x29, 0x10, 0x36, 0x87, 0x89, 0x31]
+pub const IID_IPARAMVALUEQUEUE: [u8; 16] = [0x01, 0x26, 0x3A, 0x18, 0xED, 0x07, 0x4F, 0x6F, 0x98, 0xC9, 0xD3, 0x56, 0x46, 0x86, 0xF9, 0xBA]
+pub const IID_IPARAMETERCHANGES: [u8; 16] = [0xA4, 0x77, 0x96, 0x63, 0x0B, 0xB6, 0x4A, 0x56, 0xB4, 0x43, 0x84, 0xA8, 0x46, 0x6F, 0xEB, 0x9D]
+pub const IID_IEVENTLIST: [u8; 16] = [0x3A, 0x2C, 0x42, 0x14, 0x34, 0x63, 0x49, 0xFE, 0xB2, 0xC4, 0xF3, 0x97, 0xB9, 0x69, 0x5A, 0x44]
+pub const IID_IBSTREAM: [u8; 16] = [0xC3, 0xBF, 0x6E, 0xA2, 0x30, 0x99, 0x47, 0x52, 0x9B, 0x6B, 0xF9, 0x90, 0x1E, 0xE3, 0x3E, 0x9B]
+pub const IID_IHOSTAPPLICATION: [u8; 16] = [0x58, 0xE5, 0x95, 0xCC, 0xDB, 0x2D, 0x49, 0x69, 0x8B, 0x6A, 0xAF, 0x8C, 0x36, 0xA6, 0x64, 0xE5]
+
+@derive(Copy)
+@repr(C)
+pub struct PFactoryInfo {
+    pub vendor: [u8; 64],
+    pub url: [u8; 256],
+    pub email: [u8; 128],
+    pub flags: i32,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct PClassInfo {
+    pub cid: [u8; 16],
+    pub cardinality: i32,
+    pub category: [u8; 32],
+    pub name: [u8; 64],
+}
+
+@derive(Copy)
+@repr(C)
+pub struct PClassInfo2 {
+    pub cid: [u8; 16],
+    pub cardinality: i32,
+    pub category: [u8; 32],
+    pub name: [u8; 64],
+    pub class_flags: u32,
+    pub sub_categories: [u8; 128],
+    pub vendor: [u8; 64],
+    pub version: [u8; 64],
+    pub sdk_version: [u8; 64],
+}
+
+@derive(Copy)
+@repr(C)
+pub struct PClassInfoW {
+    pub cid: [u8; 16],
+    pub cardinality: i32,
+    pub category: [u8; 32],
+    pub name: [u16; 64],
+    pub class_flags: u32,
+    pub sub_categories: [u8; 128],
+    pub vendor: [u16; 64],
+    pub version: [u16; 64],
+    pub sdk_version: [u16; 64],
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BusInfo {
+    pub media_type: i32,
+    pub direction: i32,
+    pub channel_count: i32,
+    pub name: [u16; 128],
+    pub bus_type: i32,
+    pub flags: u32,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ParameterInfo {
+    pub id: u32,
+    pub title: [u16; 128],
+    pub short_title: [u16; 128],
+    pub units: [u16; 128],
+    pub step_count: i32,
+    pub default_normalized_value: f64,
+    pub unit_id: i32,
+    pub flags: i32,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ProcessSetup {
+    pub process_mode: i32,
+    pub symbolic_sample_size: i32,
+    pub max_samples_per_block: i32,
+    pub sample_rate: f64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct AudioBusBuffers {
+    pub num_channels: i32,
+    pub silence_flags: u64,
+    pub channel_buffers32: u64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Chord {
+    pub key_note: u8,
+    pub root_note: u8,
+    pub chord_mask: i16,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct FrameRate {
+    pub frames_per_second: u32,
+    pub flags: u32,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ProcessContext {
+    pub state: u32,
+    pub sample_rate: f64,
+    pub project_time_samples: i64,
+    pub system_time: i64,
+    pub continous_time_samples: i64,
+    pub project_time_music: f64,
+    pub bar_position_music: f64,
+    pub cycle_start_music: f64,
+    pub cycle_end_music: f64,
+    pub tempo: f64,
+    pub time_sig_numerator: i32,
+    pub time_sig_denominator: i32,
+    pub chord: Chord,
+    pub smpte_offset_subframes: i32,
+    pub frame_rate: FrameRate,
+    pub samples_to_next_clock: i32,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ProcessData {
+    pub process_mode: i32,
+    pub symbolic_sample_size: i32,
+    pub num_samples: i32,
+    pub num_inputs: i32,
+    pub num_outputs: i32,
+    pub inputs: u64,
+    pub outputs: u64,
+    pub input_parameter_changes: u64,
+    pub output_parameter_changes: u64,
+    pub input_events: u64,
+    pub output_events: u64,
+    pub process_context: u64,
+}
+
+pub const SLOT_QI: u64 = 0
+pub const SLOT_ADD_REF: u64 = 1
+pub const SLOT_RELEASE: u64 = 2
+pub const SLOT_FACTORY_INFO: u64 = 3
+pub const SLOT_COUNT_CLASSES: u64 = 4
+pub const SLOT_GET_CLASS_INFO: u64 = 5
+pub const SLOT_CREATE_INSTANCE: u64 = 6
+pub const SLOT_GET_CLASS_INFO2: u64 = 7
+pub const SLOT_GET_CLASS_INFO_W: u64 = 8
+
+pub const COMP_TERMINATE: u64 = 4
+pub const COMP_GET_CONTROLLER_CID: u64 = 5
+pub const COMP_GET_BUS_COUNT: u64 = 7
+pub const COMP_GET_BUS_INFO: u64 = 8
+pub const COMP_ACTIVATE_BUS: u64 = 10
+pub const COMP_SET_ACTIVE: u64 = 11
+pub const COMP_SET_STATE: u64 = 12
+pub const COMP_GET_STATE: u64 = 13
+pub const COMP_INITIALIZE: u64 = 3
+
+pub const CTRL_TERMINATE: u64 = 4
+pub const CTRL_SET_COMPONENT_STATE: u64 = 5
+pub const CTRL_SET_STATE: u64 = 6
+pub const CTRL_GET_STATE: u64 = 7
+pub const CTRL_GET_PARAM_COUNT: u64 = 8
+pub const CTRL_GET_PARAM_INFO: u64 = 9
+pub const CTRL_GET_PARAM_STRING: u64 = 10
+pub const CTRL_NORMALIZED_TO_PLAIN: u64 = 12
+pub const CTRL_PLAIN_TO_NORMALIZED: u64 = 13
+pub const CTRL_GET_PARAM_NORMALIZED: u64 = 14
+pub const CTRL_SET_PARAM_NORMALIZED: u64 = 15
+pub const CTRL_SET_COMPONENT_HANDLER: u64 = 16
+
+pub const PROC_SET_BUS_ARRANGEMENTS: u64 = 3
+pub const PROC_GET_BUS_ARRANGEMENT: u64 = 4
+pub const PROC_CAN_PROCESS_SAMPLE_SIZE: u64 = 5
+pub const PROC_GET_LATENCY: u64 = 6
+pub const PROC_SETUP_PROCESSING: u64 = 7
+pub const PROC_SET_PROCESSING: u64 = 8
+pub const PROC_PROCESS: u64 = 9
+
+pub const MIDI_GET_ASSIGNMENT: u64 = 3
+
+pub const STREAM_READ: u64 = 3
+pub const STREAM_WRITE: u64 = 4
+pub const STREAM_SEEK: u64 = 5
+pub const STREAM_TELL: u64 = 6
+
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    BadRequest
+    Crashed
+    Timeout
+    Protocol
+    StateTooLarge
+    StateFailed
+    Unsupported
+    Missing
+    NotLoaded
+    NotActive
+    LoadFailed
+    NotFound
+    ActivateFailed
+    ProcessFailed
+    UnknownOp
+    ShmUnavailable
+    EventLimit
+    Oom
+}
+
+pub fn ErrorKind.code(k: ErrorKind) -> str {
+    match k {
+        .BadRequest => "BAD_REQUEST"
+        .Crashed => "PLUGIN_CRASHED"
+        .Timeout => "PLUGIN_TIMEOUT"
+        .Protocol => "PLUGIN_PROTOCOL_ERROR"
+        .StateTooLarge => "STATE_TOO_LARGE"
+        .StateFailed => "STATE_FAILED"
+        .Unsupported => "UNSUPPORTED"
+        .Missing => "PLUGIN_MISSING"
+        .NotLoaded => "NOT_LOADED"
+        .NotActive => "NOT_ACTIVE"
+        .LoadFailed => "LOAD_FAILED"
+        .NotFound => "NOT_FOUND"
+        .ActivateFailed => "ACTIVATE_FAILED"
+        .ProcessFailed => "PROCESS_FAILED"
+        .UnknownOp => "UNKNOWN_OP"
+        .ShmUnavailable => "SHM_UNAVAILABLE"
+        .EventLimit => "PLUGIN_EVENT_LIMIT"
+        .Oom => "OOM"
+    }
+}
+
+pub fn ErrorKind.message(k: ErrorKind) -> str {
+    match k {
+        .BadRequest => "bad request"
+        .Crashed => "plugin crashed"
+        .Timeout => "plugin timed out"
+        .Protocol => "protocol error"
+        .StateTooLarge => "state too large"
+        .StateFailed => "state failed"
+        .Unsupported => "unsupported"
+        .Missing => "plugin missing"
+        .NotLoaded => "no plugin loaded"
+        .NotActive => "plugin not active"
+        .LoadFailed => "load failed"
+        .NotFound => "not found"
+        .ActivateFailed => "activate failed"
+        .ProcessFailed => "process failed"
+        .UnknownOp => "unknown op"
+        .ShmUnavailable => "shm unavailable"
+        .EventLimit => "event limit"
+        .Oom => "out of memory"
+    }
+}
+
+pub const IID_FUNKNOWN: [u8; 16] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+pub const IID_ICOMPONENTHANDLER: [u8; 16] = [0x93, 0xA0, 0xBE, 0xA3, 0x0B, 0xD0, 0x45, 0xDB, 0x8E, 0x89, 0x0B, 0x0C, 0xC1, 0xE4, 0x6A, 0xC6]
+
+pub const K_DEFAULT_ACTIVE: u32 = 1u32
+pub const K_SAMPLE64: i32 = 1i32
+pub const K_MANY_INSTANCES: i32 = 0x7fffffff
+
+pub const K_NOTE_ON_EVENT: u16 = 0u16
+pub const K_NOTE_OFF_EVENT: u16 = 1u16
+pub const K_DATA_EVENT: u16 = 2u16
+pub const K_POLY_PRESSURE_EVENT: u16 = 3u16
+pub const K_NOTE_EXPRESSION_VALUE_EVENT: u16 = 4u16
+
+pub const K_VOLUME_TYPE_ID: u32 = 0u32
+pub const K_PAN_TYPE_ID: u32 = 1u32
+pub const K_TUNING_TYPE_ID: u32 = 2u32
+pub const K_BRIGHTNESS_TYPE_ID: u32 = 5u32
+
+pub const K_CTRL_PITCH_BEND: i16 = 129i16
+pub const K_IB_SEEK_SET: i32 = 0i32
+pub const K_IB_SEEK_CUR: i32 = 1i32
+pub const K_IB_SEEK_END: i32 = 2i32
+
+pub const MAX_POINTS: u64 = 2048u64
+pub const MAX_QUEUES: u64 = 256u64
+pub const MAX_PENDING_OFFS: u64 = 4096u64
+pub const MAX_REQUEST_EVENTS: u64 = 1024u64
+pub const MAX_EVENTS: u64 = MAX_PENDING_OFFS + 2u64 * MAX_REQUEST_EVENTS
+pub const MAX_NOTE_DURATION_SECONDS: f64 = 600.0f64
+
+@derive(Copy)
+@repr(C)
+pub struct NoteOnEvent {
+    pub channel: i16,
+    pub pitch: i16,
+    pub tuning: f32,
+    pub velocity: f32,
+    pub length: i32,
+    pub note_id: i32,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct NoteOffEvent {
+    pub channel: i16,
+    pub pitch: i16,
+    pub velocity: f32,
+    pub note_id: i32,
+    pub tuning: f32,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct PolyPressureEvent {
+    pub channel: i16,
+    pub pitch: i16,
+    pub pressure: f32,
+    pub note_id: i32,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct NoteExpressionValueEvent {
+    pub type_id: u32,
+    pub note_id: i32,
+    pub value: f64,
+}
+
+@derive(Copy)
+@repr(C, union)
+pub struct EventPayload {
+    pub note_on: NoteOnEvent,
+    pub note_off: NoteOffEvent,
+    pub poly_pressure: PolyPressureEvent,
+    pub note_expression_value: NoteExpressionValueEvent,
+    pub align: f64,
+    pub raw: [u8; 24],
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VstEvent {
+    pub bus_index: i32,
+    pub sample_offset: i32,
+    pub ppq_position: f64,
+    pub flags: u16,
+    pub event_type: u16,
+    pub payload: EventPayload,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct PPoint {
+    pub off: i32,
+    pub pad: i32,
+    pub v: f64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct StreamObj {
+    pub vtbl: u64,
+    pub buf: u64,
+    pub len: u64,
+    pub pos: u64,
+    pub cap: u64,
+    pub err: u32,
+    pub too_big: u32,
+}
+
+pub const COM_SIZE: u64 = 340000u64
+pub const OFF_APP_VT: u64 = 0u64
+pub const OFF_HANDLER_VT: u64 = 64u64
+pub const OFF_STREAM_VT: u64 = 128u64
+pub const OFF_QUEUE_VT: u64 = 192u64
+pub const OFF_CHANGES_VT: u64 = 256u64
+pub const OFF_EVLIST_VT: u64 = 320u64
+pub const OFF_APP_OBJ: u64 = 384u64
+pub const OFF_HANDLER_OBJ: u64 = 392u64
+pub const OFF_STREAM_OBJ: u64 = 400u64
+pub const OFF_CHANGES_IN: u64 = 448u64
+pub const OFF_CHANGES_OUT: u64 = 480u64
+pub const OFF_EVLIST_IN: u64 = 512u64
+pub const OFF_EVLIST_OUT: u64 = 536u64
+pub const OFF_SINK: u64 = 560u64
+pub const OFF_IB: u64 = 640u64
+pub const OFF_OB: u64 = 1024u64
+pub const OFF_IN_PTRS: u64 = 1408u64
+pub const OFF_OUT_PTRS: u64 = 1664u64
+pub const OFF_AUX_PTRS: u64 = 1920u64
+pub const OFF_SETUP: u64 = 2176u64
+pub const OFF_PD: u64 = 2208u64
+pub const OFF_CTX: u64 = 2288u64
+pub const OFF_PARAM_INFO: u64 = 2400u64
+pub const OFF_BUS_INFO: u64 = 3200u64
+pub const OFF_SCRATCH: u64 = 3488u64
+pub const OFF_POINTS: u64 = 5568u64
+pub const OFF_QUEUES: u64 = 38336u64
+pub const OFF_EVENTS: u64 = 44480u64
+
+pub const SCR_QIOBJ: u64 = 0u64
+pub const SCR_F2PTR: u64 = 8u64
+pub const SCR_F3PTR: u64 = 16u64
+pub const SCR_CID: u64 = 32u64
+pub const SCR_IID: u64 = 48u64
+pub const SCR_CCID: u64 = 64u64
+pub const SCR_PID: u64 = 80u64
+pub const SCR_UTF16: u64 = 128u64
+pub const SCR_IN_ARR: u64 = 384u64
+pub const SCR_OUT_ARR: u64 = 512u64
+pub const SCR_TMP: u64 = 640u64

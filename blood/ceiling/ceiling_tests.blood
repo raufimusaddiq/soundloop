@@ -1,0 +1,218 @@
+namespace ceiling
+
+priv fn vec_f32(xs: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for i in 0..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn stereo(rate: u64, left: Vec<f32>, right: Vec<f32>) -> wav.Audio {
+    let channels: Vec<Vec<f32>> = Vec.with_capacity(2)
+    channels.push(left.clone())
+    channels.push(right.clone())
+    wav.Audio { rate: rate, channels: channels }
+}
+
+priv fn mono(rate: u64, left: Vec<f32>) -> wav.Audio {
+    let channels: Vec<Vec<f32>> = Vec.with_capacity(1)
+    channels.push(left.clone())
+    wav.Audio { rate: rate, channels: channels }
+}
+
+priv fn close(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    (if d < 0.0 { -d } else { d }) <= eps
+}
+
+priv fn trim_ok(mut audio: wav.Audio, db: f64) -> bool {
+    match trim(mut audio, db) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn trim_err(mut audio: wav.Audio, db: f64) -> str {
+    match trim(mut audio, db) {
+        .Ok(_) => "<ok>",
+        .Err(e) => e,
+    }
+}
+
+priv fn retained_is(score_text: str, graph_text: str, tap: str, want: Option<f64>) -> bool {
+    let score = std.json.Value.parse(score_text) ?? .Null
+    let graph = std.json.Value.parse(graph_text) ?? .Null
+    match retained(score, graph, tap) {
+        .Some(v) => match want {
+            .Some(w) => close(v, w, 1e-12),
+            .None => false,
+        },
+        .None => match want {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+}
+
+priv fn graph(inserts: str, live: bool, kind: str) -> str {
+    "{\"nodes\":[{\"id\":\"master\",\"kind\":\"${kind}\",\"live\":${live},\"inserts\":${inserts}}]}"
+}
+
+test "native-retained-master-limiter-ceiling" {
+    let empty_score = "{}"
+    let lim_empty = "[{\"id\":\"lim\",\"type\":\"stock.limiter\",\"params\":{}}]"
+    assert retained_is(empty_score, graph(lim_empty, true, "master"), "master", .Some(-1.0))
+    let lim_explicit = "[{\"id\":\"lim\",\"type\":\"stock.limiter\",\"params\":{\"ceilingDbtp\":-3.5}}]"
+    assert retained_is(empty_score, graph(lim_explicit, true, "master"), "master", .Some(-3.5))
+    assert retained_is(empty_score, graph("[{\"id\":\"lim\",\"type\":\"stock.limiter\"}]", true, "master"), "master", .Some(-1.0))
+    let lim_bad_ceiling = "[{\"id\":\"lim\",\"type\":\"stock.limiter\",\"params\":{\"ceilingDbtp\":1}}]"
+    assert retained_is(empty_score, graph(lim_bad_ceiling, true, "master"), "master", .Some(-1.0))
+    let lim_bad_ceiling2 = "[{\"id\":\"lim\",\"type\":\"stock.limiter\",\"params\":{\"ceilingDbtp\":-20}}]"
+    assert retained_is(empty_score, graph(lim_bad_ceiling2, true, "master"), "master", .Some(-1.0))
+    let lim_str_ceiling = "[{\"id\":\"lim\",\"type\":\"stock.limiter\",\"params\":{\"ceilingDbtp\":\"-4\"}}]"
+    assert retained_is(empty_score, graph(lim_str_ceiling, true, "master"), "master", .Some(-1.0))
+    let lim_zero = "[{\"id\":\"lim\",\"type\":\"stock.limiter\",\"params\":{\"lookaheadMs\":0,\"ceilingDbtp\":-2}}]"
+    assert retained_is(empty_score, graph(lim_zero, true, "master"), "master", .None)
+    let lim_neg = "[{\"id\":\"lim\",\"type\":\"stock.limiter\",\"params\":{\"lookaheadMs\":-1}}]"
+    assert retained_is(empty_score, graph(lim_neg, true, "master"), "master", .Some(-1.0))
+    let lim_high = "[{\"id\":\"lim\",\"type\":\"stock.limiter\",\"params\":{\"lookaheadMs\":12}}]"
+    assert retained_is(empty_score, graph(lim_high, true, "master"), "master", .Some(-1.0))
+    assert retained_is(empty_score, graph(lim_empty, true, "master"), "premaster", .None)
+    assert retained_is(empty_score, graph(lim_empty, true, "master"), "missing", .None)
+    assert retained_is(empty_score, graph(lim_empty, false, "master"), "master", .None)
+    assert retained_is(empty_score, graph(lim_empty, true, "premaster"), "master", .None)
+    assert retained_is(empty_score, graph(lim_empty, true, "bus"), "master", .None)
+    assert retained_is(empty_score, graph("[]", true, "master"), "master", .None)
+    let lim_then_eq = "[{\"id\":\"lim\",\"type\":\"stock.limiter\",\"params\":{}},{\"id\":\"eq\",\"type\":\"stock.eq\",\"params\":{}}]"
+    assert retained_is(empty_score, graph(lim_then_eq, true, "master"), "master", .None)
+    let eq_then_lim = "[{\"id\":\"eq\",\"type\":\"stock.eq\",\"params\":{}},{\"id\":\"lim\",\"type\":\"stock.limiter\",\"params\":{\"ceilingDbtp\":-2}}]"
+    assert retained_is(empty_score, graph(eq_then_lim, true, "master"), "master", .Some(-2.0))
+    let no_nodes = "{\"nodes\":[]}"
+    assert retained_is(empty_score, no_nodes, "master", .None)
+    let bad_nodes = "{\"nodes\":{}}"
+    assert retained_is(empty_score, bad_nodes, "master", .None)
+    let graph_no_live = "{\"nodes\":[{\"id\":\"master\",\"kind\":\"master\",\"inserts\":[{\"type\":\"stock.limiter\"}]}]}"
+    assert retained_is(empty_score, graph_no_live, "master", .None)
+    let graph_rate = "{\"sampleRate\":1000,\"nodes\":[{\"id\":\"master\",\"kind\":\"master\",\"live\":true,\"inserts\":[{\"type\":\"stock.limiter\",\"params\":{\"lookaheadMs\":4}}]}]}"
+    assert retained_is(empty_score, graph_rate, "master", .Some(-1.0))
+    let graph_rate_low = "{\"sampleRate\":1,\"nodes\":[{\"id\":\"master\",\"kind\":\"master\",\"live\":true,\"inserts\":[{\"type\":\"stock.limiter\",\"params\":{\"lookaheadMs\":4}}]}]}"
+    assert retained_is(empty_score, graph_rate_low, "master", .None)
+    let graph_lat = "{\"nodes\":[{\"id\":\"master\",\"kind\":\"master\",\"live\":true,\"inserts\":[{\"type\":\"stock.limiter\",\"params\":{\"lookaheadMs\":4},\"latencyMs\":4}]}]}"
+    assert retained_is(empty_score, graph_lat, "master", .Some(-1.0))
+    let graph_lat0 = "{\"nodes\":[{\"id\":\"master\",\"kind\":\"master\",\"live\":true,\"inserts\":[{\"type\":\"stock.limiter\",\"params\":{\"lookaheadMs\":4},\"latencyMs\":0}]}]}"
+    assert retained_is(empty_score, graph_lat0, "master", .None)
+    let score_rate = "{\"sampleRate\":1}"
+    assert retained_is(score_rate, graph(lim_empty, true, "master"), "master", .None)
+}
+
+test "native-trim-noop-and-validation" {
+    let left = vec_f32([0.1f32, -0.2f32, 0.3f32])
+    let right = vec_f32([-0.1f32, 0.2f32, -0.3f32])
+    let audio = stereo(48000u64, left, right)
+    assert trim_ok(mut audio, -1.0)
+    assert audio.channels[0][0] == 0.1f32
+    assert audio.channels[0][1] == -0.2f32
+    assert audio.channels[0][2] == 0.3f32
+    assert audio.channels[1][0] == -0.1f32
+    assert audio.channels[1][1] == 0.2f32
+    assert audio.channels[1][2] == -0.3f32
+    assert trim_err(mut audio, std.f64.NAN) == "INVALID_INPUT: ceiling_db must be finite"
+    assert trim_err(mut audio, std.f64.INFINITY) == "INVALID_INPUT: ceiling_db must be finite"
+    assert trim_err(mut audio, -121.0) == "INVALID_INPUT: ceiling_db out of range"
+    assert trim_err(mut audio, 25.0) == "INVALID_INPUT: ceiling_db out of range"
+    let bad_rate = stereo(0u64, left, right)
+    assert trim_err(mut bad_rate, -1.0) == "INVALID_INPUT: sampleRate must be in 1..384000"
+    let fast_rate = stereo(384001u64, left, right)
+    assert trim_err(mut fast_rate, -1.0) == "INVALID_INPUT: sampleRate must be in 1..384000"
+    let empty_ch: Vec<Vec<f32>> = Vec.new()
+    let no_ch = wav.Audio { rate: 48000u64, channels: empty_ch }
+    assert trim_err(mut no_ch, -1.0) == "INVALID_INPUT: audio has no channels"
+    let bad_len = stereo(48000u64, left, vec_f32([0.0f32, 0.0f32]))
+    assert trim_err(mut bad_len, -1.0) == "INVALID_INPUT: audio channels must have equal length"
+    let three_ch: Vec<Vec<f32>> = Vec.with_capacity(3)
+    for _i in 0..3u64 { three_ch.push(left.clone()) }
+    let three = wav.Audio { rate: 48000u64, channels: three_ch }
+    assert trim_err(mut three, -1.0) == "UNSUPPORTED: ceiling trim requires mono or stereo audio"
+    let empty_l: Vec<f32> = Vec.new()
+    let empty_audio = stereo(48000u64, empty_l, empty_l)
+    assert trim_ok(mut empty_audio, -1.0)
+    let mono_audio = mono(48000u64, left)
+    assert trim_ok(mut mono_audio, -1.0)
+    assert mono_audio.channels[0][2] == 0.3f32
+    let nan_audio = stereo(48000u64, vec_f32([0.1f32, std.f32.NAN, 0.3f32]), right)
+    assert trim_err(mut nan_audio, -12.0) == "INVALID_INPUT: audio samples must be finite"
+    assert nan_audio.channels[0][0] == 0.1f32
+    let inf_audio = stereo(48000u64, left, vec_f32([0.1f32, std.f32.INFINITY, 0.3f32]))
+    assert trim_err(mut inf_audio, -12.0) == "INVALID_INPUT: audio samples must be finite"
+    assert inf_audio.channels[1][0] == 0.1f32
+    let zero_ceiling = stereo(48000u64, left, right)
+    assert trim_ok(mut zero_ceiling, 0.0)
+}
+
+test "native-trim-localized-true-peak-correction" {
+    let n = 64u64
+    let left: Vec<f32> = Vec.filled(n, 0.1f32)
+    let right: Vec<f32> = Vec.filled(n, 0.1f32)
+    left[32] = 1.0f32
+    let audio = stereo(1000u64, left, right)
+    assert trim_ok(mut audio, -1.0)
+    let trigger = 10.0f64.pow(-1.0 / 20.0)
+    let target = 10.0f64.pow(-1.001 / 20.0)
+    let tp = levels.true_peak(audio.channels[0].view_of(), audio.channels[1].view_of())
+    assert tp <= trigger + 1e-12
+    assert close(audio.channels[0][32].to_f64(), target, 1e-6)
+    assert audio.channels[0][0] == 0.1f32
+    assert audio.channels[0][10] == 0.1f32
+    assert audio.channels[0][53] == 0.1f32
+    assert audio.channels[0][63] == 0.1f32
+    assert audio.channels[1][0] == 0.1f32
+    assert audio.channels[1][63] == 0.1f32
+    assert audio.channels[1][32] != 0.1f32
+    let trigger2 = 10.0f64.pow(-6.0 / 20.0)
+    assert trim_ok(mut audio, -6.0)
+    assert levels.true_peak(audio.channels[0].view_of(), audio.channels[1].view_of()) <= trigger2 + 1e-12
+}
+
+test "native-trim-localization-merge-and-near-zero-ramp" {
+    let n = 200u64
+    let left: Vec<f32> = Vec.filled(n, 0.1f32)
+    left[60] = 1.0f32
+    left[80] = 1.0f32
+    let right: Vec<f32> = Vec.filled(n, 0.1f32)
+    let merged_audio = stereo(1000u64, left, right)
+    assert trim_ok(mut merged_audio, -1.0)
+    assert merged_audio.channels[0][0] == 0.1f32
+    assert merged_audio.channels[0][199] == 0.1f32
+    assert merged_audio.channels[0][70] < 0.1f32
+    assert merged_audio.channels[0][60] < 0.9f32
+    assert merged_audio.channels[0][80] < 0.9f32
+    let left2: Vec<f32> = Vec.filled(n, 0.1f32)
+    left2[20] = 1.0f32
+    let right2: Vec<f32> = Vec.filled(n, 0.1f32)
+    let near = stereo(1000u64, left2, right2)
+    assert trim_ok(mut near, -1.0)
+    assert near.channels[0][0] < 0.1f32
+    assert near.channels[0][0] > 0.0f32
+    assert near.channels[0][199] == 0.1f32
+    let left3: Vec<f32> = Vec.filled(n, 0.1f32)
+    left3[20] = 1.0f32
+    left3[150] = 1.0f32
+    let right3: Vec<f32> = Vec.filled(n, 0.1f32)
+    let far = stereo(1000u64, left3, right3)
+    assert trim_ok(mut far, -1.0)
+    assert far.channels[0][100] == 0.1f32
+    assert far.channels[0][20] < 0.9f32
+    assert far.channels[0][150] < 0.9f32
+}
+
+test "native-trim-mono-and-end-padding" {
+    let n = 48u64
+    let left: Vec<f32> = Vec.filled(n, 0.1f32)
+    left[40] = 1.0f32
+    let audio = mono(1000u64, left)
+    assert trim_ok(mut audio, -1.0)
+    let empty: [f32] = []
+    let trigger = 10.0f64.pow(-1.0 / 20.0)
+    assert levels.true_peak(audio.channels[0].view_of(), empty) <= trigger + 1e-12
+    assert audio.channels[0][40] < 0.9f32
+    assert audio.channels[0][0] == 0.1f32
+}

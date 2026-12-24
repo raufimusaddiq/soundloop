@@ -1,0 +1,31 @@
+namespace dspcheck
+
+priv const MEMO_ENTRIES: u64 = 64
+priv const MEMO_SOURCE_BYTES: u64 = 512 * 1024
+
+pub struct Memo {
+    priv rows: Map<str, std.json.Value>
+    priv bytes: u64
+}
+
+pub fn Memo.new() -> Memo {
+    Memo { rows: Map.new(), bytes: 0 }
+}
+
+pub fn Memo.len(memo: Memo) -> u64 {
+    memo.rows.len()
+}
+
+pub fn describe_memo(mut memo: Memo, source: str) -> Result<std.json.Value, str> {
+    if memo.rows.get_view(source) is .Some(held) { return .Ok(held.to_owned()) }
+    let described = describe(source)?
+    if source.len() <= MEMO_SOURCE_BYTES {
+        if memo.rows.len() >= MEMO_ENTRIES || memo.bytes + source.len() > MEMO_SOURCE_BYTES {
+            memo.rows = Map.new()
+            memo.bytes = 0
+        }
+        memo.bytes += source.len()
+        memo.rows.insert(source.clone(), described.clone())
+    }
+    .Ok(described)
+}

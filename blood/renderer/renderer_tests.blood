@@ -1,0 +1,1167 @@
+namespace renderer
+
+priv const A64: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const B64: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const K64: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+priv fn parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn plan_json(from: u64, until: u64) -> str {
+    let frames = until - from
+    "{\"sampleRate\":48000,\"bpm\":120,\"fromFrame\":${from},\"untilFrame\":${until},\"frames\":${frames},\"blockFrames\":256,\"tap\":\"master\",\"latencyFrames\":0}"
+}
+
+priv fn f32_list_of(v: std.json.Value) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new<f32>()
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let x: f64 = (items.slice(i, i + 1)[0]).as_f64() ?? 0.0
+                out.push(x.to_f32())
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn u8_list_of(v: std.json.Value) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let x: u64 = (items.slice(i, i + 1)[0]).as_u64() ?? 0u64
+                out.push(x.to_u8())
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn addr_pcm(mut inputs: renderinputs.Inputs, move left: Vec<f32>, move right: Vec<f32>, rate: u64) -> u64 {
+    let idx: u64 = inputs.pcms.len()
+    inputs.pcms.push(renderinputs.Pcm {
+        key: "test:${idx}",
+        left: left,
+        right: right,
+        rate: rate,
+        source_rate: rate,
+        source_frames: 0u64,
+        name: "",
+        regions: .None,
+    })
+    inputs.memory_bytes += 1024u64
+    idx
+}
+
+priv fn args_inputs(args: std.json.Value, rate: u64) -> renderinputs.Inputs {
+    let inputs: renderinputs.Inputs = renderinputs.empty()
+    let assets = args.get("assets") ?? .Null
+    match assets {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                let val = values.get(i)
+                let (left, right, arate) = match val {
+                    .Str { value } => {
+                        let bytes = std.enc.base64_decode_vec(value, .Standard) ?? Vec.new<u8>()
+                        match wav.decode(bytes.view_of()) {
+                            .Ok(a) => {
+                                let l = if a.channels.len() > 0u64 { a.channels[0].clone() } else { Vec.new<f32>() }
+                                let r = if a.channels.len() > 1u64 { a.channels[1].clone() } else { clone_f32(l) }
+                                (l, r, a.rate)
+                            },
+                            .Err(_) => (Vec.new<f32>(), Vec.new<f32>(), rate),
+                        }
+                    },
+                    .Object { .. } => {
+                        match val.get_view("bytes") {
+                            .Some(_) => {
+                                let bytes = u8_list_of(val.get("bytes") ?? .Null)
+                                match wav.decode(bytes.view_of()) {
+                                    .Ok(a) => {
+                                        let l = if a.channels.len() > 0u64 { a.channels[0].clone() } else { Vec.new<f32>() }
+                                        let r = if a.channels.len() > 1u64 { a.channels[1].clone() } else { clone_f32(l) }
+                                        (l, r, a.rate)
+                                    },
+                                    .Err(_) => (Vec.new<f32>(), Vec.new<f32>(), rate),
+                                }
+                            },
+                            .None => {
+                                match val.get_view("base64") {
+                                    .Some(_) => {
+                                        let bytes = std.enc.base64_decode_vec((val.get("base64") ?? .Null).as_str() ?? "", .Standard) ?? Vec.new<u8>()
+                                        match wav.decode(bytes.view_of()) {
+                                            .Ok(a) => {
+                                                let l = if a.channels.len() > 0u64 { a.channels[0].clone() } else { Vec.new<f32>() }
+                                                let r = if a.channels.len() > 1u64 { a.channels[1].clone() } else { clone_f32(l) }
+                                                (l, r, a.rate)
+                                            },
+                                            .Err(_) => (Vec.new<f32>(), Vec.new<f32>(), rate),
+                                        }
+                                    },
+                                    .None => {
+                                        let l = f32_list_of(val.get("left") ?? .Null)
+                                        let r = f32_list_of(val.get("right") ?? .Null)
+                                        if r.len() == 0u64 { (l, clone_f32(l), rate) } else { (l, r, rate) }
+                                    },
+                                }
+                            },
+                        }
+                    },
+                    _ => (Vec.new<f32>(), Vec.new<f32>(), rate),
+                }
+                let pidx = addr_pcm(mut inputs, move left, move right, arate)
+                inputs.tables.push(renderinputs.TableBuf { hash: key.clone(), pcm: pidx })
+                inputs.assets.push(renderinputs.AssetBuf { hash: key.clone(), frames: inputs.pcms[pidx].left.len(), source_rate: arate, pcm: pidx })
+                inputs.asset_meta.push(renderinputs.AssetMeta { hash: key, frames: inputs.pcms[pidx].left.len(), source_rate: arate })
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.slice(i, i + 1)[0]
+                let key = (item.get("key") ?? .Null).as_str() ?? ""
+                let bytes = u8_list_of(item.get("bytes") ?? .Null)
+                let (left, right, arate) = match wav.decode(bytes.view_of()) {
+                    .Ok(a) => {
+                        let l = if a.channels.len() > 0u64 { a.channels[0].clone() } else { Vec.new<f32>() }
+                        let r = if a.channels.len() > 1u64 { a.channels[1].clone() } else { clone_f32(l) }
+                        (l, r, a.rate)
+                    },
+                    .Err(_) => (Vec.new<f32>(), Vec.new<f32>(), rate),
+                }
+                let pidx = addr_pcm(mut inputs, move left, move right, arate)
+                inputs.tables.push(renderinputs.TableBuf { hash: key.clone(), pcm: pidx })
+                inputs.assets.push(renderinputs.AssetBuf { hash: key.clone(), frames: inputs.pcms[pidx].left.len(), source_rate: arate, pcm: pidx })
+                inputs.asset_meta.push(renderinputs.AssetMeta { hash: key, frames: inputs.pcms[pidx].left.len(), source_rate: arate })
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => {},
+    }
+    let samples = args.get("samples") ?? .Null
+    match samples {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                let item = values.get(i)
+                let left = f32_list_of(item.get("left") ?? .Null)
+                let gen = item.get("generator") ?? .Null
+                if left.is_empty() && gen.is_object() {
+                    let frames: u64 = (gen.get("frames") ?? .Null).as_u64() ?? 0u64
+                    let value: f64 = (gen.get("value") ?? .Null).as_f64() ?? 0.0
+                    let filled: Vec<f32> = Vec.filled<f32>(frames, value.to_f32())
+                    left = filled
+                }
+                let right = f32_list_of(item.get("right") ?? .Null)
+                let srate = (item.get("rate") ?? .Null).as_u64() ?? rate
+                let name = (item.get("name") ?? .Null).as_str() ?? ""
+                let regions: Option<std.json.Value> = match item.get_view("regions") {
+                    .Some(_) => .Some(item.get("regions") ?? .Null),
+                    .None => .None,
+                }
+                let pidx = addr_pcm(mut inputs, move left, move right, srate)
+                inputs.samples.push(renderinputs.Sample { id: key, pcm: pidx, name: name, rate: srate, regions: regions })
+            }
+        },
+        _ => {},
+    }
+    let regions = args.get("regions") ?? .Null
+    match regions {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                let r = values.get(i).clone()
+                for si in 0..inputs.samples.len() {
+                    if inputs.samples[si].id == key { inputs.samples[si].regions = .Some(r.clone()) }
+                }
+            }
+        },
+        _ => {},
+    }
+    let irs = args.get("ir") ?? .Null
+    match irs {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                let item = values.get(i).clone()
+                let left = f32_list_of(item.get("left") ?? .Null)
+                let right = f32_list_of(item.get("right") ?? .Null)
+                if right.len() == 0u64 { right = clone_f32(left) }
+                let builtin = ((item.get("builtin") ?? .Null).as_bool()) ?? false
+                let pidx = addr_pcm(mut inputs, move left, move right, rate)
+                inputs.irs.push(renderinputs.Ir { id: key.clone(), pcm: pidx, builtin: builtin })
+                inputs.ir_meta.push(renderinputs.IrMeta { id: key, frames: inputs.pcms[pidx].left.len(), builtin: builtin })
+            }
+        },
+        _ => {},
+    }
+    inputs
+}
+
+priv fn list_val(v: std.json.Value, i: u64) -> std.json.Value {
+    match v {
+        .List { items } => if i < items.len() { items.slice(i, i + 1u64)[0].clone() } else { .Null },
+        _ => .Null,
+    }
+}
+
+priv fn list_num(v: std.json.Value, i: u64) -> f64 {
+    list_val(v, i).as_f64() ?? 0.0
+}
+
+priv fn check_audio_summary(audio: wav.Audio, expected: std.json.Value, label: str) needs { std.test.Asserts } {
+    let want_frames: u64 = (expected.get("frames") ?? .Null).as_u64() ?? 0u64
+    let want_channels: u64 = (expected.get("channels") ?? .Null).as_u64() ?? 0u64
+    if audio.channels.len() != want_channels { std.test.fail_msg("${label}: channels ${audio.channels.len()} != ${want_channels}") }
+    for ch in 0..audio.channels.len() {
+        let c = audio.channels[ch]
+        if c.len() != want_frames { std.test.fail_msg("${label}: frames ${c.len()} != ${want_frames}") }
+        let mut_peak: f64 = 0.0
+        let mut_sum: f64 = 0.0
+        for i in 0..c.len() {
+            let v: f64 = c[i].to_f64()
+            let av: f64 = if v < 0.0 { -v } else { v }
+            if av > mut_peak { mut_peak = av }
+            mut_sum += v * v
+        }
+        let rms: f64 = std.f64.sqrt(mut_sum / c.len().to_f64())
+        let ep: f64 = list_num(expected.get("peak") ?? .Null, ch)
+        let er: f64 = list_num(expected.get("rms") ?? .Null, ch)
+        if std.f64.abs(mut_peak - ep) > 1e-6 { std.test.fail_msg("${label}: peak $ch ${mut_peak} != ${ep}") }
+        if std.f64.abs(rms - er) > 1e-6 { std.test.fail_msg("${label}: rms $ch ${rms} != ${er}") }
+        let frames = expected.get("spotFrames") ?? .Null
+        let spots = list_val(expected.get("spot") ?? .Null, ch)
+        for k in 0..frames.len() {
+            let idx: u64 = list_val(frames, k).as_u64() ?? 0u64
+            let want: f64 = list_val(spots, k).as_f64() ?? 0.0
+            let got: f64 = c[idx].to_f64()
+            if std.f64.abs(got - want) > 1e-6 { std.test.fail_msg("${label}: ch $ch frame ${idx} ${got} != ${want}") }
+        }
+    }
+}
+
+priv fn render_ok(score_text: str, plan_text: str, args_text: str) -> wav.Audio needs { std.test.Asserts, plugrun.Plugins } {
+    let pl = parse(plan_text)
+    let rate = (pl.get("sampleRate") ?? .Null).as_u64() ?? 48000u64
+    match render(parse(score_text), pl, args_inputs(parse(args_text), rate)) {
+        .Ok(a) => a,
+        .Err(e) => {
+            std.test.fail_msg(e)
+            let ch: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+            wav.Audio { rate: 0, channels: ch }
+        },
+    }
+}
+
+priv fn render_err(score_text: str, plan_text: str, args_text: str) -> str needs { std.test.Asserts, plugrun.Plugins } {
+    let pl = parse(plan_text)
+    let rate = (pl.get("sampleRate") ?? .Null).as_u64() ?? 48000u64
+    match render(parse(score_text), pl, args_inputs(parse(args_text), rate)) {
+        .Ok(_) => {
+            assert false
+            ""
+        },
+        .Err(e) => e,
+    }
+}
+
+priv fn synth_score() -> str {
+    "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"lead\",\"name\":\"Lead\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"
+}
+
+test "native-synth-render-and-window-equality" {
+    provide { plugrun.Unavailable } {
+    let full = render_ok(synth_score(), plan_json(0, 768), "{}")
+    assert full.rate == 48000
+    assert full.channels.len() == 2
+    assert full.channels[0].len() == 768
+    assert full.channels[1].len() == 768
+    let energy: f64 = 0.0
+    for i in 0..768u64 {
+        assert std.f32.is_finite(full.channels[0][i])
+        assert std.f32.is_finite(full.channels[1][i])
+        energy += std.f64.abs(full.channels[0][i].to_f64())
+    }
+    assert energy > 0.0
+    let prefix = render_ok(synth_score(), plan_json(0, 512), "{}")
+    assert prefix.channels[0].len() == 512
+    for i in 0..512u64 {
+        assert prefix.channels[0][i] == full.channels[0][i]
+        assert prefix.channels[1][i] == full.channels[1][i]
+    }
+    let trim = render_ok(synth_score(), plan_json(256, 512), "{}")
+    assert trim.channels[0].len() == 256
+    for i in 0..256u64 {
+        assert trim.channels[0][i] == full.channels[0][256u64 + i]
+        assert trim.channels[1][i] == full.channels[1][256u64 + i]
+    }
+    }
+}
+
+test "native-midi-implicit-synth-and-kick" {
+    provide { plugrun.Unavailable } {
+    assert default_instrument("BassKiCK_2") == "stock.drum"
+    assert default_instrument("key") == "stock.synth"
+    let kick = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":36,\"velocity\":110}]}],\"tracks\":[{\"id\":\"kick\",\"name\":\"Kick\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"
+    let lead = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":110}]}],\"tracks\":[{\"id\":\"lead\",\"name\":\"Lead\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"
+    let k = render_ok(kick, plan_json(0, 512), "{}")
+    let l = render_ok(lead, plan_json(0, 512), "{}")
+    let ke: f64 = 0.0
+    let le: f64 = 0.0
+    let differs = false
+    for i in 0..512u64 {
+        assert std.f32.is_finite(k.channels[0][i])
+        assert std.f32.is_finite(l.channels[0][i])
+        ke += std.f64.abs(k.channels[0][i].to_f64())
+        le += std.f64.abs(l.channels[0][i].to_f64())
+        if k.channels[0][i] != l.channels[0][i] { differs = true }
+    }
+    assert ke > 0.0
+    assert le > 0.0
+    assert differs
+    }
+}
+
+test "native-audio-clip-input-gain-pan-fades" {
+    provide { plugrun.Unavailable } {
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]}]}"
+    let args = "{\"assets\":{\"${A64}\":{\"left\":[0.5,0.25,-0.5,0.25],\"right\":[1.0,-1.0,0.5,0.0]}}}"
+    let out = render_ok(score, plan_json(0, 4), args)
+    assert out.channels.len() == 2
+    assert out.channels[0].len() == 4
+    assert out.channels[1].len() == 4
+    assert out.channels[0][0] == 0.5f32
+    assert out.channels[0][1] == 0.25f32
+    assert out.channels[0][2] == -0.5f32
+    assert out.channels[0][3] == 0.25f32
+    assert out.channels[1][0] == 1.0f32
+    assert out.channels[1][1] == -1.0f32
+    assert out.channels[1][2] == 0.5f32
+    assert out.channels[1][3] == 0.0f32
+    let score2 = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"gainDb\":-6,\"pan\":0.5,\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0},\"fadeInFrames\":2,\"fadeOutFrames\":2,\"fadeCurve\":\"linear\"}]}]}"
+    let out2 = render_ok(score2, plan_json(0, 4), args)
+    let gain = std.f64.pow(10.0, -6.0 / 20.0)
+    let envs: [f64; 4] = [0.0, 0.5, 0.5, 0.0]
+    let lefts: [f64; 4] = [0.5, 0.25, -0.5, 0.25]
+    let rights: [f64; 4] = [1.0, -1.0, 0.5, 0.0]
+    for i in 0..4u64 {
+        let el = lefts[i] * envs[i] * gain * 0.5
+        let er = rights[i] * envs[i] * gain * 1.0
+        assert std.f64.abs(out2.channels[0][i].to_f64() - el) < 1e-6
+        assert std.f64.abs(out2.channels[1][i].to_f64() - er) < 1e-6
+    }
+    }
+}
+
+test "native-stateful-delay-across-blocks-and-trim" {
+    provide { plugrun.Unavailable } {
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]}],\"devices\":[{\"id\":\"d\",\"type\":\"stock.delay\",\"params\":{\"time\":6,\"feedback\":0.5,\"pingPong\":false,\"hpHz\":20,\"lpHz\":20000,\"mix\":1.0}}],\"chains\":[{\"id\":\"ch\",\"owner\":\"t\",\"order\":[\"d\"]}]}"
+    let args = "{\"assets\":{\"${A64}\":{\"left\":[1.0],\"right\":[1.0]}}}"
+    let full = render_ok(score, plan_json(0, 512), args)
+    assert full.channels[0].len() == 512
+    let early: f64 = 0.0
+    for i in 0..256u64 { early += std.f64.abs(full.channels[0][i].to_f64()) }
+    assert early == 0.0
+    assert std.f64.abs(full.channels[0][288].to_f64()) > 1e-4
+    let trim = render_ok(score, plan_json(256, 512), args)
+    assert trim.channels[0].len() == 256
+    for i in 0..256u64 {
+        assert trim.channels[0][i] == full.channels[0][256u64 + i]
+        assert trim.channels[1][i] == full.channels[1][256u64 + i]
+    }
+    }
+}
+
+test "native-limiter-latency-compensation" {
+    provide { plugrun.Unavailable } {
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]}],\"devices\":[{\"id\":\"d\",\"type\":\"stock.limiter\",\"params\":{\"lookaheadMs\":4}}],\"chains\":[{\"id\":\"ch\",\"owner\":\"t\",\"order\":[\"d\"]}]}"
+    let args = "{\"assets\":{\"${A64}\":{\"left\":[1.0],\"right\":[1.0]}}}"
+    let out = render_ok(score, plan_json(0, 512), args)
+    assert out.channels[0].len() == 512
+    assert std.f64.abs(out.channels[0][0].to_f64()) > 0.0
+    let tail: f64 = 0.0
+    for i in 1..512u64 { tail += std.f64.abs(out.channels[0][i].to_f64()) }
+    assert tail == 0.0
+    }
+}
+
+test "native-sampler-and-ir-input-seams" {
+    provide { plugrun.Unavailable } {
+    let sampler_score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"s\",\"type\":\"stock.sampler\",\"params\":{}}],\"chains\":[{\"id\":\"ch\",\"owner\":\"t\",\"order\":[\"s\"]}]}"
+    let sargs = "{\"samples\":{\"s\":{\"left\":[0.5,-0.5,0.5,-0.5],\"right\":[0.25,-0.25,0.25,-0.25]}}}"
+    let sout = render_ok(sampler_score, plan_json(0, 256), sargs)
+    assert sout.channels[0].len() == 256
+    let se: f64 = 0.0
+    for i in 0..256u64 { se += std.f64.abs(sout.channels[0][i].to_f64()) }
+    assert se > 0.0
+    let missing = render_err(sampler_score, plan_json(0, 256), "{}")
+    assert missing.contains("no decoded sample bound")
+    let conv_score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]}],\"devices\":[{\"id\":\"d\",\"type\":\"stock.convolver\",\"params\":{\"preDelayMs\":0,\"mix\":1}}],\"chains\":[{\"id\":\"ch\",\"owner\":\"t\",\"order\":[\"d\"]}]}"
+    let cargs = "{\"assets\":{\"${A64}\":{\"left\":[1.0],\"right\":[1.0]}},\"ir\":{\"d\":{\"left\":[1.0,-1.0],\"right\":[1.0,-1.0]}}}"
+    let cout = render_ok(conv_score, plan_json(0, 2048), cargs)
+    let ce: f64 = 0.0
+    for i in 0..2048u64 { ce += std.f64.abs(cout.channels[0][i].to_f64()) }
+    assert ce > 0.0
+    let cmiss = render_err(conv_score, plan_json(0, 2048), "{\"assets\":{\"${A64}\":{\"left\":[1.0],\"right\":[1.0]}}}")
+    assert cmiss.contains("convolver")
+    }
+}
+
+test "native-empty-project-renders-silence" {
+    provide { plugrun.Unavailable } {
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}"
+    let out = render_ok(score, plan_json(0, 256), "{}")
+    assert out.rate == 48000
+    assert out.channels.len() == 2
+    assert out.channels[0].len() == 256
+    for i in 0..256u64 {
+        assert out.channels[0][i] == 0.0f32
+        assert out.channels[1][i] == 0.0f32
+    }
+    }
+}
+
+test "native-refusals-and-memory-guard" {
+    provide { plugrun.Unavailable } {
+    let plugin = render_err("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"d\",\"type\":\"plugin\",\"params\":{},\"plugin\":\"p\"}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"d\"]}]}", plan_json(0, 256), "{}")
+    assert plugin.contains("plugin")
+    let dsl_prefix = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"d\",\"type\":\"dsl\",\"params\":{}"
+    let dsl_suffix = "}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"d\"]}]}"
+    let missing = render_err("${dsl_prefix}${dsl_suffix}", plan_json(0, 256), "{}")
+    assert missing.contains("dsl requires source")
+    let badpatch = render_err("${dsl_prefix},\"patch\":\"nope\"${dsl_suffix}", plan_json(0, 256), "{}")
+    assert badpatch.contains("unknown built-in patch")
+    let badsrc = render_err("${dsl_prefix},\"source\":\"0\"${dsl_suffix}", plan_json(0, 256), "{}")
+    assert badsrc.contains("dsl compile error")
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]}]}"
+    let unbound = render_err(score, plan_json(0, 256), "{}")
+    assert unbound.contains("unbound")
+    let huge = "{\"sampleRate\":48000,\"fromFrame\":0,\"untilFrame\":67108865,\"frames\":67108865,\"blockFrames\":256,\"tap\":\"master\"}"
+    let mem = render_err("{}", huge, "{}")
+    assert mem.contains("RENDER_MEMORY")
+    }
+}
+
+test "native-audio-clip-sidechain-latency-delay" {
+    provide { plugrun.Unavailable } {
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"key\",\"name\":\"Key\",\"clips\":[],\"audioClips\":[{\"id\":\"kc\",\"asset\":\"${K64}\",\"anchor\":{\"frame\":0}}]},{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]}],\"devices\":[{\"id\":\"ktape\",\"type\":\"stock.tape\",\"params\":{\"wowDepthMs\":2}},{\"id\":\"g\",\"type\":\"stock.compressor\",\"params\":{\"mix\":0},\"key\":{\"track\":\"key\",\"tap\":\"postInsert\"}}],\"chains\":[{\"id\":\"ck\",\"owner\":\"key\",\"order\":[\"ktape\"]},{\"id\":\"ct\",\"owner\":\"t\",\"order\":[\"g\"]}]}"
+    let args = "{\"assets\":{\"${K64}\":{\"left\":[0.0,0.0,0.0,0.0]},\"${A64}\":{\"left\":[1.0,2.0,3.0,4.0]}}}"
+    let out = render_ok(score, plan_json(0, 256), args)
+    assert out.channels[0].len() == 256
+    assert std.f64.abs(out.channels[0][0].to_f64() - 1.0) < 1e-6
+    assert std.f64.abs(out.channels[0][1].to_f64() - 2.0) < 1e-6
+    assert std.f64.abs(out.channels[0][2].to_f64() - 3.0) < 1e-6
+    assert std.f64.abs(out.channels[0][3].to_f64() - 4.0) < 1e-6
+    for i in 4..256u64 {
+        assert std.f64.abs(out.channels[0][i].to_f64()) < 1e-6
+        assert std.f64.abs(out.channels[1][i].to_f64()) < 1e-6
+    }
+    }
+}
+
+test "native-audio-clip-comp-lanes" {
+    provide { plugrun.Unavailable } {
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c1\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0},\"sourceEndFrame\":8},{\"id\":\"c2\",\"asset\":\"${B64}\",\"anchor\":{\"frame\":2},\"sourceEndFrame\":4,\"lane\":1}]}]}"
+    let args = "{\"assets\":{\"${A64}\":{\"left\":[1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0]},\"${B64}\":{\"left\":[2.0,2.0,2.0,2.0]}}}"
+    let plan = "{\"sampleRate\":100,\"bpm\":120,\"fromFrame\":0,\"untilFrame\":8,\"frames\":8,\"blockFrames\":256,\"tap\":\"master\",\"latencyFrames\":0}"
+    let out = render_ok(score, plan, args)
+    let e = std.f64.sin(std.f64.PI / 4.0)
+    let expected: [f64; 8] = [1.0, 1.0, e * 3.0, 2.0, 2.0, e * 3.0, 1.0, 1.0]
+    for i in 0..8u64 {
+        assert std.f64.abs(out.channels[0][i].to_f64() - expected[i]) < 1e-6
+        assert std.f64.abs(out.channels[1][i].to_f64() - expected[i]) < 1e-6
+    }
+    }
+}
+
+test "native-audio-clip-base64-asset" {
+    provide { plugrun.Unavailable } {
+    let l: Vec<f32> = [0.5f32, -0.5]
+    let r: Vec<f32> = [-0.25f32, 0.25]
+    let chans: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+    chans.push(l)
+    chans.push(r)
+    let bytes = match wav.encode(wav.Audio { rate: 48000u64, channels: chans }, "float32") {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    let b64 = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${B64}\",\"anchor\":{\"frame\":0}}]}]}"
+    let args = "{\"assets\":{\"${B64}\":\"${b64}\"}}"
+    let out = render_ok(score, plan_json(0, 2), args)
+    assert out.channels[0][0] == 0.5f32
+    assert out.channels[0][1] == -0.5f32
+    assert out.channels[1][0] == -0.25f32
+    assert out.channels[1][1] == 0.25f32
+    let bt = ""
+    for i in 0..bytes.len() {
+        if i > 0u64 { bt.push(",") }
+        bt.push_u64(bytes[i].to_u64())
+    }
+    let args2 = "{\"assets\":{\"${B64}\":{\"bytes\":[${bt}]}}}"
+    let out2 = render_ok(score, plan_json(0, 2), args2)
+    assert out2.channels[0][0] == 0.5f32
+    assert out2.channels[1][1] == 0.25f32
+    let args3 = "{\"assets\":[{\"key\":\"${B64}\",\"bytes\":[${bt}]}]}"
+    let out3 = render_ok(score, plan_json(0, 2), args3)
+    assert out3.channels[0][1] == -0.5f32
+    assert out3.channels[1][0] == -0.25f32
+    }
+}
+
+test "native-dsl-render-matches-reference-cli" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("../fixtures/blood/dsl_render.json") ?? ""
+        assert text.len() > 1000u64
+        let data = std.json.Value.parse(text)?
+        let rows = data.get("rows")?
+        assert rows.len() == 40u64
+        let errors: Vec<str> = []
+        for index in 0..rows.len() {
+            let row = rows.at(index)?
+            let name = row.get("name")?.as_str() ?? ""
+            let plan = row.get("plan")?
+            let frames = plan.get("frames")?.as_u64() ?? 0
+            let args = row.get("args")?
+            let rate = (plan.get("sampleRate") ?? .Null).as_u64() ?? 48000u64
+            let audio = match render(row.get("score")?, plan, args_inputs(args, rate)) {
+                .Ok(output) => output,
+                .Err(reason) => {
+                    errors.push("${name}: ${reason}")
+                    continue
+                },
+            }
+            assert audio.channels.len() == 2
+            assert audio.rate == 48000
+            let _ = frames
+            check_audio_summary(audio, row.get("audio") ?? .Null, name)
+        }
+        if !errors.is_empty() {
+            for fault in errors {
+                std.test.fail_msg(fault)
+            }
+        }
+    }
+    }
+}
+
+test "native-memory-guard-covers-inputs" {
+    provide { plugrun.Unavailable } {
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]}]}"
+    let near = "{\"sampleRate\":48000,\"fromFrame\":0,\"untilFrame\":67108863,\"frames\":67108863,\"blockFrames\":256,\"tap\":\"master\"}"
+    let asset_mem = render_err(score, near, "{\"assets\":{\"${A64}\":{\"left\":[1.0]}}}")
+    assert asset_mem.contains("RENDER_MEMORY")
+    let sample_mem = render_err("{}", near, "{\"samples\":{\"s\":{\"left\":[1.0]}}}")
+    assert sample_mem.contains("RENDER_MEMORY")
+    let ir_mem = render_err("{}", near, "{\"ir\":{\"d\":{\"left\":[1.0]}}}")
+    assert ir_mem.contains("RENDER_MEMORY")
+    }
+}
+
+priv fn choke_score(closed_pitch: u64) -> str {
+    "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pa\",\"length\":3840,\"notes\":[{\"id\":\"na\",\"at\":0,\"duration\":96,\"pitch\":46,\"velocity\":127}]},{\"id\":\"pb\",\"length\":3840,\"notes\":[{\"id\":\"nb\",\"at\":24,\"duration\":24,\"pitch\":${closed_pitch},\"velocity\":100}]}],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[{\"pattern\":\"pa\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"b\",\"name\":\"B\",\"clips\":[{\"pattern\":\"pb\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"oh\",\"type\":\"stock.multisampler\",\"params\":{}},{\"id\":\"ch\",\"type\":\"stock.multisampler\",\"params\":{}}],\"chains\":[{\"id\":\"ca\",\"owner\":\"a\",\"order\":[\"oh\"]},{\"id\":\"cb\",\"owner\":\"b\",\"order\":[\"ch\"]}]}"
+}
+
+test "native-multisampler-cross-track-choke-bus-timing" {
+    provide { plugrun.Unavailable } {
+    let args = "{\"samples\":{\"oh\":{\"name\":\"oh\",\"left\":[0.5,0.5,0.5,0.5],\"regions\":[{\"sample\":\"oh\",\"lokey\":46,\"hikey\":46,\"offBy\":1,\"offTime\":0.001,\"loopMode\":\"loop_continuous\",\"loopStart\":1,\"loopEnd\":3}]},\"ch\":{\"name\":\"ch\",\"left\":[0.0,0.0,0.0,0.0],\"regions\":[{\"sample\":\"ch\",\"lokey\":42,\"hikey\":42,\"group\":1,\"loopMode\":\"loop_continuous\",\"loopStart\":0,\"loopEnd\":3}]}}}"
+    let out = render_ok(choke_score(42), plan_json(0, 2000), args)
+    assert out.channels[0].len() == 2000
+    let free = render_ok(choke_score(43), plan_json(0, 2000), args)
+    assert free.channels[0].len() == 2000
+    let free_energy: f64 = 0.0
+    for i in 0..600u64 {
+        assert out.channels[0][i] == free.channels[0][i]
+        free_energy += std.f64.abs(free.channels[0][i].to_f64())
+    }
+    assert free_energy > 0.0
+    assert std.f64.abs(out.channels[0][650].to_f64()) < 1e-6
+    assert std.f64.abs(free.channels[0][650].to_f64()) > 0.3
+    }
+}
+
+test "native-detector-branch-skips-unused-instrument" {
+    provide { plugrun.Unavailable } {
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"key\",\"name\":\"Key\",\"clips\":[],\"audioClips\":[{\"id\":\"kc\",\"asset\":\"${K64}\",\"anchor\":{\"frame\":0}}]},{\"id\":\"t\",\"name\":\"T\",\"solo\":true,\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"us\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"comp\",\"type\":\"stock.compressor\",\"params\":{},\"key\":{\"track\":\"key\",\"tap\":\"postFader\"}}],\"chains\":[{\"id\":\"ck\",\"owner\":\"key\",\"order\":[\"us\"]},{\"id\":\"ct\",\"owner\":\"t\",\"order\":[\"comp\"]}]}"
+    let args = "{\"assets\":{\"${K64}\":{\"left\":[1.0,1.0,1.0,1.0]}}}"
+    let out = render_ok(score, plan_json(0, 256), args)
+    assert out.channels[0].len() == 256
+    let energy: f64 = 0.0
+    for i in 0..256u64 {
+        assert std.f32.is_finite(out.channels[0][i])
+        energy += std.f64.abs(out.channels[0][i].to_f64())
+    }
+    assert energy > 0.0
+    }
+}
+
+test "native-choke-planning-matches-legacy" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs } {
+        let data = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/chokes.json")?)?
+        let rows = data.get("rows")?
+        assert rows.len() == 7
+        let errors: Vec<str> = []
+        for index in 0..rows.len() {
+            let row = rows.at(index)?
+            let name = row.get("name")?.as_str() ?? ""
+            let plan = row.get("plan")?
+            let frames = plan.get("frames")?.as_u64() ?? 0
+            let rate = (plan.get("sampleRate") ?? .Null).as_u64() ?? 48000u64
+            let audio = match render(row.get("score")?, plan, args_inputs(row.get("args")?, rate)) {
+                .Ok(output) => output,
+                .Err(reason) => {
+                    errors.push("${name}: ${reason}")
+                    continue
+                },
+            }
+            assert audio.channels.len() == 2
+            assert audio.rate == 1000
+            let _ = frames
+            check_audio_summary(audio, row.get("audio") ?? .Null, name)
+        }
+        if !errors.is_empty() {
+            for fault in errors {
+                std.test.fail_msg(fault)
+            }
+        }
+    }
+    }
+}
+priv fn obj_lookup(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) == key { return .Some(values.get(i).clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn strip_windows(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let o: std.json.ObjectBuilder = std.json.object()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) == "windows" { continue }
+                o.push(keys.get(i).clone(), values.get(i).clone())
+            }
+            o.finish()
+        },
+        _ => v,
+    }
+}
+
+priv fn json_diff(path: str, expected: std.json.Value, actual: std.json.Value) -> Option<str> {
+    if expected.is_object() {
+        if !actual.is_object() { return .Some("${path}: expected object, got ${actual.encode()}") }
+        match expected {
+            .Object { keys: ek, values: ev } => match actual {
+                .Object { keys: ak, values: av } => {
+                    if ek.len() != ak.len() {
+                        return .Some("${path}: keys ${ek.len()} != ${ak.len()} expected=${expected.encode()} actual=${actual.encode()}")
+                    }
+                    for i in 0..ek.len() {
+                        if ek.get(i) != ak.get(i) {
+                            return .Some("${path}: key[${i}] ${ek.get(i)} != ${ak.get(i)}")
+                        }
+                        match json_diff("${path}.${ek.get(i)}", ev.get(i), av.get(i)) {
+                            .Some(m) => return .Some(m),
+                            .None => {},
+                        }
+                    }
+                    .None
+                },
+                _ => .None,
+            },
+            _ => .None,
+        }
+    } else if expected.is_array() {
+        if !actual.is_array() { return .Some("${path}: expected array, got ${actual.encode()}") }
+        match expected {
+            .List { items: ei } => match actual {
+                .List { items: ai } => {
+                    if ei.len() != ai.len() { return .Some("${path}: array len ${ei.len()} != ${ai.len()} expected=${expected.encode()} actual=${actual.encode()}") }
+                    for i in 0..ei.len() {
+                        match json_diff("${path}[${i}]", ei.get(i), ai.get(i)) {
+                            .Some(m) => return .Some(m),
+                            .None => {},
+                        }
+                    }
+                    .None
+                },
+                _ => .None,
+            },
+            _ => .None,
+        }
+    } else if expected.is_str() {
+        let es = expected.as_str() ?? ""
+        let as_ = actual.as_str() ?? ""
+        if es != as_ { return .Some("${path}: \"${es}\" != \"${as_}\"") }
+        .None
+    } else if expected.is_bool() {
+        if expected.as_bool() != actual.as_bool() { return .Some("${path}: ${expected.encode()} != ${actual.encode()}") }
+        .None
+    } else if expected.is_null() {
+        if !actual.is_null() { return .Some("${path}: expected null got ${actual.encode()}") }
+        .None
+    } else {
+        match expected.as_f64() {
+            .Some(ef) => match actual.as_f64() {
+                .Some(af) => if std.f64.abs(ef - af) <= 1.0e-5 * std.f64.max(1.0, std.f64.abs(ef)) { .None } else { .Some("${path}: ${ef} != ${af}") },
+                .None => .Some("${path}: expected number ${ef}, got ${actual.encode()}"),
+            },
+            .None => if expected.encode() == actual.encode() { .None } else { .Some("${path}: ${expected.encode()} != ${actual.encode()}") },
+        }
+    }
+}
+
+priv fn dyn_has_device(dynv: std.json.Value, id: str) -> bool {
+    match dynv {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys.get(i) != "devices" { continue }
+                match values.get(i) {
+                    .List { items: di } => {
+                        for j in 0..di.len() {
+                            let de = di.get(j)
+                            let did_v = obj_lookup(de, "id") ?? .Null
+                            let did = did_v.as_str() ?? ""
+                            if did == id { return true }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+test "native-render-with-telemetry-matches-reference-cli" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("../fixtures/blood/render_telemetry.json") ?? ""
+        assert text.len() > 1000u64
+        let data = std.json.Value.parse(text)?
+        let rows = data.get("rows")?
+        let errors: Vec<str> = []
+        for index in 0..rows.len() {
+            let row = rows.at(index)?
+            let name = row.get("name")?.as_str() ?? ""
+            let score = row.get("score")?
+            let plan = row.get("plan")?
+            let args = row.get("args")?
+            let expected_devices = row.get("devices")?
+            let expected_dyn_row = row.get("dynamics")?
+            let rate = (plan.get("sampleRate") ?? .Null).as_u64() ?? 48000u64
+            let typed = args_inputs(args, rate)
+            let result = render_with_telemetry(score, plan, typed)
+            let tel = match result {
+                .Ok(pair) => {
+                    match render(score, plan, typed) {
+                        .Ok(plain) => {
+                            let same = plain.rate == pair.0.rate && plain.channels.len() == pair.0.channels.len() && plain.channels[0].len() == pair.0.channels[0].len()
+                            if !same {
+                                errors.push("${name}: audio shape differs from render")
+                            } else {
+                                let first: i64 = -1i64
+                                for ch in 0..plain.channels.len() {
+                                    for i in 0..plain.channels[ch].len() {
+                                        if first < 0i64 && plain.channels[ch][i].to_bits() != pair.0.channels[ch][i].to_bits() { first = i.to_i64() }
+                                    }
+                                }
+                                if first >= 0i64 {
+                                    errors.push("${name}: audio differs from render at frame ${first}")
+                                }
+                            }
+                        },
+                        .Err(reason) => errors.push("${name}: render error ${reason}"),
+                    }
+                    pair.1
+                },
+                .Err(reason) => {
+                    errors.push("${name}: render error ${reason}")
+                    continue
+                },
+            }
+            match expected_devices {
+                .Object { keys: ek, .. } => match tel {
+                    .Object { keys: ak, .. } => {
+                        let expected_order = ""
+                        let actual_order = ""
+                        for i in 0..ek.len() { expected_order.push(ek.get(i).clone()); if i + 1u64 < ek.len() { expected_order.push(",") } }
+                        for i in 0..ak.len() { actual_order.push(ak.get(i).clone()); if i + 1u64 < ak.len() { actual_order.push(",") } }
+                        if expected_order != actual_order {
+                            errors.push("${name}: device order [${expected_order}] != [${actual_order}]")
+                        }
+                    },
+                    _ => {},
+                },
+                _ => {},
+            }
+            match expected_devices {
+                .Object { keys: ek, .. } => {
+                    for i in 0..ek.len() {
+                        let id = ek.get(i).clone()
+                        let exp = obj_lookup(expected_devices, id) ?? .Null
+                        let act_raw = obj_lookup(tel, id) ?? .Null
+                        let act = strip_windows(act_raw)
+                        match json_diff("${name}.devices.${id}", exp, act) {
+                            .Some(m) => errors.push(m),
+                            .None => {},
+                        }
+                        let expect_win = dyn_has_device(expected_dyn_row, id)
+                        let has_win = match obj_lookup(act_raw, "windows") { .Some(_) => true, .None => false }
+                        if expect_win != has_win {
+                            errors.push("${name}.devices.${id}: windows presence ${has_win} != expected ${expect_win}")
+                        }
+                    }
+                },
+                _ => {},
+            }
+            let expected_dyn = row.get("dynamics")?
+            if !expected_dyn.is_null() {
+                match expected_dyn {
+                    .Object { keys: dk, values: dv } => {
+                        for i in 0..dk.len() {
+                            if dk.get(i) != "devices" { continue }
+                            let dyn_devs = dv.get(i)
+                            match dyn_devs {
+                                .List { items: di } => {
+                                    for j in 0..di.len() {
+                                        let de = di.get(j)
+                                        let did = de.get("id")?.as_str() ?? ""
+                                        let exp_rows = de.get("rows")?
+                                        let act_dev = obj_lookup(tel, did) ?? .Null
+                                        let act_windows = obj_lookup(act_dev, "windows") ?? .Null
+                                        let act_rows = obj_lookup(act_windows, "rows") ?? .Null
+                                        match json_diff("${name}.dynamics.${did}.rows", exp_rows, act_rows) {
+                                            .Some(m) => errors.push(m),
+                                            .None => {},
+                                        }
+                                        let exp_wms = obj_lookup(expected_dyn, "windowMs") ?? .Null
+                                        let exp_wc = obj_lookup(expected_dyn, "windows") ?? .Null
+                                        match json_diff("${name}.dynamics.${did}.windowMs", exp_wms, obj_lookup(act_windows, "windowMs") ?? .Null) {
+                                            .Some(m) => errors.push(m),
+                                            .None => {},
+                                        }
+                                        match json_diff("${name}.dynamics.${did}.windows", exp_wc, obj_lookup(act_windows, "windows") ?? .Null) {
+                                            .Some(m) => errors.push(m),
+                                            .None => {},
+                                        }
+                                        let exp_key = obj_lookup(de, "key") ?? .Null
+                                        let act_key = obj_lookup(act_windows, "key") ?? .Null
+                                        if !exp_key.is_null() {
+                                            match json_diff("${name}.dynamics.${did}.key", exp_key, act_key) {
+                                                .Some(m) => errors.push(m),
+                                                .None => {},
+                                            }
+                                        }
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if !errors.is_empty() {
+            for e in errors { std.test.fail_msg(e) }
+        }
+    }
+    }
+}
+
+test "native-dsl-note-expressions-match-reference-cli" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("../fixtures/blood/dsl_expression.json") ?? ""
+        assert text.len() > 1000u64
+        let data = parse(text)
+        let rows = data.get("rows") ?? .Null
+        assert rows.len() == 6u64
+        let errors: Vec<str> = []
+        for index in 0..rows.len() {
+            let row = rows.at(index)?
+            let name = row.get("name")?.as_str() ?? ""
+            let plan = row.get("plan")?
+            let frames = plan.get("frames")?.as_u64() ?? 0
+            let args = row.get("args")?
+            let audio = match render(row.get("score")?, plan, args_inputs(args, 48000)) {
+                .Ok(output) => output,
+                .Err(reason) => {
+                    errors.push("${name}: ${reason}")
+                    continue
+                },
+            }
+            assert audio.channels.len() == 2
+            assert audio.rate == 48000
+            let _ = frames
+            check_audio_summary(audio, row.get("audio") ?? .Null, name)
+        }
+        if !errors.is_empty() {
+            for fault in errors {
+                std.test.fail_msg(fault)
+            }
+        }
+    }
+    }
+}
+
+test "native-dsl-total-memory-limit" {
+    provide { plugrun.Unavailable } {
+    let src = "const polyphony = 32\\nconst delays = { d: 65180 }\\nfunction voice(v, p, s, d) { return 0 }"
+    let devs = "["
+    let order = "["
+    for i in 0..33u64 {
+        if i > 0 { devs.push(","); order.push(",") }
+        devs.push("{\"id\":\"d${i}\",\"type\":\"dsl\",\"source\":\"${src}\",\"params\":{}}")
+        order.push("\"d${i}\"")
+    }
+    devs.push("]")
+    order.push("]")
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":96,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":${devs},\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":${order}}]}"
+    let err = render_err(score, plan_json(0, 256), "{}")
+    assert err.contains("RENDER_MEMORY")
+    }
+}
+priv fn nf_track_score(expr: str) -> str {
+    "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":480,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":57,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"syn\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"bad\",\"type\":\"dsl\",\"params\":{},\"source\":\"const state={i:0,bad:0}; function process(inL,inR,p,s,d,ctx){ s.i=s.i+1; if(s.i===1001) s.bad=1; if(s.bad!==0) return [${expr}]; return [inL,inR] }\"}],\"chains\":[{\"id\":\"ct\",\"owner\":\"t\",\"order\":[\"syn\",\"bad\"]}]}"
+}
+
+priv fn nf_fader_score() -> str {
+    "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":480,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":57,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"gainDb\":60,\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"syn\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"boost\",\"type\":\"dsl\",\"params\":{},\"source\":\"function process(inL,inR,p,s,d,ctx){ return [1e38,1e38] }\"}],\"chains\":[{\"id\":\"ct\",\"owner\":\"t\",\"order\":[\"syn\",\"boost\"]}]}"
+}
+
+priv fn nf_contained(score: str, plan: str) -> (wav.Audio, Vec<NonFinite>) needs { std.test.Asserts, plugrun.Plugins } {
+    match render_contained(parse(score), parse(plan), renderinputs.empty()) {
+        .Ok(v) => v,
+        .Err(e) => { std.test.fail_msg(e); (wav.Audio { rate: 48000u64, channels: Vec.new<Vec<f32>>() }, Vec.new<NonFinite>()) },
+    }
+}
+
+test "native-renderer-nonfinite-abort-and-contain-channels-devices" {
+    provide { plugrun.Unavailable } {
+    let plan = plan_json(0, 1536)
+    let left = nf_track_score("Math.sqrt(-1),inR")
+    let right = nf_track_score("inL,Math.sqrt(-1)")
+    let both = nf_track_score("Math.sqrt(-1),Math.sqrt(-1)")
+    assert render_err(left.clone(), plan, "{}") == "NON_FINITE_AUDIO: Non-finite left sample at frame 1000 on node t, device bad"
+    assert render_err(right.clone(), plan, "{}") == "NON_FINITE_AUDIO: Non-finite right sample at frame 1000 on node t, device bad"
+    assert render_err(both.clone(), plan, "{}") == "NON_FINITE_AUDIO: Non-finite left sample at frame 1000 on node t, device bad"
+    let lp = nf_contained(left.clone(), plan)
+    assert lp.1.len() == 1u64
+    assert lp.1[0].node == "t" && lp.1[0].device == "bad" && lp.1[0].frame == 1000u64
+    for ch in 0..2u64 {
+        assert lp.0.channels[ch].len() == 1536u64
+        for i in 0..768u64 { assert std.f32.is_finite(lp.0.channels[ch][i]) }
+        for i in 768u64..1024u64 { assert lp.0.channels[ch][i] == 0.0f32 }
+        for i in 1024u64..1536u64 { assert std.f32.is_finite(lp.0.channels[ch][i]) }
+    }
+    let rp = nf_contained(right, plan)
+    assert rp.1.len() == 1u64 && rp.1[0].device == "bad" && rp.1[0].frame == 1000u64
+    let bp = nf_contained(both, plan)
+    assert bp.1.len() == 1u64 && bp.1[0].device == "bad" && bp.1[0].frame == 1000u64
+    let fader = nf_fader_score()
+    assert render_err(fader.clone(), plan, "{}") == "NON_FINITE_AUDIO: Non-finite left sample at frame 0 on node t, device fader"
+    let fp = nf_contained(fader, plan)
+    assert fp.1.len() == 1u64 && fp.1[0].node == "t" && fp.1[0].device == "fader" && fp.1[0].frame == 0u64
+    let before = nf_contained(left.clone(), plan_json(2000, 3000))
+    assert before.1.len() == 1u64 && before.1[0].frame == 1000u64
+    assert render_err(left, plan_json(2000, 3000), "{}") == "NON_FINITE_AUDIO: Non-finite left sample at frame 1000 on node t, device bad"
+    }
+}
+
+test "native-renderer-nonfinite-bus-return-and-several-devices" {
+    provide { plugrun.Unavailable } {
+    let plan = plan_json(0, 1536)
+    let bus = r#"{"version":1,"bpm":120,"patterns":[{"id":"p","length":480,"notes":[{"id":"n","at":0,"duration":480,"pitch":57,"velocity":100}]}],"tracks":[{"id":"t","name":"T","output":"b","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}],"buses":[{"id":"b","name":"B","output":"premaster"}],"devices":[{"id":"syn","type":"stock.synth","params":{}},{"id":"bbad","type":"dsl","params":{},"source":"function process(inL,inR,p,s,d,ctx){ return [Math.sqrt(-1),Math.sqrt(-1)] }"}],"chains":[{"id":"ct","owner":"t","order":["syn"]},{"id":"cb","owner":"b","order":["bbad"]}]}"#
+    assert render_err(bus.clone(), plan, "{}") == "NON_FINITE_AUDIO: Non-finite left sample at frame 0 on node b, device bbad"
+    let bp = nf_contained(bus, plan)
+    assert bp.1.len() == 1u64 && bp.1[0].node == "b" && bp.1[0].device == "bbad" && bp.1[0].frame == 0u64
+    let ret = r#"{"version":1,"bpm":120,"patterns":[{"id":"p","length":480,"notes":[{"id":"n","at":0,"duration":480,"pitch":57,"velocity":100}]}],"tracks":[{"id":"t","name":"T","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}],"returns":[{"id":"r","output":"premaster"}],"sends":[{"id":"s","from":"t","to":"r","gainDb":0,"tap":"postFader"}],"devices":[{"id":"syn","type":"stock.synth","params":{}},{"id":"rbad","type":"dsl","params":{},"source":"function process(inL,inR,p,s,d,ctx){ return [Math.sqrt(-1),Math.sqrt(-1)] }"}],"chains":[{"id":"ct","owner":"t","order":["syn"]},{"id":"cr","owner":"r","order":["rbad"]}]}"#
+    assert render_err(ret.clone(), plan, "{}") == "NON_FINITE_AUDIO: Non-finite left sample at frame 0 on node r, device rbad"
+    let rp = nf_contained(ret, plan)
+    assert rp.1.len() == 1u64 && rp.1[0].node == "r" && rp.1[0].device == "rbad" && rp.1[0].frame == 0u64
+    let two = r#"{"version":1,"bpm":120,"patterns":[{"id":"p","length":480,"notes":[{"id":"n","at":0,"duration":480,"pitch":57,"velocity":100}]}],"tracks":[{"id":"t","name":"T","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}],"devices":[{"id":"syn","type":"stock.synth","params":{}},{"id":"bad","type":"dsl","params":{},"source":"const state={i:0,bad:0}; function process(inL,inR,p,s,d,ctx){ s.i=s.i+1; if(s.i===1001) s.bad=1; if(s.bad!==0) return [Math.sqrt(-1),Math.sqrt(-1)]; return [inL,inR] }"},{"id":"bad2","type":"dsl","params":{},"source":"const state={i:0,bad:0}; function process(inL,inR,p,s,d,ctx){ s.i=s.i+1; if(s.i===1001) s.bad=1; if(s.bad!==0) return [Math.sqrt(-1),Math.sqrt(-1)]; return [inL,inR] }"}],"chains":[{"id":"ct","owner":"t","order":["syn","bad","bad2"]}]}"#
+    assert render_err(two.clone(), plan, "{}") == "NON_FINITE_AUDIO: Non-finite left sample at frame 1000 on node t, device bad"
+    let tp = nf_contained(two, plan)
+    assert tp.1.len() == 2u64
+    assert tp.1[0].node == "t" && tp.1[0].device == "bad" && tp.1[0].frame == 1000u64
+    assert tp.1[1].node == "t" && tp.1[1].device == "bad2" && tp.1[1].frame == 1000u64
+    }
+}
+
+priv fn delay_score_json() -> str {
+    "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"lead\",\"name\":\"Lead\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"d\",\"type\":\"stock.delay\",\"params\":{\"time\":6,\"feedback\":0.5,\"pingPong\":false,\"hpHz\":20,\"lpHz\":20000,\"mix\":1.0}}],\"chains\":[{\"id\":\"ch\",\"owner\":\"lead\",\"order\":[\"d\"]}]}"
+}
+
+priv fn render_window_bits_equal(full: wav.Audio, win: wav.Audio, from: u64, until: u64) -> bool {
+    if win.rate != full.rate || win.channels.len() != full.channels.len() { return false }
+    if win.channels[0].len() != until - from { return false }
+    for ch in 0..full.channels.len() {
+        for i in 0..until - from {
+            if std.f32.to_bits(win.channels[ch][i]) != std.f32.to_bits(full.channels[ch][from + i]) { return false }
+        }
+    }
+    true
+}
+
+test "native-verify-render-window-equals-one-pass-bits" {
+    provide { plugrun.Unavailable } {
+    verify.property(name: "render_windows", seed: 801u64, trials: 16u64) { mut t =>
+        let total: u64 = 768u64
+        let from: u64 = std.Draw.draw<u64>(mut t) % 500u64
+        let len: u64 = 1u64 + std.Draw.draw<u64>(mut t) % (total - from)
+        let until: u64 = from + len
+        let full: wav.Audio = render_ok(synth_score(), plan_json(0u64, total), "{}")
+        let win: wav.Audio = render_ok(synth_score(), plan_json(from, until), "{}")
+        render_window_bits_equal(full, win, from, until)
+    }
+    }
+}
+
+test "native-verify-render-stateful-window-equals-one-pass-bits" {
+    provide { plugrun.Unavailable } {
+    verify.property(name: "render_stateful_windows", seed: 802u64, trials: 12u64) { mut t =>
+        let total: u64 = 768u64
+        let from: u64 = std.Draw.draw<u64>(mut t) % 600u64
+        let len: u64 = 1u64 + std.Draw.draw<u64>(mut t) % (total - from)
+        let until: u64 = from + len
+        let full: wav.Audio = render_ok(delay_score_json(), plan_json(0u64, total), "{}")
+        let win: wav.Audio = render_ok(delay_score_json(), plan_json(from, until), "{}")
+        render_window_bits_equal(full, win, from, until)
+    }
+    }
+}
+
+priv fn multi_track_score_json() -> str {
+    let tracks: str = "[{\"id\":\"t0\",\"name\":\"A\",\"gainDb\":-3,\"pan\":-0.4,\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"t1\",\"name\":\"B\",\"gainDb\":-6,\"pan\":0.3,\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":7}]},{\"id\":\"t2\",\"name\":\"C\",\"clips\":[{\"pattern\":\"p\",\"at\":120,\"repeats\":1,\"transpose\":-5}]}]"
+    "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100},{\"id\":\"m\",\"at\":300,\"duration\":180,\"pitch\":64,\"velocity\":90}]}],\"tracks\":${tracks},\"devices\":[{\"id\":\"e\",\"type\":\"stock.eq\",\"params\":{\"hpHz\":200}},{\"id\":\"d\",\"type\":\"stock.delay\",\"params\":{\"time\":3,\"feedback\":0.3,\"mix\":0.5}}],\"chains\":[{\"id\":\"c0\",\"owner\":\"t0\",\"order\":[\"e\"]},{\"id\":\"c1\",\"owner\":\"t1\",\"order\":[\"d\"]}]}"
+}
+
+test "native-verify-render-threads-give-equal-bits" {
+    provide { plugrun.Unavailable } {
+    provide { std.tasks.PoolTasks } {
+        verify.property(name: "render_threads_bits", seed: 803u64, trials: 8u64) { mut t =>
+            let threads: u64 = 2u64 + std.Draw.draw<u8>(mut t).to_u64() % 7u64
+            let plan: str = "{\"sampleRate\":48000,\"fromFrame\":0,\"untilFrame\":4096,\"frames\":4096,\"blockFrames\":256,\"tap\":\"master\",\"latencyFrames\":0}"
+            let score_v = parse(multi_track_score_json())
+            let plan_v = parse(plan)
+            let one = match render_threads(score_v.clone(), plan_v.clone(), args_inputs(parse("{}"), 48000u64), true, 1u64) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            let many = match render_threads(score_v, plan_v, args_inputs(parse("{}"), 48000u64), true, threads) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            render_window_bits_equal(one.0, many.0, 0u64, 4096u64)
+        }
+    }
+    }
+}
+
+
+priv fn latent_cc_score() -> str {
+    "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n0\",\"at\":0,\"duration\":900,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"k\",\"name\":\"K\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":-12}]},{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"d\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"ks\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"kl\",\"type\":\"stock.limiter\",\"params\":{}},{\"id\":\"cp\",\"type\":\"stock.compressor\",\"params\":{},\"key\":{\"track\":\"k\",\"tap\":\"postInsert\"}}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"d\",\"cp\"]},{\"id\":\"ck\",\"owner\":\"k\",\"order\":[\"ks\",\"kl\"]}],\"automation\":[{\"id\":\"l\",\"target\":{\"kind\":\"track\",\"id\":\"t\",\"parameter\":\"cc11\"},\"unit\":\"cc\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":0},{\"tick\":900,\"value\":100}]}]}"
+}
+
+priv fn latent_bend_score() -> str {
+    "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n0\",\"at\":0,\"duration\":900,\"pitch\":60,\"velocity\":100}]},{\"id\":\"q\",\"length\":960,\"notes\":[{\"id\":\"n0\",\"at\":0,\"duration\":900,\"pitch\":60,\"velocity\":100,\"expression\":{\"bend\":[{\"offsetTick\":0,\"semitones\":0},{\"offsetTick\":900,\"semitones\":5}]}}]}],\"tracks\":[{\"id\":\"k\",\"name\":\"K\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":-12}]},{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"q\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"d\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"ks\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"kl\",\"type\":\"stock.limiter\",\"params\":{}},{\"id\":\"cp\",\"type\":\"stock.compressor\",\"params\":{},\"key\":{\"track\":\"k\",\"tap\":\"postInsert\"}}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"d\",\"cp\"]},{\"id\":\"ck\",\"owner\":\"k\",\"order\":[\"ks\",\"kl\"]}]}"
+}
+
+priv fn expect_left(score: str, frames: [u64], wanted: [f64]) needs { std.test.Asserts, plugrun.Plugins } {
+    let plan = "{\"sampleRate\":48000,\"fromFrame\":0,\"untilFrame\":12000,\"frames\":12000,\"tap\":\"t\"}"
+    let out = render_ok(score, plan, "{}")
+    for i in 0..frames.len() {
+        assert std.f64.abs(out.channels[0][frames[i]].to_f64() - wanted[i]) < 1e-6
+    }
+}
+
+test "native-control-lane-steps-on-the-absolute-grid-behind-latency" {
+    provide { plugrun.Unavailable } {
+    expect_left(latent_cc_score(), [414u64, 1057, 1791, 2431, 10506, 11423], [0.0038178, -0.0077924, -0.0128741, 0.0166305, 0.0682598, 0.0742048])
+    }
+}
+
+test "native-note-curve-steps-on-the-absolute-grid-behind-latency" {
+    provide { plugrun.Unavailable } {
+    expect_left(latent_bend_score(), [262u64, 901, 1539, 9985, 10626, 11266], [0.2804296, -0.1257389, 0.0641841, 0.0049418, -0.0132148, 0.0000049])
+    }
+}
+
+priv fn audio_key_score(keyed: bool, audio_flag: str, other_flag: str) -> str {
+    if keyed {
+        return "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":900,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"a\",\"name\":\"Aud\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]$audio_flag},{\"id\":\"m\",\"name\":\"M\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]$other_flag}],\"devices\":[{\"id\":\"s\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"k\",\"type\":\"stock.compressor\",\"params\":{\"ratio\":10,\"thresholdDbfs\":-40,\"attackMs\":0.1},\"key\":{\"track\":\"a\",\"tap\":\"postFader\"}}],\"chains\":[{\"id\":\"c2\",\"owner\":\"m\",\"order\":[\"s\",\"k\"]}]}"
+    }
+    "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":900,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"a\",\"name\":\"Aud\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]$audio_flag},{\"id\":\"m\",\"name\":\"M\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]$other_flag}],\"devices\":[{\"id\":\"s\",\"type\":\"stock.synth\",\"params\":{}}],\"chains\":[{\"id\":\"c2\",\"owner\":\"m\",\"order\":[\"s\"]}]}"
+}
+
+priv fn audio_key_render(score: str, tap: str, omit: str, threads: u64) -> wav.Audio needs { std.test.Asserts, std.tasks.Tasks, plugrun.Plugins } {
+    let plan = "{\"sampleRate\":48000,\"fromFrame\":0,\"untilFrame\":4096,\"frames\":4096,\"tap\":\"$tap\",\"omitAudioFrom\":\"$omit\"}"
+    let inputs = renderinputs.empty()
+    let pcm = addr_pcm(mut inputs, Vec.filled(4096, 0.5f32), Vec.filled(4096, 0.5f32), 48000)
+    inputs.assets.push(renderinputs.AssetBuf { hash: A64, frames: 4096, source_rate: 48000, pcm: pcm })
+    inputs.asset_meta.push(renderinputs.AssetMeta { hash: A64, frames: 4096, source_rate: 48000 })
+    match render_threads(parse(score), parse(plan), inputs, false, threads) {
+        .Ok(found) => found.0,
+        .Err(e) => {
+            std.test.fail_msg(e)
+            wav.Audio { rate: 0, channels: [Vec.filled(4096, 0.0f32), Vec.filled(4096, 0.0f32)] }
+        },
+    }
+}
+
+priv fn loudest(audio: wav.Audio) -> f32 {
+    let top: f32 = 0.0
+    for channel in 0..audio.channels.len() {
+        for i in 0..audio.channels[channel].len() { top = std.num.max<f32>(top, std.f32.abs(audio.channels[channel][i])) }
+    }
+    top
+}
+
+test "native-unheard-audio-track-is-silent-in-its-own-tap-and-still-keys" {
+    provide { plugrun.Unavailable } {
+    provide { std.tasks.PoolTasks } {
+        let muted = ",\"mute\":true"
+        let solo = ",\"solo\":true"
+        let open = audio_key_render(audio_key_score(false, "", ""), "a", "", 1)
+        assert loudest(open) > 0.4f32
+        for keyed in [false, true] {
+            assert loudest(audio_key_render(audio_key_score(keyed, muted, ""), "a", "", 1)) == 0.0f32
+            assert loudest(audio_key_render(audio_key_score(keyed, "", solo), "a", "", 1)) == 0.0f32
+        }
+        let heard = audio_key_render(audio_key_score(true, "", ""), "m", "", 1)
+        assert !render_window_bits_equal(heard, audio_key_render(audio_key_score(false, "", ""), "m", "", 1), 0, 4096)
+        assert render_window_bits_equal(heard, audio_key_render(audio_key_score(true, "", solo), "m", "", 1), 0, 4096)
+    }
+    }
+}
+
+test "native-omitting-a-node-keeps-its-key-on-one-and-several-threads" {
+    provide { plugrun.Unavailable } {
+    provide { std.tasks.PoolTasks } {
+        let score = audio_key_score(true, "", "")
+        let ducked = audio_key_render(score, "m", "", 1)
+        for threads in [1u64, 3] {
+            assert render_window_bits_equal(ducked, audio_key_render(score, "master", "a", threads), 0, 4096)
+        }
+    }
+    }
+}

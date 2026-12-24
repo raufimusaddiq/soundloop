@@ -1,0 +1,1619 @@
+namespace dspvm
+
+@derive(Copy)
+priv struct Budget {
+    steps: u64,
+    limit: u64,
+}
+
+@derive(Copy)
+priv struct Controls {
+    expr: f64,
+    mod: f64,
+    sustain: f64,
+    bright: f64,
+    bend: f64,
+}
+
+@derive(Copy)
+priv struct EvalResult {
+    value: f64,
+    left: f64,
+    right: f64,
+    is_pair: bool,
+}
+
+@derive(Copy)
+priv struct VoiceRamp {
+    from: f64,
+    delta: f64,
+    start: f64,
+    inv: f64,
+}
+
+priv struct VoiceState {
+    active: bool,
+    age: f64,
+    duration: f64,
+    release: f64,
+    freq: f64,
+    vel: f64,
+    pitch: f64,
+    voice_id: f64,
+    bend_cents: f64,
+    gain: f64,
+    bend: f64,
+    pressure: f64,
+    bright: f64,
+    pan: f64,
+    legato: f64,
+    state: Vec<f64>,
+    delay_ptrs: Vec<u64>,
+    delay_bufs: Vec<Vec<f64>>,
+    noise: u64,
+    pink: Vec<f64>,
+    key: f64,
+    unbent_hz: f64,
+    bend_ramp: VoiceRamp,
+    expr_ramp: VoiceRamp,
+}
+
+pub struct Instance {
+    pub sample_rate: f64,
+    pub bpm: f64,
+    program: Program,
+    params: Vec<f64>,
+    controls: Controls,
+    main: VoiceState,
+    voices: Vec<VoiceState>,
+    columns: Columns,
+    reference: bool,
+}
+
+priv fn rt_err(message: str) -> Error {
+    Error { kind: ErrorKind.Runtime, line: 1, col: 1, message: message.clone() }
+}
+
+priv fn lim_err(message: str) -> Error {
+    Error { kind: ErrorKind.Limit, line: 1, col: 1, message: message.clone() }
+}
+
+priv fn inv_err(message: str) -> Error {
+    Error { kind: ErrorKind.Invalid, line: 1, col: 1, message: message.clone() }
+}
+
+priv fn default_controls() -> Controls {
+    Controls { expr: 1.0, mod: 0.0, sustain: 0.0, bright: 0.5, bend: 0.0 }
+}
+
+priv fn make_voice_state(program: Program) -> VoiceState {
+    let st: Vec<f64> = []
+    for i in 0..program.state.len() { st.push(program.state[i].initial) }
+    let ptrs: Vec<u64> = []
+    let bufs: Vec<Vec<f64>> = []
+    for i in 0..program.delays.len() {
+        ptrs.push(0)
+        let b: Vec<f64> = []
+        for j in 0..program.delays[i].max_samples { b.push(0.0) }
+        bufs.push(b)
+    }
+    let pink: Vec<f64> = []
+    for i in 0..7 { pink.push(0.0) }
+    VoiceState {
+        active: false,
+        age: 0.0,
+        duration: 0.0,
+        release: 2.0,
+        freq: 0.0,
+        vel: 0.0,
+        pitch: 0.0,
+        voice_id: 0.0,
+        bend_cents: 0.0,
+        gain: 1.0,
+        bend: 0.0,
+        pressure: 0.0,
+        bright: 0.5,
+        pan: 0.0,
+        legato: 0.0,
+        state: st,
+        delay_ptrs: ptrs,
+        delay_bufs: bufs,
+        noise: 12345,
+        pink: pink,
+        key: 0.0,
+        unbent_hz: 0.0,
+        bend_ramp: VoiceRamp { from: 0.0, delta: 0.0, start: 0.0, inv: 0.0 },
+        expr_ramp: VoiceRamp { from: 1.0, delta: 0.0, start: 0.0, inv: 0.0 },
+    }
+}
+
+priv fn reset_voice(mut v: VoiceState, program: Program, seed: u64) {
+    for i in 0..program.state.len() {
+        if i < v.state.len() { v.state[i] = program.state[i].initial }
+    }
+    for i in 0..program.delays.len() {
+        if i < v.delay_ptrs.len() { v.delay_ptrs[i] = 0 }
+        if i < v.delay_bufs.len() {
+            let max = program.delays[i].max_samples
+            if v.delay_bufs[i].len() != max {
+                let b: Vec<f64> = []
+                for j in 0..max { b.push(0.0) }
+                v.delay_bufs[i] = b
+            } else {
+                for j in 0..max { v.delay_bufs[i][j] = 0.0 }
+            }
+        }
+    }
+    for p in mut v.pink { p = 0.0 }
+    v.noise = seed
+}
+
+priv fn voice_ramp(r: Ramp) -> VoiceRamp {
+    let frames = if r.frames < 1u64 { 1u64 } else { r.frames }
+    VoiceRamp { from: r.from, delta: r.to - r.from, start: r.start.to_f64(), inv: 1.0 / frames.to_f64() }
+}
+
+priv fn ramp_value(r: VoiceRamp, age_frames: f64) -> f64 {
+    let t = (age_frames - r.start) * r.inv
+    if t < 0.0 { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    r.from + t * r.delta
+}
+
+priv fn find_param_index(program: Program, name: str) -> Option<u64> {
+    for i in 0..program.params.len() {
+        if program.params[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn clamp_param(spec: ParamSpec, x: f64) -> f64 {
+    let v = x
+    if v < spec.min { v = spec.min }
+    if v > spec.max { v = spec.max }
+    v
+}
+
+priv fn json_number(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => .None }
+            match parsed {
+                .Some(x) => if std.f64.is_finite(x) { .Some(x) } else { .None },
+                .None => .None,
+            }
+        },
+        .Null | .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn find_binding(bindings: std.json.Value, name: str) -> Option<std.json.Value> {
+    match bindings {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) == name { return .Some(values.get(i).clone()) }
+            }
+            .None
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => .None,
+    }
+}
+
+priv fn json_number_list(items: buf<std.json.Value>, name: str) -> Vec<f64> fails { Error } {
+    let out: Vec<f64> = Vec.with_capacity<f64>(items.len())
+    for i in 0..items.len() {
+        match json_number(items.get(i).clone()) {
+            .Some(x) => out.push(x),
+            .None => fail inv_err("table \"${name}\" sample ${i} is not finite"),
+        }
+    }
+    out
+}
+
+priv fn table_names_text(tables: Vec<TableSpec>) -> str {
+    if tables.len() == 0 { return "none — add const tables = { ... }" }
+    let out: str = ""
+    for i in 0..tables.len() {
+        if i > 0 { out.push(", ") }
+        out.push(tables[i].name.clone())
+    }
+    out
+}
+
+priv fn find_table_spec(tables: Vec<TableSpec>, name: str) -> bool {
+    for i in 0..tables.len() {
+        if tables[i].name == name { return true }
+    }
+    false
+}
+
+priv fn bound_table_ref(binding: std.json.Value, name: str) -> Option<TableRef> {
+    match binding {
+        .Str { value } => parse_table_ref_text(value),
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn resolve_tables(p: Program, bindings: std.json.Value) -> Program fails { Error } {
+    match bindings.clone() {
+        .Null => {},
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let key = keys.get(i).clone()
+                if !find_table_spec(p.tables, key) {
+                    fail inv_err("unknown table \"${key}\" (declared: ${table_names_text(p.tables)})")
+                }
+            }
+        },
+        .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => fail inv_err("tables must be an object or null"),
+    }
+    let new_tables: Vec<TableSpec> = Vec.with_capacity<TableSpec>(p.tables.len())
+    for ti in 0..p.tables.len() {
+        let t = p.tables[ti].clone()
+        let data: Vec<f64> = t.data.clone()
+        let frames: u64 = t.frames
+        let kind = t.kind
+        let ref_text = t.ref_text.clone()
+        let frames_locked: bool = kind == TableKind.Builtin
+        let bound = find_binding(bindings, t.name)
+        if bound.is_some() {
+            let b = bound ?? .Null
+            match b.clone() {
+                .List { items } => {
+                    data = json_number_list(items, t.name)?
+                    frames_locked = false
+                },
+                .Object { .. } => {
+                    let nil: std.json.Value = .Null
+                    let data_node = jget(b, "data", nil)
+                    let ref_node = jget(b, "ref", nil)
+                    let has_source: bool = false
+                    match data_node {
+                        .List { items } => {
+                            data = json_number_list(items, t.name)?
+                            frames_locked = false
+                            has_source = true
+                        },
+                        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {
+                            match ref_node {
+                                .Str { .. } => {
+                                    match bound_table_ref(ref_node, t.name) {
+                                        .Some(r) => {
+                                            if r.kind == TableKind.Builtin {
+                                                data = build_builtin_data(r.builtin_name)
+                                                frames = builtin_table_frames(r.builtin_name)
+                                                kind = TableKind.Builtin
+                                                ref_text = r.ref_text.clone()
+                                                frames_locked = true
+                                                has_source = true
+                                            } else {
+                                                fail inv_err("table \"${t.name}\" needs asset ${r.ref_text[6..].clone()}; the host resolves project assets (library.tableInputs) or pass data")
+                                            }
+                                        },
+                                        .None => fail inv_err("table \"${t.name}\" ref is not a table reference"),
+                                    }
+                                },
+                                .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {},
+                            }
+                        },
+                    }
+                    if !has_source {
+                        if kind == TableKind.Asset {
+                            fail inv_err("table \"${t.name}\" needs asset ${ref_text[6..].clone()}; the host resolves project assets (library.tableInputs) or pass data")
+                        }
+                        if kind == TableKind.Slot {
+                            fail inv_err("table \"${t.name}\" is not bound; pass device tables: { ${t.name}: \"<sha256>\" | \"builtin:<name>\" | [samples] }")
+                        }
+                    }
+                    let frames_node = jget(b, "frames", nil)
+                    if !frames_node.is_null() {
+                        match json_number(frames_node) {
+                            .Some(fv) => {
+                                if fv < 1.0 || fv > MAX_TABLE_FRAMES.to_f64() || fv != std.f64.floor(fv) {
+                                    fail inv_err("table \"${t.name}\" frames must be an integer in 1..${MAX_TABLE_FRAMES}")
+                                }
+                                if frames_locked && fv != frames.to_f64() {
+                                    fail inv_err("table \"${t.name}\" ${ref_text} has ${frames} frames, not ${fv.to_u64()}")
+                                }
+                                frames = fv.to_u64()
+                            },
+                            .None => fail inv_err("table \"${t.name}\" frames must be an integer in 1..${MAX_TABLE_FRAMES}"),
+                        }
+                    }
+                },
+                .Str { value } => {
+                    match parse_table_ref_text(value) {
+                        .Some(r) => {
+                            if r.kind == TableKind.Builtin {
+                                data = build_builtin_data(r.builtin_name)
+                                frames = builtin_table_frames(r.builtin_name)
+                                kind = TableKind.Builtin
+                                ref_text = r.ref_text.clone()
+                            } else {
+                                fail inv_err("table \"${t.name}\" needs asset ${r.ref_text[6..].clone()}; the host resolves project assets (library.tableInputs) or pass data")
+                            }
+                        },
+                        .None => fail inv_err("table \"${t.name}\" ref is not a table reference"),
+                    }
+                },
+                .Null | .Bool { .. } | .Number { .. } => fail inv_err("table \"${t.name}\" binding must be a sample array or { data, frames }"),
+            }
+        } else {
+            if kind == TableKind.Asset {
+                fail inv_err("table \"${t.name}\" needs asset ${ref_text[6..].clone()}; the host resolves project assets (library.tableInputs) or pass data")
+            }
+            if kind == TableKind.Slot {
+                fail inv_err("table \"${t.name}\" is not bound; pass device tables: { ${t.name}: \"<sha256>\" | \"builtin:<name>\" | [samples] }")
+            }
+        }
+        if kind == TableKind.Inline || bound.is_some() {
+            check_table_shape(t.name, data.len(), frames)?
+            for i in 0..data.len() {
+                if !std.f64.is_finite(data[i]) {
+                    fail inv_err("table \"${t.name}\" sample ${i} is not finite")
+                }
+            }
+        }
+        new_tables.push(TableSpec { name: t.name.clone(), frames: frames, length: data.len(), data: data, kind: kind, ref_text: ref_text })
+    }
+    let out = p.clone()
+    out.tables = new_tables
+    let mem = compute_memory_bytes(out.mode == .Instrument, out.polyphony, out.params.len(), out.state.len(), out.delays, out.tables)?
+    out.memory_bytes = mem
+    out
+}
+
+pub fn Program.instantiate(p: Program, params: std.json.Value) -> Result<Instance, Error> {
+    Program.instantiate_with_tables(p, params, .Null)
+}
+
+pub fn Program.instantiate_with_tables(p: Program, params: std.json.Value, tables: std.json.Value) -> Result<Instance, Error> {
+    try {
+        let resolved = resolve_tables(p, tables)?
+        .Ok(instantiate_inner(resolved, params)?)
+    } catch { e => .Err(e) }
+}
+
+priv fn instantiate_inner(p: Program, params: std.json.Value) -> Instance fails { Error } {
+    let values: Vec<f64> = []
+    for i in 0..p.params.len() { values.push(p.params[i].default_value) }
+    match params {
+        .Null => {},
+        .Object { keys, values: vals } => {
+            let n = std.num.min<u64>(keys.len(), vals.len())
+            for i in 0..n {
+                let name = keys.get(i).clone()
+                match find_param_index(p, name) {
+                    .Some(idx) => {
+                        let raw = vals.get(i)
+                        match raw {
+                            .Number { value: num } => {
+                                let x: f64 = try { std.num.parse_f64(num.text)? } catch { std.Malformed { .. } => fail inv_err("${name} must be a finite number") }
+                                if !std.f64.is_finite(x) { fail inv_err("${name} must be a finite number") }
+                                values[idx] = clamp_param(p.params[idx], x)
+                            },
+                            .Null | .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => fail inv_err("${name} must be a finite number"),
+                        }
+                    },
+                    .None => fail inv_err("unknown param ${name}"),
+                }
+            }
+        },
+        .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => fail inv_err("params must be an object or null"),
+    }
+    let main = make_voice_state(p)
+    let voices: Vec<VoiceState> = []
+    if p.mode == .Instrument {
+        for i in 0..p.polyphony {
+            let vs = make_voice_state(p)
+            voices.push(vs)
+        }
+    }
+    Instance {
+        sample_rate: DEFAULT_SAMPLE_RATE,
+        bpm: 120.0,
+        program: p.clone(),
+        params: values,
+        controls: default_controls(),
+        main: main,
+        voices: voices,
+        columns: columns_for(p.plan),
+        reference: false,
+    }
+}
+
+pub fn Instance.use_reference(mut inst: Instance) {
+    inst.reference = true
+}
+
+pub fn Instance.uses_columns(inst: Instance) -> bool {
+    inst.program.plan.ready && !inst.reference
+}
+
+pub fn Instance.mode(inst: Instance) -> Mode {
+    inst.program.mode
+}
+
+pub fn Instance.param_specs(inst: Instance) -> Vec<ParamSpec> {
+    inst.program.params.clone()
+}
+
+pub fn Instance.set_param(mut inst: Instance, name: str, value: f64) -> Result<(), Error> {
+    match find_param_index(inst.program, name) {
+        .Some(idx) => {
+            if !std.f64.is_finite(value) {
+                return .Err(inv_err("${name} must be a finite number"))
+            }
+            inst.params[idx] = clamp_param(inst.program.params[idx], value)
+            .Ok(())
+        },
+        .None => .Err(inv_err("unknown param ${name}")),
+    }
+}
+
+pub fn Instance.get_param(inst: Instance, name: str) -> Option<f64> {
+    match find_param_index(inst.program, name) {
+        .Some(idx) => .Some(inst.params[idx]),
+        .None => .None,
+    }
+}
+
+pub fn Instance.set_sample_rate(mut inst: Instance, sample_rate: f64) -> Result<(), Error> {
+    if !std.f64.is_finite(sample_rate) || sample_rate <= 0.0 {
+        return .Err(inv_err("sample rate must be a finite positive number"))
+    }
+    inst.sample_rate = sample_rate
+    .Ok(())
+}
+
+pub fn Instance.set_bpm(mut inst: Instance, bpm: f64) -> Result<(), Error> {
+    if !std.f64.is_finite(bpm) || bpm <= 0.0 {
+        return .Err(inv_err("bpm must be a finite positive number"))
+    }
+    inst.bpm = bpm
+    .Ok(())
+}
+
+pub fn Instance.reset(mut inst: Instance) {
+    reset_voice(mut inst.main, inst.program, 12345)
+    inst.controls = default_controls()
+    for i in 0..inst.voices.len() {
+        inst.voices[i].active = false
+        reset_voice(mut inst.voices[i], inst.program, ((i + 1) * 2654435761) % 4294967296)
+    }
+}
+
+pub fn Instance.state_value(inst: Instance, index: u64) -> Option<f64> {
+    if index < inst.main.state.len() { return .Some(inst.main.state[index]) }
+    .None
+}
+
+pub fn Instance.active_voices(inst: Instance) -> u64 {
+    let n: u64 = 0
+    for i in 0..inst.voices.len() {
+        if inst.voices[i].active { n += 1 }
+    }
+    n
+}
+
+@derive(Copy)
+priv struct AutoEvent {
+    offset: u64,
+    index: u64,
+    value: f64,
+}
+
+pub fn Instance.process(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, events: Vec<Event>) -> Result<Audio, Error> {
+    let automation: Vec<ParamEvent> = []
+    Instance.process_auto(mut inst, left, right, events, automation)
+}
+
+pub fn Instance.process_auto(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, events: Vec<Event>, automation: Vec<ParamEvent>) -> Result<Audio, Error> {
+    let side_left: Vec<f64> = []
+    let side_right: Vec<f64> = []
+    Instance.process_with_sidechain(mut inst, left, right, side_left, side_right, events, automation)
+}
+
+pub fn Instance.process_with_sidechain(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_left: Vec<f64>, side_right: Vec<f64>, events: Vec<Event>, automation: Vec<ParamEvent>) -> Result<Audio, Error> {
+    try {
+        .Ok(process_block(mut inst, left, right, side_left, side_right, events, automation)?)
+    } catch { e => .Err(e) }
+}
+
+priv fn check_chunk_work(program: Program, frames: u64, note_count: u64) fails { Error } {
+    let ops = program.per_frame_ops * frames + program.spawn_ops * note_count
+    let budget = MAX_SAMPLE_OPS * frames
+    if ops > budget {
+        let per_sample = (ops + frames - 1) / frames
+        let fw = if frames == 1 { "frame" } else { "frames" }
+        let sw = if note_count == 1 { "spawn" } else { "spawns" }
+        fail lim_err("chunk work ~${per_sample} operations per sample (${ops} ops over ${frames} ${fw}, ${note_count} ${sw}) exceeds limit ${MAX_SAMPLE_OPS}")
+    }
+}
+
+priv fn check_work(program: Program, frames: u64, events: Vec<Event>) fails { Error } {
+    let chunk_start: u64 = 0
+    while chunk_start < frames {
+        let chunk_len = std.num.min<u64>(MAX_BLOCK, frames - chunk_start)
+        let note_count: u64 = 0
+        if program.mode == .Instrument {
+            for ei in 0..events.len() {
+                if events[ei].kind == EVENT_NOTE && events[ei].offset >= chunk_start && events[ei].offset < chunk_start + chunk_len {
+                    note_count += 1
+                }
+            }
+        }
+        check_chunk_work(program, chunk_len, note_count)?
+        chunk_start += MAX_BLOCK
+    }
+}
+
+priv fn process_block(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_left: Vec<f64>, side_right: Vec<f64>, events: Vec<Event>, automation: Vec<ParamEvent>) -> Audio fails { Error } {
+    if left.len() != right.len() {
+        fail inv_err("left and right buffers must have the same length")
+    }
+    let frames = left.len()
+    if frames == 0 {
+        return Audio { left: [], right: [] }
+    }
+    if side_left.len() != 0 && side_left.len() != frames {
+        fail inv_err("sidechain left buffer must match the audio block length")
+    }
+    if side_right.len() != 0 && side_right.len() != frames {
+        fail inv_err("sidechain right buffer must match the audio block length")
+    }
+    let auto_events: Vec<AutoEvent> = []
+    for i in 0..automation.len() {
+        let ev = automation[i]
+        let idx: u64 = match find_param_index(inst.program, ev.parameter) {
+            .Some(k) => k,
+            .None => fail inv_err("unknown param ${ev.parameter}"),
+        }
+        if !std.f64.is_finite(ev.value) {
+            fail inv_err("${ev.parameter} must be a finite number")
+        }
+        if !std.f64.is_finite(ev.offset) {
+            fail inv_err("${ev.parameter} offset must be a finite number")
+        }
+        let off = std.f64.floor(ev.offset)
+        if off < 0.0 { off = 0.0 }
+        if off < frames.to_f64() {
+            let val = clamp_param(inst.program.params[idx], ev.value)
+            auto_events.push(AutoEvent { offset: off.to_u64(), index: idx, value: val })
+        }
+    }
+    let ai: u64 = 1
+    while ai < auto_events.len() {
+        let cur = auto_events[ai]
+        let j = ai
+        while j > 0 && auto_events[j - 1].offset > cur.offset {
+            auto_events[j] = auto_events[j - 1]
+            j -= 1
+        }
+        auto_events[j] = cur
+        ai += 1
+    }
+    if events.len() > MAX_EVENTS {
+        fail lim_err("event count exceeds ${MAX_EVENTS}")
+    }
+    for i in 0..events.len() {
+        if events[i].kind != EVENT_NOTE && events[i].kind != EVENT_CC && events[i].kind != EVENT_PITCH_BEND && events[i].kind != EVENT_NOTE_EXPRESSION {
+            fail inv_err("unknown event kind ${events[i].kind}")
+        }
+        if !std.f64.is_finite(events[i].a) || !std.f64.is_finite(events[i].b) {
+            fail inv_err("event values must be finite numbers")
+        }
+        if events[i].offset >= frames {
+            fail inv_err("event offset out of range")
+        }
+    }
+    check_work(inst.program, frames, events)?
+    if inst.program.plan.ready && !inst.reference {
+        return column_block(mut inst, left, right, side_left, side_right, events, auto_events)?
+    }
+    let program = inst.program.clone()
+    let params = inst.params.clone()
+    let sr = inst.sample_rate
+    let bpm = inst.bpm
+    let out_l: Vec<f64> = Vec.with_capacity<f64>(frames)
+    let out_r: Vec<f64> = Vec.with_capacity<f64>(frames)
+    let budget = Budget { steps: 0, limit: MAX_SAMPLE_OPS * frames }
+    let frame_count = program.functions.len()
+    let stack: Vec<f64> = Vec.filled<f64>(frame_count * MAX_STACK + 1, 0.0)
+    let slots: Vec<f64> = Vec.filled<f64>(frame_count * MAX_LOCALS, 0.0)
+    if program.mode == .Effect {
+        if events.len() > 0 {
+            fail inv_err("events are not used by effect programs")
+        }
+        let auto_i: u64 = 0
+        for i in 0..frames {
+            while auto_i < auto_events.len() && auto_events[auto_i].offset <= i {
+                let idx = auto_events[auto_i].index
+                let val = auto_events[auto_i].value
+                params[idx] = val
+                inst.params[idx] = val
+                auto_i += 1
+            }
+            let controls = inst.controls
+            let sc_l: f64 = if side_left.len() == frames { side_left[i] } else { 0.0 }
+            let sc_r: f64 = if side_right.len() == frames { side_right[i] } else { 0.0 }
+            let res = eval_function(program, program.entry, 0, params, mut inst.main, sr, bpm, left[i], right[i], sc_l, sc_r, controls, mut budget, mut stack, mut slots, 0)?
+            if res.is_pair {
+                out_l.push(res.left)
+                out_r.push(res.right)
+            } else {
+                out_l.push(res.value)
+                out_r.push(res.value)
+            }
+        }
+    } else {
+        let auto_i: u64 = 0
+        for i in 0..frames {
+            while auto_i < auto_events.len() && auto_events[auto_i].offset <= i {
+                let idx = auto_events[auto_i].index
+                let val = auto_events[auto_i].value
+                params[idx] = val
+                inst.params[idx] = val
+                auto_i += 1
+            }
+            for ei in 0..events.len() {
+                if events[ei].offset == i {
+                    apply_event(mut inst, events[ei], i)?
+                }
+            }
+            let controls = inst.controls
+            let inv_sr = 1.0 / sr
+            let sum_l: f64 = 0.0
+            let sum_r: f64 = 0.0
+            for vi in 0..inst.voices.len() {
+                if inst.voices[vi].active {
+                    let age = inst.voices[vi].age
+                    let dur = inst.voices[vi].duration
+                    let rel = inst.voices[vi].release
+                    if age >= dur + rel {
+                        inst.voices[vi].active = false
+                    } else {
+                        if controls.sustain >= 0.5 && age + inv_sr >= dur && age <= dur + inv_sr {
+                            inst.voices[vi].duration = age + 2.0 * inv_sr
+                        }
+                        let age_frames = age * sr
+                        let bend_cents = ramp_value(inst.voices[vi].bend_ramp, age_frames)
+                        let gain = ramp_value(inst.voices[vi].expr_ramp, age_frames)
+                        let hz = if bend_cents != 0.0 { std.f64.pow(2.0, bend_cents / 1200.0) } else { 1.0 }
+                        inst.voices[vi].bend_cents = bend_cents
+                        inst.voices[vi].freq = inst.voices[vi].unbent_hz * hz
+                        inst.voices[vi].gain = gain
+                        let res = eval_function(program, program.entry, 0, params, mut inst.voices[vi], sr, bpm, 0.0, 0.0, 0.0, 0.0, controls, mut budget, mut stack, mut slots, 0)?
+                        if res.is_pair {
+                            sum_l += res.left * gain
+                            sum_r += res.right * gain
+                        } else {
+                            sum_l += res.value * gain
+                            sum_r += res.value * gain
+                        }
+                        inst.voices[vi].age += inv_sr
+                    }
+                }
+            }
+            out_l.push(left[i] + sum_l)
+            out_r.push(right[i] + sum_r)
+        }
+    }
+    Audio { left: out_l, right: out_r }
+}
+
+priv fn apply_event(mut inst: Instance, ev: Event, frame: u64) fails { Error } {
+    if ev.kind == EVENT_CC {
+        let value = ev.b
+        if ev.a == 1.0 { inst.controls.mod = value / 127.0 }
+        else if ev.a == 11.0 { inst.controls.expr = value / 127.0 }
+        else if ev.a == 64.0 { inst.controls.sustain = if value >= 64.0 { 1.0 } else { 0.0 } }
+        else if ev.a == 74.0 {
+            inst.controls.bright = value / 127.0
+            for vi in 0..inst.voices.len() {
+                if inst.voices[vi].active { inst.voices[vi].bright = value / 127.0 }
+            }
+        }
+        return
+    }
+    if ev.kind == EVENT_PITCH_BEND {
+        inst.controls.bend = ev.b
+        return
+    }
+    if ev.kind == EVENT_NOTE_EXPRESSION {
+        let found: bool = false
+        let best: u64 = 0
+        let best_age: f64 = 1e300
+        for vi in 0..inst.voices.len() {
+            if inst.voices[vi].active && inst.voices[vi].key == ev.a && inst.voices[vi].age < best_age {
+                found = true
+                best_age = inst.voices[vi].age
+                best = vi
+            }
+        }
+        if found {
+            let typ = ev.c.to_u64()
+            if typ == EXPR_TUNING { inst.voices[best].bend = ev.b }
+            else if typ == EXPR_PAN { inst.voices[best].pan = ev.b }
+            else if typ == EXPR_PRESSURE { inst.voices[best].pressure = ev.b }
+            else if typ == EXPR_BRIGHTNESS { inst.voices[best].bright = ev.b }
+        }
+        return
+    }
+    if ev.kind != EVENT_NOTE {
+        fail inv_err("unknown event kind ${ev.kind}")
+    }
+    let chosen: u64 = 0
+    let found_free: bool = for vi in 0..inst.voices.len() {
+        if !inst.voices[vi].active {
+            chosen = vi
+            break true
+        }
+    } else { false }
+    if !found_free {
+        let oldest: u64 = 0
+        let oldest_age: f64 = -1.0
+        for vi in 0..inst.voices.len() {
+            if inst.voices[vi].age > oldest_age {
+                oldest_age = inst.voices[vi].age
+                oldest = vi
+            }
+        }
+        chosen = oldest
+    }
+    let seed = ((chosen + 1) * 2654435761) % 4294967296
+    reset_voice(mut inst.voices[chosen], inst.program, seed)
+    inst.voices[chosen].active = true
+    inst.voices[chosen].age = 0.0
+    inst.voices[chosen].duration = ev.duration_frames.to_f64() / inst.sample_rate
+    let base_hz = 440.0 * std.f64.pow(2.0, (ev.a - 69.0) / 12.0)
+    inst.voices[chosen].freq = base_hz
+    inst.voices[chosen].unbent_hz = base_hz
+    inst.voices[chosen].pitch = ev.a
+    inst.voices[chosen].vel = ev.b / 127.0
+    inst.voices[chosen].release = 2.0
+    inst.voices[chosen].voice_id = chosen.to_f64()
+    inst.voices[chosen].bend_cents = 0.0
+    inst.voices[chosen].gain = 1.0
+    inst.voices[chosen].bend = 0.0
+    inst.voices[chosen].pressure = 0.0
+    inst.voices[chosen].bright = inst.controls.bright
+    inst.voices[chosen].pan = 0.0
+    inst.voices[chosen].legato = if ev.legato { 1.0 } else { 0.0 }
+    inst.voices[chosen].key = ev.a
+    inst.voices[chosen].bend_ramp = voice_ramp(ev.bend_ramp)
+    inst.voices[chosen].expr_ramp = voice_ramp(ev.expression_ramp)
+    inst.voices[chosen].age = if frame > ev.offset { (frame - ev.offset).to_f64() / inst.sample_rate } else { 0.0 }
+}
+
+priv fn spop(mut stack: Vec<f64>) -> f64 fails { Error } {
+    let n = stack.len()
+    if n == 0 { fail rt_err("DSP stack underflow") }
+    let x = stack[n - 1]
+    stack.truncate(n - 1)
+    x
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn voice_field(v: VoiceState, field: u64, sr: f64, bpm: f64, controls: Controls) -> f64 {
+    if field == VF_FREQ { return v.freq }
+    if field == VF_AGE { return v.age }
+    if field == VF_VEL { return v.vel }
+    if field == VF_SR { return sr }
+    if field == VF_GATE { return if v.age < v.duration { 1.0 } else { 0.0 } }
+    if field == VF_PITCH { return v.pitch }
+    if field == VF_BEND_CENTS { return v.bend_cents }
+    if field == VF_EXPRESSION { return v.gain }
+    if field == VF_DURATION { return v.duration }
+    if field == VF_RELEASE_AGE { let r = v.age - v.duration; if r > 0.0 { return r }; return 0.0 }
+    if field == VF_VOICE_ID { return v.voice_id }
+    if field == VF_BPM { return bpm }
+    if field == VF_BEND { return v.bend + controls.bend }
+    if field == VF_EXPR { return controls.expr }
+    if field == VF_MOD { return controls.mod }
+    if field == VF_PRESSURE { return v.pressure }
+    if field == VF_BRIGHT { return v.bright }
+    if field == VF_SUSTAIN { return controls.sustain }
+    if field == VF_LEGATO { return v.legato }
+    if field == VF_PAN { return v.pan }
+    0.0
+}
+
+@inline(always)
+priv fn js_rem(a: f64, b: f64) -> f64 { a - std.f64.trunc(a / b) * b }
+
+@inline(always)
+priv fn js_pow(a: f64, b: f64) -> f64 {
+    if std.f64.is_finite(b) {
+        if b >= 0.0 && b <= 1000.0 && std.f64.floor(b) == b {
+            let result = 1.0
+            let base = a
+            let left = b.to_u64()
+            while left > 0 {
+                if (left & 1) == 1 { result *= base }
+                base *= base
+                left = left >> 1
+            }
+            return result
+        }
+        return std.f64.pow(a, b)
+    }
+    if std.f64.abs(a) == 1.0 || b != b { return 0.0 / 0.0 }
+    std.f64.pow(a, b)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn math_apply(id: u64, a: f64, b: f64) -> f64 {
+    if id == MATH_SIN { return std.f64.sin(a) }
+    if id == MATH_COS { return std.f64.cos(a) }
+    if id == MATH_TAN { return std.f64.tan(a) }
+    if id == MATH_TANH { return std.f64.tanh(a) }
+    if id == MATH_EXP { return std.f64.exp(a) }
+    if id == MATH_LOG { return std.f64.ln(a) }
+    if id == MATH_POW { return js_pow(a, b) }
+    if id == MATH_SQRT { return std.f64.sqrt(a) }
+    if id == MATH_ABS { return std.f64.abs(a) }
+    if id == MATH_SIGN {
+        if a > 0.0 { return 1.0 }
+        if a < 0.0 { return -1.0 }
+        return a
+    }
+    if id == MATH_FLOOR { return std.f64.floor(a) }
+    if id == MATH_CEIL { return std.f64.ceil(a) }
+    if id == MATH_ROUND { return std.f64.floor(a + 0.5) }
+    if id == MATH_MIN { return std.f64.minimum(a, b) }
+    if id == MATH_MAX { return std.f64.maximum(a, b) }
+    0.0 / 0.0
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn polyblep(p: f64, d: f64) -> f64 {
+    let res: f64 = 0.0
+    if d > 0.0 {
+        if p < d {
+            let t = p / d
+            res = t + t - t * t - 1.0
+        } else if p > 1.0 - d {
+            let t = (p - 1.0) / d
+            res = t * t + t * 2.0 + 1.0
+        }
+    }
+    res
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn osc_apply(id: u64, p: f64, d: f64) -> f64 {
+    if id == BUILTIN_SAW {
+        return 2.0 * p - 1.0 - polyblep(p, d)
+    }
+    if id == BUILTIN_SQUARE {
+        let base: f64 = if p < 0.5 { 1.0 } else { -1.0 }
+        let x = p + 0.5
+        let p2 = x - std.f64.floor(x)
+        return base + polyblep(p, d) - polyblep(p2, d)
+    }
+    let x = p + 0.25
+    let p2 = x - std.f64.floor(x)
+    1.0 - 4.0 * std.f64.abs(p2 - 0.5)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn adsr_env(age: f64, dur: f64, a: f64, d: f64, sus: f64, r: f64) -> f64 {
+    let val: f64 = 0.0
+    if age < dur {
+        if age < a {
+            if a > 0.0 { val = age / a } else { val = 1.0 }
+        } else if age < a + d {
+            if d > 0.0 { val = 1.0 - (1.0 - sus) * (age - a) / d } else { val = sus }
+        } else {
+            val = sus
+        }
+    } else {
+        let held: f64 = 0.0
+        if dur < a {
+            if a > 0.0 { held = dur / a } else { held = 1.0 }
+        } else if dur < a + d {
+            if d > 0.0 { held = 1.0 - (1.0 - sus) * (dur - a) / d } else { held = sus }
+        } else {
+            held = sus
+        }
+        if r > 0.0 && age < dur + r {
+            val = held * (1.0 - (age - dur) / r)
+        }
+    }
+    val
+}
+
+priv fn rise_curve(x: f64) -> f64 {
+    let e = std.f64.exp(-4.0 * x)
+    (1.0 - e) / (1.0 - std.f64.exp(-4.0))
+}
+
+priv fn fall_curve(x: f64) -> f64 {
+    let e = std.f64.exp(-4.0 * x)
+    (e - std.f64.exp(-4.0)) / (1.0 - std.f64.exp(-4.0))
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn exp_adsr_env(age: f64, dur: f64, a: f64, d: f64, sus: f64, r: f64) -> f64 {
+    let val: f64 = 0.0
+    if age < dur {
+        if age < a {
+            if a > 0.0 { val = rise_curve(age / a) } else { val = 1.0 }
+        } else if age < a + d {
+            if d > 0.0 { val = fall_curve((age - a) / d) * (1.0 - sus) + sus } else { val = sus }
+        } else {
+            val = sus
+        }
+    } else {
+        let held: f64 = 0.0
+        if dur < a {
+            if a > 0.0 { held = rise_curve(dur / a) } else { held = 1.0 }
+        } else if dur < a + d {
+            if d > 0.0 { held = fall_curve((dur - a) / d) * (1.0 - sus) + sus } else { held = sus }
+        } else {
+            held = sus
+        }
+        if r > 0.0 && age < dur + r {
+            val = fall_curve((age - dur) / r) * held
+        }
+    }
+    if val < 1e-6 { return 0.0 }
+    val
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn table_frame(tbl: TableSpec, frame: u64, phase: f64) -> f64 {
+    let frames = tbl.frames
+    let len = tbl.data.len() / frames
+    let x = phase - std.f64.floor(phase)
+    if !(x >= 0.0 && x < 1.0) { x = 0.0 }
+    let pos = x * len.to_f64()
+    let fi = std.f64.minimum(std.f64.floor(pos), (len - 1).to_f64())
+    let f = pos - fi
+    let idx = fi.to_u64()
+    let base = frame * len
+    let i0 = (idx + len - 1) % len
+    let i1 = idx
+    let i2 = (idx + 1) % len
+    let i3 = (idx + 2) % len
+    let y0 = tbl.data[base + i0]
+    let y1 = tbl.data[base + i1]
+    let y2 = tbl.data[base + i2]
+    let y3 = tbl.data[base + i3]
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2)
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
+    let c1 = 0.5 * (y2 - y0)
+    ((c3 * f + c2) * f + c1) * f + y1
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn read_table(tbl: TableSpec, morph: f64, phase: f64) -> f64 {
+    let frames = tbl.frames
+    if frames <= 1 { return table_frame(tbl, 0, phase) }
+    let m = morph
+    if !(m >= 0.0) { m = 0.0 }
+    if m > 1.0 { m = 1.0 }
+    let mp = m * (frames - 1).to_f64()
+    let fa = std.f64.minimum(std.f64.floor(mp), (frames - 1).to_f64())
+    let fb = std.f64.minimum(fa + 1.0, (frames - 1).to_f64())
+    let a = table_frame(tbl, fa.to_u64(), phase)
+    let b = table_frame(tbl, fb.to_u64(), phase)
+    a + (b - a) * (mp - fa)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn write_delay(mut v: VoiceState, idx: u64, x: f64) fails { Error } {
+    if idx >= v.delay_bufs.len() { fail rt_err("delay index out of bounds") }
+    let max = v.delay_bufs[idx].len()
+    if max == 0 { fail rt_err("delay line has zero length") }
+    let ptr = v.delay_ptrs[idx]
+    let at = if ptr < max { ptr } else { 0 }
+    v.delay_bufs[idx][at] = x
+    let next = ptr + 1
+    if next >= max { next = 0 }
+    v.delay_ptrs[idx] = next
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn read_delay(v: VoiceState, idx: u64, s: f64) -> f64 fails { Error } {
+    if idx >= v.delay_bufs.len() { fail rt_err("delay index out of bounds") }
+    let max = v.delay_bufs[idx].len()
+    if max == 0 { fail rt_err("delay line has zero length") }
+    let max_f = max.to_f64()
+    let samples = s
+    if !(samples >= 0.0) { samples = 0.0 }
+    if samples > max_f - 1.0 { samples = max_f - 1.0 }
+    let ptr = v.delay_ptrs[idx].to_f64()
+    let pos = ptr - samples
+    pos = pos - std.f64.floor(pos / max_f) * max_f
+    if pos >= max_f || !(pos >= 0.0) { pos = 0.0 }
+    let i0 = pos.to_u64()
+    let frac = pos - std.f64.floor(pos)
+    let i1 = if i0 + 1 >= max { 0 } else { i0 + 1 }
+    let v0 = v.delay_bufs[idx][i0]
+    let v1 = v.delay_bufs[idx][i1]
+    v0 * (1.0 - frac) + v1 * frac
+}
+
+priv fn clampf(x: f64, lo: f64, hi: f64) -> f64 {
+    let t = std.f64.maximum(x, lo)
+    std.f64.minimum(t, hi)
+}
+
+priv fn model_pole(voice: VoiceState, idx: u64, back: f64, frequency: f64, decay: f64, has_drive: bool, drive: f64, has_material: bool, material: f64, sr: f64) -> (f64, f64) fails { Error } {
+    let x = read_delay(voice, idx, back)?
+    let y = read_delay(voice, idx, back - 1.0)?
+    let freq = frequency / sr
+    let f_eff: f64 = if has_material {
+        let m = clampf(material, -1.0, 1.0)
+        let energy = x * x + y * y
+        freq * (1.0 + m * (energy / (1.0 + energy)))
+    } else {
+        freq
+    }
+    let cycles = clampf(f_eff, 0.0, 0.49999)
+    let angle = cycles * 2.0 * PI
+    let sn = std.f64.sin(angle)
+    let cs = std.f64.cos(angle)
+    let radius = std.f64.exp(-std.f64.ln(1000.0) / (clampf(decay, 0.000001, 120.0) * sr))
+    let real0 = x * cs - y * sn
+    let real = real0 * radius + (if has_drive { drive } else { 0.0 })
+    let imag = (x * sn + y * cs) * radius
+    (real, imag)
+}
+
+priv fn model_apply(mut voice: VoiceState, model: u64, didx: u64, args: [f64], sr: f64) -> f64 fails { Error } {
+    if model == MODEL_REFLECT {
+        let meters = args[0]
+        let coefficient = args[1]
+        let samples = std.f64.maximum(meters * sr / 343.0, 1.0)
+        let x = read_delay(voice, didx, samples)?
+        let denom = std.f64.maximum(meters, 1.0)
+        return x * coefficient / denom
+    }
+    if didx >= voice.delay_bufs.len() { fail rt_err("delay index out of bounds") }
+    if voice.delay_bufs[didx].len() == 0 { fail rt_err("delay line has zero length") }
+    if model == MODEL_SVF {
+        let input = args[0]
+        let hz = args[1]
+        let res = args[2]
+        let mode = args[3]
+        let fc = clampf(hz, 10.0, sr * 0.49)
+        let g = std.f64.tan(PI * fc / sr)
+        let k = 2.0 * (1.0 - clampf(res, 0.0, 1.0))
+        let a1 = 1.0 / (1.0 + g * (g + k))
+        let hp_prev = read_delay(voice, didx, 1.0)?
+        let lp_prev = read_delay(voice, didx, 2.0)?
+        let bp_prev = read_delay(voice, didx, 3.0)?
+        let bp = a1 * ((1.0 - g * g) * bp_prev + g * (input - lp_prev + hp_prev))
+        let lp = lp_prev + g * (bp + bp_prev)
+        let hp = input - k * bp - lp
+        let notch = input - k * bp
+        write_delay(mut voice, didx, bp)?
+        write_delay(mut voice, didx, lp)?
+        write_delay(mut voice, didx, hp)?
+        let ret: f64 = if mode < 0.5 { lp } else if mode < 1.5 { hp } else if mode < 2.5 { bp } else { notch }
+        return ret
+    }
+    if model == MODEL_LADDER {
+        let input = args[0]
+        let hz = args[1]
+        let res = args[2]
+        let drive = args[3]
+        let fc = clampf(hz, 10.0, sr * 0.49)
+        let e = std.f64.exp(-2.0 * PI * fc / sr)
+        let pole = 1.0 - e
+        let g = clampf(drive, 0.0, 8.0)
+        let norm = std.f64.tanh(clampf(g, 0.0001, 4.0))
+        let shaped = std.f64.tanh(input * g) / norm
+        let s4 = read_delay(voice, didx, 1.0)?
+        let s3 = read_delay(voice, didx, 2.0)?
+        let s2 = read_delay(voice, didx, 3.0)?
+        let s1 = read_delay(voice, didx, 4.0)?
+        let fed = shaped - clampf(res, 0.0, 1.0) * s4
+        let n1 = s1 + pole * (fed - s1)
+        let n2 = s2 + pole * (n1 - s2)
+        let n3 = s3 + pole * (n2 - s3)
+        let lp = s4 + pole * (n3 - s4)
+        write_delay(mut voice, didx, n1)?
+        write_delay(mut voice, didx, n2)?
+        write_delay(mut voice, didx, n3)?
+        write_delay(mut voice, didx, lp)?
+        return lp
+    }
+    if model == MODEL_WAVEGUIDE {
+        let input = args[0]
+        let hz = args[1]
+        let feedback = args[2]
+        let damping = args[3]
+        let maxs = voice.delay_bufs[didx].len().to_f64()
+        let period = clampf(sr / std.f64.maximum(hz, 0.001), 2.0, maxs - 2.0)
+        let center = read_delay(voice, didx, period)?
+        let side_a = read_delay(voice, didx, period - 1.0)?
+        let side_b = read_delay(voice, didx, period + 1.0)?
+        let side = (side_a + side_b) * 0.5
+        let filtered = center + (side - center) * clampf(damping, 0.0, 1.0) * 0.5
+        let next = filtered * clampf(feedback, -0.99999, 0.99999) + input
+        write_delay(mut voice, didx, next)?
+        return next
+    }
+    if model == MODEL_COUPLED_BODY {
+        let drive = args[0]
+        let source_hz = args[1]
+        let source_decay = args[2]
+        let body_hz = args[3]
+        let body_decay = args[4]
+        let coupling_hz = args[5]
+        let material = args[6]
+        let a = model_pole(voice, didx, 4.0, source_hz, source_decay, true, drive, true, material, sr)?
+        let b = model_pole(voice, didx, 2.0, body_hz, body_decay, false, 0.0, true, material, sr)?
+        let cycles = clampf(coupling_hz / sr, -0.25, 0.25)
+        let angle = cycles * 2.0 * PI
+        let sn = std.f64.sin(angle)
+        let cs = std.f64.cos(angle)
+        let x1 = a.0 * cs - b.0 * sn
+        let x2 = a.0 * sn + b.0 * cs
+        let y1 = a.1 * cs - b.1 * sn
+        let y2 = a.1 * sn + b.1 * cs
+        write_delay(mut voice, didx, x1)?
+        write_delay(mut voice, didx, y1)?
+        write_delay(mut voice, didx, x2)?
+        write_delay(mut voice, didx, y2)?
+        return y2
+    }
+    let input = args[0]
+    let hz = args[1]
+    let decay = args[2]
+    let r = model_pole(voice, didx, 2.0, hz, decay, true, input, false, 0.0, sr)?
+    write_delay(mut voice, didx, r.0)?
+    write_delay(mut voice, didx, r.1)?
+    r.1
+}
+
+priv const LOAD_MASK: u64 = 1152921504606846975
+priv const LOAD_IDX_MASK: u64 = 72057594037927935
+
+@overflow(wrap)
+@inline(always)
+priv fn load_source(spec: u64, slots: Vec<f64>, lbase: u64, params: Vec<f64>, voice: VoiceState, sr: f64, bpm: f64, in_l: f64, in_r: f64, side_l: f64, side_r: f64, controls: Controls) -> f64 {
+    let kind = (spec >> 56) & 15
+    let idx = spec & LOAD_IDX_MASK
+    if kind == 0 { return slots[lbase + idx] }
+    if kind == 1 { return voice.state[idx] }
+    if kind == 2 { return params[idx] }
+    if kind == 3 { return voice_field(voice, idx, sr, bpm, controls) }
+    if kind == 4 {
+        if idx == CTX_SR { return sr }
+        if idx == CTX_BPM { return bpm }
+        if idx == CTX_SIDECHAIN_L { return side_l }
+        if idx == CTX_SIDECHAIN_R { return side_r }
+        return 0.0
+    }
+    if kind == 5 { return in_l }
+    if kind == 6 { return in_r }
+    0.0
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn eval_function(
+    program: Program,
+    fn_index: u64,
+    arg_base: u64,
+    params: Vec<f64>,
+    mut voice: VoiceState,
+    sr: f64,
+    bpm: f64,
+    in_l: f64,
+    in_r: f64,
+    side_l: f64,
+    side_r: f64,
+    controls: Controls,
+    mut budget: Budget,
+    mut stack: Vec<f64>,
+    mut slots: Vec<f64>,
+    depth: u64,
+) -> EvalResult fails { Error } {
+    if depth > MAX_DEPTH { fail lim_err("DSP call depth exceeds ${MAX_DEPTH}") }
+    if fn_index >= program.functions.len() { fail rt_err("invalid DSP function index") }
+    let func = program.functions[fn_index]
+    let local_count = func.local_count
+    let param_count = func.param_count
+    let lbase = depth * MAX_LOCALS
+    let sbase = depth * MAX_STACK
+    for i in 0..local_count { slots[lbase + i] = 0.0 }
+    if param_count > 0 {
+        if arg_base + param_count > stack.len() {
+            fail rt_err("DSP helper argument count mismatch")
+        }
+        for i in 0..param_count { slots[lbase + i] = stack[arg_base + i] }
+    }
+    let sp: u64 = 0
+    let pc: u64 = 0
+    let code_len = func.code.len()
+    while pc < code_len {
+        if sp > MAX_STACK - 2 { fail lim_err("DSP operand stack exceeded $MAX_STACK") }
+        let op = func.code[pc]
+        pc += 1
+        match op {
+            .Const(x) => {
+                stack[sbase + sp] = x
+                sp += 1
+            },
+            .LoadLocal(slot) => {
+                stack[sbase + sp] = slots[lbase + slot]
+                sp += 1
+            },
+            .StoreLocal(slot) => {
+                sp -= 1
+                slots[lbase + slot] = stack[sbase + sp]
+            },
+            .LoadState(idx) => {
+                stack[sbase + sp] = voice.state[idx]
+                sp += 1
+            },
+            .StoreState(idx) => {
+                sp -= 1
+                voice.state[idx] = stack[sbase + sp]
+            },
+            .LoadStateAt(base, len) => {
+                sp -= 1
+                let x = stack[sbase + sp]
+                if !std.f64.is_finite(x) || x != std.f64.floor(x) || x < 0.0 || x >= len.to_f64() {
+                    fail rt_err("DSP state array index out of bounds")
+                }
+                let i = base + x.to_u64()
+                if i >= voice.state.len() { fail rt_err("state index out of bounds") }
+                stack[sbase + sp] = voice.state[i]
+                sp += 1
+            },
+            .StoreStateAt(base, len) => {
+                sp -= 1
+                let val = stack[sbase + sp]
+                sp -= 1
+                let x = stack[sbase + sp]
+                if !std.f64.is_finite(x) || x != std.f64.floor(x) || x < 0.0 || x >= len.to_f64() {
+                    fail rt_err("DSP state array index out of bounds")
+                }
+                let i = base + x.to_u64()
+                if i >= voice.state.len() { fail rt_err("state index out of bounds") }
+                voice.state[i] = val
+            },
+            .LoadParam(idx) => {
+                stack[sbase + sp] = params[idx]
+                sp += 1
+            },
+            .LoadVoice(field) => {
+                stack[sbase + sp] = voice_field(voice, field, sr, bpm, controls)
+                sp += 1
+            },
+            .LoadCtx(field) => {
+                let val: f64 = if field == CTX_SR { sr }
+                    else if field == CTX_BPM { bpm }
+                    else if field == CTX_SIDECHAIN_L { side_l }
+                    else if field == CTX_SIDECHAIN_R { side_r }
+                    else { 0.0 }
+                stack[sbase + sp] = val
+                sp += 1
+            },
+            .LoadInL => {
+                stack[sbase + sp] = in_l
+                sp += 1
+            },
+            .LoadInR => {
+                stack[sbase + sp] = in_r
+                sp += 1
+            },
+            .Add => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                stack[sbase + sp] = stack[sbase + sp] + b
+                sp += 1
+            },
+            .Sub => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                stack[sbase + sp] = stack[sbase + sp] - b
+                sp += 1
+            },
+            .Mul => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                stack[sbase + sp] = stack[sbase + sp] * b
+                sp += 1
+            },
+            .Div => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                stack[sbase + sp] = stack[sbase + sp] / b
+                sp += 1
+            },
+            .Mod => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                stack[sbase + sp] = js_rem(stack[sbase + sp], b)
+                sp += 1
+            },
+            .Pow => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                stack[sbase + sp] = js_pow(stack[sbase + sp], b)
+                sp += 1
+            },
+            .Neg => {
+                stack[sbase + sp - 1] = -stack[sbase + sp - 1]
+            },
+            .Not => {
+                let a = stack[sbase + sp - 1]
+                stack[sbase + sp - 1] = if a == 0.0 { 1.0 } else { 0.0 }
+            },
+            .Lt => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                let a = stack[sbase + sp]
+                stack[sbase + sp] = if a < b { 1.0 } else { 0.0 }
+                sp += 1
+            },
+            .Le => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                let a = stack[sbase + sp]
+                stack[sbase + sp] = if a <= b { 1.0 } else { 0.0 }
+                sp += 1
+            },
+            .Gt => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                let a = stack[sbase + sp]
+                stack[sbase + sp] = if a > b { 1.0 } else { 0.0 }
+                sp += 1
+            },
+            .Ge => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                let a = stack[sbase + sp]
+                stack[sbase + sp] = if a >= b { 1.0 } else { 0.0 }
+                sp += 1
+            },
+            .Eq => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                let a = stack[sbase + sp]
+                stack[sbase + sp] = if a == b { 1.0 } else { 0.0 }
+                sp += 1
+            },
+            .Ne => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                let a = stack[sbase + sp]
+                stack[sbase + sp] = if a != b { 1.0 } else { 0.0 }
+                sp += 1
+            },
+            .StrictEq => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                let a = stack[sbase + sp]
+                stack[sbase + sp] = if a == b { 1.0 } else { 0.0 }
+                sp += 1
+            },
+            .StrictNe => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                let a = stack[sbase + sp]
+                stack[sbase + sp] = if a != b { 1.0 } else { 0.0 }
+                sp += 1
+            },
+            .Jump(target) => {
+                if target > code_len { fail rt_err("jump target out of bounds") }
+                pc = target
+            },
+            .JumpIfFalse(target) => {
+                if sp == 0 { fail rt_err("DSP stack underflow") }
+                sp -= 1
+                let cond = stack[sbase + sp]
+                if target > code_len { fail rt_err("jump target out of bounds") }
+                if !(cond != 0.0) { pc = target }
+            },
+            .JumpIfTrue(target) => {
+                if sp == 0 { fail rt_err("DSP stack underflow") }
+                sp -= 1
+                let cond = stack[sbase + sp]
+                if target > code_len { fail rt_err("jump target out of bounds") }
+                if cond != 0.0 { pc = target }
+            },
+            .CallHelper(idx) => {
+                if idx >= program.functions.len() { fail rt_err("invalid DSP function index") }
+                let pcnt = program.functions[idx].param_count
+                if sp < pcnt { fail rt_err("DSP stack underflow") }
+                let child_base = sbase + sp - pcnt
+                sp -= pcnt
+                let res = eval_function(program, idx, child_base, params, mut voice, sr, bpm, in_l, in_r, side_l, side_r, controls, mut budget, mut stack, mut slots, depth + 1)?
+                stack[sbase + sp] = res.value
+                sp += 1
+            },
+            .CallMath(id) => {
+                if id == MATH_POW || id == MATH_MIN || id == MATH_MAX {
+                    sp -= 1
+                    let b = stack[sbase + sp]
+                    sp -= 1
+                    let a = stack[sbase + sp]
+                    stack[sbase + sp] = math_apply(id, a, b)
+                    sp += 1
+                } else {
+                    let a = stack[sbase + sp - 1]
+                    stack[sbase + sp - 1] = math_apply(id, a, 0.0)
+                }
+            },
+            .CallBuiltin(id) => {
+                if id == BUILTIN_FRACT {
+                    let x = stack[sbase + sp - 1]
+                    stack[sbase + sp - 1] = x - std.f64.floor(x)
+                } else if id == BUILTIN_CLAMP {
+                    sp -= 1
+                    let hi = stack[sbase + sp]
+                    sp -= 1
+                    let lo = stack[sbase + sp]
+                    sp -= 1
+                    let x = stack[sbase + sp]
+                    let t = std.f64.maximum(x, lo)
+                    stack[sbase + sp] = std.f64.minimum(t, hi)
+                    sp += 1
+                } else if id == BUILTIN_SAW || id == BUILTIN_SQUARE || id == BUILTIN_TRI {
+                    sp -= 1
+                    let dt = stack[sbase + sp]
+                    sp -= 1
+                    let ph = stack[sbase + sp]
+                    stack[sbase + sp] = osc_apply(id, ph, dt)
+                    sp += 1
+                } else if id == BUILTIN_NOISE || id == BUILTIN_WHITE_NOISE {
+                    let seed = (voice.noise * 1664525 + 1013904223) % 4294967296
+                    voice.noise = seed
+                    let x = ((seed >> 1).to_f64() / (if id == BUILTIN_WHITE_NOISE { 1073741824.0 } else { 2147483648.0 })) - 1.0
+                    stack[sbase + sp] = x
+                    sp += 1
+                } else if id == BUILTIN_ADSR || id == BUILTIN_EXP_ADSR {
+                    sp -= 1
+                    let r = stack[sbase + sp]
+                    sp -= 1
+                    let sus = stack[sbase + sp]
+                    sp -= 1
+                    let d = stack[sbase + sp]
+                    sp -= 1
+                    let a = stack[sbase + sp]
+                    voice.release = r
+                    let val: f64 = if id == BUILTIN_ADSR {
+                        adsr_env(voice.age, voice.duration, a, d, sus, r)
+                    } else {
+                        exp_adsr_env(voice.age, voice.duration, a, d, sus, r)
+                    }
+                    stack[sbase + sp] = val
+                    sp += 1
+                } else if id == BUILTIN_PINK_NOISE {
+                    let seed = (voice.noise * 1664525 + 1013904223) % 4294967296
+                    voice.noise = seed
+                    let w = ((seed >> 1).to_f64() / 1073741824.0) - 1.0
+                    let poles: [f64; 6] = [0.99886, 0.99332, 0.969, 0.8665, 0.55, -0.7616]
+                    let inputs: [f64; 6] = [0.0555179, 0.0750759, 0.153852, 0.3104856, 0.5329522, -0.016898]
+                    let sum: f64 = 0.0
+                    for k in 0..6 {
+                        let nv = poles[k] * voice.pink[k] + w * inputs[k]
+                        voice.pink[k] = nv
+                        sum += nv
+                    }
+                    sum += voice.pink[6]
+                    sum += w * 0.5362
+                    let out = sum * 0.25
+                    voice.pink[6] = w * 0.115926
+                    stack[sbase + sp] = out
+                    sp += 1
+                } else {
+                    fail rt_err("unsupported DSP builtin")
+                }
+            },
+            .CallModel(model, didx) => {
+                let count: u64 = if model == MODEL_REFLECT { 2 } else if model == MODEL_COUPLED_BODY { 7 } else if model == MODEL_RESONATE { 3 } else { 4 }
+                let cargs: [f64; 8] = [0.0; 8]
+                let k = count
+                while k > 0 {
+                    k -= 1
+                    sp -= 1
+                    cargs[k] = stack[sbase + sp]
+                }
+                let out = model_apply(mut voice, model, didx, cargs[0..count], sr)?
+                stack[sbase + sp] = out
+                sp += 1
+            },
+            .ReadDelay(idx) => {
+                let s = stack[sbase + sp - 1]
+                stack[sbase + sp - 1] = read_delay(voice, idx, s)?
+            },
+            .WriteDelay(idx) => {
+                let x = stack[sbase + sp - 1]
+                write_delay(mut voice, idx, x)?
+            },
+            .ReadTable(idx) => {
+                if idx >= program.tables.len() { fail rt_err("table index out of bounds") }
+                let phase = stack[sbase + sp - 1]
+                let tbl = program.tables[idx]
+                stack[sbase + sp - 1] = read_table(tbl, -1.0, phase)
+            },
+            .ReadTable2D(idx) => {
+                if idx >= program.tables.len() { fail rt_err("table index out of bounds") }
+                sp -= 1
+                let phase = stack[sbase + sp]
+                sp -= 1
+                let morph = stack[sbase + sp]
+                let tbl = program.tables[idx]
+                stack[sbase + sp] = read_table(tbl, morph, phase)
+                sp += 1
+            },
+            .BinLoads(pa, pb) => {
+                let op = pa >> 60
+                let a = load_source(pa & LOAD_MASK, slots, lbase, params, voice, sr, bpm, in_l, in_r, side_l, side_r, controls)
+                let b = load_source(pb, slots, lbase, params, voice, sr, bpm, in_l, in_r, side_l, side_r, controls)
+                stack[sbase + sp] = bin_apply(op, a, b)
+                sp += 1
+            },
+            .LoadConstOp(pa, c) => {
+                let op = pa >> 60
+                let a = load_source(pa & LOAD_MASK, slots, lbase, params, voice, sr, bpm, in_l, in_r, side_l, side_r, controls)
+                stack[sbase + sp] = bin_apply(op, a, c)
+                sp += 1
+            },
+            .TopConstOp(c, op) => {
+                let a = stack[sbase + sp - 1]
+                stack[sbase + sp - 1] = bin_apply(op, a, c)
+            },
+            .Return => {
+                if sp == 0 { fail rt_err("DSP stack underflow") }
+                sp -= 1
+                let x = stack[sbase + sp]
+                return EvalResult { value: x, left: x, right: x, is_pair: false }
+            },
+            .ReturnPair => {
+                if sp < 2 { fail rt_err("DSP stack underflow") }
+                sp -= 1
+                let r = stack[sbase + sp]
+                sp -= 1
+                let l = stack[sbase + sp]
+                return EvalResult { value: l, left: l, right: r, is_pair: true }
+            },
+            .Pop => {
+                sp -= 1
+            },
+            .Dup => {
+                if sp == 0 { fail rt_err("DSP stack underflow") }
+                stack[sbase + sp] = stack[sbase + sp - 1]
+                sp += 1
+            },
+        }
+    }
+    EvalResult { value: 0.0, left: 0.0, right: 0.0, is_pair: false }
+}

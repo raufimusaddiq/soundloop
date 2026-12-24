@@ -1,0 +1,47 @@
+namespace no_comments
+
+test "rejects line and documentation comments" {
+    assert comment_offset("// note") == .Some(0)
+    assert comment_offset("   /// doc\npub fn f() {}") == .Some(3)
+    assert comment_offset("let a = 1 // inline") == .Some(10)
+    assert comment_offset("/* block */") == .Some(0)
+    assert comment_offset("let a = 1\r\n// note") == .Some(11)
+}
+
+test "division and quoted characters" {
+    assert comment_offset("let q = a / b\nq /= 2") == .None
+    assert comment_offset("let q = a / b // trailing") == .Some(14)
+    assert comment_offset(r#"let dq = '"' // after char"#) == .Some(13)
+    assert comment_offset(r#"let escape = '\'' // comment"#) == .Some(18)
+}
+
+test "escaped strings and embedded script text" {
+    assert comment_offset(r#"let url = "https://example.com/a/*b*/""#) == .None
+    assert comment_offset(r#"let s = "escaped quote \" // inside""#) == .None
+    assert comment_offset(r#"let b = b"\" // bytes""#) == .None
+    assert comment_offset(r#"let c = c"// path""#) == .None
+    assert comment_offset("let s = \"\"\"\nconst url = \"https://x\"; // embedded JS\n\"\"\"") == .None
+    assert comment_offset("\"\"\"\n// script\n\"\"\" // after") == .Some(18)
+}
+
+test "raw strings use the matching hash count" {
+    assert comment_offset(r###"let s = r##"contains "# and // and /*"##"###) == .None
+    assert comment_offset(r##"r#"//"# // after"##) == .Some(8)
+    assert comment_offset(r#"r"raw\" // after"#) == .Some(8)
+}
+
+test "interpolation distinguishes expressions from literal text" {
+    assert comment_offset(r#"let s = "${"https://x"} // literal""#) == .None
+    assert comment_offset(r##"let s = "${f(r#"//"#)} // literal""##) == .None
+    assert comment_offset(r#"let s = "$${a // literal}""#) == .None
+    assert comment_offset(r#"let s = "${"ok //"}" // after"#) == .Some(21)
+    assert comment_offset(r#"let s = "${a // forbidden}" "#) == .Some(13)
+    assert comment_offset(r#"let s = "${a /* forbidden */}" "#) == .Some(13)
+}
+
+test "positions after LF CRLF and CR" {
+    assert location("a\nb", 2) == "2:1"
+    assert location("a\r\nb", 3) == "2:1"
+    assert location("a\rb", 2) == "2:1"
+    assert location("a\r\n  b", 5) == "2:3"
+}

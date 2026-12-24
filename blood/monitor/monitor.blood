@@ -1,0 +1,1173 @@
+namespace monitor
+
+const MAX_SLOTS: i64 = 8
+const MAX_CH: i64 = 8
+const FADE_FRAMES: i64 = 128
+const LINE_MAX: u64 = 16382
+const MAX_PUMP_FRAMES: i64 = 172800000
+const STREAM_CAP_DEFAULT: i64 = 4096
+const STREAM_CAP_MIN: i64 = 256
+const STREAM_CAP_MAX: i64 = 524288
+
+@derive(Eq, Copy, Show)
+pub enum Error {
+    InvalidJson
+    LineTooLong
+    MissingCmd
+    NotInitialized
+    AlreadyInitialized
+    InitRange
+    BadDevice
+    NoBackend
+    LoadArgs
+    SlotBusy
+    CannotRead
+    WavBad
+    WavNoData
+    WavUnsupported
+    WavRate
+    WavChannels
+    TooManyChannels
+    StreamCapacityRange
+    StreamCapacityPow2
+    StreamPushPath
+    StreamNotOpen
+    StreamPushAlign
+    StreamPushTooBig
+    StreamRingFull
+    PumpOffline
+    PumpRange
+    CannotOpenOut
+    WriteOut
+    SeekFrame
+    LoopArgs
+    SwapSlot
+    GainRange
+    MuteOn
+    StallUs
+    UnknownCmd
+    NoAudioLoaded
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        Error.InvalidJson => "invalid JSON command"
+        Error.LineTooLong => "command line too long"
+        Error.MissingCmd => "missing cmd"
+        Error.NotInitialized => "not initialized"
+        Error.AlreadyInitialized => "already initialized"
+        Error.InitRange => "init needs sampleRate 8000..384000, channels 1..2, bufferFrames 16..8192"
+        Error.BadDevice => "device must be default, null or offline"
+        Error.NoBackend => "no audio backend available"
+        Error.LoadArgs => "load needs slot, wavPath|shmPath, barFrames > 0"
+        Error.SlotBusy => "slot busy (active, fading or pending): load into another slot"
+        Error.CannotRead => "cannot read file"
+        Error.WavBad => "not a RIFF/WAVE file"
+        Error.WavNoData => "WAV has no fmt/data"
+        Error.WavUnsupported => "unsupported WAV sample format"
+        Error.WavRate => "WAV sampleRate differs from init sampleRate"
+        Error.WavChannels => "WAV channel count incompatible with init channels"
+        Error.TooManyChannels => "too many WAV channels"
+        Error.StreamCapacityRange => "stream capacity must be 256..524288"
+        Error.StreamCapacityPow2 => "stream capacity must be a power of two"
+        Error.StreamPushPath => "stream_push needs path"
+        Error.StreamNotOpen => "stream not open"
+        Error.StreamPushAlign => "stream_push needs whole interleaved float32 frames"
+        Error.StreamPushTooBig => "stream_push larger than the stream capacity"
+        Error.StreamRingFull => "stream ring full"
+        Error.PumpOffline => "pump needs device offline"
+        Error.PumpRange => "pump needs frames 1..172800000"
+        Error.CannotOpenOut => "cannot open out file"
+        Error.WriteOut => "cannot write out file"
+        Error.SeekFrame => "seek needs integer frame >= 0"
+        Error.LoopArgs => "loop needs startFrame < endFrame and enabled"
+        Error.SwapSlot => "swap needs a loaded slot"
+        Error.GainRange => "gain needs db in -120..12"
+        Error.MuteOn => "mute needs on"
+        Error.StallUs => "stall needs us"
+        Error.UnknownCmd => "unknown cmd"
+        Error.NoAudioLoaded => "no audio loaded"
+    }
+}
+
+pub struct Reply {
+    pub ok: bool
+    pub quit: bool
+    pub error: Option<Error>
+    pub json: str
+}
+
+priv fn error_reply(e: Error) -> Reply {
+    Reply { ok: false, quit: false, error: .Some(e), json: "{\"ok\":false,\"error\":\"${e.message()}\"}" }
+}
+
+priv fn ok_reply(json: str) -> Reply {
+    Reply { ok: true, quit: false, error: .None, json: json.clone() }
+}
+
+priv struct Slot {
+    loaded: bool
+    frames: i64
+    barFrames: f64
+    bars: i64
+    data: Vec<f32>
+}
+
+priv struct Stream {
+    on: bool
+    ring: Vec<f32>
+    cap: u64
+    head: u64
+    tail: u64
+}
+
+pub struct Engine {
+    priv inited: bool
+    priv offline: bool
+    priv sr: i64
+    priv ch: i64
+    priv buf: i64
+    priv backend: str
+    priv force_null: bool
+    priv last_ns: u64
+    priv partial: u64
+    priv fraction: u64
+    priv gain_db: f64
+    priv muted: bool
+    priv slots: Vec<Slot>
+    priv stream: Stream
+    priv frame: i64
+    priv playing: bool
+    priv active: i64
+    priv pend: i64
+    priv pend_armed: bool
+    priv pend_at: i64
+    priv loop_on: bool
+    priv loop_s: i64
+    priv loop_e: i64
+    priv gain_t: f64
+    priv gain_c: f64
+    priv fade_n: i64
+    priv g_on: bool
+    priv g_slot: i64
+    priv g_n: i64
+    priv g_pos: i64
+    priv g_g0: f64
+    priv swaps: i64
+    priv loops: i64
+    priv underruns: u64
+    priv str_underruns: u64
+    priv str_pushed: u64
+    priv str_consumed: u64
+    priv stall_us: i64
+}
+
+pub fn Engine.new(force_null: bool) -> Engine {
+    let slots: Vec<Slot> = Vec.with_capacity<Slot>(8)
+    for _ in 0..8 {
+        slots.push(Slot { loaded: false, frames: 0, barFrames: 0.0, bars: 0, data: Vec.new<f32>() })
+    }
+    Engine {
+        inited: false,
+        offline: false,
+        sr: 0,
+        ch: 0,
+        buf: 0,
+        backend: "none",
+        force_null,
+        last_ns: 0,
+        partial: 0,
+        fraction: 0,
+        gain_db: 0.0,
+        muted: false,
+        slots,
+        stream: Stream { on: false, ring: Vec.new<f32>(), cap: 0, head: 0, tail: 0 },
+        frame: 0,
+        playing: false,
+        active: -1,
+        pend: -1,
+        pend_armed: false,
+        pend_at: 0,
+        loop_on: false,
+        loop_s: 0,
+        loop_e: 0,
+        gain_t: 0.0,
+        gain_c: 0.0,
+        fade_n: 0,
+        g_on: false,
+        g_slot: -1,
+        g_n: 0,
+        g_pos: 0,
+        g_g0: 0.0,
+        swaps: 0,
+        loops: 0,
+        underruns: 0,
+        str_underruns: 0,
+        str_pushed: 0,
+        str_consumed: 0,
+        stall_us: 0,
+    }
+}
+
+priv fn parse_command(line: str) -> Result<std.json.Value, Error> {
+    let root: std.json.Value = try { std.json.Value.parse(line)? } catch {
+        std.json.Bad { .. } => return .Err(Error.InvalidJson),
+    }
+    match root {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            if n > 12u64 { return .Err(Error.InvalidJson) }
+            for i in 0..n {
+                if keys.get(i).len() >= 24u64 { return .Err(Error.InvalidJson) }
+                let v: std.json.Value = values.get(i).clone()
+                match v {
+                    .Null | .Object { .. } | .List { .. } => return .Err(Error.InvalidJson),
+                    _ => {}
+                }
+            }
+            .Ok(move root)
+        }
+        _ => .Err(Error.InvalidJson),
+    }
+}
+
+priv fn get_str(root: std.json.Value, key: str) -> Option<str> {
+    match root {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) == key {
+                    let v: std.json.Value = values.get(i).clone()
+                    if v is .Str {
+                        let .Some(s) = v.as_str() else { return .None }
+                        return .Some(s)
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn get_bool(root: std.json.Value, key: str) -> Option<bool> {
+    match root {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) == key {
+                    let v: std.json.Value = values.get(i).clone()
+                    if v is .Bool {
+                        let .Some(b) = v.as_bool() else { return .None }
+                        return .Some(b)
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn get_num(root: std.json.Value, key: str) -> Option<f64> {
+    match root {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) == key {
+                    let v: std.json.Value = values.get(i).clone()
+                    if v is .Number {
+                        let .Some(x) = v.as_f64() else { return .None }
+                        return .Some(x)
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn int_in_range(x: f64, lo: i64, hi: i64) -> Option<i64> {
+    if !std.f64.is_finite(x) { return .None }
+    if x != std.f64.floor(x) { return .None }
+    if x < lo.to_f64() || x > hi.to_f64() { return .None }
+    .Some(x.to_i64())
+}
+
+priv fn need_int(root: std.json.Value, key: str, lo: i64, hi: i64) -> Option<i64> {
+    match get_num(root, key) {
+        .Some(x) => int_in_range(x, lo, hi)
+        .None => .None
+    }
+}
+
+priv fn push_bool(mut out: str, v: bool) {
+    out.push(if v { "true" } else { "false" })
+}
+
+priv fn busy_mask(e: Engine) -> u64 {
+    let m: u64 = 0
+    if e.active >= 0 && e.active < MAX_SLOTS { m |= 1u64 << e.active.to_u64() }
+    if e.pend >= 0 && e.pend < MAX_SLOTS { m |= 1u64 << e.pend.to_u64() }
+    if e.g_on && e.g_slot >= 0 && e.g_slot < MAX_SLOTS { m |= 1u64 << e.g_slot.to_u64() }
+    m
+}
+
+priv fn status_json(e: Engine, pump: Option<(f64, f64)>) -> str {
+    let out: str = std.text.with_capacity(512)
+    out.push("{\"ok\":true,\"frame\":")
+    out.push_i64(e.frame)
+    out.push(",\"playing\":")
+    push_bool(mut out, e.playing)
+    out.push(",\"underruns\":")
+    out.push_u64(e.underruns)
+    out.push(",\"activeSlot\":")
+    out.push_i64(e.active)
+    out.push(",\"pendingSlot\":")
+    out.push_i64(e.pend)
+    out.push(",\"swapCount\":")
+    out.push_u64(e.swaps.to_u64())
+    out.push(",\"loops\":")
+    out.push_u64(e.loops.to_u64())
+    out.push(",\"busyMask\":")
+    out.push_u64(busy_mask(e))
+    out.push(",\"gainDb\":")
+    out.push_f64(e.gain_db, 3u8)
+    out.push(",\"muted\":")
+    push_bool(mut out, e.muted)
+    out.push(",\"loop\":{\"startFrame\":")
+    out.push_i64(e.loop_s)
+    out.push(",\"endFrame\":")
+    out.push_i64(e.loop_e)
+    out.push(",\"enabled\":")
+    push_bool(mut out, e.loop_on)
+    out.push("},\"sampleRate\":")
+    out.push_i64(e.sr)
+    out.push(",\"channels\":")
+    out.push_i64(e.ch)
+    out.push(",\"bufferFrames\":")
+    out.push_i64(e.buf)
+    out.push(",\"device\":\"")
+    out.push(e.backend)
+    out.push("\",\"stream\":{\"on\":")
+    push_bool(mut out, e.stream.on)
+    out.push(",\"queued\":")
+    out.push_u64(e.stream.head - e.stream.tail)
+    out.push(",\"capacity\":")
+    out.push_u64(e.stream.cap)
+    out.push(",\"underruns\":")
+    out.push_u64(e.str_underruns)
+    out.push(",\"pushed\":")
+    out.push_u64(e.str_pushed)
+    out.push(",\"consumed\":")
+    out.push_u64(e.str_consumed)
+    out.push("},\"slots\":[")
+    for i in 0..MAX_SLOTS {
+        if i > 0 { out.push_byte(',') }
+        if e.slots[i.to_u64()].loaded {
+            out.push_i64(e.slots[i.to_u64()].frames)
+        } else {
+            out.push("-1")
+        }
+    }
+    out.push_byte(']')
+    match pump {
+        .Some((peak, step)) => {
+            out.push(",\"peak\":")
+            out.push_f64(peak, 6u8)
+            out.push(",\"maxStep\":")
+            out.push_f64(step, 6u8)
+        }
+        .None => {}
+    }
+    out.push_byte('}')
+    out
+}
+
+priv fn main_gain(e: Engine) -> f64 {
+    if e.fade_n >= FADE_FRAMES { 1.0 } else { e.fade_n.to_f64() / FADE_FRAMES.to_f64() }
+}
+
+priv fn slot_at(e: Engine, slot: i64, pos: i64, c: i64) -> f32 {
+    if slot < 0 || slot >= MAX_SLOTS || pos < 0 { return 0.0f32 }
+    let s = e.slots[slot.to_u64()]
+    if !s.loaded || pos >= s.frames { return 0.0f32 }
+    let idx: u64 = pos.to_u64() * e.ch.to_u64() + c.to_u64()
+    if idx < s.data.len() { s.data[idx] } else { 0.0f32 }
+}
+
+priv fn sync_gain(mut e: Engine) {
+    e.gain_t = if e.muted { 0.0 } else { signal.db(e.gain_db) }
+}
+
+priv fn start_ghost(mut e: Engine, slot: i64, pos: i64) {
+    if slot < 0 || !e.playing { return }
+    e.g_on = true
+    e.g_slot = slot
+    e.g_pos = pos
+    e.g_n = 0
+    e.g_g0 = main_gain(e)
+}
+
+priv fn do_swap(mut e: Engine) {
+    let old: i64 = e.active
+    if old != e.pend { start_ghost(mut e, old, e.frame) }
+    e.active = e.pend
+    e.pend = -1
+    e.pend_armed = false
+    e.fade_n = 0
+    e.swaps += 1
+}
+
+priv fn apply_swap(mut e: Engine, slot: i64, flag: i64) {
+    if slot == e.active { return }
+    e.pend = slot
+    if (flag & 1) == 0 || !e.playing {
+        do_swap(mut e)
+        if (flag & 2) != 0 { e.swaps -= 1 }
+        return
+    }
+    let base_slot: i64 = if e.active >= 0 { e.active } else { slot }
+    let bf: f64 = e.slots[base_slot.to_u64()].barFrames
+    let at: i64 = if bf > 0.0 {
+        std.f64.ceil(e.frame.to_f64() / bf - 1e-9).to_i64()
+    } else {
+        e.frame
+    }
+    e.pend_at = if bf > 0.0 {
+        std.f64.floor(at.to_f64() * bf + 0.5).to_i64()
+    } else {
+        e.frame
+    }
+    if e.pend_at <= e.frame {
+        do_swap(mut e)
+    } else {
+        e.pend_armed = true
+    }
+}
+
+priv fn decode_shm(raw: Vec<u8>, ch: i64) -> Vec<f32> {
+    let stride: u64 = 4u64 * ch.to_u64()
+    let frames: u64 = if stride == 0 { 0 } else { raw.len() / stride }
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames * ch.to_u64())
+    let bytes: [u8] = raw.view_of()
+    for f in 0..frames {
+        for c in 0..ch.to_u64() {
+            let at: u64 = f * stride + c * 4u64
+            let bits: u32 = std.bytes.load_u32_le(bytes, at)
+            out.push(std.f32.from_bits(bits))
+        }
+    }
+    out
+}
+
+priv fn wav_tag(data: [u8], o: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    data[o] == a && data[o + 1u64] == b && data[o + 2u64] == c && data[o + 3u64] == d
+}
+
+priv fn wav_guid_ok(data: [u8], o: u64) -> bool {
+    let want: [u8; 14] = [0x00u8, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71]
+    for i in 0..14u64 {
+        if data[o + i] != want[i] { return false }
+    }
+    true
+}
+
+priv fn wav_sample(data: [u8], at: u64, fmt: u16, bits: u64) -> f32 {
+    if fmt == 3u16 {
+        if bits == 64u64 {
+            std.f64.from_bits(std.bytes.load_u64_le(data, at)).to_f32()
+        } else {
+            std.f32.from_bits(std.bytes.load_u32_le(data, at))
+        }
+    } else if bits == 8u64 {
+        ((data[at].to_f64() - 128.0) / 128.0).to_f32()
+    } else if bits == 16u64 {
+        (std.bytes.load_u16_le(data, at).to_i16().to_f64() / 32768.0).to_f32()
+    } else if bits == 24u64 {
+        let raw24: u32 = std.bytes.load_u24_le(data, at)
+        let v: i32 = if (raw24 & 0x800000u32) != 0u32 {
+            raw24.to_i32() - 0x1000000
+        } else {
+            raw24.to_i32()
+        }
+        (v.to_f64() / 8388608.0).to_f32()
+    } else {
+        (std.bytes.load_u32_le(data, at).to_i32().to_f64() / 2147483648.0).to_f32()
+    }
+}
+
+priv fn decode_wav(raw: Vec<u8>, sr: i64, ch: i64) -> Result<Vec<f32>, Error> {
+    let data: [u8] = raw.view_of()
+    let len: u64 = data.len()
+    if len < 12u64 || !wav_tag(data, 0u64, 'R', 'I', 'F', 'F') || !wav_tag(data, 8u64, 'W', 'A', 'V', 'E') {
+        return .Err(Error.WavBad)
+    }
+    let have_fmt: bool = false
+    let have_data: bool = false
+    let fmt: u16 = 0u16
+    let wch: u64 = 0u64
+    let rate: u64 = 0u64
+    let align: u64 = 0u64
+    let bits: u64 = 0u64
+    let data_off: u64 = 0u64
+    let data_len: u64 = 0u64
+    let o: u64 = 12u64
+    while o + 8u64 <= len {
+        let declared: u64 = std.bytes.load_u32_le(data, o + 4u64).to_u64()
+        let avail: u64 = len - o - 8u64
+        let size: u64 = if declared > avail { avail } else { declared }
+        if wav_tag(data, o, 'f', 'm', 't', ' ') && have_fmt {
+            return .Err(Error.WavUnsupported)
+        }
+        if wav_tag(data, o, 'f', 'm', 't', ' ') && size >= 16u64 {
+            fmt = std.bytes.load_u16_le(data, o + 8u64)
+            wch = std.bytes.load_u16_le(data, o + 10u64).to_u64()
+            rate = std.bytes.load_u32_le(data, o + 12u64).to_u64()
+            align = std.bytes.load_u16_le(data, o + 20u64).to_u64()
+            bits = std.bytes.load_u16_le(data, o + 22u64).to_u64()
+            if fmt == 0xfffeu16 {
+                if size < 40u64 || std.bytes.load_u16_le(data, o + 24u64) < 22u16 || !wav_guid_ok(data, o + 34u64) {
+                    return .Err(Error.WavUnsupported)
+                }
+                fmt = std.bytes.load_u16_le(data, o + 32u64)
+            }
+            have_fmt = true
+        } else if wav_tag(data, o, 'd', 'a', 't', 'a') {
+            data_off = o + 8u64
+            data_len = size
+            have_data = true
+            break
+        }
+        o += 8u64 + size + (size & 1u64)
+    }
+    if !have_fmt || !have_data || wch == 0u64 {
+        return .Err(Error.WavNoData)
+    }
+    if (fmt != 1u16 && fmt != 3u16) || (bits % 8u64) != 0u64 || bits < 8u64 || bits > 64u64 {
+        return .Err(Error.WavUnsupported)
+    }
+    if (fmt == 3u16 && bits != 32u64 && bits != 64u64) || (fmt == 1u16 && bits > 32u64) {
+        return .Err(Error.WavUnsupported)
+    }
+    if align != (wch * bits) / 8u64 {
+        return .Err(Error.WavUnsupported)
+    }
+    if rate != sr.to_u64() { return .Err(Error.WavRate) }
+    if wch != ch.to_u64() && wch != 1u64 && ch != 1 { return .Err(Error.WavChannels) }
+    if wch > 32u64 { return .Err(Error.TooManyChannels) }
+    let step: u64 = bits / 8u64
+    let frame_bytes: u64 = step * wch
+    let frames: u64 = if frame_bytes == 0u64 { 0u64 } else { data_len / frame_bytes }
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames * ch.to_u64())
+    for f in 0..frames {
+        for c in 0..ch.to_u64() {
+            let x: f32 = if wch == 1u64 {
+                wav_sample(data, data_off + f * frame_bytes, fmt, bits)
+            } else if wch == ch.to_u64() {
+                wav_sample(data, data_off + f * frame_bytes + c * step, fmt, bits)
+            } else {
+                let l: f32 = wav_sample(data, data_off + f * frame_bytes, fmt, bits)
+                let r: f32 = wav_sample(data, data_off + f * frame_bytes + step, fmt, bits)
+                (l + r) * 0.5f32
+            }
+            out.push(x)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn fs_read(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn cmd_init(mut e: Engine, root: std.json.Value) -> Reply needs { std.sys.Clock } {
+    if e.inited { return error_reply(Error.AlreadyInitialized) }
+    let .Some(sr) = need_int(root, "sampleRate", 8000, 384000) else { return error_reply(Error.InitRange) }
+    let .Some(ch) = need_int(root, "channels", 1, 2) else { return error_reply(Error.InitRange) }
+    let .Some(buf) = need_int(root, "bufferFrames", 16, 8192) else { return error_reply(Error.InitRange) }
+    let dev: str = get_str(root, "device") ?? "default"
+    let want: str = if e.force_null { "null" } else { dev }
+    if want != "default" && want != "null" && want != "offline" {
+        return error_reply(Error.BadDevice)
+    }
+    if want == "default" { return error_reply(Error.NoBackend) }
+    e.sr = sr
+    e.ch = ch
+    e.buf = buf
+    e.offline = want == "offline"
+    e.backend = want
+    e.last_ns = std.sys.Clock.now()
+    e.inited = true
+    e.active = -1
+    e.pend = -1
+    e.pend_armed = false
+    e.playing = false
+    e.gain_c = 1.0
+    e.gain_t = 1.0
+    sync_gain(mut e)
+    ok_reply(status_json(e, .None))
+}
+
+priv fn cmd_load(mut e: Engine, root: std.json.Value) -> Reply needs { std.sys.Fs } {
+    let .Some(slot) = need_int(root, "slot", 0, MAX_SLOTS - 1) else { return error_reply(Error.LoadArgs) }
+    let wav_path: Option<str> = get_str(root, "wavPath")
+    let shm_path: Option<str> = get_str(root, "shmPath")
+    if wav_path is .None && shm_path is .None { return error_reply(Error.LoadArgs) }
+    let .Some(bf) = get_num(root, "barFrames") else { return error_reply(Error.LoadArgs) }
+    if !(bf > 0.0) { return error_reply(Error.LoadArgs) }
+    let bars: i64 = need_int(root, "bars", 1, 1048576) ?? 0
+    if (busy_mask(e) & (1u64 << slot.to_u64())) != 0u64 { return error_reply(Error.SlotBusy) }
+    let data_res: Result<Vec<f32>, Error> = if wav_path is .Some(p) {
+        let raw: Vec<u8> = match fs_read(p) {
+            .Some(v) => v,
+            .None => return error_reply(Error.CannotRead),
+        }
+        decode_wav(raw, e.sr, e.ch)
+    } else {
+        let .Some(sp) = shm_path else { return error_reply(Error.LoadArgs) }
+        let raw: Vec<u8> = match fs_read(sp) {
+            .Some(v) => v,
+            .None => return error_reply(Error.CannotRead),
+        }
+        Result.Ok(decode_shm(raw, e.ch))
+    }
+    let data: Vec<f32> = match data_res {
+        .Ok(v) => v,
+        .Err(err) => return error_reply(err),
+    }
+    let frames: i64 = (data.len() / e.ch.to_u64()).to_i64()
+    e.slots[slot.to_u64()] = Slot { loaded: true, frames, barFrames: bf, bars, data }
+    if e.active < 0 { apply_swap(mut e, slot, 2) }
+    sync_gain(mut e)
+    ok_reply(status_json(e, .None))
+}
+
+priv fn cmd_stream_open(mut e: Engine, root: std.json.Value) -> Reply {
+    let cap: i64 = STREAM_CAP_DEFAULT
+    match get_num(root, "capacity") {
+        .Some(x) => {
+            let .Some(v) = int_in_range(x, STREAM_CAP_MIN, STREAM_CAP_MAX) else {
+                return error_reply(Error.StreamCapacityRange)
+            }
+            cap = v
+        }
+        .None => {}
+    }
+    if (cap & (cap - 1)) != 0 { return error_reply(Error.StreamCapacityPow2) }
+    let n: u64 = cap.to_u64() * e.ch.to_u64()
+    let ring: Vec<f32> = [0.0f32 for _ in 0..n]
+    e.stream.ring = ring
+    e.stream.cap = cap.to_u64()
+    e.stream.head = 0
+    e.stream.tail = 0
+    e.stream.on = true
+    e.frame = 0
+    e.pend = -1
+    e.pend_armed = false
+    e.g_on = false
+    sync_gain(mut e)
+    ok_reply(status_json(e, .None))
+}
+
+priv fn cmd_stream_push(mut e: Engine, root: std.json.Value) -> Reply needs { std.sys.Fs } {
+    let .Some(path) = get_str(root, "path") else { return error_reply(Error.StreamPushPath) }
+    if !e.stream.on { return error_reply(Error.StreamNotOpen) }
+    let raw: Vec<u8> = match fs_read(path) {
+        .Some(v) => v,
+        .None => return error_reply(Error.CannotRead),
+    }
+    let stride: u64 = 4u64 * e.ch.to_u64()
+    let len: u64 = raw.len()
+    let frames: u64 = if stride == 0 { 0 } else { len / stride }
+    if frames == 0 || frames * stride != len { return error_reply(Error.StreamPushAlign) }
+    if frames > e.stream.cap { return error_reply(Error.StreamPushTooBig) }
+    let queued: u64 = e.stream.head - e.stream.tail
+    if e.stream.cap - queued < frames { return error_reply(Error.StreamRingFull) }
+    let bytes: [u8] = raw.view_of()
+    let ch: u64 = e.ch.to_u64()
+    let cap: u64 = e.stream.cap
+    let start: u64 = e.stream.head % cap
+    for i in 0..frames {
+        let pos: u64 = (start + i) % cap
+        for c in 0..ch {
+            let at: u64 = (i * ch + c) * 4u64
+            let bits: u32 = std.bytes.load_u32_le(bytes, at)
+            e.stream.ring[pos * ch + c] = std.f32.from_bits(bits)
+        }
+    }
+    e.stream.head += frames
+    e.str_pushed += frames
+    sync_gain(mut e)
+    ok_reply(status_json(e, .None))
+}
+
+priv fn cmd_stream_close(mut e: Engine, root: std.json.Value) -> Reply {
+    let _ = root
+    e.stream.on = false
+    e.stream.ring = Vec.new<f32>()
+    e.stream.cap = 0
+    if e.active < 0 { e.playing = false }
+    sync_gain(mut e)
+    ok_reply(status_json(e, .None))
+}
+
+priv fn stream_pull(mut e: Engine, mut out: [f32], n: u64) -> u64 {
+    let q: u64 = e.stream.head - e.stream.tail
+    let m: u64 = if q < n { q } else { n }
+    if m == 0 { return 0u64 }
+    let ch: u64 = e.ch.to_u64()
+    let cap: u64 = e.stream.cap
+    for i in 0..m {
+        let pos: u64 = (e.stream.tail + i) % cap
+        for c in 0..ch {
+            out[i * ch + c] = e.stream.ring[pos * ch + c]
+        }
+    }
+    e.stream.tail += m
+    e.str_consumed += m
+    m
+}
+
+priv fn mix(mut e: Engine, mut out: [f32], n: u64) {
+    let sr: f64 = e.sr.to_f64()
+    let coef: f64 = 1.0 - std.f64.exp(-1.0 / (0.005 * sr))
+    let ch: i64 = e.ch
+    let chu: u64 = ch.to_u64()
+    let stream_got: u64 = 0u64
+    if e.playing && e.stream.on {
+        stream_got = stream_pull(mut e, mut out, n)
+        if stream_got < n { e.str_underruns += 1 }
+    }
+    for i in 0..n {
+        let s: [f64; 8] = [0.0; 8]
+        e.gain_c += (e.gain_t - e.gain_c) * coef
+        if e.playing {
+            if e.stream.on {
+                if i < stream_got {
+                    if e.pend_armed && e.frame >= e.pend_at { do_swap(mut e) }
+                    let mg: f64 = main_gain(e)
+                    for c in 0..chu { s[c] += mg * out[i * chu + c].to_f64() }
+                    if e.fade_n < FADE_FRAMES { e.fade_n += 1 }
+                    e.frame += 1
+                }
+            } else if e.active >= 0 {
+                if e.pend_armed && e.frame >= e.pend_at { do_swap(mut e) }
+                let active: i64 = e.active
+                let mg: f64 = main_gain(e)
+                for c in 0..ch { s[c.to_u64()] += mg * slot_at(e, active, e.frame, c).to_f64() }
+                if e.fade_n < FADE_FRAMES { e.fade_n += 1 }
+                e.frame += 1
+                let af: i64 = e.slots[active.to_u64()].frames
+                if e.loop_on && (e.frame >= e.loop_e || e.frame >= af) {
+                    e.frame = e.loop_s
+                    e.loops += 1
+                    if e.pend_armed { do_swap(mut e) }
+                } else if e.frame >= af {
+                    e.frame = af
+                    e.playing = false
+                }
+            }
+        }
+        if e.g_on {
+            let gg: f64 = e.g_g0 * (1.0 - e.g_n.to_f64() / FADE_FRAMES.to_f64())
+            for c in 0..ch { s[c.to_u64()] += gg * slot_at(e, e.g_slot, e.g_pos, c).to_f64() }
+            e.g_pos += 1
+            e.g_n += 1
+            if e.g_n >= FADE_FRAMES { e.g_on = false }
+        }
+        for c in 0..ch {
+            let v: f64 = s[c.to_u64()] * e.gain_c
+            let clipped: f32 = if v != v {
+                0.0f32
+            } else if v > 1.0 {
+                1.0f32
+            } else if v < -1.0 {
+                (-1.0f32)
+            } else {
+                v.to_f32()
+            }
+            out[i * chu + c.to_u64()] = clipped
+        }
+    }
+}
+
+priv fn stall_wait(mut e: Engine) needs { std.sys.Clock } {
+    if e.stall_us <= 0 { return }
+    let delay = std.time.nanos(e.stall_us.to_u64() * 1000u64)
+    e.stall_us = 0
+    std.sys.Clock.sleep(delay)
+}
+
+priv fn pump_period(mut e: Engine, mut out: [f32], n: u64) needs { std.sys.Clock } {
+    let t0: u64 = std.sys.Clock.now()
+    sync_gain(mut e)
+    stall_wait(mut e)
+    mix(mut e, mut out, n)
+    let elapsed: u64 = std.sys.Clock.now() - t0
+    let deadline: f64 = n.to_f64() * 1_000_000_000.0 / e.sr.to_f64()
+    if elapsed.to_f64() > deadline { e.underruns += 1 }
+}
+
+priv fn advance_null(mut e: Engine) needs { std.sys.Clock } {
+    if !e.inited || e.offline { return }
+    let now = std.sys.Clock.now()
+    let elapsed = if now > e.last_ns { now - e.last_ns } else { 0u64 }
+    e.last_ns = now
+    let rate = e.sr.to_u64()
+    let period = e.buf.to_u64()
+    let fractional = (elapsed % 1_000_000_000) * rate + e.fraction
+    let frames = (elapsed / 1_000_000_000) * rate + fractional / 1_000_000_000 + e.partial
+    e.fraction = fractional % 1_000_000_000
+    e.partial = frames % period
+    let remaining = frames - e.partial
+    if remaining == 0 { return }
+    let channel_count = e.ch.to_u64()
+    let buffer: Vec<f32> = Vec.filled(period * channel_count, 0.0f32)
+    while remaining > 0 {
+        if !e.g_on && e.stall_us == 0 {
+            if !e.playing { return }
+            if e.stream.on && e.stream.head == e.stream.tail {
+                e.str_underruns += remaining / period
+                return
+            }
+            if !e.stream.on && e.active >= 0 && !e.pend_armed && e.loop_on {
+                let end = std.num.min(e.loop_e, e.slots[e.active.to_u64()].frames)
+                if e.loop_s < end && e.frame >= e.loop_s && e.frame < end {
+                    let width = (end - e.loop_s).to_u64()
+                    let distance = (e.frame - e.loop_s).to_u64() + remaining
+                    e.loops += (distance / width).to_i64()
+                    e.frame = e.loop_s + (distance % width).to_i64()
+                    return
+                }
+            }
+            if !e.stream.on && e.active >= 0 && !e.pend_armed && !e.loop_on {
+                let end = e.slots[e.active.to_u64()].frames
+                e.frame = std.num.min(end, e.frame + remaining.to_i64())
+                e.playing = e.frame < end
+                return
+            }
+        }
+        let samples = buffer.slice_mut(0, period * channel_count)
+        pump_period(mut e, mut samples, period)
+        remaining -= period
+    }
+}
+
+pub fn Engine.handle_line(mut e: Engine, line: str) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    let root: std.json.Value = match parse_command(line) {
+        .Ok(v) => v,
+        .Err(err) => return error_reply(err),
+    }
+    let .Some(cmd) = get_str(root, "cmd") else { return error_reply(Error.MissingCmd) }
+    if cmd == "quit" {
+        return Reply { ok: true, quit: true, error: .None, json: "{\"ok\":true,\"quit\":true}" }
+    }
+    if cmd == "init" { return cmd_init(mut e, root) }
+    if !e.inited { return error_reply(Error.NotInitialized) }
+    advance_null(mut e)
+    if cmd == "status" { return ok_reply(status_json(e, .None)) }
+    if cmd == "load" { return cmd_load(mut e, root) }
+    if cmd == "pump" { return cmd_pump(mut e, root) }
+    if cmd == "play" {
+        if e.active < 0 && !e.stream.on { return error_reply(Error.NoAudioLoaded) }
+        if !e.playing {
+            e.playing = true
+            e.fade_n = 0
+        }
+        sync_gain(mut e)
+        return ok_reply(status_json(e, .None))
+    }
+    if cmd == "pause" {
+        if e.playing {
+            start_ghost(mut e, e.active, e.frame)
+            e.playing = false
+        }
+        sync_gain(mut e)
+        return ok_reply(status_json(e, .None))
+    }
+    if cmd == "seek" {
+        let .Some(frame) = need_int(root, "frame", 0, 1125899906842624) else {
+            return error_reply(Error.SeekFrame)
+        }
+        if e.playing {
+            start_ghost(mut e, e.active, e.frame)
+            e.fade_n = 0
+        }
+        e.frame = frame
+        sync_gain(mut e)
+        return ok_reply(status_json(e, .None))
+    }
+    if cmd == "loop" {
+        let .Some(en) = get_bool(root, "enabled") else { return error_reply(Error.LoopArgs) }
+        let .Some(s) = need_int(root, "startFrame", 0, 1125899906842624) else { return error_reply(Error.LoopArgs) }
+        let .Some(end) = need_int(root, "endFrame", 1, 1125899906842624) else { return error_reply(Error.LoopArgs) }
+        if end <= s { return error_reply(Error.LoopArgs) }
+        e.loop_s = s
+        e.loop_e = end
+        e.loop_on = en
+        sync_gain(mut e)
+        return ok_reply(status_json(e, .None))
+    }
+    if cmd == "swap" {
+        let .Some(slot) = need_int(root, "slot", 0, MAX_SLOTS - 1) else { return error_reply(Error.SwapSlot) }
+        if !e.slots[slot.to_u64()].loaded { return error_reply(Error.SwapSlot) }
+        let at_bar: bool = get_bool(root, "atBar") ?? false
+        apply_swap(mut e, slot, if at_bar { 1 } else { 0 })
+        sync_gain(mut e)
+        return ok_reply(status_json(e, .None))
+    }
+    if cmd == "stream_open" { return cmd_stream_open(mut e, root) }
+    if cmd == "stream_push" { return cmd_stream_push(mut e, root) }
+    if cmd == "stream_close" { return cmd_stream_close(mut e, root) }
+    if cmd == "gain" {
+        let .Some(db) = get_num(root, "db") else { return error_reply(Error.GainRange) }
+        if !(db >= -120.0 && db <= 12.0) { return error_reply(Error.GainRange) }
+        e.gain_db = db
+        sync_gain(mut e)
+        return ok_reply(status_json(e, .None))
+    }
+    if cmd == "mute" {
+        let .Some(on) = get_bool(root, "on") else { return error_reply(Error.MuteOn) }
+        e.muted = on
+        sync_gain(mut e)
+        return ok_reply(status_json(e, .None))
+    }
+    if cmd == "stall" {
+        let .Some(us) = need_int(root, "us", 0, 1000000) else { return error_reply(Error.StallUs) }
+        e.stall_us = us
+        sync_gain(mut e)
+        return ok_reply(status_json(e, .None))
+    }
+    error_reply(Error.UnknownCmd)
+}
+
+priv fn cmd_pump(mut e: Engine, root: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    if !e.offline { return error_reply(Error.PumpOffline) }
+    let .Some(frames) = need_int(root, "frames", 1, MAX_PUMP_FRAMES) else {
+        return error_reply(Error.PumpRange)
+    }
+    let out_path: Option<str> = get_str(root, "out")
+    match out_path {
+        .Some(path) => {
+            let opened: Result<std.os.Fd, Error> = try {
+                Result.Ok(std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?)
+            } catch {
+                std.sys.IoError { .. } => Result.Err(Error.CannotOpenOut),
+            }
+            match opened {
+                .Ok(fd) => {
+                    let res: Result<(f64, f64), Error> = pump_with_fd(mut e, frames, fd)
+                    std.sys.Fs.close_quiet(move fd)
+                    match res {
+                        .Ok(stats) => ok_reply(status_json(e, .Some(stats)))
+                        .Err(err) => error_reply(err)
+                    }
+                }
+                .Err(err) => error_reply(err),
+            }
+        }
+        .None => {
+            let res: Result<(f64, f64), Error> = pump_no_fd(mut e, frames)
+            match res {
+                .Ok(stats) => ok_reply(status_json(e, .Some(stats))),
+                .Err(err) => error_reply(err),
+            }
+        }
+    }
+}
+
+priv fn pump_with_fd(mut e: Engine, frames: i64, fd: std.os.Fd) -> Result<(f64, f64), Error> needs { std.sys.Fs, std.sys.Clock } {
+    let done: i64 = 0
+    let max_n: u64 = e.buf.to_u64()
+    let out: Vec<f32> = [0.0f32 for _ in 0..(max_n * e.ch.to_u64())]
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max_n * e.ch.to_u64() * 4u64)
+    let peak: f64 = 0.0
+    let step: f64 = 0.0
+    let prev: [f64; 8] = [0.0; 8]
+    let have: bool = false
+    while done < frames {
+        let n: u64 = {
+            let rem: i64 = frames - done
+            if rem < e.buf { rem.to_u64() } else { e.buf.to_u64() }
+        }
+        let oslice: [f32] = out.slice_mut(0u64, n * e.ch.to_u64())
+        pump_period(mut e, mut oslice, n)
+        for i in 0..n {
+            for c in 0..e.ch.to_u64() {
+                let v: f64 = oslice[i * e.ch.to_u64() + c].to_f64()
+                let av: f64 = if v < 0.0 { -v } else { v }
+                if av > peak { peak = av }
+                if have {
+                    let d: f64 = v - prev[c]
+                    if d < 0.0 { d = -d }
+                    if d > step { step = d }
+                }
+                prev[c] = v
+            }
+        }
+        have = true
+        bytes.clear()
+        for i in 0..(n * e.ch.to_u64()) {
+            bytes.push_u32_le(oslice[i].to_bits())
+        }
+        let wrote: Result<(), Error> = try {
+            std.sys.Fs.write_all(fd, bytes.view_of())?
+            Result.Ok(())
+        } catch {
+            std.sys.IoError { .. } => Result.Err(Error.WriteOut),
+        }
+        match wrote {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+        done += n.to_i64()
+    }
+    .Ok((peak, step))
+}
+
+priv fn pump_no_fd(mut e: Engine, frames: i64) -> Result<(f64, f64), Error> needs { std.sys.Clock } {
+    let done: i64 = 0
+    let max_n: u64 = e.buf.to_u64()
+    let out: Vec<f32> = [0.0f32 for _ in 0..(max_n * e.ch.to_u64())]
+    let peak: f64 = 0.0
+    let step: f64 = 0.0
+    let prev: [f64; 8] = [0.0; 8]
+    let have: bool = false
+    while done < frames {
+        let n: u64 = {
+            let rem: i64 = frames - done
+            if rem < e.buf { rem.to_u64() } else { e.buf.to_u64() }
+        }
+        let oslice: [f32] = out.slice_mut(0u64, n * e.ch.to_u64())
+        pump_period(mut e, mut oslice, n)
+        for i in 0..n {
+            for c in 0..e.ch.to_u64() {
+                let v: f64 = oslice[i * e.ch.to_u64() + c].to_f64()
+                let av: f64 = if v < 0.0 { -v } else { v }
+                if av > peak { peak = av }
+                if have {
+                    let d: f64 = v - prev[c]
+                    if d < 0.0 { d = -d }
+                    if d > step { step = d }
+                }
+                prev[c] = v
+            }
+        }
+        have = true
+        done += n.to_i64()
+    }
+    .Ok((peak, step))
+}
+
+priv fn emit_line(s: str) -> bool needs { std.sys.Stdio } {
+    let line: str = std.text.concat(s, "\n")
+    let bytes: [u8] = line
+    try {
+        std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn serve(force_null: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let engine: Engine = Engine.new(force_null)
+    let pending: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let overlong: bool = false
+    let stopped: bool = false
+    while !stopped {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+        let got: u64 = try {
+            std.sys.Stdio.read_in_max(mut chunk, 4096u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0u64 {
+            if overlong {
+                let _ = emit_line(error_reply(Error.LineTooLong).json)
+            } else if pending.len() > 0u64 {
+                let all: [u8] = pending.view_of()
+                let end: u64 = all.len()
+                while end > 0u64 {
+                    let b: u8 = all[end - 1u64]
+                    if b == 13u8 || b == 10u8 { end -= 1 } else { break }
+                }
+                if end > 0u64 {
+                    let slice: [u8] = all[0..end]
+                    match (try { std.text.from_utf8_slice(slice)? }) {
+                        .Ok(line) => {
+                            let reply: Reply = engine.handle_line(line)
+                            let _ = emit_line(reply.json)
+                        }
+                        .Err(_) => { let _ = emit_line(error_reply(Error.InvalidJson).json) }
+                    }
+                }
+            }
+            break
+        }
+        let data: [u8] = chunk.view_of()
+        for i in 0..chunk.len() {
+            let b: u8 = data[i]
+            if b == 10u8 {
+                if overlong {
+                    let _ = emit_line(error_reply(Error.LineTooLong).json)
+                    overlong = false
+                    pending.clear()
+                } else {
+                    let all: [u8] = pending.view_of()
+                    let end: u64 = all.len()
+                    while end > 0u64 {
+                        let x: u8 = all[end - 1u64]
+                        if x == 13u8 || x == 10u8 { end -= 1 } else { break }
+                    }
+                    if end > 0u64 {
+                        let slice: [u8] = all[0..end]
+                        let reply_res: Result<Reply, ()> = try {
+                            let line: str = std.text.from_utf8_slice(slice)?
+                            Result.Ok(engine.handle_line(line))
+                        } catch {
+                            std.Malformed { .. } => Result.Err(()),
+                        }
+                        match reply_res {
+                            .Ok(reply) => {
+                                let _ = emit_line(reply.json)
+                                if reply.quit { stopped = true }
+                            }
+                            .Err(_) => { let _ = emit_line(error_reply(Error.InvalidJson).json) }
+                        }
+                    }
+                    pending.clear()
+                }
+                if stopped { break }
+            } else if !overlong {
+                if pending.len() >= LINE_MAX {
+                    overlong = true
+                    pending.clear()
+                } else {
+                    pending.push_byte(b)
+                }
+            }
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let force_null: bool = false
+        for a in std.os.args() {
+            if a == "--null" {
+                force_null = true
+            } else {
+                std.sys.Stdio.eprintln("usage: monitor-daemon [--null]  (JSON commands on stdin)")
+                return 2u8
+            }
+        }
+        serve(force_null)
+    }
+}

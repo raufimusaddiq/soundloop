@@ -1,0 +1,73 @@
+namespace no_comments
+
+@derive(Copy)
+priv enum Context { Code, String, BlockString, Character, Bytes }
+
+priv fn starts_token(source: str, i: u64) -> bool {
+    if i == 0 { return true }
+    let prev = source.byte(i - 1)
+    !(prev == '_' || std.text.is_ascii_alpha(prev) || (prev >= '0' && prev <= '9')
+        || (i >= 2 && source.matches_at(i - 2, "r#")))
+}
+
+priv fn raw_end(source: str, start: u64) -> Option<u64> {
+    let quote = start + 1
+    while quote < source.len() && source.byte(quote) == '#' { quote += 1 }
+    if quote == source.len() || source.byte(quote) != '"' { return .None }
+    let closing = "\""
+    closing.push(source[start + 1..quote])
+    let end = source.find_from(closing, quote + 1) ?? source.len()
+    .Some(end + closing.len())
+}
+
+priv fn comment_offset(source: str) -> Option<u64> {
+    let stack: Vec<Context> = [.Code]
+    let i: u64 = 0
+    while i < source.len() {
+        let context = stack[stack.len() - 1]
+        let b = source.byte(i)
+        if context is .Code {
+            if b == '/' && (source.matches_at(i, "//") || source.matches_at(i, "/*")) { return .Some(i) }
+            if b == 'r' && starts_token(source, i) {
+                if raw_end(source, i) is .Some(end) {
+                    i = end
+                    continue
+                }
+            }
+            if (b == 'b' || b == 'c') && starts_token(source, i) && source.matches_at(i + 1, "\"") {
+                stack.push(.Bytes)
+                i += 2
+                continue
+            }
+            if b == '\'' { stack.push(.Character) }
+            if b == '"' {
+                if source.matches_at(i, "\"\"\"") {
+                    stack.push(.BlockString)
+                    i += 3
+                    continue
+                }
+                stack.push(.String)
+            }
+            if stack.len() > 1 && b == '{' { stack.push(.Code) }
+            if stack.len() > 1 && b == '}' { let _ = stack.pop() ?? .Code }
+        } else if b == '\\' {
+            i += 2
+            continue
+        } else if context is .Character {
+            if b == '\'' { let _ = stack.pop() ?? .Code }
+        } else if b == '"' && (!(context is .BlockString) || source.matches_at(i, "\"\"\"")) {
+            let _ = stack.pop() ?? .Code
+            i += if context is .BlockString { 3 } else { 1 }
+            continue
+        } else if b == '$' && !(context is .Bytes) && i + 1 < source.len() {
+            let next = source.byte(i + 1)
+            if next == '{' { stack.push(.Code) }
+            if next == '$' || next == '{' {
+                i += 2
+                continue
+            }
+        }
+        i += 1
+    }
+    .None
+}

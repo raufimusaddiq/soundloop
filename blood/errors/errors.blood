@@ -1,0 +1,513 @@
+namespace errors
+
+pub struct Root {
+    priv mode: u8,
+    priv text: str,
+    priv label: str,
+}
+
+priv fn ascii_fold(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_win_sep(b: u8) -> bool {
+    b == 47u8 || b == 92u8
+}
+
+priv fn is_windows_path(p: str) -> bool {
+    let b: [u8] = p
+    for i in 0..b.len() {
+        if b[i] == 92u8 { return true }
+    }
+    if b.len() >= 2 && b[0] == 47u8 && b[1] == 47u8 { return true }
+    if b.len() >= 2 && b[1] == 58u8 {
+        let c: u8 = b[0]
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) { return true }
+    }
+    false
+}
+
+pub fn root(path: str, label: str) -> Root {
+    if path.len() == 0 { return Root { mode: 0u8, text: "", label: label.clone() } }
+    if is_windows_path(path) {
+        let p: str = std.path.normalize_in(std.path.PathFlavor.Windows, path)
+        Root { mode: 1u8, text: p.replace("/", "\\"), label: label.clone() }
+    } else {
+        let p: str = std.path.normalize_in(std.path.PathFlavor.Posix, path)
+        Root { mode: 0u8, text: p, label: label.clone() }
+    }
+}
+
+priv fn same_root(a: str, b: str, mode: u8) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    let fold: bool = mode == 1u8
+    for j in 0..ab.len() {
+        if !byte_eq(ab[j], bb[j], fold, fold) { return false }
+    }
+    true
+}
+
+priv fn add_root(mut roots: Vec<Root>, text: str, label: str, mode: u8) {
+    if text.len() < 2 || text == "/" { return }
+    for i in 0..roots.len() {
+        if roots[i].mode == mode && same_root(roots[i].text, text, mode) { return }
+    }
+    let copy: str = text.clone()
+    roots.push(Root { mode, text: copy, label: label.clone() })
+}
+
+priv fn add_input(mut roots: Vec<Root>, raw: str, label: str, base: str) {
+    if raw.len() == 0 { return }
+    if is_windows_path(raw) {
+        let p: str = if std.path.is_abs_in(std.path.PathFlavor.Windows, raw) {
+            raw.clone()
+        } else if base.len() > 0 && is_windows_path(base) {
+            std.path.join_in(std.path.PathFlavor.Windows, base, raw)
+        } else {
+            raw.clone()
+        }
+        let r: Root = root(p, label)
+        add_root(mut roots, r.text, r.label, r.mode)
+    } else {
+        let p: str = if std.path.is_abs_in(std.path.PathFlavor.Posix, raw) {
+            raw.clone()
+        } else if base.len() > 0 && !is_windows_path(base) {
+            std.path.join_in(std.path.PathFlavor.Posix, base, raw)
+        } else {
+            raw.clone()
+        }
+        let r: Root = root(p, label)
+        add_root(mut roots, r.text, r.label, r.mode)
+    }
+}
+
+priv fn order_roots(roots: Vec<Root>) -> Vec<Root> {
+    let out: Vec<Root> = Vec.with_capacity<Root>(roots.len())
+    let used: Vec<bool> = Vec.new<bool>()
+    for i in 0..roots.len() { used.push(false) }
+    for _ in 0..roots.len() {
+        let best: u64 = std.u64.MAX
+        let best_len: u64 = 0
+        for i in 0..roots.len() {
+            if !used[i] {
+                let n: u64 = roots[i].text.len()
+                if best == std.u64.MAX || n > best_len {
+                    best = i
+                    best_len = n
+                }
+            }
+        }
+        if best != std.u64.MAX {
+            used[best] = true
+            out.push(roots[best].clone())
+        }
+    }
+    out
+}
+
+priv fn byte_eq(a: u8, b: u8, fold: bool, sep_fold: bool) -> bool {
+    if a == b { return true }
+    if fold && ascii_fold(a) == ascii_fold(b) { return true }
+    sep_fold && is_win_sep(a) && is_win_sep(b)
+}
+
+priv fn match_at(hay: str, at: u64, needle: str, mode: u8) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if at + nb.len() > hb.len() { return false }
+    let fold: bool = mode == 1u8
+    for j in 0..nb.len() {
+        if !byte_eq(hb[at + j], nb[j], fold, fold) { return false }
+    }
+    true
+}
+
+priv fn find_at(hay: str, from: u64, needle: str, mode: u8) -> Option<u64> {
+    let hb: [u8] = hay
+    let nlen: u64 = needle.len()
+    if nlen == 0 || from >= hb.len() || nlen > hb.len() - from { return .None }
+    let limit: u64 = hb.len() - nlen
+    for at in from..=limit {
+        if match_at(hay, at, needle, mode) { return .Some(at) }
+    }
+    .None
+}
+
+priv fn replace_root(text: str, root: Root) -> str {
+    let needle: str = root.text
+    if needle.len() == 0 { return text.clone() }
+    let out: str = std.text.with_capacity(text.len())
+    let cursor: u64 = 0
+    let scan: u64 = 0
+    loop {
+        match find_at(text, scan, needle, root.mode) {
+            .Some(at) => {
+                if at > cursor { out.push(text[cursor..at]) }
+                out.push(root.label)
+                cursor = at + needle.len()
+                scan = cursor
+                if scan >= text.len() { break }
+            },
+            .None => { break },
+        }
+    }
+    if cursor < text.len() { out.push(text[cursor..text.len()]) }
+    out
+}
+
+priv fn sanitize_text(text: str, roots: [Root]) -> str {
+    let out: str = text.clone()
+    for i in 0..roots.len() {
+        out = replace_root(out, roots[i])
+    }
+    out
+}
+
+priv fn sanitize_value(value: std.json.Value, roots: [Root]) -> std.json.Value {
+    match value {
+        .Null | .Bool { .. } | .Number { .. } => value.clone(),
+        .Str { value: s } => .Str { value: sanitize_text(s, roots) },
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                out.push(sanitize_value(items.get(i).clone(), roots))
+            }
+            .List { items: out }
+        },
+        .Object { keys, values } => {
+            let out: std.json.ObjectBuilder = std.json.object()
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = sanitize_text(keys.get(i), roots)
+                let v: std.json.Value = sanitize_value(values.get(i).clone(), roots)
+                out.push(k, v)
+            }
+            out.finish()
+        },
+    }
+}
+
+priv fn dedup_roots(roots: Vec<Root>) -> Vec<Root> {
+    let out: Vec<Root> = Vec.new<Root>()
+    for i in 0..roots.len() {
+        let r: Root = roots[i].clone()
+        add_root(mut out, r.text, r.label, r.mode)
+    }
+    out
+}
+
+priv fn text_has_root(text: view str, roots: [Root]) -> bool {
+    for i in 0..roots.len() {
+        let r: Root = roots[i]
+        if r.text.len() >= 2 && text.len() >= r.text.len() && find_at(text, 0, r.text, r.mode).is_some() { return true }
+    }
+    false
+}
+
+priv fn needs_scrub(v: view std.json.Value, roots: [Root]) -> bool {
+    match v {
+        .Str { value } => text_has_root(value, roots),
+        .List { items } => {
+            let rows: [std.json.Value] = std.buf.view_of(items)
+            for i in 0..rows.len() {
+                if needs_scrub(rows[i], roots) { return true }
+            }
+            false
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let rows: [std.json.Value] = std.buf.view_of(values)
+            for i in 0..n {
+                if text_has_root(keys.get(i), roots) { return true }
+                if needs_scrub(rows[i], roots) { return true }
+            }
+            false
+        },
+        .Null | .Bool { .. } | .Number { .. } => false,
+    }
+}
+
+pub fn scrub(value: std.json.Value, roots: Vec<Root>) -> std.json.Value {
+    let unique: Vec<Root> = dedup_roots(roots)
+    let ordered: Vec<Root> = order_roots(unique)
+    if !needs_scrub(value, ordered.view_of()) { return value.clone() }
+    sanitize_value(value, ordered.view_of())
+}
+
+pub fn scrub_owned(move value: std.json.Value, roots: Vec<Root>) -> std.json.Value {
+    let unique: Vec<Root> = dedup_roots(roots)
+    let ordered: Vec<Root> = order_roots(unique)
+    if !needs_scrub(value, ordered.view_of()) { return value }
+    sanitize_value(value, ordered.view_of())
+}
+
+pub fn sanitize(value: std.json.Value, home: str, cwd: str, temp: str) -> std.json.Value {
+    let roots: Vec<Root> = Vec.new<Root>()
+    add_input(mut roots, home, "<home>", cwd)
+    add_input(mut roots, cwd, "<repo>", "")
+    add_input(mut roots, temp, "<tmp>", cwd)
+    scrub(value, roots)
+}
+
+priv fn text_list(items: [str]) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        out.push(.Str { value: items[i].clone() })
+    }
+    .List { items: out }
+}
+
+priv fn put_entry(mut keys: Vec<str>, mut vals: Vec<std.json.Value>, key: str, value: std.json.Value) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            vals[i] = value.clone()
+            return
+        }
+    }
+    keys.push(key.clone())
+    vals.push(value.clone())
+}
+
+priv fn add_fallback(mut keys: Vec<str>, mut vals: Vec<std.json.Value>, code: str, head: str) {
+    if code == "STALE_REVISION" {
+        if head.len() > 0 {
+            let exp: std.json.ObjectBuilder = std.json.object()
+            exp.push("base", .Str { value: head.clone() })
+            put_entry(mut keys, mut vals, "expected", exp.finish())
+        } else {
+            put_entry(mut keys, mut vals, "expected", .Str { value: "base equal to the current head" })
+        }
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Read the head (status or read), reapply the change to it, then retry with that base and a new requestId."]))
+    } else if code == "CONFLICT" {
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Use a new requestId for a different payload; reuse a requestId only to retry the identical request."]))
+    } else if code == "NO_ENTITY" {
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Read the score and remove only existing ids; replace adds missing rows."]))
+    } else if code == "BAD_KIND" {
+        put_entry(mut keys, mut vals, "expected", text_list(["pattern", "track", "device", "chain", "send", "return", "bus", "automation", "asset", "package"]))
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Give every replace/remove row an explicit kind."]))
+    } else if code == "UNKNOWN_SESSION" {
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Run list for session ids, or create a new session."]))
+    } else if code == "UNKNOWN_REVISION" {
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Omit revision for the head, or use a revision returned by edit, script or read."]))
+    } else if code == "BAD_REVISION" {
+        put_entry(mut keys, mut vals, "expected", .Str { value: "64-character lowercase sha256 hex" })
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Omit revision to use the head."]))
+    } else if code == "UNKNOWN_SNAPSHOT" {
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Name the revision first with snapshot."]))
+    } else if code == "LOCKED" {
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Another writer holds the session; retry after it finishes."]))
+    } else if code == "DISK_FULL" {
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Free disk space or set SOUNDLOOP_HOME to a larger volume, then retry."]))
+    } else if code == "NONDETERMINISTIC_MULTIPASS" {
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Freeze the affected tracks, or retry master with maxIterations: 1."]))
+    }
+}
+
+priv fn add_details(mut keys: Vec<str>, mut vals: Vec<std.json.Value>, details: std.json.Value) {
+    match details {
+        .Object { keys: dkeys, values: dvals } => {
+            let n: u64 = std.num.min<u64>(dkeys.len(), dvals.len())
+            for i in 0..n {
+                put_entry(mut keys, mut vals, dkeys.get(i).clone(), dvals.get(i).clone())
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+}
+
+pub fn public_error(code: str, message: str, head: str, details: std.json.Value) -> std.json.Value ensures { r => r.is_object() } {
+    let keys: Vec<str> = Vec.new<str>()
+    let vals: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    add_fallback(mut keys, mut vals, code, head)
+    add_details(mut keys, mut vals, details)
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("code", .Str { value: code.clone() })
+    out.push("message", .Str { value: message.clone() })
+    if head.len() > 0 { out.push("head", .Str { value: head.clone() }) }
+    for i in 0..keys.len() {
+        let k: str = keys[i].clone()
+        if k != "code" && k != "message" && k != "head" {
+            out.push(k, vals[i].clone())
+        }
+    }
+    out.finish()
+}
+
+pub fn error(code: str, message: str, head: str, details: std.json.Value) -> std.json.Value {
+    public_error(code, message, head, details)
+}
+
+priv fn valid_code_end(reason: str) -> Option<u64> {
+    let b: [u8] = reason
+    if b.len() == 0 { return .None }
+    if !(b[0] >= 65u8 && b[0] <= 90u8) { return .None }
+    let i: u64 = 1u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == 58u8 {
+            if i + 1u64 < b.len() && b[i + 1u64] == 32u8 { return .Some(i) }
+            return .None
+        }
+        let ok: bool = (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+        if !ok { return .None }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bad_audio_details(actual: str) -> std.json.Value {
+    let entity = std.json.object()
+    entity.push("kind", .Str { value: "argument" })
+    entity.push("id", .Str { value: "audio" })
+    let details = std.json.object()
+    details.push("entity", entity.finish())
+    details.push("expected", .Str { value: "64-character lowercase sha256 hex of a WAV export or asset" })
+    details.push("actual", .Str { value: actual.clone() })
+    let sugs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    sugs.push(.Str { value: "Use the id returned by bounce, audition or contribution (not a path or file name)." })
+    details.push("suggestions", .List { items: sugs })
+    details.finish()
+}
+
+priv fn midi_limit_details(message: str) -> Option<std.json.Value> {
+    let marker: str = "; the score has "
+    let at: u64 = message.find(marker) ?? message.len()
+    if at >= message.len() { return .None }
+    let tail: str = message[at + marker.len()..message.len()].clone()
+    let actual: std.json.Value = try { std.json.Value.parse(tail.clone())? } catch {
+        std.json.Bad { .. } => .Null,
+    }
+    if actual.is_null() { return .None }
+    let expected = std.json.object()
+    expected.push("tracks", .Str { value: "1–16" })
+    let sugs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    sugs.push(.Str { value: "Export a copy of the score with at most 16 tracks (merge or drop parts), or bounce audio stems instead." })
+    let details = std.json.object()
+    details.push("expected", expected.finish())
+    details.push("actual", actual)
+    details.push("suggestions", .List { items: sugs })
+    .Some(details.finish())
+}
+
+priv fn bad_intent_details(message: str) -> Option<std.json.Value> {
+    let marker: str = "; got "
+    let at: u64 = message.find(marker) ?? message.len()
+    if at >= message.len() {
+        let bar_marker: str = " bar "
+        let b_at: u64 = message.find(bar_marker) ?? message.len()
+        if b_at < message.len() {
+            let rest: str = message[b_at + bar_marker.len()..message.len()].clone()
+            let tail_marker: str = " must be "
+            let t_at: u64 = rest.find(tail_marker) ?? rest.len()
+            if t_at < rest.len() {
+                let raw_key: str = rest[0..t_at].clone()
+                let key: std.json.Value = try { std.json.Value.parse(raw_key.clone())? } catch {
+                    std.json.Bad { .. } => .Str { value: raw_key.clone() },
+                }
+                let entity = std.json.object()
+                entity.push("kind", .Str { value: "bar" })
+                entity.push("id", key)
+                let d = std.json.object()
+                d.push("entity", entity.finish())
+                d.push("expected", .Str { value: "integer >= 2" })
+                return .Some(d.finish())
+            }
+        }
+        return .None
+    }
+    let tail: str = message[at + marker.len()..message.len()].clone()
+    let actual: std.json.Value = try { std.json.Value.parse(tail.clone())? } catch {
+        std.json.Bad { .. } => .Str { value: tail.clone() },
+    }
+    let expected_items: [str; 6] = ["lift", "contrast", "reduction", "sustain", "release", "breakdown"]
+    let exp: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..6u64 { exp.push(.Str { value: expected_items[i].clone() }) }
+    let details = std.json.object()
+    details.push("expected", .List { items: exp })
+    details.push("actual", actual)
+    let sugs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    sugs.push(.Str { value: "Use e.g. {\"21\":\"breakdown\"} or intent:\"lift\"" })
+    details.push("suggestions", .List { items: sugs })
+    .Some(details.finish())
+}
+
+
+priv fn plugin_error_details(code: str, message: str, details: std.json.Value) -> std.json.Value {
+    if !(code == "PLUGIN_MISSING" || code == "PLUGIN_MISMATCH" || code == "PLUGIN_CRASHED" || code == "PLUGIN_TIMEOUT") {
+        return details.clone()
+    }
+    if details.is_object() { return details.clone() }
+    let out = std.json.object()
+    if message.starts_with("[device ") {
+        let close: u64 = message.find("] ") ?? message.len()
+        if close > 8u64 && close <= message.len() {
+            let inside: str = message[8u64..close].clone()
+            let sep: u64 = inside.find(", plugin ") ?? inside.len()
+            if sep > 0u64 && sep + 9u64 < inside.len() {
+                let device: str = inside[0u64..sep].clone()
+                let plugin: str = inside[sep + 9u64..inside.len()].clone()
+                out.push("device", .Str { value: device })
+                out.push("plugin", .Str { value: plugin })
+            }
+        }
+    }
+    if code == "PLUGIN_MISMATCH" {
+        let marker: str = "plugin binary mismatch: expected "
+        let at: u64 = message.find(marker) ?? message.len()
+        if at < message.len() {
+            let rest: str = message[at + marker.len()..message.len()].clone()
+            let sep: u64 = rest.find(", actual ") ?? rest.len()
+            if sep > 0u64 && sep + 9u64 < rest.len() {
+                let expected: str = rest[0u64..sep].clone()
+                let actual: str = rest[sep + 9u64..rest.len()].clone()
+                out.push("expected", .Str { value: expected })
+                out.push("actual", .Str { value: actual })
+            }
+        }
+    }
+    out.finish()
+}
+
+pub fn project(reason: str, head: str) -> std.json.Value ensures { r => r.is_object() } {
+    project_details(reason, head, .Null)
+}
+
+pub fn project_details(reason: str, head: str, details: std.json.Value) -> std.json.Value {
+    let sep: str = "\u{1f}"
+    let sep_at: u64 = reason.find(sep) ?? reason.len()
+    let body: str = if sep_at < reason.len() { reason[0..sep_at].clone() } else { reason.clone() }
+    let carried: str = if sep_at < reason.len() { reason[sep_at + 1u64..reason.len()].clone() } else { "" }
+    let code: str = "ERROR"
+    let message: str = body.clone()
+    match valid_code_end(body.clone()) {
+        .Some(end) => {
+            code = body[0..end].clone()
+            message = body[end + 2u64..body.len()].clone()
+        },
+        .None => {},
+    }
+    if code == "ENOENT" { message = body.clone() }
+    let resolved: std.json.Value = details.clone()
+    if resolved.is_null() {
+        if sep_at < reason.len() && carried.starts_with("{") {
+            resolved = try { std.json.Value.parse(carried.clone())? } catch {
+                std.json.Bad { .. } => .Null,
+            }
+        } else if sep_at < reason.len() && code == "BAD_AUDIO_ID" {
+            resolved = bad_audio_details(carried.clone())
+        } else if code == "MIDI_TRACK_LIMIT" {
+            match midi_limit_details(message.clone()) {
+                .Some(d) => resolved = d,
+                .None => {},
+            }
+        } else if code == "BAD_INTENT" {
+            match bad_intent_details(message.clone()) {
+                .Some(d) => resolved = d,
+                .None => {},
+            }
+        }
+    }
+    public_error(code, message, head, plugin_error_details(code.clone(), message.clone(), resolved))
+}

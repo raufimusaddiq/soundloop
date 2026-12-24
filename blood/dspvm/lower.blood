@@ -1,0 +1,739 @@
+namespace dspvm
+
+@derive(Copy, Eq)
+priv enum Cop {
+    Const,
+    Param,
+    Voice,
+    Ctx,
+    InL,
+    InR,
+    Prev,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+    Neg,
+    Not,
+    Select,
+    Math,
+    Fract,
+    Clamp,
+    Saw,
+    Square,
+    Tri,
+    Table,
+    Table2,
+    Noise,
+    White,
+    Pink,
+    Adsr,
+    ExpAdsr,
+    Read,
+    Write,
+    Model,
+    Index,
+    Pick,
+    Tap,
+    Put,
+}
+
+priv const NONE: u64 = 18446744073709551615
+priv const MAX_NODES: u64 = 8000
+priv const MAX_LOWER_STEPS: u64 = 400000
+priv const MAX_LOWER_DEPTH: u64 = 32
+
+@derive(Copy)
+priv struct Node {
+    op: Cop,
+    aux: u64,
+    aux2: u64,
+    imm: f64,
+    first: u64,
+    count: u64,
+    pred: u64,
+}
+
+priv struct Graph {
+    nodes: Vec<Node>,
+    args: Vec<u64>,
+    seen: Map<str, u64>,
+    steps: u64,
+}
+
+priv struct Flow {
+    cubes: Vec<Vec<u64>>,
+    locals: Vec<u64>,
+    stack: Vec<u64>,
+    state: Vec<u64>,
+}
+
+priv struct Edge {
+    at: u64,
+    flow: Flow,
+}
+
+priv struct Exit {
+    cubes: Vec<Vec<u64>>,
+    left: u64,
+    right: u64,
+    pair: bool,
+    state: Vec<u64>,
+}
+
+priv fn refuse() -> Error {
+    Error { kind: ErrorKind.Unsupported, line: 1, col: 1, message: "program is not columnar" }
+}
+
+priv fn Flow.dup(f: Flow) -> Flow {
+    Flow { cubes: cubes_dup(f.cubes), locals: f.locals.clone(), stack: f.stack.clone(), state: f.state.clone() }
+}
+
+priv fn g_emit(mut g: Graph, op: Cop, aux: u64, aux2: u64, imm: f64, args: [u64], pred: u64) -> u64 fails { Error } {
+    if g.nodes.len() >= MAX_NODES { fail refuse() }
+    let id = g.nodes.len()
+    let first = g.args.len()
+    for i in 0..args.len() { g.args.push(args[i]) }
+    g.nodes.push(Node { op: op, aux: aux, aux2: aux2, imm: imm, first: first, count: args.len(), pred: pred })
+    id
+}
+
+priv fn g_const(mut g: Graph, x: f64) -> u64 fails { Error } {
+    let key = "c ${x.to_bits()}"
+    match g.seen.lookup(key) {
+        .Some(id) => return id,
+        .None => {},
+    }
+    let empty: [u64; 1] = [0]
+    let id = g_emit(mut g, Cop.Const, 0, 0, x, empty[0..0], NONE)?
+    g.seen.insert(key, id)
+    id
+}
+
+priv fn g_is_const(g: Graph, id: u64) -> bool {
+    g.nodes[id].op == Cop.Const
+}
+
+priv fn g_val(g: Graph, id: u64) -> f64 {
+    g.nodes[id].imm
+}
+
+priv fn g_leaf(mut g: Graph, op: Cop, aux: u64) -> u64 fails { Error } {
+    let key = "l ${cop_index(op)} ${aux}"
+    match g.seen.lookup(key) {
+        .Some(id) => return id,
+        .None => {},
+    }
+    let empty: [u64; 1] = [0]
+    let id = g_emit(mut g, op, aux, 0, 0.0, empty[0..0], NONE)?
+    g.seen.insert(key, id)
+    id
+}
+
+priv fn cop_index(op: Cop) -> u64 {
+    match op {
+        .Const => 0,
+        .Param => 1,
+        .Voice => 2,
+        .Ctx => 3,
+        .InL => 4,
+        .InR => 5,
+        .Prev => 6,
+        .Add => 7,
+        .Sub => 8,
+        .Mul => 9,
+        .Div => 10,
+        .Mod => 11,
+        .Pow => 12,
+        .Lt => 13,
+        .Le => 14,
+        .Gt => 15,
+        .Ge => 16,
+        .Eq => 17,
+        .Ne => 18,
+        .Neg => 19,
+        .Not => 20,
+        .Select => 21,
+        .Math => 22,
+        .Fract => 23,
+        .Clamp => 24,
+        .Saw => 25,
+        .Square => 26,
+        .Tri => 27,
+        .Table => 28,
+        .Table2 => 29,
+        .Noise => 30,
+        .White => 31,
+        .Pink => 32,
+        .Adsr => 33,
+        .ExpAdsr => 34,
+        .Read => 35,
+        .Write => 36,
+        .Model => 37,
+        .Index => 38,
+        .Pick => 39,
+        .Tap => 40,
+        .Put => 41,
+    }
+}
+
+@inline(always)
+priv fn pure_value(op: Cop, aux: u64, x: f64, y: f64, z: f64) -> f64 {
+    match op {
+        .Add => x + y,
+        .Sub => x - y,
+        .Mul => x * y,
+        .Div => x / y,
+        .Mod => js_rem(x, y),
+        .Pow => js_pow(x, y),
+        .Lt => if x < y { 1.0 } else { 0.0 },
+        .Le => if x <= y { 1.0 } else { 0.0 },
+        .Gt => if x > y { 1.0 } else { 0.0 },
+        .Ge => if x >= y { 1.0 } else { 0.0 },
+        .Eq => if x == y { 1.0 } else { 0.0 },
+        .Ne => if x != y { 1.0 } else { 0.0 },
+        .Neg => -x,
+        .Not => if x == 0.0 { 1.0 } else { 0.0 },
+        .Select => if x != 0.0 { y } else { z },
+        .Math => math_apply(aux, x, y),
+        .Fract => x - std.f64.floor(x),
+        .Clamp => std.f64.minimum(std.f64.maximum(x, y), z),
+        .Saw => osc_apply(BUILTIN_SAW, x, y),
+        .Square => osc_apply(BUILTIN_SQUARE, x, y),
+        .Tri => osc_apply(BUILTIN_TRI, x, y),
+        .Const | .Param | .Voice | .Ctx | .InL | .InR | .Prev | .Table | .Table2 | .Noise | .White | .Pink | .Adsr | .ExpAdsr | .Read | .Write | .Model | .Index | .Pick | .Tap | .Put => 0.0,
+    }
+}
+
+priv fn g_pure(mut g: Graph, op: Cop, aux: u64, args: [u64]) -> u64 fails { Error } {
+    let all: bool = true
+    for i in 0..args.len() {
+        if !g_is_const(g, args[i]) { all = false }
+    }
+    if all {
+        let x = g_val(g, args[0])
+        let y: f64 = if args.len() > 1 { g_val(g, args[1]) } else { 0.0 }
+        let z: f64 = if args.len() > 2 { g_val(g, args[2]) } else { 0.0 }
+        return g_const(mut g, pure_value(op, aux, x, y, z))?
+    }
+    let key = "p ${cop_index(op)} ${aux}"
+    for i in 0..args.len() { key.push(" ${args[i]}") }
+    match g.seen.lookup(key) {
+        .Some(id) => return id,
+        .None => {},
+    }
+    let id = g_emit(mut g, op, aux, 0, 0.0, args, NONE)?
+    g.seen.insert(key, id)
+    id
+}
+
+priv fn g_un(mut g: Graph, op: Cop, aux: u64, x: u64) -> u64 fails { Error } {
+    let a: [u64; 1] = [x]
+    g_pure(mut g, op, aux, a[0..1])?
+}
+
+priv fn g_bin(mut g: Graph, op: Cop, aux: u64, x: u64, y: u64) -> u64 fails { Error } {
+    let a: [u64; 2] = [x, y]
+    g_pure(mut g, op, aux, a[0..2])?
+}
+
+priv fn g_tri(mut g: Graph, op: Cop, x: u64, y: u64, z: u64) -> u64 fails { Error } {
+    let a: [u64; 3] = [x, y, z]
+    g_pure(mut g, op, 0, a[0..3])?
+}
+
+priv fn g_select(mut g: Graph, cond: u64, t: u64, f: u64) -> u64 fails { Error } {
+    if t == f { return t }
+    if g_is_const(g, cond) {
+        return if g_val(g, cond) != 0.0 { t } else { f }
+    }
+    g_tri(mut g, Cop.Select, cond, t, f)?
+}
+
+priv fn always() -> Vec<Vec<u64>> {
+    let none: Vec<u64> = []
+    [none]
+}
+
+priv fn cubes_dup(xs: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for x in xs { out.push(x.clone()) }
+    out
+}
+
+priv fn cube_join(a: Vec<u64>, b: Vec<u64>) -> Option<Vec<u64>> {
+    if a.len() != b.len() { return .None }
+    let at = NONE
+    for i in 0..a.len() {
+        if a[i] == b[i] { continue }
+        if at != NONE || a[i] / 2 != b[i] / 2 { return .None }
+        at = i
+    }
+    if at == NONE { return .Some(a.clone()) }
+    let out: Vec<u64> = []
+    for i in 0..a.len() {
+        if i != at { out.push(a[i]) }
+    }
+    .Some(out)
+}
+
+priv fn cubes_add(mut into: Vec<Vec<u64>>, cube: Vec<u64>) {
+    let held = cube.clone()
+    let i: u64 = 0
+    while i < into.len() {
+        match cube_join(into[i], held) {
+            .Some(joined) => {
+                held = joined
+                let last = into.len() - 1
+                into[i] = into[last].clone()
+                into.truncate(last)
+                i = 0
+            },
+            .None => i += 1,
+        }
+    }
+    into.push(held)
+}
+
+priv fn pred_node(mut g: Graph, cubes: Vec<Vec<u64>>) -> u64 fails { Error } {
+    let total = NONE
+    for c in 0..cubes.len() {
+        if cubes[c].len() == 0 { return NONE }
+        let product = NONE
+        for i in 0..cubes[c].len() {
+            let literal = cubes[c][i]
+            let no = g_un(mut g, Cop.Not, 0, literal / 2)?
+            let value = if literal % 2 == 0 { no } else { g_un(mut g, Cop.Not, 0, no)? }
+            product = if product == NONE { value } else { g_bin(mut g, Cop.Mul, 0, product, value)? }
+        }
+        total = if total == NONE { product } else { g_bin(mut g, Cop.Add, 0, total, product)? }
+    }
+    if total == NONE { fail refuse() }
+    total
+}
+
+priv fn cubes_and(cubes: Vec<Vec<u64>>, literal: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for c in 0..cubes.len() {
+        let cube = cubes[c].clone()
+        if !cube.contains(literal) { cube.push(literal) }
+        out.push(cube)
+    }
+    out
+}
+
+priv fn g_merge(mut g: Graph, mut into: Flow, other: Flow) fails { Error } {
+    if into.stack.len() != other.stack.len() { fail refuse() }
+    let take = pred_node(mut g, other.cubes)?
+    if take == NONE { fail refuse() }
+    for i in 0..into.locals.len() { into.locals[i] = g_select(mut g, take, other.locals[i], into.locals[i])? }
+    for i in 0..into.stack.len() { into.stack[i] = g_select(mut g, take, other.stack[i], into.stack[i])? }
+    for i in 0..into.state.len() { into.state[i] = g_select(mut g, take, other.state[i], into.state[i])? }
+    for c in 0..other.cubes.len() { cubes_add(mut into.cubes, other.cubes[c]) }
+    if into.cubes.len() > 64 { fail refuse() }
+}
+
+priv fn f_pop(mut f: Flow) -> u64 fails { Error } {
+    if f.stack.len() == 0 { fail refuse() }
+    let v = f.stack[f.stack.len() - 1]
+    f.stack.truncate(f.stack.len() - 1)
+    v
+}
+
+priv fn bin_cop(op: u64) -> Cop fails { Error } {
+    if op == BIN_ADD { return Cop.Add }
+    if op == BIN_SUB { return Cop.Sub }
+    if op == BIN_MUL { return Cop.Mul }
+    if op == BIN_DIV { return Cop.Div }
+    if op == BIN_MOD { return Cop.Mod }
+    if op == BIN_POW { return Cop.Pow }
+    if op == BIN_LT { return Cop.Lt }
+    if op == BIN_LE { return Cop.Le }
+    if op == BIN_GT { return Cop.Gt }
+    if op == BIN_GE { return Cop.Ge }
+    if op == BIN_EQ || op == BIN_STRICT_EQ { return Cop.Eq }
+    if op == BIN_NE || op == BIN_STRICT_NE { return Cop.Ne }
+    fail refuse()
+}
+
+priv fn g_source(mut g: Graph, spec: u64, f: Flow) -> u64 fails { Error } {
+    let kind = (spec >> 56) & 15
+    let idx = spec & LOAD_IDX_MASK
+    if kind == 0 {
+        if idx >= f.locals.len() { fail refuse() }
+        return f.locals[idx]
+    }
+    if kind == 1 {
+        if idx >= f.state.len() { fail refuse() }
+        return f.state[idx]
+    }
+    if kind == 2 { return g_leaf(mut g, Cop.Param, idx)? }
+    if kind == 3 { return g_leaf(mut g, Cop.Voice, idx)? }
+    if kind == 4 { return g_leaf(mut g, Cop.Ctx, idx)? }
+    if kind == 5 { return g_leaf(mut g, Cop.InL, 0)? }
+    if kind == 6 { return g_leaf(mut g, Cop.InR, 0)? }
+    fail refuse()
+}
+
+priv fn model_args(model: u64) -> u64 {
+    if model == MODEL_REFLECT { 2 } else if model == MODEL_COUPLED_BODY { 7 } else if model == MODEL_RESONATE { 3 } else { 4 }
+}
+
+priv fn state_slot(g: Graph, f: Flow, base: u64, len: u64, index: u64) -> u64 fails { Error } {
+    if !g_is_const(g, index) { fail refuse() }
+    let x = g_val(g, index)
+    if !std.f64.is_finite(x) || x != std.f64.floor(x) || x < 0.0 || x >= len.to_f64() { fail refuse() }
+    let i = base + x.to_u64()
+    if i >= f.state.len() { fail refuse() }
+    i
+}
+
+priv const MAX_PICK: u64 = 64
+
+priv fn g_check_index(mut g: Graph, base: u64, len: u64, index: u64, guard: u64, states: u64) fails { Error } {
+    if len == 0 || len > MAX_PICK || base + len > states { fail refuse() }
+    let a: [u64; 1] = [index]
+    let _ = g_emit(mut g, Cop.Index, len, 0, 0.0, a[0..1], guard)?
+}
+
+priv fn g_pick(mut g: Graph, f: Flow, base: u64, len: u64, index: u64, guard: u64) -> u64 fails { Error } {
+    g_check_index(mut g, base, len, index, guard, f.state.len())?
+    let args: Vec<u64> = [index]
+    for k in 0..len { args.push(f.state[base + k]) }
+    g_emit(mut g, Cop.Pick, len, 0, 0.0, args.view_of(), NONE)?
+}
+
+priv fn add_edge(mut g: Graph, mut pending: Vec<Edge>, at: u64, flow: Flow) fails { Error } {
+    for i in 0..pending.len() {
+        if pending[i].at == at {
+            g_merge(mut g, mut pending[i].flow, flow)?
+            return
+        }
+    }
+    pending.push(Edge { at: at, flow: Flow.dup(flow) })
+}
+
+priv fn take_edge(mut pending: Vec<Edge>, at: u64) -> Option<Flow> {
+    for i in 0..pending.len() {
+        if pending[i].at == at {
+            let out = Flow.dup(pending[i].flow)
+            let last = pending.len() - 1
+            pending[i] = Edge { at: pending[last].at, flow: Flow.dup(pending[last].flow) }
+            pending.truncate(last)
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+priv fn lower_function(
+    program_functions: Vec<FunctionIr>,
+    tables: u64,
+    delays: Vec<DelaySpec>,
+    fn_index: u64,
+    args: Vec<u64>,
+    state: Vec<u64>,
+    cubes: Vec<Vec<u64>>,
+    mut g: Graph,
+    depth: u64,
+) -> Exit fails { Error } {
+    if depth > MAX_LOWER_DEPTH || fn_index >= program_functions.len() { fail refuse() }
+    let count = program_functions[fn_index].local_count
+    let zero = g_const(mut g, 0.0)?
+    let locals: Vec<u64> = []
+    for i in 0..count { locals.push(zero) }
+    if args.len() > count { fail refuse() }
+    for i in 0..args.len() { locals[i] = args[i] }
+    let start_state = state.clone()
+    let cur = Flow { cubes: cubes_dup(cubes), locals: locals, stack: [], state: start_state }
+    let live = true
+    let pending: Vec<Edge> = []
+    let exits: Vec<Exit> = []
+    let n = program_functions[fn_index].code.len()
+    let pc: u64 = 0
+    while pc < n {
+        g.steps += 1
+        if g.steps > MAX_LOWER_STEPS { fail refuse() }
+        match take_edge(mut pending, pc) {
+            .Some(edge) => {
+                if live {
+                    g_merge(mut g, mut cur, edge)?
+                } else {
+                    cur = edge
+                    live = true
+                }
+            },
+            .None => {},
+        }
+        if !live {
+            pc += 1
+            continue
+        }
+        let op = program_functions[fn_index].code[pc]
+        pc += 1
+        if cur.stack.len() > MAX_STACK - 2 { fail refuse() }
+        let effect = match op {
+            .CallBuiltin(_) | .CallModel(_, _) | .ReadDelay(_) | .WriteDelay(_) => pred_node(mut g, cur.cubes)?,
+            _ => NONE,
+        }
+        match op {
+            .Const(x) => cur.stack.push(g_const(mut g, x)?),
+            .LoadLocal(slot) => {
+                if slot >= cur.locals.len() { fail refuse() }
+                cur.stack.push(cur.locals[slot])
+            },
+            .StoreLocal(slot) => {
+                if slot >= cur.locals.len() { fail refuse() }
+                cur.locals[slot] = f_pop(mut cur)?
+            },
+            .LoadState(idx) => {
+                if idx >= cur.state.len() { fail refuse() }
+                cur.stack.push(cur.state[idx])
+            },
+            .StoreState(idx) => {
+                if idx >= cur.state.len() { fail refuse() }
+                cur.state[idx] = f_pop(mut cur)?
+            },
+            .LoadStateAt(base, len) => {
+                let index = f_pop(mut cur)?
+                if g_is_const(g, index) {
+                    let i = state_slot(g, cur, base, len, index)?
+                    cur.stack.push(cur.state[i])
+                } else {
+                    let guard = pred_node(mut g, cur.cubes)?
+                    cur.stack.push(g_pick(mut g, cur, base, len, index, guard)?)
+                }
+            },
+            .StoreStateAt(base, len) => {
+                let value = f_pop(mut cur)?
+                let index = f_pop(mut cur)?
+                if g_is_const(g, index) {
+                    let i = state_slot(g, cur, base, len, index)?
+                    cur.state[i] = value
+                } else {
+                    let guard = pred_node(mut g, cur.cubes)?
+                    g_check_index(mut g, base, len, index, guard, cur.state.len())?
+                    for k in 0..len {
+                        let slot = g_const(mut g, k.to_f64())?
+                        let hit = g_bin(mut g, Cop.Eq, 0, index, slot)?
+                        cur.state[base + k] = g_select(mut g, hit, value, cur.state[base + k])?
+                    }
+                }
+            },
+            .LoadParam(idx) => cur.stack.push(g_leaf(mut g, Cop.Param, idx)?),
+            .LoadVoice(field) => cur.stack.push(g_leaf(mut g, Cop.Voice, field)?),
+            .LoadCtx(field) => cur.stack.push(g_leaf(mut g, Cop.Ctx, field)?),
+            .LoadInL => cur.stack.push(g_leaf(mut g, Cop.InL, 0)?),
+            .LoadInR => cur.stack.push(g_leaf(mut g, Cop.InR, 0)?),
+            .Add => lower_bin(mut g, mut cur, Cop.Add)?,
+            .Sub => lower_bin(mut g, mut cur, Cop.Sub)?,
+            .Mul => lower_bin(mut g, mut cur, Cop.Mul)?,
+            .Div => lower_bin(mut g, mut cur, Cop.Div)?,
+            .Mod => lower_bin(mut g, mut cur, Cop.Mod)?,
+            .Pow => lower_bin(mut g, mut cur, Cop.Pow)?,
+            .Lt => lower_bin(mut g, mut cur, Cop.Lt)?,
+            .Le => lower_bin(mut g, mut cur, Cop.Le)?,
+            .Gt => lower_bin(mut g, mut cur, Cop.Gt)?,
+            .Ge => lower_bin(mut g, mut cur, Cop.Ge)?,
+            .Eq | .StrictEq => lower_bin(mut g, mut cur, Cop.Eq)?,
+            .Ne | .StrictNe => lower_bin(mut g, mut cur, Cop.Ne)?,
+            .Neg => {
+                let x = f_pop(mut cur)?
+                cur.stack.push(g_un(mut g, Cop.Neg, 0, x)?)
+            },
+            .Not => {
+                let x = f_pop(mut cur)?
+                cur.stack.push(g_un(mut g, Cop.Not, 0, x)?)
+            },
+            .Jump(target) => {
+                if target < pc {
+                    if pending.len() > 0 {
+                        for i in 0..pending.len() {
+                            if pending[i].at < pc { fail refuse() }
+                        }
+                    }
+                    pc = target
+                } else {
+                    add_edge(mut g, mut pending, target, cur)?
+                    live = false
+                }
+            },
+            .JumpIfFalse(target) | .JumpIfTrue(target) => {
+                let on_true = op is .JumpIfTrue(_)
+                let c = f_pop(mut cur)?
+                if target < pc { fail refuse() }
+                if g_is_const(g, c) {
+                    if (g_val(g, c) != 0.0) == on_true {
+                        add_edge(mut g, mut pending, target, cur)?
+                        live = false
+                    }
+                } else {
+                    let taken = Flow.dup(cur)
+                    taken.cubes = cubes_and(cur.cubes, c * 2 + if on_true { 1 } else { 0 })
+                    cur.cubes = cubes_and(cur.cubes, c * 2 + if on_true { 0 } else { 1 })
+                    add_edge(mut g, mut pending, target, taken)?
+                }
+            },
+            .CallHelper(idx) => {
+                if idx >= program_functions.len() { fail refuse() }
+                let pcount = program_functions[idx].param_count
+                if cur.stack.len() < pcount { fail refuse() }
+                let call_args = cur.stack.slice(cur.stack.len() - pcount, cur.stack.len())
+                cur.stack.truncate(cur.stack.len() - pcount)
+                let res = lower_function(program_functions, tables, delays, idx, call_args, cur.state, cur.cubes, mut g, depth + 1)?
+                cur.stack.push(res.left)
+                for i in 0..cur.state.len() { cur.state[i] = res.state[i] }
+            },
+            .CallMath(id) => {
+                if id == MATH_POW || id == MATH_MIN || id == MATH_MAX {
+                    let y = f_pop(mut cur)?
+                    let x = f_pop(mut cur)?
+                    cur.stack.push(g_bin(mut g, Cop.Math, id, x, y)?)
+                } else {
+                    let x = f_pop(mut cur)?
+                    cur.stack.push(g_un(mut g, Cop.Math, id, x)?)
+                }
+            },
+            .CallBuiltin(id) => {
+                if id == BUILTIN_FRACT {
+                    let x = f_pop(mut cur)?
+                    cur.stack.push(g_un(mut g, Cop.Fract, 0, x)?)
+                } else if id == BUILTIN_CLAMP {
+                    let hi = f_pop(mut cur)?
+                    let lo = f_pop(mut cur)?
+                    let x = f_pop(mut cur)?
+                    cur.stack.push(g_tri(mut g, Cop.Clamp, x, lo, hi)?)
+                } else if id == BUILTIN_SAW || id == BUILTIN_SQUARE || id == BUILTIN_TRI {
+                    let dt = f_pop(mut cur)?
+                    let ph = f_pop(mut cur)?
+                    let kind: Cop = if id == BUILTIN_SAW { Cop.Saw } else if id == BUILTIN_SQUARE { Cop.Square } else { Cop.Tri }
+                    cur.stack.push(g_bin(mut g, kind, 0, ph, dt)?)
+                } else if id == BUILTIN_NOISE || id == BUILTIN_WHITE_NOISE || id == BUILTIN_PINK_NOISE {
+                    let kind: Cop = if id == BUILTIN_NOISE { Cop.Noise } else if id == BUILTIN_WHITE_NOISE { Cop.White } else { Cop.Pink }
+                    let empty: [u64; 1] = [0]
+                    cur.stack.push(g_emit(mut g, kind, 0, 0, 0.0, empty[0..0], effect)?)
+                } else if id == BUILTIN_ADSR || id == BUILTIN_EXP_ADSR {
+                    let r = f_pop(mut cur)?
+                    let sus = f_pop(mut cur)?
+                    let d = f_pop(mut cur)?
+                    let a = f_pop(mut cur)?
+                    let kind: Cop = if id == BUILTIN_ADSR { Cop.Adsr } else { Cop.ExpAdsr }
+                    let ad: [u64; 4] = [a, d, sus, r]
+                    cur.stack.push(g_emit(mut g, kind, 0, 0, 0.0, ad[0..4], effect)?)
+                } else {
+                    fail refuse()
+                }
+            },
+            .CallModel(model, didx) => {
+                if didx >= delays.len() || delays[didx].max_samples == 0 { fail refuse() }
+                let k = model_args(model)
+                if cur.stack.len() < k { fail refuse() }
+                let ma = cur.stack.slice(cur.stack.len() - k, cur.stack.len())
+                cur.stack.truncate(cur.stack.len() - k)
+                cur.stack.push(g_emit(mut g, Cop.Model, model, didx, 0.0, ma[0..k], effect)?)
+            },
+            .ReadDelay(idx) => {
+                if idx >= delays.len() || delays[idx].max_samples == 0 { fail refuse() }
+                let a: [u64; 1] = [f_pop(mut cur)?]
+                cur.stack.push(g_emit(mut g, Cop.Read, 0, idx, 0.0, a[0..1], effect)?)
+            },
+            .WriteDelay(idx) => {
+                if idx >= delays.len() || delays[idx].max_samples == 0 { fail refuse() }
+                if cur.stack.len() == 0 { fail refuse() }
+                let a: [u64; 1] = [cur.stack[cur.stack.len() - 1]]
+                g_emit(mut g, Cop.Write, 0, idx, 0.0, a[0..1], effect)?.black_box()
+            },
+            .ReadTable(idx) => {
+                if idx >= tables { fail refuse() }
+                let x = f_pop(mut cur)?
+                let a: [u64; 1] = [x]
+                cur.stack.push(g_emit(mut g, Cop.Table, idx, 0, 0.0, a[0..1], NONE)?)
+            },
+            .ReadTable2D(idx) => {
+                if idx >= tables { fail refuse() }
+                let phase = f_pop(mut cur)?
+                let morph = f_pop(mut cur)?
+                let a: [u64; 2] = [morph, phase]
+                cur.stack.push(g_emit(mut g, Cop.Table2, idx, 0, 0.0, a[0..2], NONE)?)
+            },
+            .BinLoads(pa, pb) => {
+                let x = g_source(mut g, pa & LOAD_MASK, cur)?
+                let y = g_source(mut g, pb, cur)?
+                cur.stack.push(g_bin(mut g, bin_cop(pa >> 60)?, 0, x, y)?)
+            },
+            .LoadConstOp(pa, c) => {
+                let x = g_source(mut g, pa & LOAD_MASK, cur)?
+                let y = g_const(mut g, c)?
+                cur.stack.push(g_bin(mut g, bin_cop(pa >> 60)?, 0, x, y)?)
+            },
+            .TopConstOp(c, bop) => {
+                let x = f_pop(mut cur)?
+                let y = g_const(mut g, c)?
+                cur.stack.push(g_bin(mut g, bin_cop(bop)?, 0, x, y)?)
+            },
+            .Return => {
+                let x = f_pop(mut cur)?
+                exits.push(Exit { cubes: cubes_dup(cur.cubes), left: x, right: x, pair: false, state: cur.state.clone() })
+                live = false
+            },
+            .ReturnPair => {
+                let r = f_pop(mut cur)?
+                let l = f_pop(mut cur)?
+                exits.push(Exit { cubes: cubes_dup(cur.cubes), left: l, right: r, pair: true, state: cur.state.clone() })
+                live = false
+            },
+            .Pop => {
+                f_pop(mut cur)?.black_box()
+            },
+            .Dup => {
+                if cur.stack.len() == 0 { fail refuse() }
+                cur.stack.push(cur.stack[cur.stack.len() - 1])
+            },
+        }
+    }
+    match take_edge(mut pending, n) {
+        .Some(edge) => {
+            if live {
+                g_merge(mut g, mut cur, edge)?
+            } else {
+                cur = edge
+                live = true
+            }
+        },
+        .None => {},
+    }
+    if pending.len() != 0 { fail refuse() }
+    if live {
+        exits.push(Exit { cubes: cubes_dup(cur.cubes), left: zero, right: zero, pair: false, state: cur.state.clone() })
+    }
+    if exits.len() == 0 { fail refuse() }
+    let last = exits.len() - 1
+    let left = exits[last].left
+    let right = exits[last].right
+    let pair = exits[last].pair
+    let out_state = exits[last].state.clone()
+    let i = last
+    while i > 0 {
+        i -= 1
+        let take = pred_node(mut g, exits[i].cubes)?
+        if take == NONE || exits[i].pair != pair { fail refuse() }
+        left = g_select(mut g, take, exits[i].left, left)?
+        right = g_select(mut g, take, exits[i].right, right)?
+        for k in 0..out_state.len() { out_state[k] = g_select(mut g, take, exits[i].state[k], out_state[k])? }
+    }
+    Exit { cubes: cubes_dup(cubes), left: left, right: right, pair: pair, state: out_state }
+}
+
+priv fn lower_bin(mut g: Graph, mut f: Flow, op: Cop) fails { Error } {
+    let y = f_pop(mut f)?
+    let x = f_pop(mut f)?
+    f.stack.push(g_bin(mut g, op, 0, x, y)?)
+}

@@ -1,0 +1,1147 @@
+namespace sampler
+
+priv fn mono(vals: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..vals.len() { out.push(vals[i]) }
+    out
+}
+
+priv fn note(offset: u64, pitch: u8, velocity: u8, duration: u64) -> signal.Note {
+    signal.Note { offset: offset, pitch: pitch, velocity: velocity, duration: duration }
+}
+
+priv fn filled(n: u64, val: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _ in 0..n { out.push(val) }
+    out
+}
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= tol } else { d <= tol }
+}
+
+test "native-sampler-open-validation" {
+    let params = std.json.Value.parse("{}")?
+    let a = sampler.open("stock.unknown", params, 48000)
+    assert a.is_err()
+    let b = sampler.open("stock.sampler", params, 0)
+    assert b.is_err()
+    let c = sampler.open("stock.sampler", params, 384001)
+    assert c.is_err()
+    let bad = std.json.Value.parse(r#"{"rootPitch":200}"#)?
+    assert sampler.open("stock.sampler", bad, 48000).is_err()
+    let wrong = std.json.Value.parse(r#"{"loop":"yes"}"#)?
+    assert sampler.open("stock.sampler", wrong, 48000).is_err()
+    let .Ok(d) = sampler.open("stock.sampler", params, 48000) else { assert false; return }
+    let block = signal.silence(4)
+    assert sampler.process(mut d, mut block, signal.Context {}).is_err()
+}
+
+test "native-sampler-linear-resample-and-envelope" {
+    let params = std.json.Value.parse(r#"{"rootPitch":60,"velocityCurve":1,"releaseMs":0,"attackMs":0,"gainDb":0}"#)?
+    let .Ok(d) = sampler.open("stock.sampler", params, 1000) else { assert false; return }
+    let smp = mono([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let .Ok(_) = sampler.set_sample(mut d, move smp, []) else { assert false; return }
+    let block = signal.silence(6)
+    let ctx = signal.Context { notes: [note(0, 72, 127, 4)] }
+    let .Ok(_) = sampler.process(mut d, mut block, ctx) else { assert false; return }
+    assert block.left.items[0] == 0.0
+    assert block.left.items[1] == 2.0
+    assert block.left.items[2] == 4.0
+    assert block.left.items[3] == 6.0
+    assert block.left.items[4] == 0.0
+    assert block.left.items[5] == 0.0
+    assert sampler.latency(d) == 0
+    let tel = sampler.telemetry(d)
+    let .Some(tv) = tel.get_view("voices") else { assert false; return }
+    assert tv.as_u64() == .Some(0)
+}
+
+test "native-sampler-loop-reverse-and-endpoint" {
+    let params = std.json.Value.parse(r#"{"loop":true,"reverse":false,"releaseMs":0,"velocityCurve":1}"#)?
+    let .Ok(d) = sampler.open("stock.sampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_sample(mut d, mono([0.0f32, 10.0, 20.0, 30.0]), []) else { assert false; return }
+    let block = signal.silence(6)
+    let .Ok(_) = sampler.process(mut d, mut block, signal.Context { notes: [note(0, 60, 127, 6)] }) else { assert false; return }
+    assert block.left.items[0] == 0.0
+    assert block.left.items[1] == 10.0
+    assert block.left.items[2] == 20.0
+    assert block.left.items[3] == 30.0
+    assert block.left.items[4] == 0.0
+    assert block.left.items[5] == 10.0
+
+    let params2 = std.json.Value.parse(r#"{"reverse":true,"releaseMs":0,"velocityCurve":1}"#)?
+    let .Ok(d2) = sampler.open("stock.sampler", params2, 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_sample(mut d2, mono([0.0f32, 10.0, 20.0, 30.0]), []) else { assert false; return }
+    let block2 = signal.silence(6)
+    let .Ok(_) = sampler.process(mut d2, mut block2, signal.Context { notes: [note(0, 60, 127, 4)] }) else { assert false; return }
+    assert block2.left.items[0] == 30.0
+    assert block2.left.items[1] == 20.0
+    assert block2.left.items[2] == 10.0
+    assert block2.left.items[3] == 0.0
+    assert block2.left.items[4] == 0.0
+}
+
+test "native-sampler-choke-group-cuts-previous-voice" {
+    let params = std.json.Value.parse(r#"{"chokeGroup":1,"attackMs":0,"releaseMs":0,"velocityCurve":1}"#)?
+    let .Ok(d) = sampler.open("stock.sampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_sample(mut d, mono([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]), []) else { assert false; return }
+    let block = signal.silence(8)
+    let ctx = signal.Context { notes: [note(0, 60, 127, 8), note(2, 60, 127, 2)] }
+    let .Ok(_) = sampler.process(mut d, mut block, ctx) else { assert false; return }
+    assert block.left.items[0] == 0.0
+    assert block.left.items[1] == 1.0
+    assert block.left.items[2] == 0.0
+    assert block.left.items[3] == 1.0
+    assert block.left.items[4] == 0.0
+}
+test "native-multisampler-playback-resample-and-loop" {
+    let params = std.json.Value.parse(r#"{"quality":"hermite","outGainDb":0,"roomMicDb":-60,"width":1,"velCurve":1,"maxVoices":4}"#)?
+    let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let smp = mono([0.0f32, 1.0, 2.0, 3.0, 4.0])
+    let .Ok(_) = sampler.add_sample(mut d, "tone", move smp, [], 1000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"tone","lokey":60,"hikey":72,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":4,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return }
+    let block = signal.silence(4)
+    let ctx = signal.Context { notes: [note(0, 72, 127, 3)] }
+    let .Ok(_) = sampler.process(mut d, mut block, ctx) else { assert false; return }
+    assert block.left.items[0] == 0.0
+    assert block.left.items[1] == 2.0
+    assert block.left.items[2] == 4.0
+    assert block.left.items[3] == 0.0
+    assert sampler.latency(d) == 0
+    let tel = sampler.telemetry(d)
+    let .Some(tv) = tel.get_view("voices") else { assert false; return }
+    assert tv.as_u64() == .Some(0)
+}
+
+test "native-multisampler-loop-and-envelope-stages" {
+    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "s", mono([1.0f32, 2.0, 3.0, 4.0]), [], 1000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"s","lokey":60,"hikey":60,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":3,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return }
+    let block = signal.silence(6)
+    let ctx = signal.Context { notes: [note(0, 60, 127, 6)] }
+    let .Ok(_) = sampler.process(mut d, mut block, ctx) else { assert false; return }
+    assert block.left.items[0] == 1.0
+    assert block.left.items[1] == 2.0
+    assert block.left.items[2] == 3.0
+    assert block.left.items[3] == 4.0
+    assert block.left.items[4] == 1.0
+    assert block.left.items[5] == 2.0
+
+    let params2 = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let .Ok(d2) = sampler.open("stock.multisampler", params2, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d2, "s", mono([1.0f32, 1.0, 1.0, 1.0]), [], 1000) else { assert false; return }
+    let regs2 = std.json.Value.parse(r#"[{"sample":"s","lokey":60,"hikey":60,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":3,"ampeg":{"attack":0.004,"decay":0,"sustain":1,"release":0.01}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d2, regs2) else { assert false; return }
+    let b2 = signal.silence(12)
+    let .Ok(_) = sampler.process(mut d2, mut b2, signal.Context { notes: [note(0, 60, 127, 6)] }) else { assert false; return }
+    assert b2.left.items[0] > 0.0
+    assert b2.left.items[0] < b2.left.items[1]
+    assert b2.left.items[1] < b2.left.items[2]
+    assert b2.left.items[2] < b2.left.items[3]
+    assert b2.left.items[3] <= b2.left.items[4]
+    assert b2.left.items[4] <= 1.0
+    assert b2.left.items[6] < b2.left.items[5]
+    assert b2.left.items[7] < b2.left.items[6]
+
+    let params3 = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let .Ok(d3) = sampler.open("stock.multisampler", params3, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d3, "s", mono([1.0f32, 1.0, 1.0, 1.0]), [], 1000) else { assert false; return }
+    let regs3 = std.json.Value.parse(r#"[{"sample":"s","lokey":60,"hikey":60,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":3,"ampeg":{"attack":0,"decay":0.002,"sustain":0.25,"release":0.01}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d3, regs3) else { assert false; return }
+    let b3 = signal.silence(4)
+    let .Ok(_) = sampler.process(mut d3, mut b3, signal.Context { notes: [note(0, 60, 127, 4)] }) else { assert false; return }
+    assert b3.left.items[0] < 1.0
+    assert b3.left.items[0] > b3.left.items[1]
+    assert b3.left.items[1] >= b3.left.items[2]
+    assert b3.left.items[2] > 0.24 && b3.left.items[2] < 0.26
+}
+
+test "native-multisampler-keyswitch-articulation-and-note" {
+    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "a", mono([1.0f32, 1.0, 1.0, 1.0]), [], 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "b", mono([2.0f32, 2.0, 2.0, 2.0]), [], 1000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"a","lokey":60,"hikey":60,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":3,"swLokey":24,"swHikey":25,"swDefault":24,"swLast":24,"swLabel":"sustain","ampeg":{"release":0.002}},{"sample":"b","lokey":60,"hikey":60,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":3,"swLokey":24,"swHikey":25,"swLast":25,"swLabel":"staccato","ampeg":{"release":0.002}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return }
+    let b1 = signal.silence(4)
+    let .Ok(_) = sampler.process(mut d, mut b1, signal.Context { notes: [note(0, 25, 127, 1)] }) else { assert false; return }
+    assert b1.left.items[0] == 0.0
+    let b2 = signal.silence(5)
+    let .Ok(_) = sampler.process(mut d, mut b2, signal.Context { notes: [note(0, 60, 127, 2)] }) else { assert false; return }
+    assert b2.left.items[0] == 2.0
+    assert b2.left.items[1] == 2.0
+    let b3 = signal.silence(5)
+    let art = note(0, 60, 127, 2)
+    art.articulation = "sustain"
+    let .Ok(_) = sampler.process(mut d, mut b3, signal.Context { notes: [art] }) else { assert false; return }
+    assert b3.left.items[0] == 1.0
+    assert b3.left.items[1] == 1.0
+    let b4 = signal.silence(5)
+    let art2 = note(0, 60, 127, 2)
+    art2.articulation = "staccato"
+    let .Ok(_) = sampler.process(mut d, mut b4, signal.Context { notes: [art2] }) else { assert false; return }
+    assert b4.left.items[0] == 2.0
+    assert b4.left.items[1] == 2.0
+}
+
+test "native-multisampler-local-and-scheduled-choke" {
+    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":8}"#)?
+    let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "a", mono([1.0f32, 1.0, 1.0, 1.0]), [], 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "b", mono([1.0f32, 1.0, 1.0, 1.0]), [], 1000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"a","lokey":60,"hikey":60,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":3,"offBy":1,"offTime":0.002,"ampeg":{"release":0.002}},{"sample":"b","lokey":61,"hikey":61,"keycenter":61,"loopMode":"loop_continuous","loopStart":0,"loopEnd":3,"group":1,"ampeg":{"release":0.002}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return }
+    let block = signal.silence(8)
+    let .Ok(_) = sampler.process(mut d, mut block, signal.Context { notes: [note(0, 60, 127, 8), note(2, 61, 127, 6)] }) else { assert false; return }
+    assert block.left.items[0] == 1.0
+    assert block.left.items[1] == 1.0
+    assert block.left.items[2] == 1.5
+    assert block.left.items[3] == 1.0
+    assert block.left.items[4] == 1.0
+
+    let params2 = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":8}"#)?
+    let .Ok(d2) = sampler.open("stock.multisampler", params2, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d2, "a", mono([1.0f32, 1.0, 1.0, 1.0]), [], 1000) else { assert false; return }
+    let regs2 = std.json.Value.parse(r#"[{"sample":"a","lokey":60,"hikey":60,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":3,"offBy":7,"offTime":0.002,"ampeg":{"release":0.002}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d2, regs2) else { assert false; return }
+    let .Ok(_) = sampler.schedule_choke(mut d2, 5, 7) else { assert false; return }
+    let block2 = signal.silence(8)
+    let .Ok(_) = sampler.process(mut d2, mut block2, signal.Context { notes: [note(0, 60, 127, 8)] }) else { assert false; return }
+    assert block2.left.items[0] == 1.0
+    assert block2.left.items[4] == 1.0
+    assert block2.left.items[5] == 0.5
+    assert block2.left.items[6] == 0.0
+}
+
+test "native-multisampler-roundrobin-velocity-crossfade-and-rate" {
+    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":8}"#)?
+    let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "r1", mono([10.0f32, 10.0, 10.0, 10.0]), [], 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "r2", mono([20.0f32, 20.0, 20.0, 20.0]), [], 1000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"r1","lokey":60,"hikey":60,"keycenter":60,"seqLength":2,"seqPosition":1,"group":1,"offBy":1,"offTime":0.001,"loopMode":"loop_continuous","loopStart":0,"loopEnd":3,"ampeg":{"release":0.002}},{"sample":"r2","lokey":60,"hikey":60,"keycenter":60,"seqLength":2,"seqPosition":2,"group":1,"offBy":1,"offTime":0.001,"loopMode":"loop_continuous","loopStart":0,"loopEnd":3,"ampeg":{"release":0.002}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return }
+    let block = signal.silence(4)
+    let .Ok(_) = sampler.process(mut d, mut block, signal.Context { notes: [note(0, 60, 127, 4), note(1, 60, 127, 4)] }) else { assert false; return }
+    assert block.left.items[0] == 10.0
+    assert block.left.items[1] == 20.0
+    assert block.left.items[2] == 20.0
+
+    let params2 = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let .Ok(d2) = sampler.open("stock.multisampler", params2, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d2, "lin", mono([0.0f32, 2.0, 4.0, 6.0]), [], 500) else { assert false; return }
+    let regs2 = std.json.Value.parse(r#"[{"sample":"lin","lokey":60,"hikey":60,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":3,"ampeg":{"release":0.002}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d2, regs2) else { assert false; return }
+    let block2 = signal.silence(4)
+    let .Ok(_) = sampler.process(mut d2, mut block2, signal.Context { notes: [note(0, 60, 127, 4)] }) else { assert false; return }
+    assert near(block2.left.items[0].to_f64(), 0.15352706646250464, 1e-6)
+    assert near(block2.left.items[1].to_f64(), 1.0907512209057, 1e-6)
+    assert near(block2.left.items[2].to_f64(), 1.8249932785305103, 1e-6)
+    assert near(block2.left.items[3].to_f64(), 2.6094766450396896, 1e-6)
+
+    let params3 = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let .Ok(d3) = sampler.open("stock.multisampler", params3, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d3, "x", mono([1.0f32, 1.0, 1.0, 1.0]), [], 1000) else { assert false; return }
+    let regs3 = std.json.Value.parse(r#"[{"sample":"x","lokey":60,"hikey":60,"keycenter":60,"xfinLovel":0,"xfinHivel":127,"xfCurve":"power","ampVeltrack":0,"loopMode":"loop_continuous","loopStart":0,"loopEnd":3,"ampeg":{"release":0.002}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d3, regs3) else { assert false; return }
+    let block3 = signal.silence(1)
+    let .Ok(_) = sampler.process(mut d3, mut block3, signal.Context { notes: [note(0, 60, 64, 4)] }) else { assert false; return }
+    assert block3.left.items[0] > 0.7 && block3.left.items[0] < 0.72
+}
+
+test "native-multisampler-sinc-and-error-paths" {
+    let params = std.json.Value.parse(r#"{"quality":"sinc","maxVoices":4}"#)?
+    let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "one", mono([1.0f32, 1.0, 1.0, 1.0]), [], 1000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"one","lokey":60,"hikey":60,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":3,"ampeg":{"release":0.002}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return }
+    let block = signal.silence(3)
+    let .Ok(_) = sampler.process(mut d, mut block, signal.Context { notes: [note(0, 60, 127, 3)] }) else { assert false; return }
+    assert block.left.items[0] > 0.98 && block.left.items[0] < 1.01
+    assert params.get_view("quality").is_some()
+
+    let .Ok(bad) = sampler.open("stock.sampler", params, 1000) else { assert false; return }
+    assert sampler.add_sample(mut bad, "x", mono([1.0f32]), [], 1000).is_err()
+    assert sampler.set_regions_json(mut bad, regs).is_err()
+    let .Ok(badms) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let badregs = std.json.Value.parse(r#"[{"sample":"x","lokey":70,"hikey":60}]"#)?
+    assert sampler.set_regions_json(mut badms, badregs).is_err()
+    let .Ok(_) = sampler.add_sample(mut badms, "one", mono([1.0f32, 1.0, 1.0, 1.0]), [], 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_regions_json(mut badms, regs) else { assert false; return }
+    let badblock = signal.silence(2)
+    assert sampler.process(mut badms, mut badblock, signal.Context { notes: [note(0, 60, 127, 2)], events: [signal.Automation { offset: 0, parameter: "bogus", value: 1.0 }] }).is_err()
+    let badramp = std.json.Value.parse(r#"{"from":2,"to":0.5,"ticks":2}"#)?
+    let bn = signal.Note { offset: 0, pitch: 60, velocity: 127, duration: 2, expression: badramp }
+    let goodblock = signal.silence(2)
+    assert sampler.process(mut badms, mut goodblock, signal.Context { notes: [bn] }).is_err()
+}
+
+test "native-sampler-offset-past-sample-length" {
+    let params = std.json.Value.parse(r#"{"rootPitch":60,"velocityCurve":1,"releaseMs":0,"attackMs":0,"gainDb":0}"#)?
+    let .Ok(d) = sampler.open("stock.sampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_sample(mut d, mono([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]), []) else { assert false; return }
+    let block = signal.silence(256)
+    let .Ok(_) = sampler.process(mut d, mut block, signal.Context { notes: [note(100, 60, 127, 8)] }) else { assert false; return }
+    assert block.left.items[99] == 0.0
+    assert block.left.items[100] == 0.0
+    assert block.left.items[101] == 1.0
+    assert block.left.items[107] == 7.0
+    assert block.left.items[108] == 0.0
+    assert block.left.items[255] == 0.0
+}
+
+test "native-sampler-ignores-note-detune-and-pan" {
+    let params = std.json.Value.parse(r#"{"rootPitch":60,"velocityCurve":1,"releaseMs":0,"attackMs":0,"gainDb":0}"#)?
+    let .Ok(d) = sampler.open("stock.sampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_sample(mut d, mono([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]), []) else { assert false; return }
+    let n = note(0, 60, 127, 8)
+    n.detune = 1200.0
+    n.pan = 1.0
+    let block = signal.silence(10)
+    let .Ok(_) = sampler.process(mut d, mut block, signal.Context { notes: [n] }) else { assert false; return }
+    assert block.left.items[1] == 1.0
+    assert block.left.items[7] == 7.0
+    assert block.right.items[1] == 1.0
+    assert block.right.items[7] == 7.0
+}
+
+test "native-sampler-frame-age-ramp" {
+    let params = std.json.Value.parse(r#"{"rootPitch":60,"velocityCurve":1,"releaseMs":0,"attackMs":0,"gainDb":0}"#)?
+    let .Ok(d) = sampler.open("stock.sampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_sample(mut d, filled(8, 1.0f32), []) else { assert false; return }
+    let n = note(0, 60, 127, 8)
+    n.expression = std.json.Value.parse(r#"{"from":1,"to":0,"start":2,"frames":4}"#)?
+    let block = signal.silence(8)
+    let .Ok(_) = sampler.process(mut d, mut block, signal.Context { notes: [n] }) else { assert false; return }
+    assert block.left.items[0] == 1.0
+    assert block.left.items[2] == 1.0
+    assert near(block.left.items[3].to_f64(), 0.75, 1e-6)
+    assert near(block.left.items[4].to_f64(), 0.5, 1e-6)
+    assert near(block.left.items[5].to_f64(), 0.25, 1e-6)
+    assert block.left.items[6] == 0.0
+    assert block.left.items[7] == 0.0
+    let params2 = std.json.Value.parse(r#"{"rootPitch":60,"velocityCurve":1,"releaseMs":0,"attackMs":0,"gainDb":0}"#)?
+    let .Ok(d2) = sampler.open("stock.sampler", params2, 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_sample(mut d2, filled(8, 1.0f32), []) else { assert false; return }
+    let bn = note(0, 60, 127, 8)
+    bn.expression = std.json.Value.parse(r#"{"from":1,"to":0,"ticks":4}"#)?
+    let badblock = signal.silence(8)
+    assert sampler.process(mut d2, mut badblock, signal.Context { notes: [bn] }).is_err()
+}
+
+test "native-multisampler-semitone-detune-and-equal-power-pan" {
+    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "r", mono([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]), [], 1000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"r","lokey":0,"hikey":127,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":7,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return }
+    let n = note(0, 60, 127, 8)
+    n.detune = 1200.0
+    let block = signal.silence(6)
+    let .Ok(_) = sampler.process(mut d, mut block, signal.Context { notes: [n] }) else { assert false; return }
+    assert near(block.left.items[1].to_f64(), 2.0, 1e-6)
+    assert near(block.left.items[2].to_f64(), 4.0, 1e-6)
+    assert near(block.left.items[3].to_f64(), 6.0, 1e-6)
+
+    let params2 = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let .Ok(d2) = sampler.open("stock.multisampler", params2, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d2, "c", filled(8, 1.0f32), [], 1000) else { assert false; return }
+    let regs2 = std.json.Value.parse(r#"[{"sample":"c","lokey":0,"hikey":127,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":7,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d2, regs2) else { assert false; return }
+    let pn = note(0, 60, 127, 4)
+    pn.pan = 0.5
+    let block2 = signal.silence(4)
+    let .Ok(_) = sampler.process(mut d2, mut block2, signal.Context { notes: [pn] }) else { assert false; return }
+    assert near(block2.left.items[0].to_f64(), 0.541196100146197, 1e-6)
+    assert near(block2.right.items[0].to_f64(), 1.3065629648763766, 1e-6)
+}
+
+test "native-multisampler-frame-ramps" {
+    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "c", filled(8, 1.0f32), [], 1000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"c","lokey":0,"hikey":127,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":7,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return }
+    let n = note(0, 60, 127, 8)
+    n.expression = std.json.Value.parse(r#"{"from":1,"to":0,"start":2,"frames":4}"#)?
+    let block = signal.silence(8)
+    let .Ok(_) = sampler.process(mut d, mut block, signal.Context { notes: [n] }) else { assert false; return }
+    assert block.left.items[0] == 1.0
+    assert block.left.items[2] == 1.0
+    assert near(block.left.items[3].to_f64(), 0.75, 1e-6)
+    assert near(block.left.items[4].to_f64(), 0.5, 1e-6)
+    assert near(block.left.items[5].to_f64(), 0.25, 1e-6)
+    assert block.left.items[6] == 0.0
+    assert block.left.items[7] == 0.0
+    let bn = note(0, 60, 127, 8)
+    bn.expression = std.json.Value.parse(r#"{"from":1,"to":0,"ticks":4}"#)?
+    let badblock = signal.silence(8)
+    assert sampler.process(mut d, mut badblock, signal.Context { notes: [bn] }).is_err()
+}
+
+test "native-multisampler-sinc-phase-cutoff-and-ghost" {
+    let imp: Vec<f32> = []
+    for i in 0..32u64 {
+        if i == 8 { imp.push(1.0f32) } else { imp.push(0.0f32) }
+    }
+    let params = std.json.Value.parse(r#"{"quality":"sinc","maxVoices":4}"#)?
+    let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "imp", move imp, [], 1000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"imp","lokey":0,"hikey":127,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":31,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return }
+    let block = signal.silence(48)
+    let .Ok(_) = sampler.process(mut d, mut block, signal.Context { notes: [note(0, 48, 127, 48)] }) else { assert false; return }
+    assert near(block.left.items[16].to_f64(), 0.9700000760561662, 1e-6)
+    assert near(block.left.items[17].to_f64(), 0.6218519025174363, 1e-6)
+    assert near(block.left.items[40].to_f64(), 0.0, 1e-6)
+
+    let imp2: Vec<f32> = []
+    for i in 0..32u64 {
+        if i == 8 { imp2.push(1.0f32) } else { imp2.push(0.0f32) }
+    }
+    let params2 = std.json.Value.parse(r#"{"quality":"sinc","maxVoices":4}"#)?
+    let .Ok(d2) = sampler.open("stock.multisampler", params2, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d2, "imp", move imp2, [], 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_regions_json(mut d2, regs) else { assert false; return }
+    let block2 = signal.silence(8)
+    let .Ok(_) = sampler.process(mut d2, mut block2, signal.Context { notes: [note(0, 72, 127, 8)] }) else { assert false; return }
+    assert near(block2.left.items[4].to_f64(), 0.48500474486447714, 1e-6)
+}
+
+test "native-multisampler-resample-alias-and-filter" {
+    let alt: Vec<f32> = []
+    for i in 0..64u64 {
+        if i % 2 == 0 { alt.push(1.0f32) } else { alt.push(-1.0f32) }
+    }
+    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "alt", move alt, [], 4000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"alt","lokey":0,"hikey":127,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":63,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return }
+    let block = signal.silence(16)
+    let .Ok(_) = sampler.process(mut d, mut block, signal.Context { notes: [note(0, 60, 127, 16)] }) else { assert false; return }
+    for i in 1..15u64 {
+        let x = block.left.items[i].to_f64()
+        assert if x < 0.0 { -x < 0.05 } else { x < 0.05 }
+    }
+
+    let params2 = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let .Ok(d2) = sampler.open("stock.multisampler", params2, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d2, "c", filled(8, 1.0f32), [], 1000) else { assert false; return }
+    let regs2 = std.json.Value.parse(r#"[{"sample":"c","lokey":0,"hikey":127,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":7,"cutoff":100,"filType":"lpf_2p","ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d2, regs2) else { assert false; return }
+    let block2 = signal.silence(4)
+    let .Ok(_) = sampler.process(mut d2, mut block2, signal.Context { notes: [note(0, 60, 127, 4)] }) else { assert false; return }
+    assert near(block2.left.items[0].to_f64(), 0.06745228281719011, 1e-6)
+    assert block2.left.items[1] > block2.left.items[0]
+    assert block2.left.items[3] > 0.5
+}
+
+test "native-multisampler-high-note-count-steals" {
+    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":2}"#)?
+    let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "c", filled(8, 1.0f32), [], 1000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"c","lokey":0,"hikey":127,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":7,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return }
+    let ns = Vec.new<signal.Note>()
+    for _ in 0..12u64 {
+        ns.push(note(0, 60, 127, 20))
+    }
+    let block = signal.silence(8)
+    let .Ok(_) = sampler.process(mut d, mut block, signal.Context { notes: ns }) else { assert false; return }
+    let tel = sampler.telemetry(d)
+    let .Some(tv) = tel.get_view("voices") else { assert false; return }
+    assert tv.as_u64() == .Some(2)
+    let .Some(ts) = tel.get_view("voiceSteals") else { assert false; return }
+    assert (ts.as_u64() ?? 0u64) > 0u64
+}
+
+test "native-sampler-short-click-offset-in-block" {
+    let params = std.json.Value.parse(r#"{"rootPitch":60,"velocityCurve":1,"releaseMs":0,"attackMs":0,"gainDb":0}"#)?
+    let .Ok(d) = sampler.open("stock.sampler", params, 1000) else { assert false; return }
+    let click = Vec.new<f32>()
+    for i in 0..100u64 {
+        click.push((i + 1u64).to_f64().to_f32())
+    }
+    let .Ok(_) = sampler.set_sample(mut d, click, []) else { assert false; return }
+    let block = signal.silence(256)
+    let .Ok(_) = sampler.process(mut d, mut block, signal.Context { notes: [note(200, 60, 127, 100)] }) else { assert false; return }
+    assert block.left.items[199] == 0.0
+    assert block.left.items[200] == 1.0
+    assert block.left.items[255] == 56.0
+    let tail = signal.silence(48)
+    let .Ok(_) = sampler.process(mut d, mut tail, signal.Context {}) else { assert false; return }
+    assert tail.left.items[0] == 57.0
+    assert tail.left.items[43] == 100.0
+    assert tail.left.items[44] == 0.0
+}
+
+test "native-sampler-ramp-continuity-across-blocks" {
+    let params = std.json.Value.parse(r#"{"rootPitch":60,"velocityCurve":1,"releaseMs":0,"attackMs":0,"gainDb":0}"#)?
+    let .Ok(a) = sampler.open("stock.sampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_sample(mut a, filled(8, 1.0f32), []) else { assert false; return }
+    let an = note(0, 60, 127, 8)
+    an.expression = std.json.Value.parse(r#"{"from":1,"to":0,"start":2,"frames":4}"#)?
+    let ab = signal.silence(8)
+    let .Ok(_) = sampler.process(mut a, mut ab, signal.Context { notes: [an] }) else { assert false; return }
+
+    let .Ok(b) = sampler.open("stock.sampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_sample(mut b, filled(8, 1.0f32), []) else { assert false; return }
+    let bn = note(0, 60, 127, 8)
+    bn.expression = std.json.Value.parse(r#"{"from":1,"to":0,"start":2,"frames":4}"#)?
+    let b1 = signal.silence(3)
+    let .Ok(_) = sampler.process(mut b, mut b1, signal.Context { notes: [bn] }) else { assert false; return }
+    let b2 = signal.silence(5)
+    let .Ok(_) = sampler.process(mut b, mut b2, signal.Context {}) else { assert false; return }
+    for i in 0..3u64 { assert ab.left.items[i] == b1.left.items[i] }
+    for i in 0..5u64 { assert ab.left.items[i + 3u64] == b2.left.items[i] }
+    assert b2.left.items[3] == 0.0
+    assert b2.left.items[4] == 0.0
+
+    let .Ok(c) = sampler.open("stock.sampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_sample(mut c, mono([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]), []) else { assert false; return }
+    let cn = note(0, 60, 127, 8)
+    cn.bend = std.json.Value.parse(r#"{"from":1200,"to":0,"start":0,"frames":4}"#)?
+    let cb = signal.silence(8)
+    let .Ok(_) = sampler.process(mut c, mut cb, signal.Context { notes: [cn] }) else { assert false; return }
+    assert cb.left.items[2] > 3.68 && cb.left.items[2] < 3.69
+
+    let .Ok(e) = sampler.open("stock.sampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_sample(mut e, mono([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]), []) else { assert false; return }
+    let en = note(0, 60, 127, 8)
+    en.bend = std.json.Value.parse(r#"{"from":1200,"to":0,"start":0,"frames":4}"#)?
+    let e1 = signal.silence(3)
+    let .Ok(_) = sampler.process(mut e, mut e1, signal.Context { notes: [en] }) else { assert false; return }
+    let e2 = signal.silence(5)
+    let .Ok(_) = sampler.process(mut e, mut e2, signal.Context {}) else { assert false; return }
+    for i in 0..3u64 { assert cb.left.items[i] == e1.left.items[i] }
+    for i in 0..5u64 { assert cb.left.items[i + 3u64] == e2.left.items[i] }
+}
+
+test "native-multisampler-ramp-continuity-across-blocks" {
+    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let .Ok(a) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut a, "c", filled(8, 1.0f32), [], 1000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"c","lokey":0,"hikey":127,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":7,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut a, regs) else { assert false; return }
+    let an = note(0, 60, 127, 8)
+    an.expression = std.json.Value.parse(r#"{"from":1,"to":0,"start":2,"frames":4}"#)?
+    let ab = signal.silence(8)
+    let .Ok(_) = sampler.process(mut a, mut ab, signal.Context { notes: [an] }) else { assert false; return }
+
+    let .Ok(b) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut b, "c", filled(8, 1.0f32), [], 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_regions_json(mut b, regs) else { assert false; return }
+    let bn = note(0, 60, 127, 8)
+    bn.expression = std.json.Value.parse(r#"{"from":1,"to":0,"start":2,"frames":4}"#)?
+    let b1 = signal.silence(3)
+    let .Ok(_) = sampler.process(mut b, mut b1, signal.Context { notes: [bn] }) else { assert false; return }
+    let b2 = signal.silence(5)
+    let .Ok(_) = sampler.process(mut b, mut b2, signal.Context {}) else { assert false; return }
+    for i in 0..3u64 { assert ab.left.items[i] == b1.left.items[i] }
+    for i in 0..5u64 { assert ab.left.items[i + 3u64] == b2.left.items[i] }
+    assert near(b2.left.items[0].to_f64(), 0.75, 1e-6)
+    assert near(b2.left.items[1].to_f64(), 0.5, 1e-6)
+    assert near(b2.left.items[2].to_f64(), 0.25, 1e-6)
+    assert b2.left.items[3] == 0.0
+}
+
+test "native-multisampler-controls-and-controllers" {
+    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "r", mono([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]), [], 1000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"r","lokey":0,"hikey":127,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":7,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return }
+    let tun = signal.silence(4)
+    let ctxT = signal.Context {
+        notes: [note(0, 60, 127, 8)]
+        controls: [signal.NoteControl { offset: 0, kind: "tuning", pitch: 60, value: 12.0 }]
+    }
+    let .Ok(_) = sampler.process(mut d, mut tun, ctxT) else { assert false; return }
+    assert near(tun.left.items[1].to_f64(), 2.0, 1e-6)
+    assert near(tun.left.items[2].to_f64(), 4.0, 1e-6)
+    assert near(tun.left.items[3].to_f64(), 6.0, 1e-6)
+    let bogusBlock = signal.silence(2)
+    let bogusCtx = signal.Context {
+        controls: [signal.NoteControl { offset: 0, kind: "bogus", pitch: 60, value: 1.0 }]
+    }
+    assert sampler.process(mut d, mut bogusBlock, bogusCtx).is_err()
+
+    let .Ok(dp) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut dp, "c", filled(8, 1.0f32), [], 1000) else { assert false; return }
+    let regsPan = std.json.Value.parse(r#"[{"sample":"c","lokey":0,"hikey":127,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":7,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut dp, regsPan) else { assert false; return }
+    let panb = signal.silence(4)
+    let ctxP = signal.Context {
+        notes: [note(0, 60, 127, 4)]
+        controls: [signal.NoteControl { offset: 0, kind: "pan", pitch: 60, value: 0.5 }]
+    }
+    let .Ok(_) = sampler.process(mut dp, mut panb, ctxP) else { assert false; return }
+    assert near(panb.left.items[0].to_f64(), 0.541196100146197, 1e-6)
+    assert near(panb.right.items[0].to_f64(), 1.3065629648763766, 1e-6)
+
+    let .Ok(dc) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut dc, "c", filled(8, 1.0f32), [], 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_regions_json(mut dc, regsPan) else { assert false; return }
+    let cb1 = signal.silence(2)
+    let .Ok(_) = sampler.process(mut dc, mut cb1, signal.Context {
+        notes: [note(0, 60, 127, 8)]
+        events: [signal.Automation { offset: 0, parameter: "cc11", value: 64.0 }]
+    }) else { assert false; return }
+    assert near(cb1.left.items[0].to_f64(), 64.0 / 127.0, 1e-6)
+    let cb2 = signal.silence(2)
+    let .Ok(_) = sampler.process(mut dc, mut cb2, signal.Context {}) else { assert false; return }
+    assert near(cb2.left.items[0].to_f64(), 64.0 / 127.0, 1e-6)
+
+    let .Ok(dpdl) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut dpdl, "c", filled(8, 1.0f32), [], 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_regions_json(mut dpdl, regsPan) else { assert false; return }
+    let ped = signal.silence(6)
+    let .Ok(_) = sampler.process(mut dpdl, mut ped, signal.Context {
+        notes: [note(0, 60, 127, 2)]
+        events: [signal.Automation { offset: 0, parameter: "cc64", value: 127.0 }]
+    }) else { assert false; return }
+    assert ped.left.items[2] == 1.0
+    assert ped.left.items[5] == 1.0
+    let up = signal.silence(4)
+    let .Ok(_) = sampler.process(mut dpdl, mut up, signal.Context {
+        events: [signal.Automation { offset: 0, parameter: "cc64", value: 0.0 }]
+    }) else { assert false; return }
+    assert up.left.items[0] > 0.0 && up.left.items[0] < 0.02
+    assert up.left.items[2] == 0.0
+    assert up.left.items[3] == 0.0
+
+    let .Ok(db) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut db, "r", mono([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]), [], 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_regions_json(mut db, regs) else { assert false; return }
+    let bendb = signal.silence(4)
+    let .Ok(_) = sampler.process(mut db, mut bendb, signal.Context {
+        notes: [note(0, 60, 127, 4)]
+        events: [signal.Automation { offset: 2, parameter: "pitchBend", value: 12.0 }]
+    }) else { assert false; return }
+    assert bendb.left.items[0] == 0.0
+    assert bendb.left.items[1] == 1.0
+    assert bendb.left.items[2] == 2.0
+    assert bendb.left.items[3] == 4.0
+}
+
+test "native-multisampler-control-targets-latest-matching-voice" {
+    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "a", filled(8, 1.0f32), [], 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "b", filled(8, 10.0f32), [], 1000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"a","lokey":0,"hikey":127,"keycenter":60,"seqLength":2,"seqPosition":1,"loopMode":"loop_continuous","loopStart":0,"loopEnd":7,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}},{"sample":"b","lokey":0,"hikey":127,"keycenter":60,"seqLength":2,"seqPosition":2,"loopMode":"loop_continuous","loopStart":0,"loopEnd":7,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return }
+    let block = signal.silence(6)
+    let .Ok(_) = sampler.process(mut d, mut block, signal.Context {
+        notes: [note(0, 60, 127, 8), note(2, 60, 127, 4)]
+        controls: [signal.NoteControl { offset: 2, kind: "pan", pitch: 60, value: 1.0 }]
+    }) else { assert false; return }
+    assert block.left.items[0] == 1.0
+    assert block.left.items[1] == 1.0
+    assert near(block.left.items[2].to_f64(), 1.0, 1e-6)
+    assert near(block.right.items[2].to_f64(), 15.142135623730951, 1e-6)
+    assert near(block.left.items[3].to_f64(), 1.0, 1e-6)
+    assert near(block.right.items[3].to_f64(), 15.142135623730951, 1e-6)
+}
+
+test "native-multisampler-automates-output-gain-and-keeps-voices" {
+    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "c", filled(8, 1.0f32), [], 1000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"c","lokey":0,"hikey":127,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":7,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return }
+    let block = signal.silence(8)
+    let .Ok(_) = sampler.process(mut d, mut block, signal.Context {
+        notes: [note(0, 60, 127, 8)]
+        events: [signal.Automation { offset: 4, parameter: "outputGainDb", value: -6.0 }]
+    }) else { assert false; return }
+    for i in 0..4u64 { assert block.left.items[i] == 1.0 }
+    assert near(block.left.items[4].to_f64(), 0.5011872336272722, 1e-6)
+    assert near(block.left.items[7].to_f64(), 0.5011872336272722, 1e-6)
+    let tel = sampler.telemetry(d)
+    let .Some(tv) = tel.get_view("voices") else { assert false; return }
+    assert tv.as_u64() == .Some(1)
+
+    let .Ok(s) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut s, "c", filled(8, 1.0f32), [], 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_regions_json(mut s, regs) else { assert false; return }
+    let head = signal.silence(4)
+    let .Ok(_) = sampler.process(mut s, mut head, signal.Context { notes: [note(0, 60, 127, 8)] }) else { assert false; return }
+    let tail = signal.silence(4)
+    let .Ok(_) = sampler.process(mut s, mut tail, signal.Context {
+        events: [signal.Automation { offset: 0, parameter: "outputGainDb", value: -6.0 }]
+    }) else { assert false; return }
+    for i in 0..4u64 {
+        assert head.left.items[i] == block.left.items[i]
+        assert near(tail.left.items[i].to_f64(), block.left.items[i + 4u64].to_f64(), 1e-6)
+    }
+}
+
+test "native-sampler-automates-tuning-and-release-per-voice" {
+    let params = std.json.Value.parse(r#"{"rootPitch":60,"velocityCurve":1,"releaseMs":0,"attackMs":0,"gainDb":0}"#)?
+    let .Ok(d) = sampler.open("stock.sampler", params, 1000) else { assert false; return }
+    let ramp: Vec<f32> = []
+    for i in 0..16u64 { ramp.push(i.to_f64().to_f32()) }
+    let .Ok(_) = sampler.set_sample(mut d, move ramp, []) else { assert false; return }
+    let block = signal.silence(12)
+    let .Ok(_) = sampler.process(mut d, mut block, signal.Context {
+        notes: [note(6, 60, 127, 4)]
+        events: [signal.Automation { offset: 4, parameter: "tuningSt", value: 12.0 }]
+    }) else { assert false; return }
+    assert block.left.items[6] == 0.0
+    assert block.left.items[7] == 2.0
+    assert block.left.items[8] == 4.0
+    assert block.left.items[9] == 6.0
+    assert block.left.items[10] == 0.0
+
+    let .Ok(s) = sampler.open("stock.sampler", params, 1000) else { assert false; return }
+    let ramp2: Vec<f32> = []
+    for i in 0..16u64 { ramp2.push(i.to_f64().to_f32()) }
+    let .Ok(_) = sampler.set_sample(mut s, move ramp2, []) else { assert false; return }
+    let head = signal.silence(4)
+    let .Ok(_) = sampler.process(mut s, mut head, signal.Context {}) else { assert false; return }
+    let tail = signal.silence(8)
+    let .Ok(_) = sampler.process(mut s, mut tail, signal.Context {
+        notes: [note(2, 60, 127, 4)]
+        events: [signal.Automation { offset: 0, parameter: "tuningSt", value: 12.0 }]
+    }) else { assert false; return }
+    for i in 0..4u64 { assert head.left.items[i] == 0.0 }
+    assert tail.left.items[2] == 0.0
+    assert tail.left.items[3] == 2.0
+    assert tail.left.items[4] == 4.0
+    assert tail.left.items[5] == 6.0
+
+    let .Ok(r) = sampler.open("stock.sampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_sample(mut r, filled(16, 1.0f32), []) else { assert false; return }
+    let rel = signal.silence(10)
+    let .Ok(_) = sampler.process(mut r, mut rel, signal.Context {
+        notes: [note(4, 60, 127, 1)]
+        events: [signal.Automation { offset: 2, parameter: "releaseMs", value: 4.0 }]
+    }) else { assert false; return }
+    for i in 0..4u64 { assert rel.left.items[i] == 0.0 }
+    assert rel.left.items[4] == 1.0
+    assert rel.left.items[5] == 1.0
+    assert near(rel.left.items[6].to_f64(), 0.75, 1e-6)
+    assert near(rel.left.items[7].to_f64(), 0.5, 1e-6)
+    assert near(rel.left.items[8].to_f64(), 0.25, 1e-6)
+    assert rel.left.items[9] == 0.0
+}
+
+test "native-sampler-automated-gain-applies-from-event-frame" {
+    let params = std.json.Value.parse(r#"{"rootPitch":60,"velocityCurve":1,"releaseMs":0,"attackMs":0,"gainDb":0}"#)?
+    let .Ok(d) = sampler.open("stock.sampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_sample(mut d, filled(16, 1.0f32), []) else { assert false; return }
+    let live = signal.silence(8)
+    let .Ok(_) = sampler.process(mut d, mut live, signal.Context {
+        notes: [note(0, 60, 127, 8)]
+        events: [signal.Automation { offset: 4, parameter: "gainDb", value: -6.0 }]
+    }) else { assert false; return }
+    for i in 0..8u64 { assert live.left.items[i] == 1.0 }
+
+    let .Ok(f) = sampler.open("stock.sampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_sample(mut f, filled(16, 1.0f32), []) else { assert false; return }
+    let fresh = signal.silence(4)
+    let .Ok(_) = sampler.process(mut f, mut fresh, signal.Context {
+        notes: [note(0, 60, 127, 4)]
+        events: [signal.Automation { offset: 0, parameter: "gainDb", value: -6.0 }]
+    }) else { assert false; return }
+    for i in 0..4u64 { assert near(fresh.left.items[i].to_f64(), 0.5011872336272722, 1e-6) }
+}
+
+test "native-multisampler-automated-width-matches-split-blocks" {
+    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let regs = std.json.Value.parse(r#"[{"sample":"s","lokey":0,"hikey":127,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":7,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#)?
+    let .Ok(a) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut a, "s", filled(8, 1.0f32), filled(8, 0.0f32), 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_regions_json(mut a, regs) else { assert false; return }
+    let all = signal.silence(12)
+    let .Ok(_) = sampler.process(mut a, mut all, signal.Context {
+        notes: [note(0, 60, 127, 12)]
+        events: [signal.Automation { offset: 4, parameter: "width", value: 0.0 }]
+    }) else { assert false; return }
+    assert all.left.items[0] == 1.0
+    assert all.right.items[0] == 0.0
+    assert near(all.left.items[4].to_f64(), 0.5, 1e-6)
+    assert near(all.right.items[4].to_f64(), 0.5, 1e-6)
+
+    let .Ok(b) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut b, "s", filled(8, 1.0f32), filled(8, 0.0f32), 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_regions_json(mut b, regs) else { assert false; return }
+    let head = signal.silence(4)
+    let .Ok(_) = sampler.process(mut b, mut head, signal.Context { notes: [note(0, 60, 127, 12)] }) else { assert false; return }
+    let tail = signal.silence(8)
+    let .Ok(_) = sampler.process(mut b, mut tail, signal.Context {
+        events: [signal.Automation { offset: 0, parameter: "width", value: 0.0 }]
+    }) else { assert false; return }
+    for i in 0..4u64 {
+        assert head.left.items[i] == all.left.items[i]
+        assert head.right.items[i] == all.right.items[i]
+    }
+    for i in 0..8u64 {
+        assert tail.left.items[i] == all.left.items[i + 4u64]
+        assert tail.right.items[i] == all.right.items[i + 4u64]
+    }
+}
+
+test "native-sampler-rejects-foreign-automation-parameters" {
+    let sp = std.json.Value.parse(r#"{"rootPitch":60}"#)?
+    let .Ok(smp) = sampler.open("stock.sampler", sp, 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_sample(mut smp, filled(8, 1.0f32), []) else { assert false; return }
+    assert sampler.process(mut smp, mut signal.silence(2), signal.Context {
+        events: [signal.Automation { offset: 0, parameter: "width", value: 0.5 }]
+    }).is_err()
+    assert sampler.process(mut smp, mut signal.silence(2), signal.Context {
+        events: [signal.Automation { offset: 0, parameter: "quality", value: 1.0 }]
+    }).is_err()
+    assert sampler.process(mut smp, mut signal.silence(2), signal.Context {
+        events: [signal.Automation { offset: 0, parameter: "roomMicDb", value: -20.0 }]
+    }).is_err()
+
+    let mp = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let .Ok(ms) = sampler.open("stock.multisampler", mp, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut ms, "c", filled(8, 1.0f32), [], 1000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"c","lokey":0,"hikey":127,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":7}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut ms, regs) else { assert false; return }
+    assert sampler.process(mut ms, mut signal.silence(2), signal.Context {
+        events: [signal.Automation { offset: 0, parameter: "gainDb", value: -6.0 }]
+    }).is_err()
+    assert sampler.process(mut ms, mut signal.silence(2), signal.Context {
+        events: [signal.Automation { offset: 0, parameter: "tuningSt", value: 12.0 }]
+    }).is_err()
+    assert sampler.process(mut ms, mut signal.silence(2), signal.Context {
+        events: [signal.Automation { offset: 0, parameter: "loop", value: 1.0 }]
+    }).is_err()
+    assert sampler.process(mut ms, mut signal.silence(2), signal.Context {
+        events: [signal.Automation { offset: 0, parameter: "attackMs", value: 10.0 }]
+    }).is_err()
+}
+
+test "native-sampler-ignores-controllers-and-controls" {
+    let params = std.json.Value.parse(r#"{"rootPitch":60,"velocityCurve":1,"releaseMs":0,"attackMs":0,"gainDb":0}"#)?
+    let .Ok(d) = sampler.open("stock.sampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_sample(mut d, filled(8, 1.0f32), []) else { assert false; return }
+    let block = signal.silence(8)
+    let controls: Vec<signal.NoteControl> = [
+        signal.NoteControl { offset: 0, kind: "tuning", pitch: 60, value: 12.0 }
+        signal.NoteControl { offset: 0, kind: "pan", pitch: 60, value: -1.0 }
+    ]
+    let events: Vec<signal.Automation> = [
+        signal.Automation { offset: 0, parameter: "cc11", value: 64.0 }
+        signal.Automation { offset: 0, parameter: "cc64", value: 127.0 }
+        signal.Automation { offset: 0, parameter: "pitchBend", value: 12.0 }
+    ]
+    let .Ok(_) = sampler.process(mut d, mut block, signal.Context {
+        notes: [note(0, 60, 127, 8)]
+        controls: controls
+        events: events
+    }) else { assert false; return }
+    for i in 0..8u64 {
+        assert block.left.items[i] == 1.0
+        assert block.right.items[i] == 1.0
+    }
+}
+
+test "native-multisampler-plan-triggers-replays-selection" {
+    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "s", mono([1.0f32, 1.0, 1.0, 1.0]), [], 1000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"s","lokey":60,"hikey":60,"seqLength":2,"seqPosition":1,"group":1},{"sample":"s","lokey":60,"hikey":60,"seqLength":2,"seqPosition":2,"group":2},{"sample":"s","lokey":61,"hikey":61,"swLokey":24,"swHikey":25,"swLast":24,"swLabel":"soft","group":3},{"sample":"s","lokey":61,"hikey":61,"swLokey":24,"swHikey":25,"swLast":25,"swLabel":"hard","group":4},{"sample":"s","lokey":62,"hikey":62,"xfinLovel":64,"xfinHivel":127,"xfCurve":"gain","group":5},{"sample":"s","lokey":63,"hikey":63,"group":6},{"sample":"s","lokey":63,"hikey":63,"trigger":"release","group":7}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return }
+    let notes: Vec<sampler.PlanNote> = [
+        sampler.PlanNote { start: 0, end: 10, pitch: 60, velocity: 100, articulation: "" }
+        sampler.PlanNote { start: 0, end: 10, pitch: 61, velocity: 100, articulation: "soft" }
+        sampler.PlanNote { start: 0, end: 10, pitch: 62, velocity: 32, articulation: "" }
+        sampler.PlanNote { start: 0, end: 10, pitch: 63, velocity: 100, articulation: "" }
+        sampler.PlanNote { start: 20, end: 30, pitch: 60, velocity: 100, articulation: "" }
+        sampler.PlanNote { start: 20, end: 30, pitch: 62, velocity: 100, articulation: "" }
+        sampler.PlanNote { start: 40, end: 50, pitch: 61, velocity: 100, articulation: "hard" }
+    ]
+    let res = sampler.plan_triggers(mut d, notes)
+    let hits = match res {
+        .Ok(h) => h,
+        .Err(_) => { assert false; return },
+    }
+    assert hits.len() == 7
+    assert hits[0].frame == 0 && hits[0].group == 1
+    assert hits[1].frame == 0 && hits[1].group == 3
+    assert hits[2].frame == 0 && hits[2].group == 6
+    assert hits[3].frame == 10 && hits[3].group == 7
+    assert hits[4].frame == 20 && hits[4].group == 2
+    assert hits[5].frame == 20 && hits[5].group == 5
+    assert hits[6].frame == 40 && hits[6].group == 4
+    let notes2: Vec<sampler.PlanNote> = [sampler.PlanNote { start: 0, end: 10, pitch: 60, velocity: 100, articulation: "" }]
+    let hits2 = match sampler.plan_triggers(mut d, notes2) {
+        .Ok(h) => h,
+        .Err(_) => { assert false; return },
+    }
+    assert hits2.len() == 1
+    assert hits2[0].frame == 0 && hits2[0].group == 1
+}
+
+test "native-multisampler-scheduled-choke-cursor-sorted" {
+    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
+    let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "s", mono([1.0f32, 1.0, 1.0, 1.0]), [], 1000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"s","lokey":60,"hikey":60,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":3,"offBy":1,"offTime":0.001,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return }
+    assert sampler.schedule_choke(mut d, 10, 1).is_ok()
+    assert sampler.schedule_choke(mut d, 6, 1).is_ok()
+    assert sampler.schedule_choke(mut d, 2, 1).is_ok()
+    let block = signal.silence(12)
+    let ctx = signal.Context { notes: [note(0, 60, 127, 20), note(4, 60, 127, 20), note(8, 60, 127, 20)] }
+    let .Ok(_) = sampler.process(mut d, mut block, ctx) else { assert false; return }
+    assert block.left.items[0] == 1.0
+    assert block.left.items[1] == 1.0
+    assert block.left.items[2] == 0.0
+    assert block.left.items[4] == 1.0
+    assert block.left.items[5] == 1.0
+    assert block.left.items[6] == 0.0
+    assert block.left.items[8] == 1.0
+    assert block.left.items[9] == 1.0
+    assert block.left.items[10] == 0.0
+}
+
+test "native-multisampler-room-buffer-updates-at-zero-gain" {
+    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4,"roomMicDb":-60,"width":1,"outputGainDb":0}"#)?
+    let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut d, "s", mono([0.5f32, 0.5, 0.5, 0.5]), [], 1000) else { assert false; return }
+    let regs = std.json.Value.parse(r#"[{"sample":"s","lokey":46,"hikey":46,"keycenter":46,"loopMode":"loop_continuous","loopStart":0,"loopEnd":3,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#)?
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return }
+    let first = signal.silence(100)
+    let .Ok(_) = sampler.process(mut d, mut first, signal.Context { notes: [note(0, 46, 127, 200)] }) else { assert false; return }
+    let second = signal.silence(10)
+    let events: Vec<signal.Automation> = [signal.Automation { offset: 0, parameter: "roomMicDb", value: 0.0 }]
+    let .Ok(_) = sampler.process(mut d, mut second, signal.Context { events: events }) else { assert false; return }
+    assert second.left.items[0] > 0.1
+    assert second.right.items[0] > 0.1
+}
+
+priv fn keys_device(move left: Vec<f32>, move right: Vec<f32>) -> Result<sampler.Device, str> {
+    let d = sampler.open("stock.multisampler", std.json.Value.parse("{}") ?? .Null, 48000)?
+    sampler.add_sample(mut d, "tone", left, right, 48000)?
+    sampler.set_regions_json(mut d, std.json.Value.parse(r#"[{"sample":"tone","lokey":0,"hikey":127,"keycenter":60}]"#) ?? .Null)?
+    .Ok(d)
+}
+
+priv fn ramp_wave(n: u64, scale: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..n { out.push((i % 97).to_f64().to_f32() * scale) }
+    out
+}
+
+test "native-multisampler-identical-channels-play-on-both-sides" {
+    let .Ok(a) = keys_device(ramp_wave(4096, 0.005), ramp_wave(4096, 0.005)) else { assert false; return }
+    let .Ok(b) = keys_device(ramp_wave(4096, 0.005), []) else { assert false; return }
+    let x = signal.silence(512)
+    let y = signal.silence(512)
+    assert sampler.process(mut a, mut x, signal.Context { notes: [note(0, 67, 100, 400)] }).is_ok()
+    assert sampler.process(mut b, mut y, signal.Context { notes: [note(0, 67, 100, 400)] }).is_ok()
+    let heard = false
+    for i in 0..512 {
+        assert x.left[i].to_bits() == y.left[i].to_bits()
+        assert x.right[i].to_bits() == y.right[i].to_bits()
+        assert x.left[i].to_bits() == x.right[i].to_bits()
+        if x.left[i] != 0.0 { heard = true }
+    }
+    assert heard
+}
+
+test "native-multisampler-allocates-nothing-after-warm-up" {
+    let .Ok(d) = keys_device(ramp_wave(48000, 0.005), []) else { assert false; return }
+    let block = signal.silence(256)
+    assert sampler.process(mut d, mut block, signal.Context { notes: [note(0, 60, 100, 40000)] }).is_ok()
+    let quiet = signal.Context {}
+    assert sampler.process(mut d, mut block, quiet).is_ok()
+    let before = std.perf.heap_allocs()
+    for _ in 0..8 {
+        assert sampler.process(mut d, mut block, quiet).is_ok()
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "native-multisampler-shared-bank-renders-the-same-audio" {
+    let params = std.json.Value.parse(r#"{"quality":"sinc","maxVoices":4}"#)?
+    let regs = std.json.Value.parse(r#"[{"sample":"s","lokey":40,"hikey":80,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":6,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0.01}}]"#)?
+    let .Ok(own) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(first) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let .Ok(second) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
+    let left = [0.0f32, 0.5, -0.5, 0.25, 0.75, -1.0, 0.1, 0.3]
+    let right = [0.2f32, -0.5, 0.5, -0.25, 0.5, 1.0, -0.1, 0.0]
+    let .Ok(_) = sampler.add_sample(mut own, "s", left.to_vec(), right.to_vec(), 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut first, "s", left.to_vec(), right.to_vec(), 1000) else { assert false; return }
+    let .Ok(_) = sampler.add_sample(mut second, "s", left.to_vec(), right.to_vec(), 1000) else { assert false; return }
+    let .Ok(_) = sampler.set_regions_json(mut own, regs) else { assert false; return }
+    let .Ok(_) = sampler.set_regions_json(mut first, regs) else { assert false; return }
+    let .Ok(_) = sampler.set_regions_json(mut second, regs) else { assert false; return }
+    let bank = sampler.take_bank(mut first)
+    let _ = sampler.take_bank(mut second)
+    for round in 0..3 {
+        let expected = signal.silence(16)
+        let actual = signal.silence(16)
+        let other = signal.silence(16)
+        let ctx = signal.Context { frame: round * 16, notes: [note(0, 67, 127, 9)] }
+        let .Ok(_) = sampler.process(mut own, mut expected, ctx) else { assert false; return }
+        let .Ok(_) = sampler.process_banked(mut first, mut actual, ctx, bank) else { assert false; return }
+        let .Ok(_) = sampler.process_banked(mut second, mut other, ctx, bank) else { assert false; return }
+        assert expected.left.items[3] != 0.0
+        for i in 0..16 {
+            assert actual.left.items[i] == expected.left.items[i]
+            assert actual.right.items[i] == expected.right.items[i]
+            assert other.left.items[i] == expected.left.items[i]
+            assert other.right.items[i] == expected.right.items[i]
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Step {
+    at: u64,
+    pitch: u8,
+    velocity: u8,
+    duration: u64,
+    detune_bend: f64,
+    gain_db: f64,
+    release_ms: f64,
+}
+
+priv fn run_device(params: str, sample_len: u64, stereo: bool) -> Result<sampler.Device, str> {
+    let value = std.json.Value.parse(params) catch { std.json.Bad { .. } => return .Err("params") }
+    let d = sampler.open("stock.sampler", value, 1000)?
+    let left: Vec<f32> = []
+    let right: Vec<f32> = []
+    for i in 0..sample_len {
+        left.push(std.f64.sin(i.to_f64() * 0.37).to_f32())
+        if stereo { right.push(std.f64.cos(i.to_f64() * 0.11).to_f32()) }
+    }
+    sampler.set_sample(mut d, move left, move right)?
+    .Ok(d)
+}
+
+priv fn step_context(steps: [Step], from: u64, frames: u64) -> signal.Context {
+    let ctx = signal.Context {}
+    for k in 0..steps.len() {
+        let s = steps[k]
+        if s.at < from || s.at >= from + frames { continue }
+        let text = if s.detune_bend == 0.0 { "null" } else { "${s.detune_bend}" }
+        let bend = std.json.Value.parse(text) catch { std.json.Bad { .. } => .Null }
+        ctx.notes.push(signal.Note { offset: s.at - from, pitch: s.pitch, velocity: s.velocity, duration: s.duration, bend: bend })
+        ctx.events.push(signal.Automation { offset: s.at - from, parameter: "gainDb", value: s.gain_db })
+        ctx.events.push(signal.Automation { offset: s.at - from, parameter: "releaseMs", value: s.release_ms })
+    }
+    ctx
+}
+
+priv fn render_steps(params: str, sample_len: u64, stereo: bool, steps: [Step], chunk: u64) -> Result<Vec<u32>, str> {
+    let d = run_device(params, sample_len, stereo)?
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < 600 {
+        let frames = std.num.min<u64>(chunk, 600 - at)
+        let block = signal.silence(frames)
+        sampler.process(mut d, mut block, step_context(steps, at, frames))?
+        for i in 0..frames {
+            out.push(block.left.items[i].to_bits())
+            out.push(block.right.items[i].to_bits())
+        }
+        at += frames
+    }
+    .Ok(out)
+}
+
+test "native-sampler-runs-match-single-frames" {
+    verify.property(seed: 71, trials: 120) { mut t =>
+        let looped = t.draw<bool>()
+        let reverse = t.draw<bool>()
+        let stereo = t.draw<bool>()
+        let attack = t.pick(30)
+        let voices = 1u64 + t.pick(4)
+        let choke = t.pick(3) / 2
+        let loop_start = t.pick(40)
+        let sample_len = 2u64 + t.pick(300)
+        let params = "{\"loop\":$looped,\"reverse\":$reverse,\"attackMs\":$attack,\"maxVoices\":$voices,\"chokeGroup\":$choke,\"loopStartMs\":$loop_start}"
+        let steps: Vec<Step> = []
+        for _ in 0..(1u64 + t.pick(8)) {
+            let bent = t.pick(3) == 0
+            steps.push(Step {
+                at: t.pick(500),
+                pitch: (30u64 + t.pick(60)).to_u8(),
+                velocity: (1u64 + t.pick(127)).to_u8(),
+                duration: 1u64 + t.pick(200),
+                detune_bend: if bent { t.pick(2400).to_f64() - 1200.0 } else { 0.0 },
+                gain_db: t.pick(12).to_f64() - 6.0,
+                release_ms: t.pick(80).to_f64(),
+            })
+        }
+        let single = render_steps(params, sample_len, stereo, steps, 1)
+        let blocks = render_steps(params, sample_len, stereo, steps, 600)
+        match single {
+            .Ok(a) => match blocks {
+                .Ok(b) => a == b,
+                .Err(_) => false,
+            },
+            .Err(_) => false,
+        }
+    }
+}
+
+priv fn release_render(detune: f64, pan: f64, pedal: bool) -> (Vec<f32>, Vec<f32>) needs { std.test.Asserts } {
+    let .Ok(d) = sampler.open("stock.multisampler", .Null, 1000) else { assert false; return (filled(32, 0.0f32), filled(32, 0.0f32)) }
+    let smp: Vec<f32> = Vec.new<f32>()
+    for i in 0..64u64 { smp.push(i.to_f64().to_f32() / 64.0f32) }
+    let .Ok(_) = sampler.add_sample(mut d, "r", move smp, [], 1000) else { assert false; return (filled(32, 0.0f32), filled(32, 0.0f32)) }
+    let regs = std.json.Value.parse(r#"[{"sample":"r","keycenter":60,"trigger":"release"}]"#) ?? .Null
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return (filled(32, 0.0f32), filled(32, 0.0f32)) }
+    let notes: Vec<signal.Note> = []
+    let n = note(0, 60, 100, 4)
+    n.detune = detune
+    n.pan = pan
+    notes.push(n)
+    let events: Vec<signal.Automation> = []
+    if pedal {
+        events.push(signal.Automation { offset: 0, parameter: "cc64", value: 127.0 })
+        events.push(signal.Automation { offset: 8, parameter: "cc64", value: 0.0 })
+    }
+    let block = signal.Block { left: filled(32, 0.0f32), right: filled(32, 0.0f32) }
+    let ctx = signal.Context { notes: notes, events: events }
+    let .Ok(_) = sampler.process(mut d, mut block, ctx) else { assert false; return (filled(32, 0.0f32), filled(32, 0.0f32)) }
+    (block.left.clone(), block.right.clone())
+}
+
+test "native-multisampler-release-samples-ignore-note-detune-and-pan" {
+    for pedal in [false, true] {
+        let plain = release_render(0.0, 0.0, pedal)
+        let shifted = release_render(50.0, 1.0, pedal)
+        assert plain.0[20] > 0.0f32
+        for i in 0..32u64 {
+            assert plain.0[i] == shifted.0[i]
+            assert plain.1[i] == shifted.1[i]
+        }
+    }
+}
+
+priv fn joined_render(lead: u64) -> Vec<f32> needs { std.test.Asserts } {
+    let .Ok(d) = sampler.open("stock.multisampler", std.json.Value.parse(r#"{"quality":"sinc"}"#) ?? .Null, 48000) else { assert false; return [] }
+    let smp: Vec<f32> = filled(lead, 0.5f32)
+    for i in 0..40000u64 { smp.push(std.f64.sin(i.to_f64() * 0.71).to_f32()) }
+    let .Ok(_) = sampler.add_sample(mut d, "j", move smp, [], 48000) else { assert false; return [] }
+    let regs = std.json.Value.parse("[{\"sample\":\"j\",\"keycenter\":60,\"base\":${lead}}]") ?? .Null
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return [] }
+    let n = note(0, 57, 100, 40000)
+    n.detune = 50.0
+    let block = signal.Block { left: filled(40000, 0.0f32), right: filled(40000, 0.0f32) }
+    let ctx = signal.Context { notes: [n] }
+    let .Ok(_) = sampler.process(mut d, mut block, ctx) else { assert false; return [] }
+    block.left.clone()
+}
+
+test "native-multisampler-region-sounds-the-same-wherever-its-file-is-stored" {
+    let alone = joined_render(0)
+    let joined = joined_render(30016)
+    assert alone[100] != 0.0f32
+    for i in 0..40000u64 { assert alone[i] == joined[i] }
+}

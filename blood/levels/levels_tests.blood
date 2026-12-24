@@ -1,0 +1,417 @@
+namespace levels
+
+priv fn tone(sr: u64, hz: f64, amp: f64, seconds: f64) -> Vec<f32> {
+    let n = std.f64.floor(sr.to_f64() * seconds + 0.5).to_u64()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = i.to_f64() / sr.to_f64()
+        out.push((amp * std.f64.sin(2.0 * std.f64.PI * hz * t)).to_f32())
+    }
+    out
+}
+
+priv fn close(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    (if d < 0.0 { -d } else { d }) <= eps
+}
+
+test "native-constants-and-48k-k-weighting-coefficients" {
+    assert levels.TRUE_PEAK_VERSION == 2
+    assert levels.TRUE_PEAK_TAPS == 32
+    assert levels.TRUE_PEAK_BEHIND == 16
+    assert levels.TRUE_PEAK_AHEAD == 15
+    assert levels.K_WEIGHTING_VERSION == 2
+    assert levels.K_WEIGHTING_MIN_RATE == 8000
+    assert levels.k_weighting_coefficients(7999) is .None
+    let k = levels.k_weighting_coefficients(48000) ?? KWeightingCoefficients {
+        shelf: KWeightingStage { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 },
+        hp: KWeightingStage { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 },
+    }
+    assert k.shelf.b0 == 1.53512485958697
+    assert k.shelf.b1 == -2.69169618940638
+    assert k.shelf.b2 == 1.19839281075203
+    assert k.shelf.a1 == -1.69065929318241
+    assert k.shelf.a2 == 0.73248077421585
+    assert k.hp.b0 == 1.0
+    assert k.hp.b1 == -2.0
+    assert k.hp.b2 == 1.0
+    assert k.hp.a1 == -1.99004745483398
+    assert k.hp.a2 == 0.99007225036621
+}
+
+test "native-redesigned-k-weighting-matches-44k1-and-96k-reference" {
+    let k441 = levels.k_weighting_coefficients(44100) ?? KWeightingCoefficients {
+        shelf: KWeightingStage { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 },
+        hp: KWeightingStage { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 },
+    }
+    assert close(k441.shelf.b0, 1.5308412300503478, 1e-9)
+    assert close(k441.shelf.b1, -2.6509799951547297, 1e-9)
+    assert close(k441.shelf.b2, 1.169079079921587, 1e-9)
+    assert close(k441.shelf.a1, -1.6636551132560204, 1e-9)
+    assert close(k441.shelf.a2, 0.7125954280732254, 1e-9)
+    assert close(k441.hp.a1, -1.989169673629796, 1e-9)
+    assert close(k441.hp.a2, 0.9891990357870393, 1e-9)
+    let k96 = levels.k_weighting_coefficients(96000) ?? KWeightingCoefficients {
+        shelf: KWeightingStage { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 },
+        hp: KWeightingStage { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 },
+    }
+    assert close(k96.shelf.b0, 1.5597142289757966, 1e-9)
+    assert close(k96.shelf.a2, 0.8558433229306412, 1e-9)
+    assert close(k96.hp.a1, -1.9950175447247156, 1e-9)
+    assert close(k96.hp.a2, 0.9950237590409233, 1e-9)
+}
+
+test "native-true-peak-boundary-and-inter-sample" {
+    let empty: [f32] = []
+    assert levels.true_peak(empty, empty) == 0.0
+    let quiet: [f32] = []
+    assert levels.true_peak_dbtp(quiet, quiet) is .None
+    let impulse: [f32] = [0.0, 1.0, 0.0]
+    assert levels.true_peak(impulse, empty) == 1.0
+    let neg: [f32] = [0.0, -0.5, 0.0]
+    assert close(levels.true_peak(neg, empty), 0.5, 1e-12)
+    let single: [f32] = [0.25]
+    assert levels.true_peak(single, empty) >= 0.25
+    let mono = tone(48000, 997.0, 0.5, 0.01)
+    let left_peak = levels.true_peak(mono, empty)
+    let swapped = levels.true_peak(mono, empty)
+    assert left_peak == swapped
+    let zero_r = Vec.filled(mono.len(), 0.0)
+    assert levels.true_peak(mono, zero_r.view_of()) == left_peak
+}
+
+test "native-true-peak-inter-sample-sine-above-sample-peak" {
+    let empty: [f32] = []
+    let f = 0.25
+    let phase = std.f64.PI / 4.0
+    let raw: Vec<f32> = Vec.with_capacity(400)
+    for i in 0..400u64 {
+        let t = i.to_f64()
+        raw.push((std.f64.sin(2.0 * std.f64.PI * f * t + phase)).to_f32())
+    }
+    let sample = levels.sample_peak(raw, empty)
+    let tp = levels.true_peak(raw, empty)
+    assert tp > sample
+    assert tp > 0.999
+    assert tp < 1.02
+}
+
+test "native-sample-peak-rms-and-crest-monophonic-stereo" {
+    let empty: [f32] = []
+    let zeros: [f32] = [0.0, 0.0, 0.0]
+    assert levels.sample_peak(zeros, empty) == 0.0
+    assert levels.sample_peak_dbfs(zeros, empty) is .None
+    assert levels.rms_dbfs(zeros, empty) is .None
+    assert levels.crest_db(zeros, empty) is .None
+    let alt: [f32] = [1.0, 0.0]
+    assert levels.sample_peak(alt, empty) == 1.0
+    assert close(levels.sample_peak_dbfs(alt, empty) ?? 99.0, 0.0, 1e-12)
+    assert close(levels.rms_dbfs(alt, empty) ?? 99.0, -3.01, 1e-12)
+    assert close(levels.crest_db(alt, empty) ?? 99.0, 3.01, 1e-12)
+    let left: [f32] = [0.5, -0.25, 0.0]
+    let right: [f32] = [0.1, 0.0, 0.0]
+    let mono_rms = levels.rms_dbfs(left, empty) ?? 0.0
+    let stereo_rms = levels.rms_dbfs(left, right) ?? 0.0
+    assert stereo_rms < mono_rms
+    let longer: [f32] = [0.9, 0.9, 0.9]
+    let short_l: [f32] = [0.5]
+    assert close(levels.sample_peak(longer, short_l), 0.9f32.to_f64(), 1e-7)
+}
+
+test "native-lufs-1khz-calibration-and-mono-empty-right" {
+    let empty: [f32] = []
+    for sr in [44100u64, 48000u64, 96000u64, 192000u64] {
+        let x = tone(sr, 1000.0, 0.5, 2.0)
+        let value = levels.lufs(x, empty, sr) ?? 99.0
+        let expected = -3.01 + 20.0 * std.f64.log10(0.5)
+        assert close(value, expected, 0.05)
+    }
+    let mono = tone(48000, 1000.0, 0.5, 2.0)
+    let silent_r = Vec.filled(mono.len(), 0.0)
+    let mono_v = levels.lufs(mono, empty, 48000) ?? 99.0
+    let one_sided = levels.lufs(mono, silent_r.view_of(), 48000) ?? 99.0
+    assert mono_v == one_sided
+    assert mono_v > -20.0
+}
+
+test "native-lufs-low-rate-short-silence-and-below-gate" {
+    let empty: [f32] = []
+    let x = tone(48000, 1000.0, 0.5, 2.0)
+    assert levels.lufs(x, empty, 7999) is .None
+    assert levels.lufs(x, empty, 1) is .None
+    let short = tone(48000, 1000.0, 0.5, 0.2)
+    assert levels.lufs(short, empty, 48000) is .None
+    let zeros: [f32] = [0.0, 0.0, 0.0, 0.0]
+    assert levels.lufs(zeros, empty, 48000) is .None
+    assert levels.lufs(empty, empty, 48000) is .None
+    let min_rate_tone = tone(8000, 500.0, 0.5, 2.0)
+    assert levels.lufs(min_rate_tone, empty, 8000) is .Some(_)
+}
+
+test "native-lra-steady-short-and-from-powers" {
+    let empty: [f32] = []
+    let steady = tone(48000, 1000.0, 0.5, 4.0)
+    assert levels.lra(steady, empty, 48000) == 0.0
+    assert levels.lra_or_null(steady, empty, 48000) == .Some(0.0)
+    let short = tone(48000, 1000.0, 0.5, 2.0)
+    assert levels.lra(short, empty, 48000) == 0.0
+    assert levels.lra_or_null(short, empty, 48000) is .None
+    assert levels.lra(steady, empty, 7999) == 0.0
+    assert levels.lra_or_null(steady, empty, 7999) is .None
+    let powers: [f64] = [1.0, 1.0, 0.01, 0.01]
+    assert levels.lra_from_powers(powers) == 20.0
+    let gated_out: [f64] = [1.0, 1.0, 1e-6, 1e-6]
+    assert levels.lra_from_powers(gated_out) == 0.0
+    let one: [f64] = [1.0]
+    assert levels.lra_from_powers(one) == 0.0
+}
+
+test "native-lra-varying-programme-exceeds-steady" {
+    let empty: [f32] = []
+    let sr: u64 = 48000
+    let n: u64 = 288000
+    let signal: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = i.to_f64() / sr.to_f64()
+        let amp = if i < 144000 { 0.5 } else { 0.05 }
+        signal.push((amp * std.f64.sin(2.0 * std.f64.PI * 1000.0 * t)).to_f32())
+    }
+    let range = levels.lra(signal, empty, sr)
+    let nullable = levels.lra_or_null(signal, empty, sr) ?? 0.0
+    assert range > 1.0
+    assert range == nullable
+    assert close(levels.lra_from_powers([1.0, 1.0]), 0.0, 1e-12)
+}
+
+test "native-true-peak-streaming-matches-whole-for-chunks" {
+    let empty: [f32] = []
+    let left: Vec<f32> = Vec.with_capacity(260)
+    let right: Vec<f32> = Vec.with_capacity(260)
+    for i in 0..260u64 {
+        let t = i.to_f64()
+        left.push(((std.f64.sin(0.19 * t) * 0.7) + std.f64.sin(0.031 * t) * 0.2).to_f32())
+        right.push(((std.f64.cos(0.23 * t) * 0.4) + std.f64.sin(0.071 * t) * 0.15).to_f32())
+    }
+    let whole_l = levels.true_peak(left, empty)
+    let whole = levels.true_peak(left, right)
+    for chunk in [1u64, 2u64, 7u64, 15u64, 16u64, 31u64, 32u64, 63u64, 128u64, 1000u64] {
+        let mono = levels.true_peak_stream_chunks(left, empty, chunk)
+        let stereo = levels.true_peak_stream_chunks(left, right, chunk)
+        assert close(mono, whole_l, 1e-12)
+        assert close(stereo, whole, 1e-12)
+    }
+    let meter = levels.TruePeakMeter.new()
+    assert meter.frames() == 0
+    let empty_chunk: [f32] = []
+    let _ = meter.push(empty_chunk) ?? ()
+    let _ = meter.push(left[0..10]) ?? ()
+    assert meter.frames() == 10
+    let _ = meter.push(left[10..50]) ?? ()
+    assert meter.frames() == 50
+    let _ = meter.push(left[50..260]) ?? ()
+    let first = meter.finish()
+    let second = meter.finish()
+    assert first == second
+    assert close(first, whole_l, 1e-12)
+    assert meter.frames() == 260
+    let done = try meter.push(left[0..1])
+    assert done is .Err(.Finished)
+}
+
+test "native-tap-clip-count-and-inspection-levels" {
+    let empty: [f32] = []
+    let x: [f32] = [0.5, 1.25, -1.5, 0.0]
+    assert levels.clip_count(x, empty) == 2
+    assert levels.clipped(x, empty)
+    let ok: [f32] = [0.5, -1.0]
+    assert levels.clip_count(ok, empty) == 0
+    assert !levels.clipped(ok, empty)
+    let stereo_r: [f32] = [0.5, 1.1, 0.0, 0.0]
+    assert levels.clip_count(x, stereo_r) == 3
+    assert levels.sample_peak_dbfs(x, empty) is .Some(_)
+    assert levels.true_peak_dbtp(ok, empty) is .Some(_)
+}
+
+test "native-r3-matches-js-tofixed-near-ties-and-limits" {
+    assert r3(0.0055) == 0.005
+    assert r3(-0.0055) == -0.005
+    assert r3(0.0065) == 0.006
+    assert r3(-0.0065) == -0.006
+    assert r3(0.0051) == 0.005
+    assert r3(-0.0051) == -0.005
+    assert r3(0.0005) == 0.001
+    assert r3(-0.0005) == -0.001
+    assert r3(0.0004) == 0.0
+    assert r3(-0.0004).to_bits() == std.f64.SIGN
+    assert r3(123.4565) == 123.457
+    assert r3(-123.4565) == -123.457
+    assert r3(0.0).to_bits() == 0u64
+    assert r3(-0.0).to_bits() == 0u64
+    assert r3(1e20) == 1e20
+    assert r3(-1e20) == -1e20
+    assert r3(1e21) == 1e21
+    assert r3(-1e21) == -1e21
+    assert r3(1e30) == 1e30
+    assert r3(-1e30) == -1e30
+    assert std.f64.is_nan(r3(std.f64.NAN))
+    assert r3(std.f64.INFINITY) == std.f64.INFINITY
+    assert r3(std.f64.NEG_INFINITY) == std.f64.NEG_INFINITY
+}
+
+test "native-k-weighting-8k-and-192k-reference" {
+    let k8 = levels.k_weighting_coefficients(8000) ?? KWeightingCoefficients {
+        shelf: KWeightingStage { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 },
+        hp: KWeightingStage { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 },
+    }
+    assert close(k8.shelf.b0, 1.3216235689299776, 1e-9)
+    assert close(k8.shelf.b1, -0.7262554913156911, 1e-9)
+    assert close(k8.shelf.b2, 0.2981262460162007, 1e-9)
+    assert close(k8.shelf.a1, -0.2933807824149212, 1e-9)
+    assert close(k8.shelf.a2, 0.18687510604540827, 1e-9)
+    assert close(k8.hp.a1, -1.9410133428292178, 1e-9)
+    assert close(k8.hp.a2, 0.9418843041685022, 1e-9)
+    let k192 = levels.k_weighting_coefficients(192000) ?? KWeightingCoefficients {
+        shelf: KWeightingStage { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 },
+        hp: KWeightingStage { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 },
+    }
+    assert close(k192.shelf.b0, 1.572227215091279, 1e-9)
+    assert close(k192.shelf.b1, -3.0472830515615508, 1e-9)
+    assert close(k192.shelf.b2, 1.4779713409796094, 1e-9)
+    assert close(k192.shelf.a1, -1.9222022306074886, 1e-9)
+    assert close(k192.shelf.a2, 0.9251177351168259, 1e-9)
+    assert close(k192.hp.a1, -1.9975072228407, 1e-9)
+    assert close(k192.hp.a2, 0.9975087783555097, 1e-9)
+}
+
+test "native-true-peak-streaming-short-end-boundaries" {
+    let empty: [f32] = []
+    let one: [f32] = [1.0]
+    let one_whole = levels.true_peak(one, empty)
+    assert one_whole == 1.0
+    assert close(levels.true_peak_stream_chunks(one, empty, 1), one_whole, 1e-12)
+    for n in [1u64, 2u64, 3u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 47u64, 48u64] {
+        let left: Vec<f32> = Vec.with_capacity(n)
+        let right: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n {
+            let t = i.to_f64()
+            left.push(((std.f64.sin(0.37 * t) * 0.8) + (if i + 1 == n { 0.25 } else { 0.0 })).to_f32())
+            right.push(((std.f64.cos(0.19 * t) * 0.6) - (if i == 0 { 0.2 } else { 0.0 })).to_f32())
+        }
+        let mono_whole = levels.true_peak(left.view_of(), empty)
+        let right_whole = levels.true_peak(right.view_of(), empty)
+        let stereo_whole = levels.true_peak(left.view_of(), right.view_of())
+        for chunk in [1u64, 15u64, 16u64, 31u64, 32u64, 48u64, 1000u64] {
+            assert close(levels.true_peak_stream_chunks(left.view_of(), empty, chunk), mono_whole, 1e-12)
+            assert close(levels.true_peak_stream_chunks(left.view_of(), right.view_of(), chunk), stereo_whole, 1e-12)
+        }
+        let meter_l = levels.TruePeakMeter.new()
+        let meter_r = levels.TruePeakMeter.new()
+        for i in 0..n {
+            let _ = meter_l.push(left[i..i + 1]) ?? ()
+            let _ = meter_r.push(right[i..i + 1]) ?? ()
+        }
+        assert meter_l.frames() == n
+        assert meter_r.frames() == n
+        let fl = meter_l.finish()
+        let fl2 = meter_l.finish()
+        let fr = meter_r.finish()
+        let fr2 = meter_r.finish()
+        assert fl == fl2
+        assert fr == fr2
+        assert close(fl, mono_whole, 1e-12)
+        assert close(fr, right_whole, 1e-12)
+        assert close(stereo_whole, if mono_whole > right_whole { mono_whole } else { right_whole }, 1e-12)
+    }
+}
+
+priv fn bits(value: Option<f64>) -> u64 {
+    std.f64.to_bits(value ?? 1.0)
+}
+
+priv fn metered(shape: Vec<u64>) -> u64 {
+    let x = drawn_signal(shape)
+    let meter = LoudnessMeter.new(shape[5])
+    let at = 0u64
+    let step = 1u64 + shape[4] * 3u64
+    while at < x.len() {
+        let end = std.num.min(x.len(), at + step)
+        meter.push(x[at..end], x[at..end])
+        at = end
+    }
+    bits(meter.finish())
+}
+
+priv fn whole(shape: Vec<u64>) -> u64 {
+    let x = drawn_signal(shape)
+    bits(lufs(x.view_of(), x.view_of(), shape[5]))
+}
+
+priv fn draw_loud(mut t: std.Tape) -> Vec<u64> {
+    let n = t.uint_span(1, 60000)
+    let rates: [u64; 3] = [48000, 44100, 11025]
+    let head = t.uint_span(0, n)
+    let first = t.uint_span(0, 100)
+    let second = t.uint_span(0, 100)
+    let pitch = t.uint_span(1, 320)
+    [n, head, first, second, pitch, rates[t.pick(3)]]
+}
+
+test "native-loudness-meter-equals-whole-buffer-lufs" {
+    verify.compare(verify.TrialOptions { trials: 40 }, { t => draw_loud(mut t) }, { shape => metered(shape) }, { shape => whole(shape) })
+}
+
+priv fn direct_true_peak(x: [f32]) -> f64 {
+    let n = x.len()
+    let peak = 0.0
+    for i in 0..n {
+        let a = std.f64.abs(x[i].to_f64())
+        if a > peak { peak = a }
+    }
+    let phases = true_peak_phases()
+    for p in 1..4u64 {
+        for c in 0..=n {
+            let y = 0.0
+            for j in 0..32u64 {
+                if c + j >= TRUE_PEAK_BEHIND && c + j - TRUE_PEAK_BEHIND < n { y += phases[p * 32u64 + j] * x[c + j - TRUE_PEAK_BEHIND].to_f64() }
+            }
+            let a = std.f64.abs(y)
+            if a > peak { peak = a }
+        }
+    }
+    peak
+}
+
+priv fn drawn_signal(shape: Vec<u64>) -> Vec<f32> {
+    let n = shape[0]
+    let x: Vec<f32> = []
+    for i in 0..n {
+        let t = i.to_f64()
+        let level = if i < shape[1] { shape[2].to_f64() / 100.0 } else { shape[3].to_f64() / 1000.0 }
+        x.push((std.f64.sin(t * (shape[4].to_f64() / 100.0) + 0.7) * std.f64.cos(t * 0.013) * level).to_f32())
+    }
+    x
+}
+
+priv fn draw_shape(mut t: std.Tape) -> Vec<u64> {
+    let n = t.uint_span(1, 9000)
+    [n, t.uint_span(0, n), t.uint_span(0, 200), t.uint_span(0, 200), t.uint_span(1, 320)]
+}
+
+test "native-true-peak-kernel-equals-direct-sum" {
+    verify.compare(verify.TrialOptions { trials: 60 }, { t => draw_shape(mut t) }, { shape =>
+        let x = drawn_signal(shape)
+        let empty: [f32] = []
+        std.f64.to_bits(true_peak(x.view_of(), empty))
+    }, { shape =>
+        let x = drawn_signal(shape)
+        std.f64.to_bits(direct_true_peak(x.view_of()))
+    })
+    verify.compare(verify.TrialOptions { trials: 60 }, { t => draw_shape(mut t) }, { shape =>
+        let x = drawn_signal(shape)
+        let empty: [f32] = []
+        std.f64.to_bits(true_peak_stream_chunks(x.view_of(), empty, shape[4]))
+    }, { shape =>
+        let x = drawn_signal(shape)
+        std.f64.to_bits(direct_true_peak(x.view_of()))
+    })
+}

@@ -1,0 +1,1247 @@
+namespace structure
+
+priv const MAX_TRACKS: i64 = 128
+priv const PPQ: i64 = 960
+priv const RATE: u64 = 48000
+priv const MAX_SAFE_F: f64 = 9007199254740991.0
+priv const LAYERS_METHOD: str = "Density counts written gates, excluding release and frozen audio; each unmuted AudioClip counts as one gate over its placed span (no register or attacks; a shared asset is a commonSource), to untilBar or last note. Written ranges and top note per 35 ms onset group. Matched attacks within 35 ms. commonSource compares the first source (DSP source, or multisampler pack/preset/asset/SFZ), not params. Static pan only. Doubling may be deliberate; use contribution to audition. In chorus/drop sections unison/parallel pairs carry intentionalDoubling."
+priv const ARRANGEMENT_METHOD: str = "Expanded score: relative timing, duration, pitch, velocity and note ramps. Excludes muted and solo-excluded tracks; frozen audio is unknown."
+
+@derive(Copy)
+priv struct Attack {
+    at: i64,
+    pitch: i64,
+}
+
+priv struct BPart {
+    row: std.json.Value,
+    attacks: Vec<Attack>,
+    source: Option<str>,
+}
+
+priv struct PairRow {
+    common: bool,
+    frac: f64,
+    index: u64,
+    value: std.json.Value,
+}
+
+@derive(Copy)
+priv struct Boundary {
+    at: i64,
+    change: i64,
+}
+
+priv struct AudioSpan {
+    asset: str,
+    on: i64,
+    off: i64,
+    known: bool,
+}
+
+priv struct PhraseNote {
+    at: i64,
+    duration: i64,
+    pitch: i64,
+    velocity: i64,
+    bend_from: Option<f64>,
+    bend_to: Option<f64>,
+    bend_at: i64,
+    bend_ticks: Option<f64>,
+    gain_from: Option<f64>,
+    gain_to: Option<f64>,
+    gain_at: i64,
+    gain_ticks: Option<f64>,
+}
+
+pub struct Profile {
+    pub name: str,
+    pub mono: bool,
+    pub high_pass_hz: u64,
+    pub low_pass_hz: u64,
+}
+
+priv fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+priv fn round2(x: f64) -> f64 {
+    js_round(x * 100.0) / 100.0
+}
+
+priv fn val_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn val_num(x: f64) -> std.json.Value {
+    if !std.f64.is_finite(x) {
+        return .Null
+    }
+    if x == 0.0 {
+        return std.json.Value.from_i64(0)
+    }
+    if x == std.f64.trunc(x) && x >= -MAX_SAFE_F && x <= MAX_SAFE_F {
+        return std.json.Value.from_i64(x.to_i64())
+    }
+    std.json.Value.from_f64(x)
+}
+
+priv fn val_int(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+priv fn opt_str_val(v: Option<str>) -> std.json.Value {
+    match v {
+        .Some(s) => val_str(s),
+        .None => .Null,
+    }
+}
+
+priv fn opt_num_val(v: Option<f64>) -> std.json.Value {
+    match v {
+        .Some(x) => val_num(x),
+        .None => .Null,
+    }
+}
+
+priv const NIL: std.json.Value = .Null
+
+priv fn fld(v: std.json.Value, name: str, nil: std.json.Value) -> view std.json.Value from { v, nil } {
+    match v.get_view(name) {
+        .Some(x) => x,
+        .None => nil,
+    }
+}
+
+priv fn row(v: std.json.Value, i: u64, nil: std.json.Value) -> view std.json.Value from { v, nil } {
+    match v.at_view(i) {
+        .Some(x) => x,
+        .None => nil,
+    }
+}
+
+priv fn str_fld(v: std.json.Value, key: str, fallback: str) -> str {
+    match fld(v, key, NIL).as_str() {
+        .Some(s) => s,
+        .None => fallback,
+    }
+}
+
+priv fn opt_str_fld(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn bool_fld(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match fld(v, key, NIL).as_bool() {
+        .Some(b) => b,
+        .None => fallback,
+    }
+}
+
+priv fn json_int(v: std.json.Value) -> Option<i64> {
+    match v.as_f64() {
+        .Some(x) => {
+            if std.f64.is_finite(x) && x == std.f64.trunc(x) && x >= -MAX_SAFE_F && x <= MAX_SAFE_F {
+                .Some(x.to_i64())
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn json_num(v: std.json.Value) -> Option<f64> {
+    v.as_f64()
+}
+
+priv fn int_fld(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    match json_int(fld(v, key, NIL)) {
+        .Some(n) => n,
+        .None => fallback,
+    }
+}
+
+priv fn opt_int_fld(v: std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(x) => json_int(x),
+        .None => .None,
+    }
+}
+
+priv fn opt_num_fld(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(x) => json_num(x),
+        .None => .None,
+    }
+}
+
+priv fn arg_int_opt(args: std.json.Value, key: str) -> Result<Option<i64>, str> {
+    match args.get_view(key) {
+        .None => .Ok(.None),
+        .Some(v) => match json_int(v.to_owned()) {
+            .Some(n) => .Ok(.Some(n)),
+            .None => .Err("INVALID_ARGUMENT: Invalid argument ${key}"),
+        },
+    }
+}
+
+priv fn arg_int_req(args: std.json.Value, key: str) -> Result<i64, str> {
+    match args.get_view(key) {
+        .None => .Err("MISSING_ARGUMENT: Missing ${key}"),
+        .Some(v) => match json_int(v.to_owned()) {
+            .Some(n) => .Ok(n),
+            .None => .Err("INVALID_ARGUMENT: Invalid argument ${key}"),
+        },
+    }
+}
+
+priv fn check_bar_range(from_bar: i64, until_bar: i64) -> Result<(), str> {
+    if from_bar < 1 || until_bar <= from_bar || from_bar > timing.MAX_TICK.to_i64() || until_bar > timing.MAX_TICK.to_i64() {
+        return .Err("BAD_BAR_RANGE: Use 1-based bars with untilBar > fromBar (exclusive)")
+    }
+    .Ok(())
+}
+
+priv fn parse_score(s: std.json.Value) -> Result<(timing.Timing, score.Checked), str> {
+    let checked = score.check(s)?
+    .Ok((timing.parse(s)?, checked))
+}
+
+priv fn score_expanded(checked: score.Checked) -> std.json.Value {
+    score.expand_checked(checked)
+}
+
+priv fn tick_to_frame(tm: timing.Timing, tick: i64) -> i64 {
+    if tick < 0 || tick > timing.MAX_TICK.to_i64() {
+        return 0
+    }
+    timing.frame_at(tm, tick.to_u64(), RATE).to_i64()
+}
+
+priv fn frame_to_tick(tm: timing.Timing, frame: i64) -> i64 {
+    if frame <= 0 {
+        return 0
+    }
+    let raw_f: u64 = frame.to_u64()
+    let f: u64 = if raw_f > timing.MAX_SAFE_INTEGER { timing.MAX_SAFE_INTEGER } else { raw_f }
+    timing.tick_at(tm, f, RATE).to_i64()
+}
+
+priv fn section_role(score: std.json.Value, bar: i64) -> Option<str> {
+    let sections = fld(score, "sections", NIL)
+    if !sections.is_array() {
+        return .None
+    }
+    let found: Option<str> = .None
+    for i in 0..sections.len() {
+        let sec = row(sections, i, NIL)
+        let start = int_fld(sec, "startBar", 0)
+        if start > bar {
+            break
+        }
+        found = opt_str_fld(sec, "role")
+    }
+    found
+}
+
+priv fn warp_mode_of(name: str) -> clips.WarpMode {
+    if name == "repitch" { return clips.WarpMode.Repitch }
+    if name == "beats" { return clips.WarpMode.Beats }
+    if name == "vocal" { return clips.WarpMode.Vocal }
+    if name == "poly" { return clips.WarpMode.Poly }
+    clips.WarpMode.None
+}
+
+priv fn parse_asset_info(v: std.json.Value) -> Option<clips.AudioSourceInfo> {
+    let frames = match json_int(fld(v, "frames", NIL)) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let rate = match json_int(fld(v, "sampleRate", NIL)) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    if rate <= 0 {
+        return .None
+    }
+    .Some(clips.AudioSourceInfo { frames: std.f64.round(frames.to_f64() * RATE.to_f64() / rate.to_f64()).to_i64(), rate: rate })
+}
+
+priv fn asset_entry(assets: std.json.Value, key: str) -> Option<clips.AudioSourceInfo> {
+    if key.len() == 0 || !assets.is_object() {
+        return .None
+    }
+    match assets.get_view(key) {
+        .Some(v) => parse_asset_info(v.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn asset_info(score: std.json.Value, assets: std.json.Value, asset: str) -> Option<clips.AudioSourceInfo> {
+    match asset_entry(assets, asset) {
+        .Some(v) => return .Some(v),
+        .None => {},
+    }
+    let rows = fld(score, "assets", NIL)
+    if rows.is_array() {
+        for i in 0..rows.len() {
+            let row = row(rows, i, NIL)
+            let id = str_fld(row, "id", "")
+            let hash = str_fld(row, "hash", "")
+            if id == asset || hash == asset {
+                match asset_entry(assets, id) {
+                    .Some(v) => return .Some(v),
+                    .None => {},
+                }
+                match asset_entry(assets, hash) {
+                    .Some(v) => return .Some(v),
+                    .None => {},
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_frozen(track: std.json.Value) -> bool {
+    let v = fld(track, "frozen", NIL)
+    !v.is_null() && v.as_bool() != .Some(false)
+}
+
+priv fn audio_clip(raw: std.json.Value, markers: [clips.WarpMarker]) -> clips.AudioClip from { markers } {
+    let anchor_raw = fld(raw, "anchor", NIL)
+    let anchor: clips.Anchor = match opt_int_fld(anchor_raw, "tick") {
+        .Some(t) => clips.Anchor.Tick { tick: t },
+        .None => clips.Anchor.Frame { frame: opt_int_fld(anchor_raw, "frame") ?? 0 },
+    }
+    let warp: Option<clips.WarpSpec> = match raw.get_view("warp") {
+        .Some(wv) => {
+            let w: std.json.Value = wv.to_owned()
+            .Some(clips.WarpSpec {
+                mode: warp_mode_of(str_fld(w, "mode", "none")),
+                target_ticks: opt_int_fld(w, "targetTicks"),
+                pitch_st: opt_num_fld(w, "pitchSt"),
+                warp_markers: markers,
+            })
+        },
+        .None => .None,
+    }
+    clips.AudioClip {
+        id: str_fld(raw, "id", ""),
+        asset: str_fld(raw, "asset", ""),
+        anchor: anchor,
+        source_start_frame: opt_int_fld(raw, "sourceStartFrame"),
+        source_end_frame: opt_int_fld(raw, "sourceEndFrame"),
+        warp: warp,
+    }
+}
+
+pub fn audio_sounds(score: std.json.Value, assets: std.json.Value, raw: std.json.Value, from_frame: i64, until_frame: i64) -> Result<bool, str> {
+    let tm = timing.parse(score)?
+    let markers: Vec<clips.WarpMarker> = []
+    let clip = audio_clip(raw, markers.view_of())
+    let info = asset_info(score, assets, clip.asset)
+    let anchor_raw = fld(raw, "anchor", NIL)
+    let anchor_tick: Option<i64> = opt_int_fld(anchor_raw, "tick")
+    let anchor_frame: i64 = opt_int_fld(anchor_raw, "frame") ?? 0
+    let span = clips.clip_span(clip, RATE.to_i64(), info, |tick: i64| -> i64 { tick_to_frame(tm, tick) }, |frame: i64| -> i64 { frame_to_tick(tm, frame) })
+    match span {
+        .Ok(sp) => .Ok(sp.start_frame < until_frame && sp.start_frame + sp.out_frames > from_frame),
+        .Err(_) => {
+            let start = match anchor_tick {
+                .Some(tick) => tick_to_frame(tm, tick),
+                .None => anchor_frame,
+            }
+            .Ok(start < until_frame)
+        },
+    }
+}
+
+priv fn clip_window(raw: std.json.Value, tm: timing.Timing, info: Option<clips.AudioSourceInfo>) -> (i64, i64, bool) {
+    let anchor_raw = fld(raw, "anchor", NIL)
+    let anchor_tick: Option<i64> = opt_int_fld(anchor_raw, "tick")
+    let anchor_frame: Option<i64> = opt_int_fld(anchor_raw, "frame")
+    let markers: Vec<clips.WarpMarker> = []
+    let clip = audio_clip(raw, markers.view_of())
+    let anchor_t = match anchor_tick {
+        .Some(t) => t,
+        .None => frame_to_tick(tm, anchor_frame ?? 0),
+    }
+    let ok_range = anchor_t >= 0 && anchor_t <= timing.MAX_TICK.to_i64()
+    if ok_range {
+        match clip.warp {
+            .Some(w) => match w.target_ticks {
+                .Some(target) => if anchor_t + target > timing.MAX_TICK.to_i64() { ok_range = false },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    if ok_range {
+        let span = clips.clip_span(clip, RATE.to_i64(), info, |tick: i64| -> i64 { tick_to_frame(tm, tick) }, |frame: i64| -> i64 { frame_to_tick(tm, frame) })
+        match span {
+            .Ok(sp) => {
+                let on = frame_to_tick(tm, sp.start_frame)
+                let off = frame_to_tick(tm, sp.start_frame + sp.out_frames)
+                return (on, off, true)
+            },
+            .Err(_) => {},
+        }
+    }
+    (anchor_t, anchor_t + 1, false)
+}
+
+priv fn first_device(score: std.json.Value, track_id: str) -> Option<std.json.Value> {
+    let chains = fld(score, "chains", NIL)
+    let devices = fld(score, "devices", NIL)
+    if !chains.is_array() || !devices.is_array() {
+        return .None
+    }
+    let first_id: Option<str> = .None
+    for i in 0..chains.len() {
+        let chain = row(chains, i, NIL)
+        if str_fld(chain, "owner", "") == track_id {
+            let order = fld(chain, "order", NIL)
+            if order.is_array() {
+                match order.at_view(0) {
+                    .Some(v) => match v.as_str() {
+                        .Some(s) => first_id = .Some(s),
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            }
+            break
+        }
+    }
+    match first_id {
+        .Some(id) => {
+            for i in 0..devices.len() {
+                let d = row(devices, i, NIL)
+                if str_fld(d, "id", "") == id {
+                    return .Some(d.to_owned())
+                }
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn note_at(n: std.json.Value, key: str) -> i64 {
+    int_fld(n, key, 0)
+}
+
+priv fn make_pair_json(id: str, name: str, change: str, notes_before: i64, notes_after: i64,
+    first_insert: Option<str>, mode: std.json.Value, on_downbeat: bool, first_onset: Option<i64>) -> std.json.Value {
+    let out = std.json.object()
+    out.push("track", val_str(id))
+    out.push("name", val_str(name))
+    out.push("change", val_str(change))
+    out.push("notesBefore", val_int(notes_before))
+    out.push("notesAfter", val_int(notes_after))
+    out.push("firstInsert", opt_str_val(first_insert))
+    out.push("mode", mode)
+    out.push("onDownbeat", .Bool { value: on_downbeat })
+    out.push("firstOnsetTicks", match first_onset {
+        .Some(v) => val_int(v),
+        .None => .Null,
+    })
+    out.finish()
+}
+
+priv fn is_note_ramp(v: std.json.Value) -> bool {
+    if !v.is_object() {
+        return false
+    }
+    v.get_view("from").is_some() || v.get_view("to").is_some() || v.get_view("ticks").is_some()
+}
+
+priv fn phrase_note(n: std.json.Value, lo: i64) -> PhraseNote {
+    let bend = fld(n, "bendCents", NIL)
+    let expr = fld(n, "expression", NIL)
+    let gain_ramp = is_note_ramp(expr)
+    PhraseNote {
+        at: note_at(n, "at") - lo,
+        duration: note_at(n, "duration"),
+        pitch: note_at(n, "pitch"),
+        velocity: note_at(n, "velocity"),
+        bend_from: opt_num_fld(bend, "from"),
+        bend_to: opt_num_fld(bend, "to"),
+        bend_at: int_fld(bend, "at", 0),
+        bend_ticks: opt_num_fld(bend, "ticks"),
+        gain_from: if gain_ramp { opt_num_fld(expr, "from") } else { .None },
+        gain_to: if gain_ramp { opt_num_fld(expr, "to") } else { .None },
+        gain_at: if gain_ramp { int_fld(expr, "at", 0) } else { 0 },
+        gain_ticks: if gain_ramp { opt_num_fld(expr, "ticks") } else { .None },
+    }
+}
+
+priv fn opt_f64_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y,
+            .None => false,
+        },
+        .None => b.is_none(),
+    }
+}
+
+priv fn phrase_note_eq(a: PhraseNote, b: PhraseNote) -> bool {
+    a.at == b.at && a.duration == b.duration && a.pitch == b.pitch && a.velocity == b.velocity
+        && opt_f64_eq(a.bend_from, b.bend_from) && opt_f64_eq(a.bend_to, b.bend_to)
+        && a.bend_at == b.bend_at && opt_f64_eq(a.bend_ticks, b.bend_ticks)
+        && opt_f64_eq(a.gain_from, b.gain_from) && opt_f64_eq(a.gain_to, b.gain_to)
+        && a.gain_at == b.gain_at && opt_f64_eq(a.gain_ticks, b.gain_ticks)
+}
+
+priv fn phrase_note_json(n: PhraseNote) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(val_int(n.at))
+    items.push(val_int(n.duration))
+    items.push(val_int(n.pitch))
+    items.push(val_int(n.velocity))
+    items.push(opt_num_val(n.bend_from))
+    items.push(opt_num_val(n.bend_to))
+    items.push(val_int(n.bend_at))
+    items.push(opt_num_val(n.bend_ticks))
+    items.push(opt_num_val(n.gain_from))
+    items.push(opt_num_val(n.gain_to))
+    items.push(val_int(n.gain_at))
+    items.push(opt_num_val(n.gain_ticks))
+    .List { items }
+}
+
+priv fn phrase(expanded_track: std.json.Value, tm: timing.Timing, bar: i64, length: i64) -> Vec<PhraseNote> {
+    let lo = timing.bar_start(tm, bar.to_u64()).to_i64()
+    let hi = timing.bar_start(tm, (bar + length).to_u64()).to_i64()
+    let out: Vec<PhraseNote> = Vec.new()
+    let notes = fld(expanded_track, "notes", NIL)
+    if !notes.is_array() {
+        return out
+    }
+    for i in 0..notes.len() {
+        let n = row(notes, i, NIL)
+        let at = note_at(n, "at")
+        let dur = note_at(n, "duration")
+        if at < hi && at + dur > lo {
+            out.push(phrase_note(n, lo))
+        }
+    }
+    out
+}
+
+priv fn find_device(score: std.json.Value, track_id: str) -> Option<std.json.Value> {
+    first_device(score, track_id)
+}
+
+priv fn patch_name_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+}
+
+priv fn patch_name_ok(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        if !patch_name_char(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dsl_source_of(dev: std.json.Value) -> Option<str> {
+    if dev.get_view("patch").is_some() {
+        match opt_str_fld(dev, "patch") {
+            .Some(name) => match catalog.patch_source(name) {
+                .Some(src) => return .Some(src),
+                .None => return opt_str_fld(dev, "source"),
+            },
+            .None => return opt_str_fld(dev, "source"),
+        }
+    }
+    match opt_str_fld(dev, "source") {
+        .Some(src) => {
+            if src.starts_with("patch:") {
+                let rest: str = if src.len() >= 6u64 { src[6u64..src.len()].clone() } else { "" }
+                match catalog.patch_source(rest) {
+                    .Some(patched) => return .Some(patched),
+                    .None => return .Some(src),
+                }
+            }
+            if patch_name_ok(src) {
+                match catalog.patch_source(src) {
+                    .Some(patched) => return .Some(patched),
+                    .None => return .Some(src),
+                }
+            }
+            .Some(src)
+        },
+        .None => .None,
+    }
+}
+
+priv fn first_insert_of(score: std.json.Value, track_id: str) -> (Option<str>, std.json.Value) {
+    match find_device(score, track_id) {
+        .Some(d) => {
+            let ty: Option<str> = opt_str_fld(d, "type")
+            let params = fld(d, "params", NIL)
+            let mode: std.json.Value = params.get("mode") ?? .Null
+            (ty, mode)
+        },
+        .None => (.None, .Null),
+    }
+}
+
+pub fn profiles() -> Vec<Profile> {
+    let out: Vec<Profile> = Vec.new()
+    out.push(Profile { name: "original", mono: false, high_pass_hz: 0, low_pass_hz: 0 })
+    out.push(Profile { name: "mono", mono: true, high_pass_hz: 0, low_pass_hz: 0 })
+    out.push(Profile { name: "phone", mono: true, high_pass_hz: 250, low_pass_hz: 8000 })
+    out.push(Profile { name: "laptop", mono: false, high_pass_hz: 150, low_pass_hz: 12000 })
+    out.push(Profile { name: "bassLight", mono: false, high_pass_hz: 100, low_pass_hz: 0 })
+    out
+}
+
+pub fn profile(name: str) -> Result<Profile, str> {
+    for p in profiles() {
+        if p.name == name {
+            return .Ok(p.clone())
+        }
+    }
+    .Err("BAD_PROFILE: Expected profile: original, mono, phone, laptop, bassLight")
+}
+
+pub fn bar_range(tm: timing.Timing, from_bar: i64, until_bar: i64, origin: i64) -> Result<(i64, i64), str> {
+    match check_bar_range(from_bar, until_bar) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let from_frame = tick_to_frame(tm, timing.bar_start(tm, from_bar.to_u64()).to_i64()) - origin
+    let until_frame = tick_to_frame(tm, timing.bar_start(tm, until_bar.to_u64()).to_i64()) - origin
+    if from_frame < 0 {
+        return .Err("BAD_BAR_RANGE: Requested bars precede the start of the WAV")
+    }
+    .Ok((from_frame, until_frame))
+}
+
+pub fn layers(score: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> {
+    layers_with(score, args, .Null)
+}
+
+pub fn layers_with(score: std.json.Value, args: std.json.Value, assets: std.json.Value) -> Result<std.json.Value, str> {
+    let (tm, checked) = parse_score(score)?
+    let from_raw = arg_int_opt(args, "fromBar")?
+    let until_raw = arg_int_opt(args, "untilBar")?
+    let from_bar: i64 = from_raw ?? 1
+    if until_raw is .Some(_) {
+        let until_bar: i64 = until_raw ?? 0
+        match check_bar_range(from_bar, until_bar) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+    }
+    if from_bar < 1 || from_bar > timing.MAX_TICK.to_i64() {
+        return .Err("fromBar must be a positive integer")
+    }
+    let until_bar_opt: Option<i64> = until_raw
+    let tracks_filter: Option<Vec<str>> = match args.get_view("tracks") {
+        .None => .None,
+        .Some(tv) => match tv {
+            .List { items } => {
+                if items.len() < 1 || items.len() > MAX_TRACKS.to_u64() {
+                    return .Err("Choose 1..${MAX_TRACKS} distinct track IDs")
+                }
+                let out: Vec<str> = Vec.new()
+                let raw_tracks = fld(score, "tracks", NIL)
+                for i in 0..items.len() {
+                    let item = items.get(i)
+                    let sid: str = match item.as_str() {
+                        .Some(s) => s,
+                        .None => return .Err("Choose 1..${MAX_TRACKS} distinct track IDs"),
+                    }
+                    if out.contains(sid) {
+                        return .Err("Choose 1..${MAX_TRACKS} distinct track IDs")
+                    }
+                    let exists = false
+                    for k in 0..raw_tracks.len() {
+                        if str_fld(row(raw_tracks, k, NIL), "id", "") == sid {
+                            exists = true
+                        }
+                    }
+                    if !exists {
+                        return .Err("Choose 1..${MAX_TRACKS} distinct track IDs")
+                    }
+                    out.push(sid.clone())
+                }
+                .Some(out)
+            },
+            _ => return .Err("INVALID_ARGUMENT: Invalid argument tracks"),
+        },
+    }
+    let start: i64 = timing.bar_start(tm, from_bar.to_u64()).to_i64()
+    let end: i64 = match until_bar_opt {
+        .Some(b) => timing.bar_start(tm, b.to_u64()).to_i64(),
+        .None => std.i64.MAX,
+    }
+    let solo = {
+        let raw_tracks = fld(score, "tracks", NIL)
+        let any = false
+        for i in 0..raw_tracks.len() {
+            if bool_fld(row(raw_tracks, i, NIL), "solo", false) {
+                any = true
+            }
+        }
+        any
+    }
+    let tolerance: i64 = {
+        let bpm = timing.bpm_at(tm, start.to_u64())
+        let raw_t = js_round(0.035 * PPQ.to_f64() * bpm / 60.0)
+        if raw_t < 1.0 { 1 } else { raw_t.to_i64() }
+    }
+    let role: Option<str> = section_role(score, from_bar)
+    let doubling_role: bool = match role {
+        .Some(r) => r == "chorus" || r == "drop",
+        .None => false,
+    }
+    let expanded = score_expanded(checked)
+    let raw_tracks = fld(score, "tracks", NIL)
+    let frozen_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let boundaries: Vec<Boundary> = Vec.new()
+    let registers: [i64; 11] = [0; 11]
+    let last_tick: i64 = start
+    let parts: Vec<BPart> = Vec.new()
+    for i in 0..raw_tracks.len() {
+        let track = row(raw_tracks, i, NIL)
+        let id = str_fld(track, "id", "")
+        if bool_fld(track, "mute", false) || (solo && !bool_fld(track, "solo", false)) {
+            continue
+        }
+        let selected = true
+        match tracks_filter {
+            .Some(list) => if !list.contains(id) { selected = false },
+            .None => {},
+        }
+        if !selected {
+            continue
+        }
+        if is_frozen(track) {
+            frozen_items.push(val_str(id))
+            continue
+        }
+        let expanded_track = row(expanded, i, NIL)
+        let notes_raw = fld(expanded_track, "notes", NIL)
+        let events: Vec<std.json.Value> = Vec.new()
+        if notes_raw.is_array() {
+            for k in 0..notes_raw.len() {
+                let n = row(notes_raw, k, NIL)
+                let at = note_at(n, "at")
+                let dur = note_at(n, "duration")
+                if at < end && at + dur > start {
+                    events.push(n.to_owned())
+                }
+            }
+        }
+        let audio: Vec<AudioSpan> = Vec.new()
+        let audio_raw = fld(track, "audioClips", NIL)
+        if audio_raw.is_array() {
+            for k in 0..audio_raw.len() {
+                let c = row(audio_raw, k, NIL)
+                if bool_fld(c, "muted", false) {
+                    continue
+                }
+                let info = asset_info(score, assets, str_fld(c, "asset", ""))
+                let (on, off, known) = clip_window(c, tm, info)
+                if on < end && off > start {
+                    audio.push(AudioSpan { asset: str_fld(c, "asset", ""), on: on, off: off, known: known })
+                }
+            }
+        }
+        if events.len() == 0 && audio.len() == 0 {
+            continue
+        }
+        for k in 0..audio.len() {
+            let a = audio[k]
+            let lo = if a.on > start { a.on } else { start }
+            let hi = if a.off < end { a.off } else { end }
+            boundaries.push(Boundary { at: lo, change: 1 })
+            boundaries.push(Boundary { at: hi, change: -1 })
+            if hi > last_tick {
+                last_tick = hi
+            }
+        }
+        let attacks: Vec<Attack> = Vec.new()
+        let low: i64 = 127
+        let high: i64 = 0
+        let min_vel: i64 = 127
+        let max_vel: i64 = 0
+        for k in 0..events.len() {
+            let n = events[k]
+            let n_at = note_at(n, "at")
+            let dur = note_at(n, "duration")
+            let pitch = note_at(n, "pitch")
+            let vel = note_at(n, "velocity")
+            let on = if n_at > start { n_at } else { start }
+            let off = if n_at + dur < end { n_at + dur } else { end }
+            boundaries.push(Boundary { at: on, change: 1 })
+            boundaries.push(Boundary { at: off, change: -1 })
+            if off > last_tick {
+                last_tick = off
+            }
+            let octave: i64 = pitch / 12
+            if octave >= 0 && octave <= 10 {
+                registers[octave.to_u64()] = registers[octave.to_u64()] + (off - on)
+            }
+            if pitch < low { low = pitch }
+            if pitch > high { high = pitch }
+            if vel < min_vel { min_vel = vel }
+            if vel > max_vel { max_vel = vel }
+            if n_at < start {
+                continue
+            }
+            if attacks.len() > 0 {
+                let last = attacks[attacks.len() - 1]
+                if n_at - last.at <= tolerance {
+                    let merged_pitch = if last.pitch > pitch { last.pitch } else { pitch }
+                    let removed = try { attacks.pop()? } catch { NotFound { .. } => Attack { at: 0, pitch: 0 } }
+                    let _ = removed
+                    attacks.push(Attack { at: last.at, pitch: merged_pitch })
+                    continue
+                }
+            }
+            attacks.push(Attack { at: n_at, pitch: pitch })
+        }
+        let first = first_device(score, id)
+        let sampled = false
+        let instrument: Option<std.json.Value> = .None
+        let source: Option<str> = .None
+        let first_device_or_type: Option<str> = .None
+        match first {
+            .Some(dev) => {
+                let plugin = opt_str_fld(dev, "plugin")
+                first_device_or_type = match plugin {
+                    .Some(pl) => .Some(pl),
+                    .None => opt_str_fld(dev, "type"),
+                }
+                let ty = str_fld(dev, "type", "")
+                if ty == "stock.multisampler" {
+                    sampled = true
+                    if dev.get_view("pack").is_some() {
+                        let ob = std.json.object()
+                        ob.push("pack", fld(dev, "pack", NIL))
+                        instrument = .Some(ob.finish())
+                        match opt_str_fld(dev, "pack") {
+                            .Some(v) => source = .Some("pack:${v}"),
+                            .None => {},
+                        }
+                    } else if dev.get_view("preset").is_some() {
+                        let ob = std.json.object()
+                        ob.push("preset", fld(dev, "preset", NIL))
+                        instrument = .Some(ob.finish())
+                        match opt_str_fld(dev, "preset") {
+                            .Some(v) => source = .Some("preset:${v}"),
+                            .None => {},
+                        }
+                    } else if dev.get_view("asset").is_some() {
+                        let ob = std.json.object()
+                        ob.push("asset", fld(dev, "asset", NIL))
+                        instrument = .Some(ob.finish())
+                        match opt_str_fld(dev, "asset") {
+                            .Some(v) => source = .Some("asset:${v}"),
+                            .None => {},
+                        }
+                    } else {
+                        let ob = std.json.object()
+                        ob.push("sfz", val_str("inline"))
+                        instrument = .Some(ob.finish())
+                        match opt_str_fld(dev, "sfz") {
+                            .Some(v) => source = .Some("sfz:${v}"),
+                            .None => {},
+                        }
+                    }
+                } else if ty == "dsl" {
+                    match dsl_source_of(dev) {
+                        .Some(sv) => source = .Some(sv),
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+        let note_source: Option<str> = source
+        if note_source.is_none() && audio.len() > 0 && events.len() == 0 {
+            note_source = .Some("asset:${audio[0].asset}")
+        }
+        let pan: f64 = match opt_num_fld(track, "pan") {
+            .Some(x) => x,
+            .None => 0.0,
+        }
+        let row = std.json.object()
+        row.push("id", val_str(id))
+        row.push("notes", val_int(events.len().to_i64()))
+        row.push("attacks", val_int(attacks.len().to_i64()))
+        row.push("low", val_int(if events.len() > 0 { low } else { 0 }))
+        row.push("high", val_int(if events.len() > 0 { high } else { 0 }))
+        row.push("minVelocity", val_int(min_vel))
+        row.push("maxVelocity", val_int(max_vel))
+        row.push("pan", val_num(pan))
+        row.push("firstDevice", opt_str_val(first_device_or_type))
+        match instrument {
+            .Some(ins) => row.push("instrument", ins),
+            .None => {},
+        }
+        if audio.len() > 0 {
+            row.push("audioClips", val_int(audio.len().to_i64()))
+            let assets_buf: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let seen: Vec<str> = Vec.new()
+            let unknown = false
+            for k in 0..audio.len() {
+                if !seen.contains(audio[k].asset) {
+                    seen.push(audio[k].asset.clone())
+                    assets_buf.push(val_str(audio[k].asset))
+                }
+                if !audio[k].known {
+                    unknown = true
+                }
+            }
+            row.push("audioAssets", .List { items: assets_buf })
+            if unknown {
+                row.push("audioExtentUnknown", .Bool { value: true })
+            }
+        }
+        let row_v = row.finish()
+        let _ = sampled
+        parts.push(BPart { row: row_v, attacks: attacks, source: note_source })
+    }
+    let pairs: Vec<PairRow> = Vec.new()
+    let pair_index: u64 = 0
+    for i in 0..parts.len() {
+        for j in (i + 1)..parts.len() {
+            let a = parts[i]
+            let b = parts[j]
+            let matched: i64 = 0
+            let unison: i64 = 0
+            let parallel: i64 = 0
+            let contrary: i64 = 0
+            let stationary: i64 = 0
+            let prev_a: i64 = -1
+            let prev_b: i64 = -1
+            let bj: u64 = 0
+            for ai in 0..a.attacks.len() {
+                let x = a.attacks[ai]
+                while bj < b.attacks.len() && b.attacks[bj].at < x.at - tolerance {
+                    bj += 1
+                }
+                if bj >= b.attacks.len() {
+                    continue
+                }
+                let y = b.attacks[bj]
+                if y.at > x.at + tolerance {
+                    continue
+                }
+                bj += 1
+                if matched > 0 {
+                    let movement = (x.pitch - prev_a) * (y.pitch - prev_b)
+                    if movement > 0 {
+                        parallel += 1
+                    } else if movement < 0 {
+                        contrary += 1
+                    } else {
+                        stationary += 1
+                    }
+                }
+                if x.pitch == y.pitch {
+                    unison += 1
+                }
+                prev_a = x.pitch
+                prev_b = y.pitch
+                matched += 1
+            }
+            let common_source: bool = match a.source {
+                .Some(sa) => match b.source {
+                    .Some(sb) => sa == sb,
+                    .None => false,
+                },
+                .None => false,
+            }
+            if matched == 0 && !common_source {
+                continue
+            }
+            let frac: f64 = round2(2.0 * matched.to_f64() / {
+                let denom: i64 = a.attacks.len().to_i64() + b.attacks.len().to_i64()
+                if denom < 1 { 1 } else { denom }
+            }.to_f64())
+            let notes_a = int_fld(a.row, "notes", 0)
+            let notes_b = int_fld(b.row, "notes", 0)
+            let shared_semis: i64 = if notes_a > 0 && notes_b > 0 {
+                let high = int_fld(a.row, "high", 0)
+                let hb = int_fld(b.row, "high", 0)
+                let low = int_fld(a.row, "low", 0)
+                let lb = int_fld(b.row, "low", 0)
+                let hi = if high < hb { high } else { hb }
+                let lo = if low > lb { low } else { lb }
+                let v = hi - lo + 1
+                if v > 0 { v } else { 0 }
+            } else {
+                0
+            }
+            let p = std.json.object()
+            p.push("a", val_str(str_fld(a.row, "id", "")))
+            p.push("b", val_str(str_fld(b.row, "id", "")))
+            p.push("commonSource", .Bool { value: common_source })
+            p.push("matched", val_int(matched))
+            p.push("unison", val_int(unison))
+            p.push("sharedAttackFraction", val_num(frac))
+            p.push("sameDirection", val_int(parallel))
+            p.push("oppositeDirection", val_int(contrary))
+            p.push("stationary", val_int(stationary))
+            if doubling_role {
+                p.push("intentionalDoubling", .Bool { value: true })
+            }
+            p.push("sharedSemitones", val_int(shared_semis))
+            pairs.push(PairRow { common: common_source, frac: frac, index: pair_index, value: p.finish() })
+            pair_index += 1
+        }
+    }
+    pairs.sort_by(|a: PairRow, b: PairRow| -> std.Ordering {
+        if a.common != b.common {
+            if a.common { std.Ordering.Less } else { std.Ordering.Greater }
+        } else if a.frac > b.frac {
+            std.Ordering.Less
+        } else if a.frac < b.frac {
+            std.Ordering.Greater
+        } else if a.index < b.index {
+            std.Ordering.Less
+        } else if a.index > b.index {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    boundaries.sort_by(|a: Boundary, b: Boundary| -> std.Ordering {
+        if a.at < b.at {
+            std.Ordering.Less
+        } else if a.at > b.at {
+            std.Ordering.Greater
+        } else if a.change < b.change {
+            std.Ordering.Less
+        } else if a.change > b.change {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    let voices: i64 = 0
+    let peak_notes: i64 = 0
+    let peak_at: std.json.Value = .Null
+    let prior: i64 = start
+    let occupied: i64 = 0
+    let simultaneous: i64 = 0
+    for k in 0..boundaries.len() {
+        let bd = boundaries[k]
+        if voices > 0 {
+            occupied += bd.at - prior
+        }
+        if voices > 1 {
+            simultaneous += bd.at - prior
+        }
+        voices += bd.change
+        if voices > peak_notes {
+            peak_notes = voices
+            peak_at = val_int(bd.at)
+        }
+        prior = bd.at
+    }
+    let span: i64 = (match until_bar_opt {
+        .Some(_) => end,
+        .None => last_tick,
+    }) - start
+    let total_ticks: i64 = 0
+    for o in 0..11 {
+        total_ticks += registers[o]
+    }
+    let mean_notes: std.json.Value = if span > 0 {
+        val_num(round2(total_ticks.to_f64() / span.to_f64()))
+    } else {
+        .Null
+    }
+    let register_buf: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for o in 0..11 {
+        if registers[o] > 0 {
+            let r = std.json.object()
+            r.push("lowMidi", val_int(o.to_i64() * 12))
+            let hm = o.to_i64() * 12 + 11
+            r.push("highMidi", val_int(if hm > 127 { 127 } else { hm }))
+            r.push("noteTicks", val_int(registers[o]))
+            register_buf.push(r.finish())
+        }
+    }
+    let density = std.json.object()
+    density.push("peakNotes", val_int(peak_notes))
+    density.push("peakAtTick", peak_at)
+    density.push("occupiedTicks", val_int(occupied))
+    density.push("simultaneousTicks", val_int(simultaneous))
+    density.push("meanNotes", mean_notes)
+    density.push("registers", .List { items: register_buf })
+    let parts_buf: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for k in 0..parts.len() {
+        parts_buf.push(parts[k].row.clone())
+    }
+    let pairs_buf: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let pair_limit: u64 = if pairs.len() > 128 { 128 } else { pairs.len() }
+    for k in 0..pair_limit {
+        pairs_buf.push(pairs[k].value.clone())
+    }
+    let out = std.json.object()
+    out.push("fromBar", val_int(from_bar))
+    out.push("untilBar", match until_bar_opt {
+        .Some(b) => val_int(b),
+        .None => .Null,
+    })
+    out.push("active", val_int(parts.len().to_i64()))
+    out.push("frozen", .List { items: frozen_items })
+    out.push("sectionRole", opt_str_val(role))
+    out.push("density", density.finish())
+    out.push("parts", .List { items: parts_buf })
+    out.push("pairs", .List { items: pairs_buf })
+    out.push("truncated", .Bool { value: pairs.len() > 128u64 })
+    out.push("method", val_str(LAYERS_METHOD))
+    .Ok(out.finish())
+}
+
+pub fn arrangement(score: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> {
+    let (tm, checked) = parse_score(score)?
+    let from_bar = arg_int_req(args, "fromBar")?
+    let until_bar = arg_int_req(args, "untilBar")?
+    let against_bar = arg_int_req(args, "againstBar")?
+    let length = until_bar - from_bar
+    if length > 32 {
+        return .Err("Compare at most 32 bars")
+    }
+    match check_bar_range(from_bar, until_bar) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    match check_bar_range(against_bar, against_bar + length) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    if from_bar == against_bar {
+        return .Err("Compare two different section starts")
+    }
+    let intent_raw: Option<std.json.Value> = match args.get_view("intent") {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+    let resolved: Option<str> = match intent_raw {
+        .Some(v) => {
+            match v.as_str() {
+                .Some(raw) => {
+                    let key = raw.trim().lower()
+                    if key == "lift" || key == "contrast" || key == "reduction" || key == "sustain" || key == "release" {
+                        .Some(key)
+                    } else if key == "breakdown" {
+                        .Some("reduction")
+                    } else {
+                        return .Err("BAD_INTENT: intent must be one of lift, contrast, reduction, sustain, release, breakdown; got ${std.json.encode<str>(raw)}")
+                    }
+                },
+                .None => return .Err("BAD_INTENT: intent must be one of lift, contrast, reduction, sustain, release, breakdown; got ${v.encode()}"),
+            }
+        },
+        .None => .None,
+    }
+    let expanded = score_expanded(checked)
+    let raw_tracks = fld(score, "tracks", NIL)
+    let solo = false
+    for i in 0..raw_tracks.len() {
+        if bool_fld(row(raw_tracks, i, NIL), "solo", false) {
+            solo = true
+        }
+    }
+    let rows_buf: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let all_repeated = true
+    for i in 0..raw_tracks.len() {
+        let track = row(raw_tracks, i, NIL)
+        if bool_fld(track, "mute", false) || (solo && !bool_fld(track, "solo", false)) {
+            continue
+        }
+        let expanded_track = row(expanded, i, NIL)
+        let a = phrase(expanded_track, tm, against_bar, length)
+        let b = phrase(expanded_track, tm, from_bar, length)
+        if a.len() == 0 && b.len() == 0 {
+            continue
+        }
+        let frozen = is_frozen(track)
+        let change: str = if frozen {
+            "unknown"
+        } else if a.len() == 0 {
+            "entered"
+        } else if b.len() == 0 {
+            "left"
+        } else if a.len() != b.len() {
+            "varied"
+        } else {
+            let same = true
+            for k in 0..a.len() {
+                if !phrase_note_eq(a[k], b[k]) {
+                    same = false
+                }
+            }
+            if same { "repeated" } else { "varied" }
+        }
+        let track_id = str_fld(track, "id", "")
+        let track_name = str_fld(track, "name", "")
+        let (first_insert, mode) = first_insert_of(score, track_id)
+        let on_downbeat = false
+        let first_onset: Option<i64> = .None
+        for k in 0..b.len() {
+            if b[k].at == 0 {
+                on_downbeat = true
+            }
+            if first_onset.is_none() && b[k].at >= 0 {
+                first_onset = .Some(b[k].at)
+            }
+        }
+        let row = make_pair_json(track_id, track_name, change, a.len().to_i64(), b.len().to_i64(),
+            first_insert, mode, on_downbeat, first_onset)
+        rows_buf.push(row)
+        if change != "repeated" {
+            all_repeated = false
+        }
+    }
+    let row_n = rows_buf.len()
+    let repeated: bool = row_n > 0 && all_repeated
+    let is_sustain: bool = match resolved {
+        .Some(s) => s == "sustain",
+        .None => false,
+    }
+    let warning: std.json.Value = if repeated && !is_sustain {
+        val_str("All active parts repeat their notes. Check whether automation or sound design supplies the contrast.")
+    } else {
+        .Null
+    }
+    let out = std.json.object()
+    out.push("fromBar", val_int(from_bar))
+    out.push("untilBar", val_int(until_bar))
+    out.push("againstBar", val_int(against_bar))
+    out.push("length", val_int(length))
+    out.push("tracks", .List { items: rows_buf })
+    out.push("warning", warning)
+    match resolved {
+        .Some(r) => {
+            out.push("intent", val_str(r))
+            if repeated && r == "sustain" {
+                out.push("note", val_str("Repetition matches intent sustain."))
+            }
+        },
+        .None => {},
+    }
+    out.push("method", val_str(ARRANGEMENT_METHOD))
+    .Ok(out.finish())
+}

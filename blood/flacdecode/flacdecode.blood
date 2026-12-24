@@ -1,0 +1,475 @@
+namespace flacdecode
+
+@derive(Copy)
+priv struct Info {
+    rate: u64,
+    channels: u64,
+    bps: u64,
+    total: u64,
+    frame_start: u64,
+}
+
+@derive(Copy)
+priv struct Reader {
+    p: u64,
+}
+
+priv struct Frame {
+    block_size: u64,
+    fbps: u64,
+    assignment: u64,
+    chans: Vec<Vec<f64>>,
+}
+
+priv fn read_bits(mut r: Reader, data: [u8], n: u64) -> Result<u64, str> {
+    if n > 56u64 {
+        return .Err("FLAC: invalid bit width")
+    }
+    if n == 0u64 {
+        return .Ok(0u64)
+    }
+    if r.p > std.u64.MAX - n {
+        return .Err("FLAC: truncated stream")
+    }
+    let len: u64 = data.len()
+    let v: u64 = 0u64
+    let left: u64 = n
+    while left > 0u64 {
+        let idx: u64 = r.p / 8u64
+        if idx >= len {
+            return .Err("FLAC: truncated stream")
+        }
+        let avail: u64 = 8u64 - (r.p % 8u64)
+        let take: u64 = if avail < left { avail } else { left }
+        let sh: u64 = avail - take
+        let mask: u64 = if take == 8u64 { 255u64 } else { (1u64 << take) - 1u64 }
+        let chunk: u64 = (data[idx].to_u64() >> sh) & mask
+        v = (v << take) | chunk
+        r.p += take
+        left -= take
+    }
+    .Ok(v)
+}
+
+priv fn read_signed(mut r: Reader, data: [u8], n: u64) -> Result<i64, str> {
+    if n == 0u64 {
+        return .Ok(0i64)
+    }
+    if n > 32u64 {
+        return .Err("FLAC: invalid sample width")
+    }
+    let raw: u64 = read_bits(mut r, data, n)?
+    let sign: u64 = 1u64 << (n - 1u64)
+    if (raw & sign) != 0u64 {
+        let mag: u64 = (1u64 << n) - raw
+        return .Ok(0i64 - mag.to_i64())
+    }
+    .Ok(raw.to_i64())
+}
+
+priv fn read_unary(mut r: Reader, data: [u8], limit: u64) -> Result<u64, str> {
+    let count: u64 = 0u64
+    let done: bool = false
+    while !done {
+        let bit: u64 = read_bits(mut r, data, 1u64)?
+        if bit != 0u64 {
+            done = true
+        } else {
+            count += 1u64
+            if count > limit {
+                return .Err("FLAC: unary run too long")
+            }
+        }
+    }
+    .Ok(count)
+}
+
+priv fn align_reader(mut r: Reader) {
+    let rem: u64 = r.p % 8u64
+    if rem != 0u64 {
+        r.p += 8u64 - rem
+    }
+}
+
+priv fn parse_info(data: [u8]) -> Result<Info, str> {
+    let len: u64 = data.len()
+    if len < 42u64 || data[0] != 'f' || data[1] != 'L' || data[2] != 'a' || data[3] != 'C' {
+        return .Err("Not a FLAC file")
+    }
+    let off: u64 = 4u64
+    let last: bool = false
+    let have: bool = false
+    let rate: u64 = 0u64
+    let channels: u64 = 0u64
+    let bps: u64 = 0u64
+    let total: u64 = 0u64
+    while !last {
+        if len - off < 4u64 {
+            return .Err("FLAC: truncated metadata")
+        }
+        let hdr: u8 = data[off]
+        last = (hdr & 0x80u8) != 0u8
+        let kind: u8 = hdr & 0x7fu8
+        let blen: u64 = (data[off + 1u64].to_u64() << 16u64)
+            | (data[off + 2u64].to_u64() << 8u64)
+            | data[off + 3u64].to_u64()
+        off += 4u64
+        if blen > len - off {
+            return .Err("FLAC: truncated metadata")
+        }
+        if kind == 0u8 {
+            if have {
+                return .Err("FLAC: duplicate STREAMINFO")
+            }
+            if blen != 34u64 {
+                return .Err("FLAC: invalid STREAMINFO")
+            }
+            let b10: u64 = data[off + 10u64].to_u64()
+            let b11: u64 = data[off + 11u64].to_u64()
+            let b12: u64 = data[off + 12u64].to_u64()
+            let b13: u64 = data[off + 13u64].to_u64()
+            rate = (b10 << 12u64) | (b11 << 4u64) | (b12 >> 4u64)
+            channels = ((b12 >> 1u64) & 7u64) + 1u64
+            bps = ((((b12 & 1u64) << 4u64) | (b13 >> 4u64)) + 1u64)
+            total = ((b13 & 15u64) << 32u64)
+                | (data[off + 14u64].to_u64() << 24u64)
+                | (data[off + 15u64].to_u64() << 16u64)
+                | (data[off + 16u64].to_u64() << 8u64)
+                | data[off + 17u64].to_u64()
+            have = true
+        } else if !have {
+            return .Err("FLAC: STREAMINFO must be first")
+        }
+        off += blen
+    }
+    if !have {
+        return .Err("FLAC: missing STREAMINFO")
+    }
+    if rate == 0u64 {
+        return .Err("FLAC: missing STREAMINFO")
+    }
+    if total * channels > 67_108_864u64 {
+        return .Err("FLAC: decoded audio exceeds 256 MiB")
+    }
+    if bps < 8u64 || bps > 24u64 {
+        return .Err("FLAC: unsupported bit depth ${bps}")
+    }
+    .Ok(Info {
+        rate: rate,
+        channels: channels,
+        bps: bps,
+        total: total,
+        frame_start: off,
+    })
+}
+
+pub fn sample_rate(data: [u8]) -> Result<u64, str> {
+    let info: Info = parse_info(data)?
+    .Ok(info.rate)
+}
+
+priv fn coded_number(mut r: Reader, data: [u8]) -> Result<u64, str> {
+    let first: u64 = read_bits(mut r, data, 8u64)?
+    if first < 128u64 {
+        return .Ok(first)
+    }
+    let extra: u64 = 0u64
+    let mask: u64 = 128u64
+    while (first & mask) != 0u64 {
+        extra += 1u64
+        if extra > 7u64 {
+            return .Err("FLAC: invalid frame number")
+        }
+        mask >>= 1u64
+    }
+    if extra < 2u64 {
+        return .Err("FLAC: invalid frame number")
+    }
+    let v: u64 = first & ((1u64 << (7u64 - extra)) - 1u64)
+    for _ in 1..extra {
+        let cont: u64 = read_bits(mut r, data, 8u64)?
+        if (cont & 192u64) != 128u64 {
+            return .Err("FLAC: invalid frame number")
+        }
+        v = (v << 6u64) | (cont & 63u64)
+    }
+    let shift: u64 = if extra == 2u64 { 7u64 } else { 5u64 * extra - 4u64 }
+    if v < (1u64 << shift) {
+        return .Err("FLAC: invalid frame number")
+    }
+    .Ok(v)
+}
+
+priv fn read_residual(mut r: Reader, data: [u8], mut x: Vec<f64>, n: u64, order: u64) -> Result<(), str> {
+    let method: u64 = read_bits(mut r, data, 2u64)?
+    if method > 1u64 {
+        return .Err("FLAC: reserved residual coding")
+    }
+    let po: u64 = read_bits(mut r, data, 4u64)?
+    let parts: u64 = 1u64 << po
+    let part_len: u64 = n >> po
+    if (part_len << po) != n || part_len < order {
+        return .Err("FLAC: invalid residual partition")
+    }
+    let esc: u64 = if method == 0u64 { 15u64 } else { 31u64 }
+    let pbits: u64 = if method == 0u64 { 4u64 } else { 5u64 }
+    let at: u64 = order
+    for p in 0..parts {
+        let count: u64 = if p == 0u64 { part_len - order } else { part_len }
+        let k: u64 = read_bits(mut r, data, pbits)?
+        if k == esc {
+            let nb: u64 = read_bits(mut r, data, 5u64)?
+            for _ in 0..count {
+                if at >= n {
+                    return .Err("FLAC: residual overflow")
+                }
+                let v: f64 = if nb == 0u64 { 0.0f64 } else { read_signed(mut r, data, nb)?.to_f64() }
+                x[at] = v
+                at += 1u64
+            }
+        } else {
+            if k > 31u64 {
+                return .Err("FLAC: invalid rice parameter")
+            }
+            let factor: u64 = 1u64 << k
+            for _ in 0..count {
+                if at >= n {
+                    return .Err("FLAC: residual overflow")
+                }
+                let q: u64 = read_unary(mut r, data, 1_048_576u64)?
+                let tail: u64 = if k == 0u64 { 0u64 } else { read_bits(mut r, data, k)? }
+                let folded: u64 = q * factor + tail
+                let fv: f64 = folded.to_f64()
+                x[at] = if (folded & 1u64) == 0u64 { fv / 2.0f64 } else { -(fv + 1.0f64) / 2.0f64 }
+                at += 1u64
+            }
+        }
+    }
+    if at != n {
+        return .Err("FLAC: invalid residual partition")
+    }
+    .Ok(())
+}
+
+priv fn read_subframe(mut r: Reader, data: [u8], n: u64, bps: u64) -> Result<Vec<f64>, str> {
+    if read_bits(mut r, data, 1u64)? != 0u64 {
+        return .Err("FLAC: bad subframe padding")
+    }
+    let kind: u64 = read_bits(mut r, data, 6u64)?
+    let wasted: u64 = 0u64
+    if read_bits(mut r, data, 1u64)? != 0u64 {
+        wasted = read_unary(mut r, data, 64u64)? + 1u64
+    }
+    if wasted >= bps {
+        return .Err("FLAC: invalid wasted bits")
+    }
+    let sample_bits: u64 = bps - wasted
+    let x: Vec<f64> = [0.0f64 for _ in 0..n]
+    if kind == 0u64 {
+        let v: f64 = read_signed(mut r, data, sample_bits)?.to_f64()
+        for i in 0..n {
+            x[i] = v
+        }
+    } else if kind == 1u64 {
+        for i in 0..n {
+            x[i] = read_signed(mut r, data, sample_bits)?.to_f64()
+        }
+    } else if kind >= 8u64 && kind <= 12u64 {
+        let order: u64 = kind - 8u64
+        if order > n {
+            return .Err("FLAC: invalid predictor order")
+        }
+        for i in 0..order {
+            x[i] = read_signed(mut r, data, sample_bits)?.to_f64()
+        }
+        read_residual(mut r, data, mut x, n, order)?
+        if order > 0u64 {
+            for i in order..n {
+                let pred: f64 = if order == 1u64 {
+                    x[i - 1u64]
+                } else if order == 2u64 {
+                    2.0f64 * x[i - 1u64] - x[i - 2u64]
+                } else if order == 3u64 {
+                    3.0f64 * x[i - 1u64] - 3.0f64 * x[i - 2u64] + x[i - 3u64]
+                } else {
+                    4.0f64 * x[i - 1u64] - 6.0f64 * x[i - 2u64]
+                        + 4.0f64 * x[i - 3u64] - x[i - 4u64]
+                }
+                x[i] = x[i] + pred
+            }
+        }
+    } else if kind >= 32u64 {
+        let order: u64 = (kind & 31u64) + 1u64
+        if order > n {
+            return .Err("FLAC: invalid predictor order")
+        }
+        for i in 0..order {
+            x[i] = read_signed(mut r, data, sample_bits)?.to_f64()
+        }
+        let prec: u64 = read_bits(mut r, data, 4u64)? + 1u64
+        if prec == 16u64 {
+            return .Err("FLAC: invalid LPC precision")
+        }
+        let shift: i64 = read_signed(mut r, data, 5u64)?
+        if shift < 0i64 {
+            return .Err("FLAC: negative LPC shift")
+        }
+        let sh: u64 = shift.to_u64()
+        let coef: Vec<f64> = Vec.with_capacity<f64>(order)
+        for _ in 0..order {
+            coef.push(read_signed(mut r, data, prec)?.to_f64())
+        }
+        read_residual(mut r, data, mut x, n, order)?
+        let div: f64 = (1u64 << sh).to_f64()
+        for i in order..n {
+            let sum: f64 = 0.0f64
+            for j in 0..order {
+                sum += coef[j] * x[i - 1u64 - j]
+            }
+            let add: f64 = (sum / div).floor()
+            x[i] = x[i] + add
+        }
+    } else {
+        return .Err("FLAC: reserved subframe type")
+    }
+    if wasted != 0u64 {
+        let scale: f64 = (1u64 << wasted).to_f64()
+        for i in 0..n {
+            x[i] = x[i] * scale
+        }
+    }
+    .Ok(x)
+}
+
+priv fn read_frame(mut r: Reader, data: [u8], channels: u64, stream_bps: u64) -> Result<Frame, str> {
+    if read_bits(mut r, data, 14u64)? != 0x3ffeu64 {
+        return .Err("FLAC: lost frame sync")
+    }
+    let _ = read_bits(mut r, data, 1u64)?
+    let _ = read_bits(mut r, data, 1u64)?
+    let bs_code: u64 = read_bits(mut r, data, 4u64)?
+    let sr_code: u64 = read_bits(mut r, data, 4u64)?
+    let ch_code: u64 = read_bits(mut r, data, 4u64)?
+    let sz_code: u64 = read_bits(mut r, data, 3u64)?
+    let _ = read_bits(mut r, data, 1u64)?
+    let _ = coded_number(mut r, data)?
+    let block_size: u64 = if bs_code == 1u64 {
+        192u64
+    } else if bs_code >= 2u64 && bs_code <= 5u64 {
+        576u64 << (bs_code - 2u64)
+    } else if bs_code == 6u64 {
+        read_bits(mut r, data, 8u64)? + 1u64
+    } else if bs_code == 7u64 {
+        read_bits(mut r, data, 16u64)? + 1u64
+    } else if bs_code >= 8u64 {
+        256u64 << (bs_code - 8u64)
+    } else {
+        0u64
+    }
+    if block_size == 0u64 {
+        return .Err("FLAC: reserved block size")
+    }
+    if sr_code == 12u64 {
+        let _ = read_bits(mut r, data, 8u64)?
+    } else if sr_code == 13u64 || sr_code == 14u64 {
+        let _ = read_bits(mut r, data, 16u64)?
+    }
+    if sr_code == 15u64 {
+        return .Err("FLAC: invalid sample rate code")
+    }
+    let _ = read_bits(mut r, data, 8u64)?
+    let fbps: u64 = if sz_code == 0u64 {
+        stream_bps
+    } else if sz_code == 1u64 {
+        8u64
+    } else if sz_code == 2u64 {
+        12u64
+    } else if sz_code == 4u64 {
+        16u64
+    } else if sz_code == 5u64 {
+        20u64
+    } else if sz_code == 6u64 {
+        24u64
+    } else {
+        return .Err("FLAC: unsupported sample size")
+    }
+    let nch: u64 = if ch_code < 8u64 { ch_code + 1u64 } else { 2u64 }
+    if ch_code > 10u64 || nch != channels {
+        return .Err("FLAC: channel layout mismatch")
+    }
+    let chans: Vec<Vec<f64>> = Vec.with_capacity<Vec<f64>>(nch)
+    for c in 0..nch {
+        let side: bool = (ch_code == 8u64 && c == 1u64)
+            || (ch_code == 9u64 && c == 0u64)
+            || (ch_code == 10u64 && c == 1u64)
+        let sbps: u64 = if side { fbps + 1u64 } else { fbps }
+        let sub: Vec<f64> = read_subframe(mut r, data, block_size, sbps)?
+        chans.push(sub)
+    }
+    align_reader(mut r)
+    let _ = read_bits(mut r, data, 16u64)?
+    .Ok(Frame {
+        block_size: block_size,
+        fbps: fbps,
+        assignment: ch_code,
+        chans: chans,
+    })
+}
+
+pub fn decode(data: [u8]) -> Result<signal.Block, str> {
+    let info: Info = parse_info(data)?
+    let total: u64 = info.total
+    let left: Vec<f32> = Vec.new()
+    let right: Vec<f32> = Vec.new()
+    if total == 0u64 {
+        return .Ok(signal.Block { left: left, right: right })
+    }
+    let r: Reader = Reader { p: info.frame_start * 8u64 }
+    let at: u64 = 0u64
+    while at < total && (r.p / 8u64) + 4u64 < data.len() {
+        let frame: Frame = read_frame(mut r, data, info.channels, info.bps)?
+        let remain: u64 = total - at
+        let n: u64 = if frame.block_size < remain { frame.block_size } else { remain }
+        let scale: f64 = 1.0f64 / (1u64 << (frame.fbps - 1u64)).to_f64()
+        if frame.assignment == 8u64 {
+            for i in 0..n {
+                let a: f64 = frame.chans[0u64][i]
+                let b: f64 = frame.chans[1u64][i]
+                left.push((a * scale).to_f32())
+                right.push(((a - b) * scale).to_f32())
+            }
+        } else if frame.assignment == 9u64 {
+            for i in 0..n {
+                let a: f64 = frame.chans[0u64][i]
+                let b: f64 = frame.chans[1u64][i]
+                left.push(((b + a) * scale).to_f32())
+                right.push((b * scale).to_f32())
+            }
+        } else if frame.assignment == 10u64 {
+            for i in 0..n {
+                let m0: f64 = frame.chans[0u64][i]
+                let s: f64 = frame.chans[1u64][i]
+                let parity: f64 = s - 2.0f64 * (s / 2.0f64).floor()
+                let m: f64 = m0 * 2.0f64 + parity
+                left.push((((m + s) / 2.0f64) * scale).to_f32())
+                right.push((((m - s) / 2.0f64) * scale).to_f32())
+            }
+        } else if info.channels == 1u64 {
+            for i in 0..n {
+                let v: f32 = (frame.chans[0u64][i] * scale).to_f32()
+                left.push(v)
+                right.push(v)
+            }
+        } else {
+            for i in 0..n {
+                left.push((frame.chans[0u64][i] * scale).to_f32())
+                right.push((frame.chans[1u64][i] * scale).to_f32())
+            }
+        }
+        at += frame.block_size
+    }
+    if at < total {
+        return .Err("FLAC: stream ended early")
+    }
+    .Ok(signal.Block { left: left, right: right })
+}

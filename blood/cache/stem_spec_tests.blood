@@ -1,0 +1,133 @@
+namespace cache
+
+@derive(Copy, std.Show)
+priv struct StemOp {
+    kind: u64,
+    key: u64,
+    size: u64,
+}
+
+@derive(std.Show)
+priv struct StemOps {
+    ops: Vec<StemOp>,
+}
+
+@derive(Copy)
+priv struct StemSlot {
+    key: u64,
+    size: u64,
+    held: bool,
+}
+
+priv fn stem_name(key: u64) -> str { "k$key" }
+
+priv fn stem_ops(mut t: std.Tape) -> StemOps {
+    let ops: Vec<StemOp> = []
+    let count = t.uint_span(1, 24)
+    for _ in 0..count {
+        ops.push(StemOp { kind: t.uint_span(0, 4), key: t.uint_span(0, 3), size: t.uint_span(1, 3) })
+    }
+    StemOps { ops: ops }
+}
+
+priv fn stem_real(case: StemOps) -> str {
+    let stems = StemCache.new(32)
+    let out = ""
+    for i in 0..case.ops.len() {
+        let op = case.ops[i]
+        if op.kind == 0 {
+            stems.begin()
+        } else if op.kind == 1 {
+            let found = stems.hold(stem_name(op.key), 2)
+            out.push("h$found")
+        } else {
+            let samples: Vec<f32> = [1.0, 2.0]
+            let right: Vec<f32> = []
+            if op.size > 1 {
+                right.push(3.0)
+                right.push(4.0)
+            }
+            let stored = stems.put(stem_name(op.key), signal.Block { left: samples, right: right }, .None)
+            out.push("p$stored")
+        }
+        let present = ""
+        for k in 0..4u64 {
+            if stems.peek(stem_name(k)) is .Some(_) { present.push("$k") }
+        }
+        out.push("[$present ${stems.resident_bytes()} ${stems.room()}]")
+    }
+    out
+}
+
+priv fn stem_reference(case: StemOps) -> str {
+    let slots: Vec<StemSlot> = []
+    let began = false
+    let out = ""
+    for i in 0..case.ops.len() {
+        let op = case.ops[i]
+        let at = slots.len()
+        for k in 0..slots.len() {
+            if slots[k].key == op.key { at = k }
+        }
+        if op.kind == 0 {
+            began = true
+            for k in 0..slots.len() { slots[k].held = false }
+        } else if op.kind == 1 {
+            let found = at < slots.len()
+            if found {
+                let next: Vec<StemSlot> = []
+                for k in 0..slots.len() {
+                    if k != at { next.push(slots[k]) }
+                }
+                next.push(StemSlot { key: op.key, size: slots[at].size, held: began })
+                slots = next
+            }
+            out.push("h$found")
+        } else {
+            let size: u64 = if op.size > 1 { 16 } else { 8 }
+            let pinned = 0u64
+            let used = 0u64
+            for k in 0..slots.len() {
+                used += slots[k].size
+                if slots[k].held { pinned += slots[k].size }
+            }
+            let stored = at == slots.len() && size <= 32 - pinned
+            if stored {
+                let next: Vec<StemSlot> = []
+                for k in 0..slots.len() {
+                    if used + size > 32 && !slots[k].held {
+                        used -= slots[k].size
+                    } else {
+                        next.push(slots[k])
+                    }
+                }
+                next.push(StemSlot { key: op.key, size: size, held: began })
+                slots = next
+            }
+            out.push("p$stored")
+        }
+        let present = ""
+        for k in 0..4u64 {
+            for j in 0..slots.len() {
+                if slots[j].key == k { present.push("$k") }
+            }
+        }
+        let bytes = 0u64
+        let pinned = 0u64
+        for k in 0..slots.len() {
+            bytes += slots[k].size
+            if slots[k].held { pinned += slots[k].size }
+        }
+        out.push("[$present $bytes ${32 - pinned}]")
+    }
+    out
+}
+
+test "native-stem-cache-keeps-held-entries-and-its-budget" {
+    verify.compare<StemOps, str>(
+        .{ name: "stem-cache", seed: 3u64, trials: 400u64 },
+        |mut t: std.Tape| -> StemOps { stem_ops(mut t) },
+        |case: StemOps| -> str { stem_real(case) },
+        |case: StemOps| -> str { stem_reference(case) },
+    )
+}

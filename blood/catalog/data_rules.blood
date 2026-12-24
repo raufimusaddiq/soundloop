@@ -1,0 +1,730 @@
+namespace catalog
+
+priv const RULES_JSON: str = r####"{
+  "rules": [
+    {
+      "id": "impact.gap",
+      "tools": [
+        "impact",
+        "review"
+      ],
+      "metric": "gapMs",
+      "unit": "ms",
+      "comparison": ">=",
+      "threshold": 50,
+      "reason": "A quiet run (below gapThresholdDbfs = max(-60, active baseline RMS - 20 dB)) ends at the boundary and inflates raw downbeat deltas.",
+      "check": "Judge sustained change with baseline.full.barLiftDb, not downbeat.full.deltaDb."
+    },
+    {
+      "id": "impact.noBaseline",
+      "tools": [
+        "impact",
+        "review"
+      ],
+      "metric": "baseline.full.before",
+      "unit": "RMS dBFS",
+      "comparison": "<",
+      "threshold": null,
+      "reason": "The baseline window has no measurable signal.",
+      "check": "Increase baselineBars or check the audioStartBar alignment.",
+      "condition": "no measurable signal"
+    },
+    {
+      "id": "impact.silentDestination",
+      "tools": [
+        "impact",
+        "review"
+      ],
+      "metric": "bars.full.after",
+      "unit": "RMS dBFS",
+      "comparison": "<",
+      "threshold": null,
+      "reason": "The destination bar is digital silence.",
+      "check": "Check routing, mutes and the WAV range; silence may be intended.",
+      "condition": "no measurable signal"
+    },
+    {
+      "id": "impact.noBarLift",
+      "tools": [
+        "impact",
+        "review"
+      ],
+      "metric": "bars.full.deltaDb",
+      "unit": "dB",
+      "comparison": "<=",
+      "threshold": 0,
+      "reason": "The destination bar is no louder than the preceding bar.",
+      "check": "If a lift was intended, compare arrangement density and contribution; otherwise pass an intent."
+    },
+    {
+      "id": "impact.noAttackLift",
+      "tools": [
+        "impact",
+        "review"
+      ],
+      "metric": "downbeat.full.deltaDb",
+      "unit": "dB",
+      "comparison": "<=",
+      "threshold": 0,
+      "reason": "The 30 ms after the downbeat is no louder than the 55 ms before it.",
+      "check": "Check the downbeat hit, pre-boundary tails and sidechain timing."
+    },
+    {
+      "id": "impact.noBassAttackLift",
+      "tools": [
+        "impact",
+        "review"
+      ],
+      "metric": "downbeat.low.deltaDb",
+      "unit": "dB",
+      "comparison": "<=",
+      "threshold": 0,
+      "reason": "Below 120 Hz the downbeat does not rise over the preceding 55 ms.",
+      "check": "Check bass tails, buildup low end and kick/bass entries."
+    },
+    {
+      "id": "impact.liftExpected",
+      "tools": [
+        "impact",
+        "review"
+      ],
+      "metric": "baseline.full.barLiftDb",
+      "unit": "dB",
+      "comparison": "<=",
+      "threshold": 0,
+      "reason": "Intent lift: the destination bar is not louder than the active baseline.",
+      "check": "Add energy, density or register, or reconsider the intent."
+    },
+    {
+      "id": "impact.liftAttackExpected",
+      "tools": [
+        "impact",
+        "review"
+      ],
+      "metric": "baseline.full.attackLiftDb",
+      "unit": "dB",
+      "comparison": "<=",
+      "threshold": 0,
+      "reason": "Intent lift: the downbeat attack is not louder than the active baseline.",
+      "check": "Check the entrance hit and pre-boundary tails."
+    },
+    {
+      "id": "impact.contrastExpected",
+      "tools": [
+        "impact",
+        "review"
+      ],
+      "metric": "maxBandChangeDb",
+      "unit": "dB",
+      "comparison": "|x|<",
+      "threshold": 1.5,
+      "reason": "Intent contrast: no band (full, low, mid, high) changes by at least the threshold against the active baseline.",
+      "check": "Change level, register, density or spectrum at the boundary, or use arrangement to compare parts."
+    },
+    {
+      "id": "impact.reductionExpected",
+      "tools": [
+        "impact",
+        "review"
+      ],
+      "metric": "baseline.full.barLiftDb",
+      "unit": "dB",
+      "comparison": ">",
+      "threshold": -1,
+      "reason": "Intent reduction/breakdown: the destination bar is not at least 1 dB quieter than the active baseline.",
+      "check": "Thin the arrangement or lower levels if a reduction was intended; check that the right bar was selected."
+    },
+    {
+      "id": "impact.sustainExpected",
+      "tools": [
+        "impact",
+        "review"
+      ],
+      "metric": "baseline.full.barLiftDb",
+      "unit": "dB",
+      "comparison": "|x|>=",
+      "threshold": 3,
+      "reason": "Intent sustain: the level jumps across the boundary although continuity was intended.",
+      "check": "Check for unintended entries, exits or automation steps at this bar."
+    },
+    {
+      "id": "impact.releaseExpected",
+      "tools": [
+        "impact",
+        "review"
+      ],
+      "metric": "baseline.full.barLiftDb",
+      "unit": "dB",
+      "comparison": ">",
+      "threshold": 1.5,
+      "reason": "Intent release: energy rises after the boundary instead of easing or holding.",
+      "check": "Check for an unintended entrance or fader step; a release may still keep its downbeat."
+    },
+    {
+      "id": "master.peakGainReduction",
+      "tools": [
+        "master"
+      ],
+      "metric": "gainReduction.maxDb",
+      "unit": "dB",
+      "comparison": ">",
+      "threshold": 6,
+      "reason": "The limiter's largest block gain reduction is high; peaks may flatten audibly.",
+      "check": "Audition the loudest passage; lower targetLufs or reduce the peak sources before the limiter."
+    },
+    {
+      "id": "master.sustainedLimiting",
+      "tools": [
+        "master"
+      ],
+      "metric": "gainReduction.activeShare",
+      "unit": "share",
+      "comparison": ">=",
+      "threshold": 0.5,
+      "reason": "The limiter reduces gain (>0.1 dB) in at least half of all render blocks while mean reduction is at least 2 dB.",
+      "check": "Compare with a lower target or with bus compression earlier; listen for pumping and lost punch.",
+      "minimumMeanDb": 2
+    },
+    {
+      "id": "master.sustainedCompression",
+      "tools": [
+        "master"
+      ],
+      "metric": "compressor.activeShare",
+      "unit": "share",
+      "comparison": ">=",
+      "threshold": 0.5,
+      "reason": "A master-chain compressor reduces gain in at least half of the blocks while mean reduction is at least 3 dB.",
+      "check": "Check threshold, ratio and release; confirm the density is deliberate.",
+      "minimumMeanDb": 3
+    },
+    {
+      "id": "master.crestLoss",
+      "tools": [
+        "master"
+      ],
+      "metric": "crestLossDb",
+      "unit": "dB",
+      "comparison": ">=",
+      "threshold": 3,
+      "reason": "Whole-signal crest factor (sample peak minus RMS) fell by at least the threshold from premaster to master.",
+      "check": "Audition drums and accents before and after; the loss may be acceptable for the material."
+    },
+    {
+      "id": "master.transientLoss",
+      "tools": [
+        "master"
+      ],
+      "metric": "transientLossDb.median",
+      "unit": "dB",
+      "comparison": ">=",
+      "threshold": 2,
+      "reason": "In the most transient premaster windows, the local peak-to-RMS ratio fell by at least the threshold after mastering.",
+      "check": "Audition the listed windows; lower targetLufs, raise the ceiling or shape transients before the limiter."
+    },
+    {
+      "id": "master.tonalShift",
+      "tools": [
+        "master"
+      ],
+      "metric": "centroid.ratio - 1",
+      "unit": "ratio",
+      "comparison": "|x|>=",
+      "threshold": 0.1,
+      "reason": "Spectral centroid moved by at least 10% between premaster and master (|ratio - 1|).",
+      "check": "Check saturation or EQ on the master chain."
+    },
+    {
+      "id": "translation.cancelled",
+      "tools": [
+        "translation",
+        "review"
+      ],
+      "metric": "rmsDbfs",
+      "unit": "RMS dBFS",
+      "comparison": "<",
+      "threshold": null,
+      "reason": "The playback profile cancels the signal to digital silence.",
+      "check": "Check polarity and mid/side processing.",
+      "condition": "no measurable signal"
+    },
+    {
+      "id": "translation.monoTone",
+      "tools": [
+        "mix",
+        "master",
+        "translation",
+        "review"
+      ],
+      "metric": "sustainedToneDbfs",
+      "unit": "RMS dBFS",
+      "comparison": ">=",
+      "threshold": -20,
+      "reason": "A sustained narrow peak exceeds the level and local prominence thresholds. A solo can do this intentionally.",
+      "check": "Compare the named frequency and window at matched level. Check source dynamics and doubling before changing the master.",
+      "minimumProminenceDb": 12
+    },
+    {
+      "id": "translation.loss",
+      "tools": [
+        "translation",
+        "review"
+      ],
+      "metric": "levelChangeDb",
+      "unit": "dB",
+      "comparison": "<",
+      "threshold": -6,
+      "reason": "Unmatched RMS falls by more than the threshold under this playback profile.",
+      "check": "Compare the foreground with audition on the same profile; loss outside the playback band can be intentional."
+    },
+    {
+      "minimumRelativeDb": -30,
+      "id": "translation.monoBass",
+      "tools": [
+        "translation",
+        "review"
+      ],
+      "metric": "monoBassLossDb",
+      "unit": "dB",
+      "comparison": "<",
+      "threshold": -6,
+      "reason": "Below 120 Hz, mono fold-down falls by more than the threshold while original bass exceeds the level gate; broadband RMS can still pass.",
+      "check": "Check polarity and stereo processing below 120 Hz; sum bass and kick to mono and compare phase.",
+      "minimumSignalDbfs": -60
+    },
+    {
+      "id": "masking.directional",
+      "tools": [
+        "masking"
+      ],
+      "metric": "atRiskShare",
+      "unit": "share",
+      "comparison": ">=",
+      "threshold": 0.25,
+      "reason": "At least a quarter of the target's ERB-band energy sits below the estimated masked threshold of the other part.",
+      "check": "Check the more exposed part with contribution; consider register, timing or spectral separation."
+    },
+    {
+      "id": "masking.similarity",
+      "tools": [
+        "masking"
+      ],
+      "metric": "similarity",
+      "unit": "0..1",
+      "comparison": ">=",
+      "threshold": 0.35,
+      "reason": "Normalized spectral overlap while both parts sound is high.",
+      "check": "Check separation by ear; overlap is not proof of masking."
+    },
+    {
+      "id": "audibility.masked",
+      "tools": [
+        "audibility",
+        "contribution",
+        "vocalSpace"
+      ],
+      "metric": "atRiskShare",
+      "unit": "share",
+      "comparison": ">=",
+      "threshold": 0.75,
+      "reason": "Most of the target energy is below the estimated masking threshold.",
+      "check": "Compare the most and least masked windows. Check timing, overlapping registers and downstream gain."
+    },
+    {
+      "id": "audibility.quiet",
+      "tools": [
+        "audibility",
+        "contribution",
+        "vocalSpace"
+      ],
+      "metric": "relativeToRestDb",
+      "unit": "dB",
+      "comparison": "<",
+      "threshold": -24,
+      "reason": "The target is quiet relative to the remaining signal.",
+      "check": "Check send and track level during an active phrase. A quiet part in an open register can still be audible."
+    },
+    {
+      "id": "review.dcOffset",
+      "tools": [
+        "review"
+      ],
+      "metric": "channelMean",
+      "unit": "linear",
+      "comparison": "|x|>=",
+      "threshold": 0.005,
+      "reason": "A channel mean departs from zero.",
+      "check": "Probe excitation, waveshaping and releases; remove DC at its source."
+    },
+    {
+      "id": "review.headroom",
+      "tools": [
+        "review"
+      ],
+      "metric": "truePeakDbtp",
+      "unit": "dBTP",
+      "comparison": ">",
+      "threshold": 0,
+      "reason": "True peak exceeds 0 dBTP.",
+      "check": "Check loud inserts and gain staging before setting a delivery ceiling."
+    },
+    {
+      "id": "review.lowConcentration",
+      "tools": [
+        "review"
+      ],
+      "metric": "lowShare",
+      "unit": "share",
+      "comparison": ">=",
+      "threshold": 0.75,
+      "reason": "Most spectral power sits below 250 Hz.",
+      "check": "Check band leaders and upper partials of the foreground; may be deliberate."
+    },
+    {
+      "id": "review.sharedStereo",
+      "tools": [
+        "review"
+      ],
+      "metric": "correlation",
+      "unit": "-1..1",
+      "comparison": ">=",
+      "threshold": 0.9,
+      "reason": "The two channels are strongly correlated.",
+      "check": "A centered mix can be intentional; compare against mono if width matters."
+    },
+    {
+      "id": "reference.toneBand",
+      "tools": [
+        "reference",
+        "review"
+      ],
+      "metric": "tone.bands.smoothedDeltaDb",
+      "unit": "dB",
+      "comparison": "|x|>=",
+      "threshold": 2.5,
+      "reason": "A run of 1/3-octave bands differs from the reference by at least the threshold (level-normalized, 3-tap smoothed); reported as an EQ hint.",
+      "check": "Find the source layers in that range with mix.bandLeaders before equalizing; keep the difference if it is the intent of this mix."
+    },
+    {
+      "id": "reference.toneBandStrong",
+      "tools": [
+        "reference",
+        "review"
+      ],
+      "metric": "eqHint.measuredDeltaDb",
+      "unit": "dB",
+      "comparison": "|x|>=",
+      "threshold": 5,
+      "reason": "The mean band difference of an EQ hint is large; the finding is raised from context to investigate.",
+      "check": "Audition the range against the reference at matched loudness."
+    },
+    {
+      "id": "reference.plr",
+      "tools": [
+        "reference",
+        "review"
+      ],
+      "metric": "dynamics.deltaPlrDb",
+      "unit": "dB",
+      "comparison": "|x|>=",
+      "threshold": 1.5,
+      "reason": "Peak-to-loudness ratio (true peak - integrated LUFS) differs from the reference by at least the threshold.",
+      "check": "Compare limiter and bus-compressor gain reduction, and transients, before changing loudness."
+    },
+    {
+      "id": "reference.plrDense",
+      "tools": [
+        "reference",
+        "review"
+      ],
+      "metric": "dynamics.deltaPlrDb",
+      "unit": "dB",
+      "comparison": "<=",
+      "threshold": -3,
+      "reason": "The mix is markedly denser (lower PLR) than the reference; the finding is raised to investigate.",
+      "check": "Check limiter gain reduction and transient loss with master and transients."
+    },
+    {
+      "id": "reference.subCorrelation",
+      "tools": [
+        "reference",
+        "review"
+      ],
+      "metric": "stereo.zones.sub.correlation",
+      "unit": "-1..1",
+      "comparison": "<",
+      "threshold": 0.85,
+      "reason": "Below 120 Hz the channels are not strongly correlated (one of two width conditions).",
+      "check": "Check mono translation of bass and kick."
+    },
+    {
+      "id": "reference.subSideToMid",
+      "tools": [
+        "reference",
+        "review"
+      ],
+      "metric": "stereo.zones.sub.sideToMidDb",
+      "unit": "dB",
+      "comparison": ">",
+      "threshold": -12,
+      "reason": "Below 120 Hz side energy is within the threshold of mid energy (one of two width conditions).",
+      "check": "Check for stereo widening, chorus or panned low parts."
+    },
+    {
+      "id": "reference.subWiderThanRef",
+      "tools": [
+        "reference",
+        "review"
+      ],
+      "metric": "stereo.zones.sub.deltaCorrelation",
+      "unit": "-1..1",
+      "comparison": "<",
+      "threshold": -0.1,
+      "reason": "Below 120 Hz the mix correlation is lower than the reference by more than the threshold. Required together with a width condition.",
+      "check": "Compare the sub range of both files in mono."
+    },
+    {
+      "id": "reference.subOutOfPhase",
+      "tools": [
+        "reference",
+        "review"
+      ],
+      "metric": "stereo.zones.sub.correlation",
+      "unit": "-1..1",
+      "comparison": "<",
+      "threshold": 0.5,
+      "reason": "Sub correlation is low enough that mono playback can cancel bass; a triggered sub-width finding is raised to repair.",
+      "check": "Sum the sub range to mono and check polarity with phase."
+    },
+    {
+      "id": "reference.zoneWidth",
+      "tools": [
+        "reference",
+        "review"
+      ],
+      "metric": "stereo.zones.deltaSideToMidDb",
+      "unit": "dB",
+      "comparison": "|x|>=",
+      "threshold": 6,
+      "reason": "Side/mid ratio in a zone above 120 Hz differs from the reference by at least the threshold.",
+      "check": "Compare pan pairs, wideners and the room return in this range by ear."
+    },
+    {
+      "id": "reference.arcContrast",
+      "tools": [
+        "reference",
+        "review"
+      ],
+      "metric": "arc.deltaContrastDb",
+      "unit": "dB",
+      "comparison": "|x|>=",
+      "threshold": 3,
+      "reason": "The spread of the 16-point short-term loudness arc differs from the reference by at least the threshold.",
+      "check": "Compare section energy with fingerprint; a different arc is a structural choice, not an error."
+    },
+    {
+      "id": "reference.arcShape",
+      "tools": [
+        "reference",
+        "review"
+      ],
+      "metric": "arc.envelopeCorrelation",
+      "unit": "-1..1",
+      "comparison": "<",
+      "threshold": 0.3,
+      "reason": "The normalized-time loudness envelopes of mix and reference are weakly correlated.",
+      "check": "Different forms produce different arcs; compare only if the forms are meant to match."
+    },
+    {
+      "id": "vocal.sibilance",
+      "tools": [
+        "vocal",
+        "review"
+      ],
+      "metric": "sibilance.peakIndexDb",
+      "unit": "dB",
+      "comparison": ">",
+      "threshold": -6,
+      "reason": "A 4-10 kHz frame exceeds the voiced-body reference by more than the threshold (overridable with sibilanceThresholdDb).",
+      "check": "Try stock.deesser with the suggested settings in listen mode, or automate the sibilant syllables."
+    },
+    {
+      "id": "vocal.sibilanceStrong",
+      "tools": [
+        "vocal",
+        "review"
+      ],
+      "metric": "sibilance.peakIndexDb",
+      "unit": "dB",
+      "comparison": ">=",
+      "threshold": 6,
+      "reason": "The strongest sibilant burst is well above the voiced body; the finding is raised to repair.",
+      "check": "Audition the listed events; check that de-essing does not lisp the consonants."
+    },
+    {
+      "id": "vocal.maskedBand",
+      "tools": [
+        "vocal",
+        "review"
+      ],
+      "metric": "intelligibility.band.maskedShare",
+      "unit": "share",
+      "comparison": ">=",
+      "threshold": 0.5,
+      "reason": "Within 1-5 kHz, at least half of a band's vocal energy (bands with >= 3% of vocal energy) sits below the bed's masking threshold.",
+      "check": "Carve the bed at the listed frequencies (dynamic EQ keyed by the vocal) or move the competing part."
+    },
+    {
+      "id": "vocal.maskedShare",
+      "tools": [
+        "vocal",
+        "review"
+      ],
+      "metric": "intelligibility.maskedShare",
+      "unit": "share",
+      "comparison": ">=",
+      "threshold": 0.5,
+      "reason": "At least half of all 1-5 kHz vocal energy is masked; the finding is raised to investigate.",
+      "check": "Confirm with contribution and masking on the vocal track."
+    },
+    {
+      "id": "vocal.unvoiced",
+      "tools": [
+        "vocal",
+        "review"
+      ],
+      "metric": "pitch.voicedRatio",
+      "unit": "share",
+      "comparison": "<",
+      "threshold": 0.2,
+      "reason": "Few active frames are pitched; pitch metrics are unreliable.",
+      "check": "The stem may be spoken, whispered, heavily effected or not a lead vocal."
+    },
+    {
+      "id": "vocal.pitchDrift",
+      "tools": [
+        "vocal",
+        "review"
+      ],
+      "metric": "pitch.driftCentsPerSecond",
+      "unit": "cents/s",
+      "comparison": ">=",
+      "threshold": 15,
+      "reason": "The median slope of sustained voiced runs is high.",
+      "check": "Compare against the intended melody; scoops and slides also read as drift."
+    },
+    {
+      "id": "vocal.pitchSpread",
+      "tools": [
+        "vocal",
+        "review"
+      ],
+      "metric": "pitch.stabilityCents",
+      "unit": "cents",
+      "comparison": ">=",
+      "threshold": 30,
+      "reason": "The median spread of sustained voiced runs is wide.",
+      "check": "Compare against the intended melody; vibrato and ornaments widen the spread."
+    },
+    {
+      "id": "section.setupPeak",
+      "tools": [
+        "section",
+        "review"
+      ],
+      "metric": "peakDbfs",
+      "unit": "dBFS",
+      "comparison": ">",
+      "threshold": -1,
+      "reason": "A section judged as setup (intro/breakdown/outro/interlude role, a quiet intent or expectLift:false) peaks near full scale.",
+      "check": "Check which element peaks; headroom here leaves room for later lifts. A loud setup can be deliberate."
+    },
+    {
+      "id": "section.liftLoudness",
+      "tools": [
+        "section",
+        "review"
+      ],
+      "metric": "deltaLufs",
+      "unit": "LU",
+      "comparison": "<",
+      "threshold": 1,
+      "reason": "A section expected to lift is less than the threshold louder than the comparison section (one of three lift axes).",
+      "check": "Add level or density, or mark the plateau with expectLift:false or an intent."
+    },
+    {
+      "id": "section.liftBrightness",
+      "tools": [
+        "section",
+        "review"
+      ],
+      "metric": "centroidRatio - 1",
+      "unit": "ratio",
+      "comparison": "<",
+      "threshold": 0.05,
+      "reason": "A section expected to lift is less than 5% brighter (spectral centroid) than the comparison section (one of three lift axes).",
+      "check": "Consider brighter or denser upper parts if a lift was intended."
+    },
+    {
+      "id": "section.liftWidth",
+      "tools": [
+        "section",
+        "review"
+      ],
+      "metric": "deltaSideToMidDb",
+      "unit": "dB",
+      "comparison": "<",
+      "threshold": 1,
+      "reason": "A section expected to lift is less than the threshold wider (side/mid) than the comparison section (one of three lift axes).",
+      "check": "Consider wider layers if a lift was intended; width is optional."
+    },
+    {
+      "id": "section.prepBuild",
+      "tools": [
+        "section",
+        "review"
+      ],
+      "metric": "lastQuarterMinusFirstQuarterDb",
+      "unit": "dB",
+      "comparison": "<",
+      "threshold": 1,
+      "reason": "Before a section expected to lift, level rises by less than the threshold from the first to the last quarter (one of two preparation cues).",
+      "check": "A ramp (filter, level, density) is one way to prepare; a deliberate pull-back is another."
+    },
+    {
+      "id": "section.prepPullback",
+      "tools": [
+        "section",
+        "review"
+      ],
+      "metric": "lastTenthMinusSectionDb",
+      "unit": "dB",
+      "comparison": ">",
+      "threshold": -6,
+      "reason": "Before a section expected to lift, the final tenth does not drop by the threshold below the section level (one of two preparation cues).",
+      "check": "If a flat approach is intended, set intent sustain or expectLift:false on the next section."
+    }
+  ],
+  "intents": {
+    "values": [
+      "lift",
+      "contrast",
+      "reduction",
+      "sustain",
+      "release"
+    ],
+    "aliases": {
+      "breakdown": "reduction"
+    },
+    "expectations": {
+      "lift": "Expect the destination bar and its attack to exceed the active baseline.",
+      "contrast": "Expect at least one band (full, low, mid, high) to change by 1.5 dB or more, in either direction.",
+      "reduction": "Expect the destination bar to be at least 1 dB quieter than the active baseline. Lift warnings are suppressed.",
+      "breakdown": "Alias of reduction.",
+      "sustain": "Expect continuity: |bar lift| below 3 dB. Lift and onset-cue warnings are suppressed.",
+      "release": "Expect energy to ease or hold: bar lift at most 1.5 dB. Lift and gap warnings are suppressed."
+    }
+  },
+  "comparisons": "A rule warns when measured value <comparison> threshold holds; |x| compares the magnitude. null threshold means the rule fires on missing signal.",
+  "advisory": "Rules are engineering heuristics, not taste targets. A warning asks for a listen; it never rejects a render."
+}"####

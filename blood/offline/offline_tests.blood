@@ -1,0 +1,125 @@
+namespace offline
+
+test "native-offline-wav-published-with-repeatable-cache-and-cold-verification" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let project = temp.path()
+        let rows = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/render.json")?)?.get("rows")?
+        let jobs = publication.Host.new()
+        assert rows.len() == 10
+        for i in 0..rows.len() {
+            let row = rows.at(i)?
+            let revision = row.get("revision")?.as_str() ?? ""
+            let score = row.get("score")?
+            let plan = row.get("plan")?
+            let args = std.json.Value.parse("{\"verifyCache\":true,\"tap\":${plan.get("tap")?.encode()}}")?
+            let first = match bounce(mut jobs, project, revision, score, plan, args, renderinputs.empty()) {
+                .Ok(value) => value,
+                .Err(reason) => { std.test.fail_msg(reason); return },
+            }
+            let id = first.get("id")?.as_str() ?? ""
+            assert first.get("verification")?.get("coldId")?.as_str() == .Some(id.clone())
+            assert first.get("verification")?.get("warmId")?.as_str() == .Some(id.clone())
+            let data = std.sys.Fs.read(std.path.join(project, first.get("name")?.as_str() ?? ""))?
+            assert std.enc.hex_32(std.crypto.sha256(data.view_of())) == id
+            let .Ok(second) = bounce(mut jobs, project, revision, score, plan, args, renderinputs.empty()) else { assert false; return }
+            assert second == first
+            assert bounce(mut jobs, project, "other", score, plan, args, renderinputs.empty()).is_err()
+            assert bounce(mut jobs, project, revision, score, plan, std.json.Value.parse("{\"tap\":\"other\"}")?, renderinputs.empty()).is_err()
+        }
+    }
+    }
+}
+
+test "native-offline-phase-aligned-post-fader-taps" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs } {
+        let rows = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/render.json")?)?.get("rows")?
+        let row = rows.at(5)?
+        let score = row.get("score")?
+        let rev = row.get("revision")?.as_str() ?? ""
+        let .Ok(response) = phase(score, rev, renderinputs.empty(), "lead", "echo", 1) else { assert false; return }
+        assert response.get("before")?.is_null()
+        assert response.get("onset")?.get("correlation")?.as_f64().is_some()
+        assert response.get("lowPassHz")?.as_u64() == .Some(120)
+        assert phase(score, rev, renderinputs.empty(), "lead", "lead", 1).is_err()
+        assert phase(score, rev, renderinputs.empty(), "lead", "absent", 1).is_err()
+        assert phase(score, rev, renderinputs.empty(), "lead", "echo", 0).is_err()
+    }
+    }
+}
+
+test "native-offline-parallel-bounce-publishes-the-same-bytes" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let first_temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move first_temp)
+        let second_temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move second_temp)
+        let rows = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/render.json")?)?.get("rows")?
+        let jobs = publication.Host.new()
+        let other = publication.Host.new()
+        assert rows.len() == 10
+        for i in 0..rows.len() {
+            let row = rows.at(i)?
+            let revision = row.get("revision")?.as_str() ?? ""
+            let score = row.get("score")?
+            let plan = row.get("plan")?
+            let args = std.json.Value.parse("{\"tap\":${plan.get("tap")?.encode()}}")?
+            let one = match bounce(mut jobs, first_temp.path(), revision, score, plan, args, renderinputs.empty()) {
+                .Ok(value) => value,
+                .Err(reason) => { std.test.fail_msg(reason); return },
+            }
+            let many = match bounce_parallel(mut other, second_temp.path(), revision, score, plan, args, renderinputs.empty()) {
+                .Ok(value) => value,
+                .Err(reason) => { std.test.fail_msg(reason); return },
+            }
+            assert one.get("id")?.as_str().is_some()
+            assert one.get("id")?.as_str() == many.get("id")?.as_str()
+            assert bounce_parallel(mut other, second_temp.path(), "other", score, plan, args, renderinputs.empty()).is_err()
+        }
+    }
+    }
+}
+
+test "native-offline-empty-window-without-history-matches-a-full-render" {
+    provide { std.sys.SystemFs, plugrun.Unavailable } {
+        let rows = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/render.json")?)?.get("rows")?
+        let row = rows.at(5)?
+        let score = row.get("score")?
+        let plan = row.get("plan")?
+        verify.compare<u64, str>(
+            .{ name: "window", seed: 17u64, trials: 8u64 },
+            |mut t: std.Tape| -> u64 { t.uint_span(0, 4000) },
+            |at: u64| -> str { window_audio(score, window(empty_plan(plan, at))) },
+            |at: u64| -> str { window_audio(score, empty_plan(plan, at)) },
+        )
+    }
+}
+
+priv fn empty_plan(plan: std.json.Value, at: u64) -> std.json.Value {
+    let out = std.json.object()
+    if plan is .Object { keys, values } {
+        let held: [std.json.Value] = std.buf.view_of(values)
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if key == "fromFrame" || key == "untilFrame" {
+                out.push(key, std.json.Value.from_u64(at))
+            } else if key == "frames" {
+                out.push(key, std.json.Value.from_u64(0))
+            } else if key != "blockCount" && key != "historyBlocks" {
+                out.push(key, held[i].clone())
+            }
+        }
+    }
+    out.finish()
+}
+
+priv fn window_audio(score: std.json.Value, plan: std.json.Value) -> str needs { plugrun.Plugins } {
+    match renderer.render(score, plan, renderinputs.empty()) {
+        .Ok(audio) => std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(audio.channels)).view_of())),
+        .Err(reason) => reason,
+    }
+}

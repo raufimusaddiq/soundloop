@@ -1,0 +1,214 @@
+namespace application
+
+test "native-application-session-home" {
+    provide { plugrun.Unavailable } {
+    assert root("/tmp/scores", "") == "/tmp/scores/.soundloop"
+    assert root("/tmp/scores", "alt/../home") == "/tmp/scores/home"
+    assert root("/tmp/scores", "/library") == "/library"
+    }
+}
+
+test "native-application-redacts-physical-and-configured-roots" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/data/store")?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.symlink("/data/store", "/work/alternate")?
+        let reason = errors.project("could not open /work/alternate/session, /data/store/session or /work/copy", "")
+        let public = safe_error(move reason, "/work/alternate", "/work")
+        assert public.get("message")?.as_str() == .Some("could not open <home>/session, <home>/session or <repo>/copy")
+    }
+    }
+}
+
+test "native-application-dispatch-matches-discovery" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        let args = std.json.object().finish()
+        let runtime = new_runtime()
+        assert !accepts("unknown")
+        assert dispatch("/absent", "unknown", args, mut runtime).is_err()
+        assert accepts("samples")
+        assert accepts("sheet") && accepts("dawproject")
+        assert accepts("plan") && accepts("bounce") && accepts("phase")
+        assert accepts("workflow")
+        assert accepts("critique") && accepts("preflight") && accepts("mix") && accepts("review")
+        assert accepts("plugins.scan") && accepts("scan-plugins")
+        assert accepts("soundfont-list") && accepts("soundfont-import")
+        assert dispatch("/absent", "workflow", args, mut runtime).is_ok()
+    }
+    }
+}
+
+test "native-application-scrubs-success-keeps-numbers" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/home/u/work")?
+        let digest: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let value: std.json.Value = std.json.Value.parse("{\"file\":\"/home/u/work/out.wav\",\"digest\":\"${digest}\",\"n\":1.2300,\"z\":-0}")?
+        let out: std.json.Value = safe_error(move value, "/home/u", "/home/u/work")
+        assert out.encode() == "{\"file\":\"<repo>/out.wav\",\"digest\":\"${digest}\",\"n\":1.2300,\"z\":-0}"
+    }
+}
+
+test "native-application-attachments-match-published-files" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/home/sessions/s/exports")?
+        let wav: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        let png: Vec<u8> = [137u8, 80u8, 78u8, 71u8]
+        std.sys.Fs.write("/home/sessions/s/exports/a.wav", wav)?
+        std.sys.Fs.write("/home/sessions/s/exports/a.png", png)?
+        let session_args: std.json.Value = std.json.Value.parse("{\"session\":\"s\"}")?
+        let runtime: Studio = new_runtime()
+        let probe_val: std.json.Value = std.json.Value.parse("{\"name\":\"exports/a.wav\"}")?
+        attach_media("/home", "probe", session_args, probe_val, mut runtime)
+        assert runtime.audio.len() == 4u64 && runtime.audio[0] == 1u8 && runtime.audio[3] == 4u8
+        assert runtime.image.is_empty()
+        let audition_val: std.json.Value = std.json.Value.parse("{\"name\":\"exports/a.wav\"}")?
+        attach_media("/home", "audition", session_args, audition_val, mut runtime)
+        assert runtime.audio.len() == 4u64 && runtime.audio[0] == 1u8 && runtime.audio[3] == 4u8
+        let contribution_val: std.json.Value = std.json.Value.parse("{\"name\":\"exports/a.wav\"}")?
+        attach_media("/home", "contribution", session_args, contribution_val, mut runtime)
+        assert runtime.audio.len() == 4u64 && runtime.audio[1] == 2u8
+        let review_val: std.json.Value = std.json.Value.parse("{\"sheet\":{\"png\":{\"name\":\"exports/a.png\"}}}")?
+        attach_media("/home", "review", session_args, review_val, mut runtime)
+        assert runtime.image.len() == 4u64 && runtime.image[0] == 137u8 && runtime.image[3] == 71u8
+    }
+}
+
+priv fn sf_name_chunk(name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let raw: Vec<u8> = std.bytes.of_str(name)
+    for i in 0..20u64 {
+        out.push(if i < raw.len() { raw[i] } else { 0u8 })
+    }
+    out
+}
+priv fn sf_put16(mut out: Vec<u8>, x: u64) {
+    out.push((x & 0xffu64).to_u8())
+    out.push(((x >> 8u64) & 0xffu64).to_u8())
+}
+priv fn sf_put32(mut out: Vec<u8>, x: u64) {
+    sf_put16(mut out, x & 0xffffu64)
+    sf_put16(mut out, (x >> 16u64) & 0xffffu64)
+}
+priv fn sf_chunk(id: str, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..4u64 { out.push(id.byte(i)) }
+    sf_put32(mut out, data.len())
+    for i in 0..data.len() { out.push(data[i]) }
+    if (data.len() % 2u64) != 0u64 { out.push(0u8) }
+    out
+}
+priv fn sf_list(kind: str, chunks: Vec<Vec<u8>>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for i in 0..4u64 { body.push(kind.byte(i)) }
+    for i in 0..chunks.len() {
+        let c: Vec<u8> = chunks[i]
+        for j in 0..c.len() { body.push(c[j]) }
+    }
+    sf_chunk("LIST", body.view_of())
+}
+priv fn sf_phdr(name: str, prog: u64, bank: u64, bag: u64) -> Vec<u8> {
+    let out: Vec<u8> = sf_name_chunk(name)
+    sf_put16(mut out, prog)
+    sf_put16(mut out, bank)
+    sf_put16(mut out, bag)
+    sf_put16(mut out, 0u64)
+    sf_put16(mut out, 0u64)
+    sf_put16(mut out, 0u64)
+    sf_put16(mut out, 0u64)
+    sf_put16(mut out, 0u64)
+    sf_put16(mut out, 0u64)
+    out
+}
+priv fn sf_bag(gen_ndx: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    sf_put16(mut out, gen_ndx)
+    sf_put16(mut out, 0u64)
+    out
+}
+priv fn sf_gen(oper: u64, raw: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    sf_put16(mut out, oper)
+    sf_put16(mut out, raw)
+    out
+}
+priv fn sf_inst(name: str, bag: u64) -> Vec<u8> {
+    let out: Vec<u8> = sf_name_chunk(name)
+    sf_put16(mut out, bag)
+    out
+}
+priv fn sf_shdr(name: str, start: u64, end: u64, loop_s: u64, loop_e: u64, rate: u64, pitch: u64, corr: u64, link: u64, typ: u64) -> Vec<u8> {
+    let out: Vec<u8> = sf_name_chunk(name)
+    sf_put32(mut out, start)
+    sf_put32(mut out, end)
+    sf_put32(mut out, loop_s)
+    sf_put32(mut out, loop_e)
+    sf_put32(mut out, rate)
+    out.push(pitch.to_u8())
+    out.push(corr.to_u8())
+    sf_put16(mut out, link)
+    sf_put16(mut out, typ)
+    out
+}
+priv fn sf_cat(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..parts.len() {
+        let p: Vec<u8> = parts[i]
+        for j in 0..p.len() { out.push(p[j]) }
+    }
+    out
+}
+priv fn sf_bank() -> Vec<u8> {
+    let pgen: Vec<u8> = sf_gen(41u64, 0u64)
+    let pbag: Vec<u8> = sf_cat([sf_bag(0u64), sf_bag(1u64)])
+    let phdr: Vec<u8> = sf_cat([sf_phdr("Piano", 0u64, 0u64, 0u64), sf_phdr("EOP", 0u64, 0u64, 1u64)])
+    let igen: Vec<u8> = sf_cat([sf_gen(53u64, 0u64), sf_gen(43u64, (60u64 << 8u64) | 60u64)])
+    let ibag: Vec<u8> = sf_cat([sf_bag(0u64), sf_bag(2u64)])
+    let inst: Vec<u8> = sf_cat([sf_inst("Inst", 0u64), sf_inst("EOI", 1u64)])
+    let shdr: Vec<u8> = sf_cat([sf_shdr("s", 0u64, 4u64, 0u64, 4u64, 44100u64, 60u64, 0u64, 0u64, 1u64), sf_shdr("EOS", 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)])
+    let pcm: Vec<u8> = []
+    let vals: [u64; 4] = [0u64, 1000u64, 2000u64, 1000u64]
+    for i in 0..4u64 { sf_put16(mut pcm, vals[i]) }
+    let pdta: Vec<u8> = sf_list("pdta", [sf_chunk("phdr", phdr.view_of()), sf_chunk("pbag", pbag.view_of()), sf_chunk("pmod", []), sf_chunk("pgen", pgen.view_of()), sf_chunk("inst", inst.view_of()), sf_chunk("ibag", ibag.view_of()), sf_chunk("imod", []), sf_chunk("igen", igen.view_of()), sf_chunk("shdr", shdr.view_of())])
+    let sdta: Vec<u8> = sf_list("sdta", [sf_chunk("smpl", pcm.view_of())])
+    let body: Vec<u8> = sf_cat([std.bytes.of_str("sfbk"), sdta, pdta])
+    let out: Vec<u8> = std.bytes.of_str("RIFF")
+    sf_put32(mut out, body.len())
+    for i in 0..body.len() { out.push(body[i]) }
+    out
+}
+
+test "native-application-soundfont-list-and-import-recorded-legacy" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        let bank: Vec<u8> = sf_bank()
+        assert bank.len() == 364u64
+        assert sf_digest(bank.view_of()) == "bc288665d878c23d80070b14869a352421f874d1610bd4b2ae1a2e677f807ff5"
+        let bank_path: str = std.path.join(home.clone(), "test.sf2")
+        std.sys.Fs.write(bank_path.clone(), bank)?
+        let list_args: std.json.Value = std.json.Value.parse("{\"path\":\"${bank_path}\"}")?
+        let listed: std.json.Value = match soundfont_list(list_args) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); .Null },
+        }
+        assert listed.encode() == "[{\"bank\":0,\"program\":0,\"name\":\"Piano\"}]"
+        let score: std.json.Value = std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")?
+        let base: str = match store.create(home.clone(), "s1", score) {
+            .Ok(r) => r,
+            .Err(e) => { std.test.fail_msg(e); "" },
+        }
+        assert base == "654ae98f475160812000cfed87aaf98ab5c48c94f8b32a9da297a33ec037fd8d"
+        let import_args: std.json.Value = std.json.Value.parse("{\"session\":\"s1\",\"path\":\"${bank_path}\",\"bank\":0,\"program\":0}")?
+        let imported: std.json.Value = match soundfont_import(home.clone(), import_args) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); .Null },
+        }
+        assert imported.encode() == "{\"revision\":\"bede88d687ee4ad2bddeff514e43ad8e74026e1727a3428c0c13c9247adcf815\",\"asset\":\"75f4fe90744302dfbff98accb533a49b7b52c18d188678b8c12956e04b2e3fb0\",\"samples\":1,\"regions\":1,\"warnings\":[],\"device\":{\"id\":\"instrument\",\"type\":\"stock.multisampler\",\"asset\":\"75f4fe90744302dfbff98accb533a49b7b52c18d188678b8c12956e04b2e3fb0\",\"params\":{}}}"
+        let asset_path: str = std.path.join(std.path.join(std.path.join(home.clone(), "sessions"), "s1"), "assets/75f4fe90744302dfbff98accb533a49b7b52c18d188678b8c12956e04b2e3fb0")
+        let sfz_text: str = std.sys.Fs.read_text(asset_path)?
+        assert sfz_text == "// soundfont bank 0 program 0 Piano\n<region> sample=d3d5e0905837ecec283579692d97d0ba9dca22ea427156ddbcc9965f4a481f10 lokey=60 hikey=60 lovel=0 hivel=127 pitch_keycenter=60 pitch_keytrack=100 tune=0 transpose=0 amp_veltrack=100 volume=0 pan=0 offset=0 end=3 ampeg_delay=0 ampeg_attack=0 ampeg_hold=0 ampeg_decay=0 ampeg_sustain=100 ampeg_release=0\n"
+    }
+}

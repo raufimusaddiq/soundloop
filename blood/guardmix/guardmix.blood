@@ -1,0 +1,1317 @@
+namespace guardmix
+
+priv fn sval(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn js_num(x: f64) -> str {
+    if !std.f64.is_finite(x) {
+        if x != x { return "NaN" }
+        if x > 0.0 { return "Infinity" }
+        return "-Infinity"
+    }
+    if x == 0.0 { return "0" }
+    if std.f64.trunc(x) == x && x >= -9007199254740992.0 && x <= 9007199254740992.0 {
+        let s: str = ""
+        s.push_i64(x.to_i64())
+        return s
+    }
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    s
+}
+
+priv fn js_show(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { .. } => match v.as_f64() {
+            .Some(x) => js_num(x),
+            .None => "NaN",
+        },
+        .Str { value } => value.clone(),
+        .List { items } => {
+            let out: str = ""
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                match items.get(i) {
+                    .Null => {},
+                    other => out.push(js_show(other)),
+                }
+            }
+            out
+        },
+        .Object { .. } => "[object Object]",
+    }
+}
+
+priv fn js_field(v: view std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => js_show(x.to_owned()),
+        .None => "undefined",
+    }
+}
+
+priv fn quoted(s: str) -> str {
+    std.json.encode<std.json.Value>(sval(s))
+}
+
+priv fn text(v: view std.json.Value, key: str, def: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s.clone(),
+            .None => def.clone(),
+        },
+        .None => def.clone(),
+    }
+}
+
+priv fn text_opt(v: view std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn num_of(v: view std.json.Value, key: str, def: f64) -> f64 {
+    match v.get_view(key) {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => n,
+            .None => def,
+        },
+        .None => def,
+    }
+}
+
+priv fn num_opt(v: view std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(x) => x.as_f64(),
+        .None => .None,
+    }
+}
+
+priv fn flag(v: view std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(x) => match x.as_bool() {
+            .Some(b) => b,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn has(v: view std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+priv fn empty_object() -> std.json.Value {
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+priv fn object_of(v: view std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => match x {
+            .Object { .. } => x.to_owned(),
+            _ => empty_object(),
+        },
+        .None => empty_object(),
+    }
+}
+
+priv fn rows_of(v: view std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v.get_view(key) {
+        .Some(x) => match x {
+            .List { items } => {
+                for i in 0..items.len() {
+                    out.push(items.slice(i, i + 1)[0].clone())
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn str_rows(v: view std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match v.get_view(key) {
+        .Some(x) => match x {
+            .List { items } => {
+                for i in 0..items.len() {
+                    match items.slice(i, i + 1)[0].as_str() {
+                        .Some(s) => out.push(s.clone()),
+                        .None => {},
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn id_of(v: view std.json.Value) -> str {
+    text(v, "id", "undefined")
+}
+
+priv struct Model {
+    dsl: Map<str, std.json.Value>
+    bpm: f64,
+    tracks: Vec<std.json.Value>,
+    buses: Vec<std.json.Value>,
+    returns: Vec<std.json.Value>,
+    devices: Vec<std.json.Value>,
+    chains: Vec<std.json.Value>,
+    sends: Vec<std.json.Value>,
+    lanes: Vec<std.json.Value>,
+    packages: Vec<std.json.Value>,
+    detail: Map<str, std.json.Value>,
+}
+
+priv fn build_detail(devices: Vec<std.json.Value>) -> Map<str, std.json.Value> {
+    let map: Map<str, std.json.Value> = Map.new()
+    for i in 0..devices.len() {
+        let typ = text(devices[i], "type", "undefined")
+        if map.contains(typ.clone()) { continue }
+        if typ == "dsl" || typ == "plugin" { continue }
+        let args = std.json.object()
+        args.push("type", sval(typ.clone()))
+        match catalog.query("device", args.finish()) {
+            .Ok(v) => map.insert(typ.clone(), v),
+            .Err(_) => map.insert(typ.clone(), .Null),
+        }
+    }
+    map
+}
+
+priv fn describe_dsl(devices: Vec<std.json.Value>, mut memo: dspcheck.Memo) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    for d in devices {
+        if text(d, "type", "") != "dsl" { continue }
+        let source = if has(d, "patch") { catalog.patch_source(text(d, "patch", "")) ?? "" } else {
+            match dspcheck.resolve(text(d, "source", "")) {
+                .Ok(resolved) => resolved,
+                .Err(_) => "",
+            }
+        }
+        if source.trim().is_empty() { continue }
+        match dspcheck.describe_memo(mut memo, source) {
+            .Ok(description) => { let _ = out.insert(id_of(d), description) },
+            .Err(_) => {},
+        }
+    }
+    out
+}
+
+priv fn table_ref_ok(reference: str) -> bool {
+    if reference.starts_with("builtin:") {
+        let name = reference[8..reference.len()]
+        for known in TABLE_BANKS { if known == name { return true } }
+        return false
+    }
+    hex64(if reference.starts_with("asset:") { reference[6..reference.len()].clone() } else { reference.clone() })
+}
+
+priv fn check_dsl_bindings(mut errs: Vec<str>, d: std.json.Value, id: str, description: std.json.Value) {
+    let declared = rows_of(description, "tables")
+    let bound = object_of(d, "tables")
+    if bound is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let known = false
+            for t in declared { if text(t, "name", "") == keys[i] { known = true } }
+            if !known {
+                errs.push("device $id: unknown table ${keys[i]}")
+                continue
+            }
+            if values[i].is_array() { continue }
+            let reference = values[i].as_str() ?? text(values[i], "ref", "undefined")
+            if !table_ref_ok(reference) {
+                errs.push("device $id: table ${keys[i]} ref ${quoted(reference)} must be builtin:<name>, asset:<sha256> or a sha256")
+            }
+        }
+    }
+    for t in declared {
+        let name = text(t, "name", "")
+        if text(t, "kind", "") == "slot" && !has(bound, name) {
+            errs.push("device $id: table $name is not bound; set device tables: { $name: \"<sha256>\" | \"builtin:<name>\" }")
+        }
+    }
+    let params = description.get("params") ?? .Null
+    if object_of(d, "params") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            match param_spec(params, keys[i]) {
+                .None => errs.push("device $id: unknown param ${keys[i]}"),
+                .Some(spec) => if numeric_range_error(spec, values[i]) is .Some(reason) { errs.push("device $id: $reason") },
+            }
+        }
+    }
+}
+
+priv const TABLE_BANKS: [str; 3] = ["analog_morph", "vocal_formant", "glass_bell"]
+
+priv fn parse_model(score: std.json.Value, mut memo: dspcheck.Memo) -> Model {
+    let devices = rows_of(score, "devices")
+    Model {
+        dsl: describe_dsl(rows_of(score, "devices"), mut memo),
+        bpm: num_of(score, "bpm", 0.0),
+        tracks: rows_of(score, "tracks"),
+        buses: rows_of(score, "buses"),
+        returns: rows_of(score, "returns"),
+        devices: devices,
+        chains: rows_of(score, "chains"),
+        sends: rows_of(score, "sends"),
+        lanes: rows_of(score, "automation"),
+        packages: rows_of(score, "packages"),
+        detail: build_detail(devices),
+    }
+}
+
+priv fn device_of(m: Model, id: str) -> Option<std.json.Value> {
+    for i in 0..m.devices.len() {
+        if id_of(m.devices[i]) == id { return .Some(m.devices[i].clone()) }
+    }
+    .None
+}
+
+priv fn row_exists(rows: Vec<std.json.Value>, id: std.json.Value) -> bool {
+    match id.as_str() {
+        .Some(s) => {
+            for i in 0..rows.len() {
+                if id_of(rows[i]) == s { return true }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+priv fn row_exists_text(rows: Vec<std.json.Value>, id: str) -> bool {
+    for i in 0..rows.len() {
+        if id_of(rows[i]) == id { return true }
+    }
+    false
+}
+
+priv fn check_node(mut errs: Vec<str>, ids: Map<str, bool>, id: str, what: str) {
+    if !ids.contains(id.clone()) {
+        errs.push("${what}: missing node ${id}")
+    }
+}
+
+priv fn claim_node(mut errs: Vec<str>, mut kinds: Map<str, str>, id: str, what: str) {
+    if id == "premaster" || id == "master" {
+        errs.push("${what} ${id} is reserved")
+    } else {
+        match kinds.lookup(id.clone()) {
+            .Some(k) => errs.push("duplicate node id: ${id} (${k} and ${what})"),
+            .None => kinds.insert(id.clone(), what.clone()),
+        }
+    }
+}
+
+priv fn check_dup_collection(mut errs: Vec<str>, rows: Vec<std.json.Value>, what: str) {
+    let seen: Set<str> = Set.new()
+    for i in 0..rows.len() {
+        let id = id_of(rows[i])
+        if !seen.insert(id.clone()) {
+            errs.push("duplicate ${what} id: ${id}")
+        }
+    }
+}
+
+priv fn number_finite(v: view std.json.Value, key: str) -> bool {
+    match num_opt(v, key) {
+        .Some(x) => std.f64.is_finite(x),
+        .None => false,
+    }
+}
+
+priv fn check_pan(mut errs: Vec<str>, v: std.json.Value, what: str, id: str) {
+    if !has(v, "pan") { return }
+    match num_opt(v, "pan") {
+        .Some(x) => if !std.f64.is_finite(x) || !(x >= -1.0 && x <= 1.0) {
+            errs.push("${what} ${id}: pan ${js_field(v, "pan")} out of -1..1")
+        },
+        .None => errs.push("${what} ${id}: pan ${js_field(v, "pan")} out of -1..1"),
+    }
+}
+
+priv fn check_tracks(mut errs: Vec<str>, m: Model, ids: Map<str, bool>) {
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i].clone()
+        let id = id_of(t)
+        if has(t, "output") {
+            check_node(mut errs, ids, text(t, "output", "undefined"), "track ${id} output")
+        }
+        if has(t, "gainDb") && !number_finite(t, "gainDb") {
+            errs.push("track ${id}: gainDb ${js_field(t, "gainDb")}")
+        }
+        check_pan(mut errs, t.clone(), "track", id.clone())
+        let mute_bad = has(t, "mute") && !(match t.get_view("mute") { .Some(x) => x.is_bool(), .None => false })
+        let solo_bad = has(t, "solo") && !(match t.get_view("solo") { .Some(x) => x.is_bool(), .None => false })
+        if mute_bad || solo_bad {
+            errs.push("track ${id}: mute/solo must be boolean")
+        }
+    }
+}
+
+priv fn check_buses(mut errs: Vec<str>, m: Model, ids: Map<str, bool>, kinds: Map<str, str>) {
+    for i in 0..m.buses.len() {
+        let b = m.buses[i].clone()
+        let id = id_of(b)
+        if has(b, "name") {
+            let ok = match b.get_view("name") {
+                .Some(x) => match x.as_str() {
+                    .Some(s) => s.trim().len() > 0,
+                    .None => false,
+                },
+                .None => false,
+            }
+            if !ok { errs.push("bus ${id}: name must be a non-empty string") }
+        }
+        match text_opt(b, "output") {
+            .Some(o) => check_node(mut errs, ids, o.clone(), "bus ${id} output"),
+            .None => check_node(mut errs, ids, "undefined", "bus ${id} output"),
+        }
+        let out_text = js_field(b, "output")
+        if out_text != "premaster" {
+            let known = match b.get_view("output") {
+                .Some(x) => match x.as_str() {
+                    .Some(s) => kinds.contains(s),
+                    .None => false,
+                },
+                .None => false,
+            }
+            if !known {
+                errs.push("bus ${id}: output must be premaster or a bus, got ${out_text}")
+            } else {
+                let kind = match b.get_view("output") {
+                    .Some(x) => match x.as_str() {
+                        .Some(s) => kinds.lookup(s) ?? "",
+                        .None => "",
+                    },
+                    .None => "",
+                }
+                if kind != "bus" {
+                    errs.push("bus ${id}: output must be premaster or a bus, got ${out_text}")
+                }
+            }
+        }
+        if has(b, "gainDb") && !number_finite(b, "gainDb") {
+            errs.push("bus ${id}: gainDb ${js_field(b, "gainDb")}")
+        }
+        check_pan(mut errs, b.clone(), "bus", id.clone())
+    }
+}
+
+priv fn check_returns(mut errs: Vec<str>, m: Model, ids: Map<str, bool>) {
+    for i in 0..m.returns.len() {
+        let r = m.returns[i].clone()
+        let id = id_of(r)
+        match text_opt(r, "output") {
+            .Some(o) => check_node(mut errs, ids, o.clone(), "return ${id} output"),
+            .None => check_node(mut errs, ids, "undefined", "return ${id} output"),
+        }
+        if has(r, "gainDb") && !number_finite(r, "gainDb") {
+            errs.push("return ${id}: gainDb ${js_field(r, "gainDb")}")
+        }
+        check_pan(mut errs, r.clone(), "return", id.clone())
+    }
+}
+
+priv fn device_kind(m: Model, d: std.json.Value) -> Option<str> {
+    let typ = text(d, "type", "undefined")
+    if typ == "dsl" || typ == "plugin" { return .None }
+    match m.detail.lookup(typ) {
+        .Some(v) => match v.get_view("kind") {
+            .Some(k) => match k.as_str() {
+                .Some(s) => if s == "instrument" || s == "effect" { .Some(s.clone()) } else { .None },
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+@derive(Copy)
+pub struct Bounds {
+    pub lo: f64,
+    pub hi: f64,
+}
+
+pub struct Lane {
+    pub errs: Vec<str>,
+    pub bounds: Option<Bounds>,
+}
+
+pub struct Live {
+    pub instruments: Set<str>,
+    pub unkeyed: Set<str>,
+    pub devices: Map<u64, Vec<str>>,
+    pub lanes: Map<u64, Lane>,
+}
+
+pub fn Live.new() -> Live {
+    Live { instruments: Set.new(), unkeyed: Set.new(), devices: Map.new(), lanes: Map.new() }
+}
+
+priv fn check_chains(mut errs: Vec<str>, m: Model, live: Live, mut counts: Map<str, u64>, ids: Map<str, bool>) {
+    for i in 0..m.chains.len() {
+        let c = m.chains[i].clone()
+        let cid = id_of(c)
+        let owner = text(c, "owner", "undefined")
+        check_node(mut errs, ids, owner.clone(), "chain ${cid} owner")
+        let same: u64 = 0
+        for j in 0..m.chains.len() {
+            if text(m.chains[j], "owner", "undefined") == owner { same += 1 }
+        }
+        if same > 1 {
+            errs.push("chain ${cid}: owner ${owner} has multiple chains")
+        }
+        let order = str_rows(c, "order")
+        let seen: Set<str> = Set.new()
+        for k in 0..order.len() {
+            let did = order[k].clone()
+            match device_of(m, did.clone()) {
+                .Some(device) => {
+                    let is_instrument = match device_kind(m, device) {
+                        .Some(k) => k == "instrument",
+                        .None => live.instruments.contains(did.clone()),
+                    }
+                    if is_instrument && (seen.len() > 0 || !row_exists_text(m.tracks, owner)) {
+                        errs.push("chain ${cid}: an instrument must be the first insert on a track")
+                    }
+                },
+                .None => errs.push("chain ${cid}: missing device ${did}"),
+            }
+            if !seen.insert(did.clone()) {
+                errs.push("chain ${cid}: duplicate device ${did}")
+            }
+            match counts.lookup(did.clone()) {
+                .Some(n) => counts.insert(did.clone(), n + 1u64),
+                .None => counts.insert(did.clone(), 1u64),
+            }
+        }
+    }
+}
+
+priv fn check_sends(mut errs: Vec<str>, m: Model, ids: Map<str, bool>) {
+    for i in 0..m.sends.len() {
+        let s = m.sends[i].clone()
+        let id = id_of(s)
+        check_node(mut errs, ids, text(s, "from", "undefined"), "send ${id} from")
+        check_node(mut errs, ids, text(s, "to", "undefined"), "send ${id} to")
+        if text(s, "from", "undefined") == text(s, "to", "undefined") {
+            errs.push("send ${id}: self-loop")
+        }
+        let tap = text(s, "tap", "undefined")
+        if tap != "postFader" && tap != "postInsert" {
+            errs.push("send ${id}: bad tap ${js_field(s, "tap")}")
+        }
+        match num_opt(s, "gainDb") {
+            .Some(g) => if !std.f64.is_finite(g) { errs.push("send ${id}: gainDb ${js_field(s, "gainDb")}") },
+            .None => errs.push("send ${id}: gainDb ${js_field(s, "gainDb")}"),
+        }
+    }
+}
+
+priv fn check_key(mut errs: Vec<str>, m: Model, d: std.json.Value, id: str, allow: bool) {
+    let key = match d.get_view("key") {
+        .Some(x) => x.to_owned(),
+        .None => return,
+    }
+    if !(key is .Object { .. }) { return }
+    if !allow {
+        errs.push("device ${id}: unsupported sidechain")
+    }
+    let fields: Vec<str> = []
+    if has(key, "track") { fields.push("track") }
+    if has(key, "bus") { fields.push("bus") }
+    if has(key, "return") { fields.push("return") }
+    if fields.len() != 1 {
+        errs.push("device ${id}: key must tap exactly one of track, bus or return")
+    } else {
+        let field = fields[0].clone()
+        let node_val: std.json.Value = match key.get_view(field.clone()) {
+            .Some(x) => x.to_owned(),
+            .None => std.json.Value.Null,
+        }
+        let exists = if field == "track" { row_exists(m.tracks, node_val.clone()) }
+            else if field == "bus" { row_exists(m.buses, node_val.clone()) }
+            else { row_exists(m.returns, node_val.clone()) }
+        if !exists {
+            errs.push("device ${id}: key ${field} missing ${js_show(node_val)}")
+        }
+    }
+    let tap = text(key, "tap", "undefined")
+    if tap != "postInsert" && tap != "postFader" {
+        errs.push("device ${id}: bad key tap ${js_field(key, "tap")}")
+    }
+}
+
+priv fn param_spec(params: std.json.Value, name: str) -> Option<std.json.Value> {
+    match params {
+        .List { items } => {
+            for i in 0..items.len() {
+                let p = items.get(i).clone()
+                if text(p, "name", "") == name { return .Some(p) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn unit_choices_contains(unit: str, value: str) -> bool {
+    let parts = unit.split("|")
+    for i in 0..parts.len() {
+        if parts[i] == value { return true }
+    }
+    false
+}
+
+priv fn digits_value(s: str, from: u64, to: u64) -> Option<i64> {
+    if from >= to { return .None }
+    let v: i64 = 0
+    for i in from..to {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d: i64 = (b - '0').to_i64()
+        if v > 900719925474099 { return .None }
+        v = v * 10 + d
+        if v > 9007199254740991 { return .None }
+    }
+    .Some(v)
+}
+
+priv fn valid_division(division: str, bpm: f64) -> bool {
+    let s = division.trim()
+    let n = s.len()
+    let mut_end: u64 = n
+    let dot = false
+    let trip = false
+    if mut_end > 0 && s.byte(mut_end - 1) == 't' {
+        trip = true
+        mut_end -= 1
+        if mut_end > 0 && s.byte(mut_end - 1) == '.' {
+            dot = true
+            mut_end -= 1
+        }
+    } else if mut_end > 0 && s.byte(mut_end - 1) == '.' {
+        dot = true
+        mut_end -= 1
+    }
+    if dot && trip { return false }
+    let slash_opt: Option<u64> = .None
+    for i in 0..mut_end {
+        if s.byte(i) == '/' {
+            if slash_opt is .Some(_) { return false }
+            slash_opt = .Some(i)
+        }
+    }
+    let slash = match slash_opt {
+        .Some(x) => x,
+        .None => return false,
+    }
+    let num = match digits_value(s, 0, slash) {
+        .Some(x) => x,
+        .None => return false,
+    }
+    let den = match digits_value(s, slash + 1, mut_end) {
+        .Some(x) => x,
+        .None => return false,
+    }
+    if num <= 0 || den <= 0 || num > den { return false }
+    bpm > 0.0
+}
+
+priv fn numeric_range_error(p: std.json.Value, value: std.json.Value) -> Option<str> {
+    let name = text(p, "name", "")
+    let min = num_of(p, "min", 0.0)
+    let max = num_of(p, "max", 0.0)
+    match value.as_f64() {
+        .Some(x) => if std.f64.is_finite(x) && x >= min && x <= max {
+            .None
+        } else {
+            .Some("${name} ${js_show(value)} out of ${js_num(min)}..${js_num(max)}")
+        },
+        .None => .Some("${name} ${js_show(value)} out of ${js_num(min)}..${js_num(max)}"),
+    }
+}
+
+priv fn param_error(p: std.json.Value, value: std.json.Value, bpm: f64) -> Option<str> {
+    let name = text(p, "name", "")
+    let unit = text(p, "unit", "")
+    if name == "oversample" && value is .Bool { return .None }
+    if unit == "bool" {
+        if value is .Bool { return .None }
+        return .Some("${name} ${js_show(value)} is not bool")
+    }
+    if unit.contains("|") && num_of(p, "min", 0.0) == 0.0 && num_of(p, "max", 0.0) == 0.0 && !unit.ends_with("|division") {
+        match value.as_str() {
+            .Some(s) => if unit_choices_contains(unit, s) {
+                return .None
+            } else {
+                return .Some("${name} ${js_show(value)} not in ${unit}")
+            },
+            .None => return .Some("${name} ${js_show(value)} not in ${unit}"),
+        }
+    }
+    if unit.ends_with("|division") {
+        match value.as_str() {
+            .Some(s) => {
+                if valid_division(s, bpm) {
+                    return .None
+                } else {
+                    return .Some("bad division ${s}")
+                }
+            },
+            .None => {},
+        }
+    }
+    numeric_range_error(p, value)
+}
+
+priv fn stock_sidechain(detail: std.json.Value) -> bool {
+    flag(detail, "sidechain")
+}
+
+priv fn preset_ids(detail: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match detail.get_view("presets") {
+        .Some(x) => match x {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item = items.slice(i, i + 1)[0].clone()
+                    out.push(text(item, "id", ""))
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn check_multisampler(mut errs: Vec<str>, m: Model, d: std.json.Value, id: str, detail: std.json.Value) {
+    let given: u64 = 0
+    if has(d, "preset") { given += 1 }
+    if has(d, "pack") { given += 1 }
+    if has(d, "sfz") { given += 1 }
+    if has(d, "asset") { given += 1 }
+    if given != 1 {
+        errs.push("device ${id}: stock.multisampler needs exactly one of preset, pack, sfz or asset")
+        return
+    }
+    if has(d, "sfz") {
+        if sfz.parse(text(d, "sfz", "")) is .Err(reason) { errs.push("device $id: $reason") }
+        return
+    }
+    if has(d, "preset") {
+        let preset = text(d, "preset", "")
+        let presets = preset_ids(detail)
+        let found = false
+        for i in 0..presets.len() {
+            if presets[i] == preset { found = true }
+        }
+        if !found {
+            let names = std.text.join(presets, ", ")
+            errs.push("device ${id}: unknown preset ${quoted(preset)}; built-ins: ${names}")
+        }
+        return
+    }
+    if has(d, "pack") {
+        let pack = text(d, "pack", "")
+        if !row_exists_text(m.packages, pack.clone()) {
+            errs.push("device ${id}: pack ${quoted(pack)} is not in score.packages (install it, then lock it)")
+        }
+    }
+}
+
+priv fn patch_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn bare_patch_name(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        if !patch_name_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn check_dsl(mut errs: Vec<str>, m: Model, d: std.json.Value, id: str) {
+    let need_msg = "device ${id}: dsl requires source (non-empty PsychoScript DSP) or patch (built-in patch name, e.g. \"rhodes_tine\")"
+    let resolved: Option<str> = .None
+    if has(d, "patch") {
+        let name = text(d, "patch", "undefined")
+        match catalog.patch_source(name.clone()) {
+            .Some(src) => resolved = .Some(src),
+            .None => {
+                errs.push("device ${id}: unknown built-in patch ${quoted(name)}; see patches")
+                return
+            },
+        }
+    } else {
+        match text_opt(d, "source") {
+            .None => {
+                errs.push(need_msg.clone())
+                return
+            },
+            .Some(src) => {
+                if src.starts_with("patch:") {
+                    let rest: str = src[6..src.len()].clone()
+                    match catalog.patch_source(rest.clone()) {
+                        .Some(x) => resolved = .Some(x),
+                        .None => {
+                            errs.push("device ${id}: unknown built-in patch ${quoted(rest)}; see patches")
+                            return
+                        },
+                    }
+                } else if bare_patch_name(src.clone()) {
+                    match catalog.patch_source(src.clone()) {
+                        .Some(x) => resolved = .Some(x),
+                        .None => resolved = .Some(src.clone()),
+                    }
+                } else {
+                    resolved = .Some(src.clone())
+                }
+            },
+        }
+    }
+    match resolved {
+        .Some(src) => if src.trim().is_empty() {
+            errs.push(need_msg.clone())
+            return
+        },
+        .None => {
+            errs.push(need_msg.clone())
+            return
+        },
+    }
+    let description = m.dsl.lookup(id.clone()) ?? .Null
+    if !flag(description, "ok") {
+        let error = object_of(description, "error")
+        let hint = text(error, "hint", "")
+        let advice = if hint.is_empty() { "" } else { " (hint: $hint)" }
+        errs.push("device $id: dsl compile error at ${js_field(error, "line")}:${js_field(error, "col")}: ${text(error, "message", "")}$advice")
+        return
+    }
+    check_dsl_bindings(mut errs, d, id, description)
+    check_key(mut errs, m, d, id, text(description, "kind", "") == "effect")
+}
+
+priv fn hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn plugin_id_ok(s: str) -> bool {
+    let prefix = s.starts_with("clap:") || s.starts_with("vst3:") || s.starts_with("lv2:")
+    if !prefix { return false }
+    let rest_dot = if s.starts_with("clap:") || s.starts_with("vst3:") { 5u64 } else { 4u64 }
+    if rest_dot >= s.len() { return false }
+    for i in rest_dot..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+priv fn check_plugin(mut errs: Vec<str>, d: std.json.Value, id: str) {
+    let label = match d.get_view("id") {
+        .Some(x) => match x.as_str() {
+            .Some(s) => if s.trim().len() > 0 { "device ${s}" } else { "plugin device" },
+            .None => "plugin device",
+        },
+        .None => "plugin device",
+    }
+    match d.get_view("id") {
+        .Some(x) => match x.as_str() {
+            .Some(s) => if s.trim().len() == 0 { errs.push("${label}: id must be a non-empty string") },
+            .None => errs.push("${label}: id must be a non-empty string"),
+        },
+        .None => errs.push("${label}: id must be a non-empty string"),
+    }
+    if text(d, "type", "") != "plugin" {
+        errs.push("${label}: type must be \"plugin\"")
+    }
+    let ok_plugin = match d.get_view("plugin") {
+        .Some(x) => match x.as_str() {
+            .Some(s) => plugin_id_ok(s.clone()),
+            .None => false,
+        },
+        .None => false,
+    }
+    if !ok_plugin {
+        let shown = match d.get_view("plugin") {
+            .Some(x) => std.json.encode<std.json.Value>(x.to_owned()),
+            .None => "undefined",
+        }
+        errs.push("${label}: plugin must be \"<format>:<plugin id>\" (clap/vst3/lv2), got ${shown}")
+    }
+    if has(d, "version") {
+        let ok = match text_opt(d, "version") { .Some(s) => s.len() > 0, .None => false }
+        if !ok { errs.push("${label}: version must be a non-empty string when present") }
+    }
+    if has(d, "params") {
+        match d.get_view("params") {
+            .Some(x) => match x {
+                .Object { keys, values } => {
+                    let n = std.num.min<u64>(keys.len(), values.len())
+                    for i in 0..n {
+                        let k = keys.slice(i, i + 1)[0].clone()
+                        let v = values.slice(i, i + 1)[0].clone()
+                        if k.len() == 0 { errs.push("${label}: params contains an empty parameter ID") }
+                        let finite = match v.as_f64() { .Some(x) => true, .None => false }
+                        if !finite { errs.push("${label}: param ${quoted(k.clone())} must be a finite number") }
+                    }
+                },
+                _ => errs.push("${label}: params must be an object mapping param IDs to numbers"),
+            },
+            .None => {},
+        }
+    }
+    if has(d, "state") {
+        let ok = match text_opt(d, "state") { .Some(s) => hex64(s), .None => false }
+        if !ok { errs.push("${label}: state must be a sha256 hex digest (64 lowercase hex chars)") }
+    }
+    if has(d, "binaryDigest") {
+        let ok = match text_opt(d, "binaryDigest") { .Some(s) => hex64(s), .None => false }
+        if !ok { errs.push("${label}: binaryDigest must be a sha256 hex digest (64 lowercase hex chars)") }
+    }
+    let allowed: [str; 8] = ["id", "type", "plugin", "version", "params", "state", "binaryDigest", "key"]
+    match d {
+        .Object { keys, values } => {
+            let _ = values
+            for i in 0..keys.len() {
+                let k = keys.get(i).clone()
+                let known = loop (j: u64 = 0) {
+                    if j >= 8u64 { break false }
+                    if allowed[j] == k { break true }
+                    continue(j + 1)
+                }
+                if !known { errs.push("${label}: unknown field ${quoted(k)}") }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn check_devices(mut errs: Vec<str>, m: Model, live: Live, ids: Map<str, bool>) {
+    for i in 0..m.devices.len() {
+        let d = m.devices[i].clone()
+        let id = id_of(d)
+        let typ = text(d, "type", "undefined")
+        if typ == "dsl" {
+            check_dsl(mut errs, m, d, id)
+            continue
+        }
+        if typ == "plugin" {
+            check_plugin(mut errs, d, id)
+            check_key(mut errs, m, d, id, !live.unkeyed.contains(id.clone()))
+            match live.devices.lookup(i) {
+                .Some(found) => for line in found { errs.push(line.clone()) },
+                .None => {},
+            }
+            continue
+        }
+        let detail = match m.detail.lookup(typ.clone()) {
+            .Some(v) => v,
+            .None => {
+                errs.push("device ${id}: unknown type ${typ}")
+                continue
+            },
+        }
+        if detail is .Null {
+            errs.push("device ${id}: unknown type ${typ}")
+            continue
+        }
+        let spec_params: std.json.Value = match detail.get_view("params") {
+            .Some(x) => x.to_owned(),
+            .None => .List { items: std.buf.new<std.json.Value>() },
+        }
+        let params = object_of(d, "params")
+        match params {
+            .Object { keys, values } => {
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for j in 0..n {
+                    let name = keys.get(j).clone()
+                    let value = values.get(j).clone()
+                    match param_spec(spec_params, name.clone()) {
+                        .None => errs.push("device ${id}: unknown param ${name}"),
+                        .Some(p) => match param_error(p, value, m.bpm) {
+                            .Some(msg) => errs.push("device ${id}: ${msg}"),
+                            .None => {},
+                        },
+                    }
+                }
+            },
+            _ => {},
+        }
+        check_key(mut errs, m, d, id, stock_sidechain(detail))
+        if typ == "stock.multisampler" {
+            check_multisampler(mut errs, m, d, id, detail)
+        }
+    }
+}
+
+priv struct Control {
+    unit: str,
+    min: f64,
+    max: f64,
+}
+
+priv fn control_spec(name: str) -> Option<Control> {
+    if name == "cc1" || name == "cc11" || name == "cc64" {
+        return .Some(Control { unit: "cc", min: 0.0, max: 127.0 })
+    }
+    if name == "pitchBend" {
+        return .Some(Control { unit: "semitones", min: -12.0, max: 12.0 })
+    }
+    .None
+}
+
+priv fn curve_ok(curve: str) -> bool {
+    curve == "step" || curve == "linear" || curve == "exp" || curve == "log" || curve == "scurve" || curve == "hold"
+}
+
+priv fn check_points(mut errs: Vec<str>, id: str, points: Vec<std.json.Value>, lo: f64, hi: f64) {
+    let last: f64 = -1.0
+    let last_valid: bool = true
+    for i in 0..points.len() {
+        let pt = points[i].clone()
+        let tick = num_opt(pt, "tick")
+        let value = num_opt(pt, "value")
+        let tick_finite = match tick {
+            .Some(x) => std.f64.is_finite(x),
+            .None => false,
+        }
+        let value_finite = match value {
+            .Some(x) => std.f64.is_finite(x),
+            .None => false,
+        }
+        if !tick_finite || !value_finite {
+            errs.push("automation ${id}: non-finite point at ${js_field(pt, "tick")}")
+            last_valid = false
+        } else {
+            let t = match tick { .Some(x) => x, .None => 0.0 }
+            let ascending = std.f64.trunc(t) == t && (!last_valid || t > last) && t <= 268435455.0
+            if !ascending {
+                errs.push("automation ${id}: points not ascending at tick ${js_num(t)}")
+            }
+            last = t
+            last_valid = true
+        }
+        match value {
+            .Some(v) => if std.f64.is_finite(v) && (v < lo || v > hi) {
+                errs.push("automation ${id}: value ${js_num(v)} out of ${js_num(lo)}..${js_num(hi)}")
+            },
+            .None => {},
+        }
+    }
+}
+
+priv fn check_lanes(mut errs: Vec<str>, m: Model, live: Live) {
+    for i in 0..m.lanes.len() {
+        let lane = m.lanes[i].clone()
+        let lid = id_of(lane)
+        let unit = text(lane, "unit", "undefined")
+        let curve = text(lane, "curve", "undefined")
+        if !curve_ok(curve.clone()) {
+            errs.push("automation ${lid}: bad curve")
+        }
+        if has(lane, "target") {
+            if has(lane, "device") || has(lane, "parameter") {
+                errs.push("automation ${lid}: use either device or target, not both")
+            }
+            let target = match lane.get_view("target") {
+                .Some(x) => x.to_owned(),
+                .None => std.json.Value.Null,
+            }
+            if !(target is .Object { .. }) {
+                errs.push("automation ${lid}: bad target")
+                continue
+            }
+            let kind = text(target, "kind", "undefined")
+            let known_kind = kind == "track" || kind == "bus" || kind == "return" || kind == "send"
+            if !known_kind {
+                errs.push("automation ${lid}: bad target kind ${js_field(target, "kind")}")
+                continue
+            }
+            let target_id = match target.get_view("id") {
+                .Some(x) => x.to_owned(),
+                .None => std.json.Value.Null,
+            }
+            let exists = if target_id is .Null { false }
+                else if kind == "track" { row_exists(m.tracks, target_id.clone()) }
+                else if kind == "bus" { row_exists(m.buses, target_id.clone()) }
+                else if kind == "return" { row_exists(m.returns, target_id.clone()) }
+                else { row_exists(m.sends, target_id.clone()) }
+            if !exists {
+                errs.push("automation ${lid}: target ${kind} missing ${js_field(target, "id")}")
+                continue
+            }
+            let param = text(target, "parameter", "undefined")
+            match control_spec(param.clone()) {
+                .Some(c) => {
+                    if kind != "track" {
+                        errs.push("automation ${lid}: ${param} lanes target tracks")
+                        continue
+                    }
+                    if unit != "normalized" && unit != c.unit {
+                        errs.push("automation ${lid}: unit ${unit} != ${c.unit}")
+                    }
+                    let lo = if unit == "normalized" { 0.0 } else { c.min }
+                    let hi = if unit == "normalized" { 1.0 } else { c.max }
+                    check_points(mut errs, lid.clone(), rows_of(lane, "points"), lo, hi)
+                    continue
+                },
+                .None => {},
+            }
+            if param != "gainDb" && param != "pan" {
+                errs.push("automation ${lid}: unknown target parameter ${js_field(target, "parameter")}")
+                continue
+            }
+            if kind == "send" && param == "pan" {
+                errs.push("automation ${lid}: send cannot automate pan")
+                continue
+            }
+            let expected_unit = if param == "gainDb" { "dB" } else { "pan" }
+            if unit != "normalized" && unit != expected_unit {
+                errs.push("automation ${lid}: unit ${unit} != ${expected_unit}")
+            }
+            let lo = if unit == "normalized" { 0.0 } else if param == "gainDb" { -96.0 } else { -1.0 }
+            let hi = if unit == "normalized" { 1.0 } else if param == "gainDb" { 24.0 } else { 1.0 }
+            check_points(mut errs, lid.clone(), rows_of(lane, "points"), lo, hi)
+            continue
+        }
+        if !has(lane, "device") {
+            errs.push("automation ${lid}: missing device or target")
+            continue
+        }
+        let device_id = text(lane, "device", "undefined")
+        let device = match device_of(m, device_id.clone()) {
+            .Some(x) => x,
+            .None => {
+                errs.push("automation ${lid}: device missing ${js_field(lane, "device")}")
+                continue
+            },
+        }
+        if !has(lane, "parameter") {
+            errs.push("automation ${lid}: missing parameter")
+            continue
+        }
+        let param = text(lane, "parameter", "undefined")
+        let typ = text(device, "type", "undefined")
+        if typ == "dsl" {
+            let description = m.dsl.lookup(device_id.clone()) ?? .Null
+            if !flag(description, "ok") { continue }
+            let spec = match param_spec(description.get("params") ?? .Null, param.clone()) {
+                .Some(found) => found,
+                .None => {
+                    errs.push("automation ${lid}: unknown parameter ${param} on dsl")
+                    continue
+                },
+            }
+            let native_unit = text(spec, "unit", "")
+            if unit != "normalized" && unit != native_unit { errs.push("automation ${lid}: unit ${unit} != ${native_unit}") }
+            let normalized = unit == "normalized"
+            let lo = if normalized { 0.0 } else { num_of(spec, "min", 0.0) }
+            let hi = if normalized { 1.0 } else { num_of(spec, "max", 1.0) }
+            check_points(mut errs, lid.clone(), rows_of(lane, "points"), lo, hi)
+            continue
+        }
+        if typ == "plugin" {
+            if param.trim().len() == 0 {
+                errs.push("automation ${lid}: unknown parameter on plugin")
+                continue
+            }
+            if unit != "normalized" && unit != "native" {
+                errs.push("automation ${lid}: unit must be \"normalized\" or \"native\", got ${quoted(unit)}")
+            }
+            let lo = if unit == "native" { -std.f64.INFINITY } else { 0.0 }
+            let hi = if unit == "native" { std.f64.INFINITY } else { 1.0 }
+            match live.lanes.lookup(i) {
+                .Some(found) => {
+                    for line in found.errs { errs.push(line.clone()) }
+                    match found.bounds {
+                        .Some(b) => check_points(mut errs, lid.clone(), rows_of(lane, "points"), b.lo, b.hi),
+                        .None => {},
+                    }
+                    continue
+                },
+                .None => {},
+            }
+            check_points(mut errs, lid.clone(), rows_of(lane, "points"), lo, hi)
+            continue
+        }
+        let detail = match m.detail.lookup(typ.clone()) {
+            .Some(v) => v,
+            .None => std.json.Value.Null,
+        }
+        let spec_params: std.json.Value = match detail.get_view("params") {
+            .Some(x) => x.to_owned(),
+            .None => .List { items: std.buf.new<std.json.Value>() },
+        }
+        let p = match param_spec(spec_params, param.clone()) {
+            .Some(x) => x,
+            .None => {
+                errs.push("automation ${lid}: unknown parameter ${param} on ${typ}")
+                continue
+            },
+        }
+        let p_unit = text(p.clone(), "unit", "")
+        if unit != "normalized" && unit != p_unit {
+            errs.push("automation ${lid}: unit ${unit} != ${p_unit}")
+        }
+        let auto_val: std.json.Value = match p.get_view("auto") {
+            .Some(x) => x.to_owned(),
+            .None => .Bool { value: true },
+        }
+        let not_auto = match auto_val {
+            .Bool { value } => !value,
+            _ => false,
+        }
+        let step_only = match auto_val {
+            .Str { value } => value == "step",
+            _ => false,
+        }
+        if not_auto {
+            errs.push("automation ${lid}: parameter ${param} is not automatable (latency-changing)")
+        }
+        let min = num_of(p.clone(), "min", 0.0)
+        let max = num_of(p.clone(), "max", 0.0)
+        let lo = if unit == "normalized" { 0.0 } else { min }
+        let hi = if unit == "normalized" { 1.0 } else { max }
+        if step_only && curve != "step" {
+            errs.push("automation ${lid}: requires step curve")
+        }
+        check_points(mut errs, lid.clone(), rows_of(lane, "points"), lo, hi)
+    }
+}
+
+priv fn mix_errors(score: std.json.Value, live: Live, mut memo: dspcheck.Memo) -> Vec<str> {
+    let errs: Vec<str> = []
+    let m = parse_model(score, mut memo)
+    check_dup_collection(mut errs, m.tracks, "track")
+    check_dup_collection(mut errs, m.buses, "bus")
+    check_dup_collection(mut errs, m.returns, "return")
+    check_dup_collection(mut errs, m.devices, "device")
+    check_dup_collection(mut errs, m.sends, "send")
+    check_dup_collection(mut errs, m.chains, "chain")
+    check_dup_collection(mut errs, m.lanes, "automation")
+    let kinds: Map<str, str> = Map.new()
+    for i in 0..m.tracks.len() {
+        claim_node(mut errs, mut kinds, id_of(m.tracks[i]), "track")
+    }
+    for i in 0..m.buses.len() {
+        claim_node(mut errs, mut kinds, id_of(m.buses[i]), "bus")
+    }
+    for i in 0..m.returns.len() {
+        claim_node(mut errs, mut kinds, id_of(m.returns[i]), "return")
+    }
+    let ids: Map<str, bool> = Map.new()
+    for k in kinds.keys_view() {
+        ids.insert(k.clone(), true)
+    }
+    ids.insert("premaster", true)
+    ids.insert("master", true)
+    if !(m.bpm > 0.0) {
+        errs.push("score bpm ${js_num(m.bpm)} must be a positive number")
+    }
+    check_tracks(mut errs, m, ids)
+    check_buses(mut errs, m, ids, kinds)
+    check_returns(mut errs, m, ids)
+    let counts: Map<str, u64> = Map.new()
+    check_chains(mut errs, m, live, mut counts, ids)
+    for k in counts.keys_view() {
+        match counts.lookup(k.clone()) {
+            .Some(n) => if n > 1 {
+                errs.push("device ${k} is in ${n} chains")
+            },
+            .None => {},
+        }
+    }
+    check_sends(mut errs, m, ids)
+    check_devices(mut errs, m, live, ids)
+    check_lanes(mut errs, m, live)
+    match routing.graph(score) {
+        .Err(e) => errs.push(e),
+        .Ok(_) => {},
+    }
+    errs
+}
+
+priv fn suggestions() -> std.json.Value {
+    std.json.Value.parse(r#"["Fix every listed problem in one edit; the commit is all-or-nothing and the head did not move.","Run device {type} for parameter ranges and graph for routing."]"#) ?? .Null
+}
+
+priv fn invalid_mix(errs: Vec<str>) -> std.json.Value {
+    let total = errs.len()
+    let message = std.text.join(errs, "; ")
+    let n = std.num.min<u64>(total, 20)
+    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..n {
+        rows.push(sval(errs[i].clone()))
+    }
+    let details = std.json.object()
+    details.push("entities", .List { items: rows })
+    details.push("total", std.json.Value.from_u64(total))
+    details.push("truncated", .Bool { value: total > 20 })
+    details.push("suggestions", suggestions())
+    errors.public_error("INVALID_MIX", message, "", details.finish())
+}
+
+pub fn mix_messages(score_value: std.json.Value) -> Vec<str> {
+    let memo = dspcheck.Memo.new()
+    mix_errors(score_value, Live.new(), mut memo)
+}
+
+pub fn live_messages(score_value: std.json.Value, live: Live, mut memo: dspcheck.Memo) -> Vec<str> {
+    mix_errors(score_value, live, mut memo)
+}
+
+pub fn validate(score_value: std.json.Value) -> Result<(), std.json.Value> {
+    let memo = dspcheck.Memo.new()
+    validate_memo(score_value, mut memo)
+}
+
+pub fn validate_shape(score_value: std.json.Value) -> Result<(), std.json.Value> {
+    match score.validate_detailed(score_value) {
+        .Err((reason, details)) => return .Err(errors.project_details(reason, "", details)),
+        .Ok(_) => {},
+    }
+    match timing.parse(score_value) {
+        .Err(reason) => return .Err(errors.project(reason, "")),
+        .Ok(_) => {},
+    }
+    let assets = score_value.get("assets") ?? .Null
+    if assets.is_array() {
+        for i in 0..assets.len() {
+            if !hex64(text(assets.at(i) ?? .Null, "hash", "")) {
+                return .Err(errors.project("Invalid asset digest", ""))
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn validate_memo(score_value: std.json.Value, mut memo: dspcheck.Memo) -> Result<(), std.json.Value> {
+    validate_shape(score_value)?
+    let errs = mix_errors(score_value, Live.new(), mut memo)
+    if errs.len() == 0 { return .Ok(()) }
+    .Err(invalid_mix(errs))
+}

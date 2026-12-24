@@ -1,0 +1,816 @@
+namespace bundle;
+
+priv const MAX_MANIFEST_BYTES: u64 = 16_777_216u64;
+priv const MAX_RECORD_BYTES: u64 = 1_048_576u64;
+priv const MAX_OBJECT_BYTES: u64 = 67_108_864u64;
+priv const MAX_BLOB_BYTES: u64 = 268_435_456u64;
+priv const MAX_ASSET_BYTES: u64 = 268_435_456u64;
+
+priv struct StrEntry {
+    key: str,
+    value: str,
+}
+
+priv struct BinaryEntry {
+    hash: str,
+    bytes: Vec<u8>,
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn check_path_arg(path: str) -> Result<(), str> {
+    if path.len() == 0u64 { return .Err("INVALID_ARGUMENT: project_dir is required") }
+    if has_nul(path) { return .Err("INVALID_ARGUMENT: project_dir contains NUL") }
+    .Ok(())
+}
+
+priv fn io_msg(prefix: str, kind: std.sys.IoKind) -> str {
+    "${prefix}: ${kind.message()}"
+}
+
+priv fn lstat_opt(path: str) -> Result<Option<std.sys.Stat>, str> needs { std.sys.Fs } {
+    try {
+        .Ok(.Some(std.sys.Fs.lstat(path)?))
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { .Ok(.None) }
+            else { .Err(io_msg("IO_ERROR: project storage could not be inspected", kind)) }
+        },
+    }
+}
+
+priv fn existing_dir(path: str, label: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    match lstat_opt(path)? {
+        .None => .Ok(.None),
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: ${label} must not be a symbolic link") }
+            if !(st.kind is std.sys.FileKind.Dir) { return .Err("NOT_DIR: ${label} is not a directory") }
+            .Ok(.Some(path.clone()))
+        },
+    }
+}
+
+priv fn read_file_bytes(path: str, label: str, max_bytes: u64) -> Result<Option<std.bytes.Bytes>, str> needs { std.sys.Fs } {
+    let st: std.sys.Stat = match lstat_opt(path)? {
+        .None => return .Ok(.None),
+        .Some(s) => s,
+    };
+    if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: ${label} must not be a symbolic link") }
+    if !(st.kind is std.sys.FileKind.File) { return .Err("NOT_FILE: ${label} is not a regular file") }
+    if st.len > max_bytes { return .Err("TOO_LARGE: ${label} exceeds the size limit") }
+    let data: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not read ${label}", kind)),
+    };
+    .Ok(.Some(data))
+}
+
+priv fn read_file_text(path: str, label: str, max_bytes: u64) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let bytes: std.bytes.Bytes = match read_file_bytes(path, label, max_bytes)? {
+        .None => return .Ok(.None),
+        .Some(b) => b,
+    };
+    let text: str = try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => return .Err("CORRUPT: ${label} is not valid UTF-8"),
+    };
+    .Ok(.Some(text))
+}
+
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len());
+            let out: Option<std.json.Value> = .None;
+            for i in 0..n {
+                if keys.get(i) == key { out = .Some(values.get(i).clone()) }
+            }
+            out
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => .None,
+    }
+}
+
+priv fn string_entries(v: std.json.Value, label: str) -> Result<Vec<StrEntry>, str> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len());
+            let out: Vec<StrEntry> = Vec.with_capacity<StrEntry>(n);
+            for i in 0..n {
+                let key: str = keys.get(i).clone();
+                let item: std.json.Value = values.get(i).clone();
+                let text: str = match item.as_str() {
+                    .Some(s) => s,
+                    .None => return .Err("${label}.${key} must be a string"),
+                };
+                out.push(StrEntry { key: key, value: text });
+            }
+            .Ok(out)
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => .Err("Expected ${label} object"),
+    }
+}
+
+priv fn checked_attributions(v: std.json.Value) -> Result<Option<std.json.Value>, str> {
+    match v {
+        .Null => .Ok(.None),
+        .List { items } => {
+            if items.len() == 0u64 { return .Ok(.None) }
+            for i in 0..items.len() {
+                let item: std.json.Value = items.get(i).clone();
+                if !(item is .Object { .. }) { return .Err("Expected attributions array of objects") }
+            }
+            .Ok(.Some(v.clone()))
+        },
+        .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => .Err("Expected attributions array"),
+    }
+}
+
+priv fn device_id(device: std.json.Value) -> str {
+    match member(device, "id") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn validate_score(value: std.json.Value) -> Result<(), str> {
+    match guardmix.validate(value) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => {
+            let code = (e.get("code") ?? .Null).as_str() ?? "ERROR"
+            let message = (e.get("message") ?? .Null).as_str() ?? "Invalid score"
+            if code == "ERROR" { return .Err(message) }
+            .Err("$code: $message")
+        },
+    }
+}
+
+priv fn add_hex_candidates(node: std.json.Value, mut candidates: Map<str, bool>) {
+    match node {
+        .Str { value } => {
+            if paths.valid_digest(value) { candidates.insert(value.clone(), true) }
+        },
+        .List { items } => {
+            for i in 0..items.len() { add_hex_candidates(items.get(i).clone(), mut candidates) }
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len());
+            for i in 0..n { add_hex_candidates(values.get(i).clone(), mut candidates) }
+        },
+        .Null | .Bool { .. } | .Number { .. } => {},
+    }
+}
+
+priv fn map_to_json(m: Map<str, str>) -> std.json.Value {
+    let out: std.json.ObjectBuilder = std.json.object();
+    for k in m.keys_view() {
+        match m.lookup_str(k) {
+            .Some(v) => out.push(k, .Str { value: v }),
+            .None => {},
+        }
+    }
+    out.finish()
+}
+
+pub const MAX_BUNDLE_BYTES: u64 = 536_870_912
+priv const MAX_CREDITS_BYTES: u64 = 1_048_576
+
+priv fn combine_credits(dir: str, supplied: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let prior = match read_file_text(std.path.join(dir, "attributions.json"), "project credits", MAX_CREDITS_BYTES)? {
+        .Some(text) => try { std.json.Value.parse(text)? } catch {
+            std.json.Bad { .. } => return .Err("CORRUPT: project credits are invalid"),
+        },
+        .None => std.json.Value.Null,
+    }
+    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let seen: Set<str> = Set.new()
+    for source in [prior, supplied.clone()] {
+        if checked_attributions(source)? is .Some(list) {
+            for i in 0..list.len() {
+                let row = list.at(i) ?? .Null
+                if seen.insert(identity.hash(row)) { rows.push(row) }
+            }
+        }
+    }
+    let result = std.json.Value.List { items: rows }
+    if result.encode().len() > MAX_CREDITS_BYTES { return .Err("TOO_LARGE: project credits exceed 1 MiB") }
+    .Ok(result)
+}
+
+priv fn reserve(mut remaining: u64, bytes: u64) -> Result<(), str> {
+    if bytes > remaining { return .Err("TOO_LARGE: project bundle exceeds 512 MiB") }
+    remaining -= bytes
+    .Ok(())
+}
+
+pub fn pack(project_dir: str, attributions: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
+    let (text, _) = pack_at(project_dir, "", attributions)?
+    .Ok(text)
+}
+
+pub fn pack_at(project_dir: str, expected_head: str, attributions: std.json.Value) -> Result<(str, std.json.Value), str> needs { std.sys.Fs } {
+    check_path_arg(project_dir)?
+    let remaining = MAX_BUNDLE_BYTES
+    let dir: str = std.path.normalize(project_dir);
+    let root_st: std.sys.Stat = match lstat_opt(dir)? {
+        .None => return .Err("no project at target"),
+        .Some(s) => s,
+    };
+    if root_st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: project directory must not be a symbolic link") }
+    if !(root_st.kind is std.sys.FileKind.Dir) { return .Err("no project at target") }
+    let manifest_text: str = match read_file_text(std.path.join(dir, "project.json"), "project manifest", MAX_MANIFEST_BYTES)? {
+        .None => return .Err("no project at target"),
+        .Some(t) => t,
+    };
+    let raw: std.json.Value = try {
+        std.json.Value.parse(manifest_text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("CORRUPT: project manifest is not valid JSON"),
+    };
+    if !(raw is .Object { .. }) { return .Err("Expected project manifest object") }
+    let format_v: std.json.Value = match member(raw, "format") {
+        .Some(v) => v,
+        .None => return .Err("unsupported format null"),
+    };
+    let format_ok: bool = match format_v.as_f64() {
+        .Some(x) => x == 1.0,
+        .None => false,
+    };
+    if !format_ok { return .Err("unsupported format ${format_v.encode()}") }
+    let head: str = match member(raw, "head") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => return .Err("Expected project manifest head string"),
+        },
+        .None => return .Err("Expected project manifest head string"),
+    };
+    if !expected_head.is_empty() && head != expected_head { return .Err("STALE_REVISION: Session changed during export") }
+    let credits = combine_credits(dir, attributions)?
+    let snap_src: std.json.Value = match member(raw, "snapshots") {
+        .Some(v) => v,
+        .None => return .Err("Expected snapshots object"),
+    };
+    let snap_entries: Vec<StrEntry> = string_entries(snap_src, "snapshots")?;
+    let revisions_dir_opt: Option<str> = existing_dir(std.path.join(dir, "revisions"), "revisions directory")?;
+    let objects_dir_opt: Option<str> = existing_dir(std.path.join(dir, "objects"), "objects directory")?;
+    let assets_dir_opt: Option<str> = existing_dir(std.path.join(dir, "assets"), "assets directory")?;
+    let revisions_dir: str = revisions_dir_opt ?? std.path.join(dir, "revisions");
+    let objects_dir: str = objects_dir_opt ?? std.path.join(dir, "objects");
+    let assets_dir: str = assets_dir_opt ?? std.path.join(dir, "assets");
+    let revisions: Map<str, str> = Map.new<str, str>();
+    let objects: Map<str, str> = Map.new<str, str>();
+    let asset_hashes: Map<str, bool> = Map.new<str, bool>();
+    let blob_candidates: Map<str, bool> = Map.new<str, bool>();
+    let blob_required: Map<str, bool> = Map.new<str, bool>();
+    let seen: Map<str, bool> = Map.new<str, bool>();
+    let queue: Vec<str> = [];
+    queue.push(head.clone());
+    for i in 0..snap_entries.len() { queue.push(snap_entries[i].value.clone()) }
+    while !queue.is_empty() {
+        let id: str = try {
+            queue.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        };
+        if seen.contains_str(id) { continue }
+        if !paths.valid_digest(id) { return .Err("revision ${id} is not a digest") }
+        let rev_name: str = "${id}.json";
+        let rev_text: str = match read_file_text(std.path.join(revisions_dir, rev_name), "revision file", MAX_RECORD_BYTES)? {
+            .None => return .Err("no revision ${id}"),
+            .Some(t) => t,
+        };
+        if identity.digest(rev_text) != id { return .Err("corrupt revision ${id}") }
+        let rec: std.json.Value = try {
+            std.json.Value.parse(rev_text)?
+        } catch {
+            std.json.Bad { .. } => return .Err("corrupt revision ${id}"),
+        };
+        if !(rec is .Object { .. }) { return .Err("corrupt revision ${id}") }
+        let rec_score: str = match member(rec, "score") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => {
+                    if !paths.valid_digest(s) { return .Err("revision ${id} has a bad score digest") }
+                    s
+                },
+                .None => return .Err("revision ${id} has a bad score digest"),
+            },
+            .None => return .Err("revision ${id} has a bad score digest"),
+        };
+        let parent: str = match member(rec, "parent") {
+            .None => return .Err("revision ${id} has a bad parent"),
+            .Some(pv) => match pv {
+                .Null => "",
+                .Str { value } => {
+                    if !paths.valid_digest(value) { return .Err("revision ${id} has a bad parent") }
+                    value
+                },
+                .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => return .Err("revision ${id} has a bad parent"),
+            },
+        };
+        seen.insert(id.clone(), true);
+        reserve(mut remaining, rev_text.len())?
+        revisions.insert(id.clone(), rev_text);
+        if !objects.contains_str(rec_score) {
+            let obj_text: str = match read_file_text(std.path.join(objects_dir, rec_score), "object file", MAX_OBJECT_BYTES)? {
+                .None => return .Err("missing object ${rec_score}"),
+                .Some(t) => t,
+            };
+            if identity.digest(obj_text) != rec_score { return .Err("corrupt object ${rec_score}") }
+            let score_val: std.json.Value = try {
+                std.json.Value.parse(obj_text)?
+            } catch {
+                std.json.Bad { .. } => return .Err("corrupt object ${rec_score}"),
+            };
+            if !(score_val is .Object { .. }) { return .Err("corrupt object ${rec_score}") }
+            validate_score(score_val)?
+            match member(score_val, "assets") {
+                .None => {},
+                .Some(av) => match av {
+                    .Null => {},
+                    .List { items } => {
+                        for i in 0..items.len() {
+                            let item: std.json.Value = items.get(i).clone();
+                            let hash: str = match member(item, "hash") {
+                                .Some(hv) => hv.as_str() ?? "",
+                                .None => "",
+                            };
+                            if !paths.valid_digest(hash) { return .Err("Invalid asset digest") }
+                            asset_hashes.insert(hash, true);
+                        }
+                    },
+                    .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => return .Err("Expected assets array"),
+                },
+            }
+            match member(score_val, "devices") {
+                .None => {},
+                .Some(dv) => match dv {
+                    .Null => {},
+                    .List { items } => {
+                        for i in 0..items.len() {
+                            let device: std.json.Value = items.get(i).clone();
+                            let did: str = device_id(device);
+                            match member(device, "state") {
+                                .None => {},
+                                .Some(sv) => {
+                                    let st: str = match sv.as_str() {
+                                        .Some(s) => s,
+                                        .None => return .Err("device ${did} has a bad state digest"),
+                                    };
+                                    if !paths.valid_digest(st) { return .Err("device ${did} has a bad state digest") }
+                                    blob_required.insert(st.clone(), true);
+                                    blob_candidates.insert(st, true);
+                                },
+                            }
+                        }
+                    },
+                    .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => return .Err("Expected devices array"),
+                },
+            }
+            add_hex_candidates(score_val, mut blob_candidates);
+            reserve(mut remaining, obj_text.len())?
+            objects.insert(rec_score.clone(), obj_text);
+        }
+        if !parent.is_empty() { queue.push(parent) }
+    }
+    let blob_names: Vec<str> = Vec.with_capacity<str>(blob_candidates.len());
+    for k in blob_candidates.keys_view() { blob_names.push(k.clone()) }
+    blob_names.sort();
+    let blobs: Map<str, str> = Map.new<str, str>();
+    for i in 0..blob_names.len() {
+        let h: str = blob_names[i].clone();
+        if objects.contains_str(h) { continue }
+        match read_file_bytes(std.path.join(objects_dir, h), "object", MAX_BLOB_BYTES)? {
+            .None => {
+                if blob_required.contains_str(h) { return .Err("missing object ${h}") }
+            },
+            .Some(bytes) => {
+                if identity.digest(bytes.view_of()) != h { return .Err("object ${h} does not match its bytes") }
+                reserve(mut remaining, std.enc.base64_encoded_len(bytes.len(), .Standard))?
+                blobs.insert(h, std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard));
+            },
+        }
+    }
+    let asset_names: Vec<str> = Vec.with_capacity<str>(asset_hashes.len());
+    for k in asset_hashes.keys_view() { asset_names.push(k.clone()) }
+    asset_names.sort();
+    let assets: Map<str, str> = Map.new<str, str>();
+    for i in 0..asset_names.len() {
+        let h: str = asset_names[i].clone();
+        match read_file_bytes(std.path.join(assets_dir, h), "asset", MAX_ASSET_BYTES)? {
+            .None => {},
+            .Some(bytes) => {
+                if identity.digest(bytes.view_of()) != h { return .Err("asset ${h} does not match its bytes") }
+                reserve(mut remaining, std.enc.base64_encoded_len(bytes.len(), .Standard))?
+                assets.insert(h, std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard));
+            },
+        }
+    }
+    let out: std.json.ObjectBuilder = std.json.object();
+    out.push("format", .Number { value: std.json.Number { text: "1" } });
+    out.push("head", .Str { value: head });
+    let snap_out: std.json.ObjectBuilder = std.json.object();
+    for i in 0..snap_entries.len() {
+        snap_out.push(snap_entries[i].key.clone(), .Str { value: snap_entries[i].value.clone() });
+    }
+    out.push("snapshots", snap_out.finish());
+    out.push("revisions", map_to_json(revisions));
+    out.push("objects", map_to_json(objects));
+    out.push("blobs", map_to_json(blobs));
+    out.push("assets", map_to_json(assets));
+    if credits.len() > 0 { out.push("attributions", credits) }
+    let text = identity.canonical(out.finish())
+    if text.len() > MAX_BUNDLE_BYTES { return .Err("TOO_LARGE: project bundle exceeds 512 MiB") }
+    .Ok((text, credits))
+}
+
+priv fn cleanup_stage(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+}
+
+priv fn populate_stage(
+    stage: str,
+    manifest_text: str,
+    credits: str,
+    mut objects_entries: Vec<StrEntry>,
+    mut rev_entries: Vec<StrEntry>,
+    mut blobs: Vec<BinaryEntry>,
+    mut assets: Vec<BinaryEntry>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let objects_dir: str = std.path.join(stage, "objects");
+    let revisions_dir: str = std.path.join(stage, "revisions");
+    let assets_dir: str = std.path.join(stage, "assets");
+    try {
+        std.sys.Fs.make_dir_all(objects_dir)?;
+        std.sys.Fs.make_dir_all(revisions_dir)?;
+        std.sys.Fs.make_dir_all(assets_dir)?;
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: import staging directories could not be created", kind)),
+    };
+    while !objects_entries.is_empty() {
+        let e: StrEntry = try {
+            objects_entries.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        };
+        try {
+            std.sys.Fs.write_durable(std.path.join(objects_dir, e.key), std.bytes.of_str(e.value), std.os.SyncMode.Stable)?;
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not write object", kind)),
+        };
+    }
+    while !blobs.is_empty() {
+        let e: BinaryEntry = try {
+            blobs.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        };
+        try {
+            std.sys.Fs.write_durable(std.path.join(objects_dir, e.hash), e.bytes, std.os.SyncMode.Stable)?;
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not write blob", kind)),
+        };
+    }
+    while !rev_entries.is_empty() {
+        let e: StrEntry = try {
+            rev_entries.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        };
+        let name: str = "${e.key}.json";
+        try {
+            std.sys.Fs.write_durable(std.path.join(revisions_dir, name), std.bytes.of_str(e.value), std.os.SyncMode.Stable)?;
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not write revision", kind)),
+        };
+    }
+    while !assets.is_empty() {
+        let e: BinaryEntry = try {
+            assets.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        };
+        try {
+            std.sys.Fs.write_durable(std.path.join(assets_dir, e.hash), e.bytes, std.os.SyncMode.Stable)?;
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not write asset", kind)),
+        };
+    }
+    try {
+        if !credits.is_empty() {
+            std.sys.Fs.write_durable(std.path.join(stage, "attributions.json"), std.bytes.of_str(credits), std.os.SyncMode.Stable)?
+        }
+        std.sys.Fs.write_durable(std.path.join(stage, "project.json"), std.bytes.of_str(manifest_text), std.os.SyncMode.Stable)?;
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not write project manifest", kind)),
+    };
+    .Ok(())
+}
+
+pub fn unpack(text: str, project_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    if text.len() > MAX_BUNDLE_BYTES { return .Err("TOO_LARGE: project bundle exceeds 512 MiB") }
+    check_path_arg(project_dir)?
+    let raw: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("Invalid bundle JSON"),
+    };
+    if !(raw is .Object { .. }) { return .Err("Expected bundle object") }
+    let format_v: std.json.Value = match member(raw, "format") {
+        .Some(v) => v,
+        .None => return .Err("Expected bundle format 1, got null"),
+    };
+    let format_ok: bool = match format_v.as_f64() {
+        .Some(x) => x == 1.0,
+        .None => false,
+    };
+    if !format_ok { return .Err("Expected bundle format 1, got ${format_v.encode()}") }
+    let head: str = match member(raw, "head") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => return .Err("Expected bundle head string"),
+        },
+        .None => return .Err("Expected bundle head string"),
+    };
+    let snap_src: std.json.Value = match member(raw, "snapshots") {
+        .Some(v) => v,
+        .None => return .Err("Expected snapshots object"),
+    };
+    let rev_src: std.json.Value = match member(raw, "revisions") {
+        .Some(v) => v,
+        .None => return .Err("Expected revisions object"),
+    };
+    let obj_src: std.json.Value = match member(raw, "objects") {
+        .Some(v) => v,
+        .None => return .Err("Expected objects object"),
+    };
+    let asset_src: std.json.Value = match member(raw, "assets") {
+        .Some(v) => v,
+        .None => return .Err("Expected assets object"),
+    };
+    let snap_entries: Vec<StrEntry> = string_entries(snap_src, "snapshots")?;
+    let rev_entries: Vec<StrEntry> = string_entries(rev_src, "revisions")?;
+    let objects_entries: Vec<StrEntry> = string_entries(obj_src, "objects")?;
+    let blob_entries: Vec<StrEntry> = match member(raw, "blobs") {
+        .None => Vec.new<StrEntry>(),
+        .Some(v) => match v {
+            .Null => Vec.new<StrEntry>(),
+            .Object { .. } => string_entries(v, "blobs")?,
+            .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => return .Err("Expected blobs object"),
+        },
+    };
+    let asset_entries: Vec<StrEntry> = string_entries(asset_src, "assets")?;
+    let credits = match checked_attributions(member(raw, "attributions") ?? .Null)? {
+        .Some(attribution) => identity.canonical(attribution),
+        .None => "",
+    }
+    if credits.len() > MAX_CREDITS_BYTES { return .Err("TOO_LARGE: project credits exceed 1 MiB") }
+    let rev_keys: Map<str, bool> = Map.new<str, bool>();
+    for i in 0..rev_entries.len() {
+        let id: str = rev_entries[i].key.clone();
+        if !paths.valid_digest(id) { return .Err("bad revision id ${id}") }
+        if rev_keys.contains_str(id) { return .Err("duplicate revision id ${id}") }
+        rev_keys.insert(id, true);
+    }
+    let obj_keys: Map<str, bool> = Map.new<str, bool>();
+    for i in 0..objects_entries.len() {
+        let h: str = objects_entries[i].key.clone();
+        if !paths.valid_digest(h) { return .Err("bad object hash ${h}") }
+        if obj_keys.contains_str(h) { return .Err("duplicate object hash ${h}") }
+        obj_keys.insert(h, true);
+    }
+    let blob_keys: Map<str, bool> = Map.new<str, bool>();
+    for i in 0..blob_entries.len() {
+        let h: str = blob_entries[i].key.clone();
+        if !paths.valid_digest(h) { return .Err("bad blob hash ${h}") }
+        if blob_keys.contains_str(h) { return .Err("duplicate blob hash ${h}") }
+        blob_keys.insert(h, true);
+    }
+    let asset_keys: Map<str, bool> = Map.new<str, bool>();
+    for i in 0..asset_entries.len() {
+        let h: str = asset_entries[i].key.clone();
+        if !paths.valid_digest(h) { return .Err("bad asset hash ${h}") }
+        if asset_keys.contains_str(h) { return .Err("duplicate asset hash ${h}") }
+        asset_keys.insert(h, true);
+    }
+    let rec_scores: Map<str, str> = Map.new<str, str>();
+    let rec_parents: Map<str, str> = Map.new<str, str>();
+    for i in 0..rev_entries.len() {
+        let id: str = rev_entries[i].key.clone();
+        let rec_text: str = rev_entries[i].value.clone();
+        if identity.digest(rec_text) != id { return .Err("revision ${id} does not match its record") }
+        let rec_val: std.json.Value = try {
+            std.json.Value.parse(rec_text)?
+        } catch {
+            std.json.Bad { .. } => return .Err("revision ${id} is not valid JSON"),
+        };
+        if !(rec_val is .Object { .. }) { return .Err("revision ${id} must be an object") }
+        let rec_score: str = match member(rec_val, "score") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => {
+                    if !paths.valid_digest(s) { return .Err("revision ${id} has a bad score digest") }
+                    s
+                },
+                .None => return .Err("revision ${id} has a bad score digest"),
+            },
+            .None => return .Err("revision ${id} has a bad score digest"),
+        };
+        let parent: str = match member(rec_val, "parent") {
+            .None => return .Err("revision ${id} has a bad parent"),
+            .Some(pv) => match pv {
+                .Null => "",
+                .Str { value } => {
+                    if !paths.valid_digest(value) { return .Err("revision ${id} has a bad parent") }
+                    value
+                },
+                .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => return .Err("revision ${id} has a bad parent"),
+            },
+        };
+        rec_scores.insert(id.clone(), rec_score);
+        rec_parents.insert(id, parent);
+    }
+    for i in 0..objects_entries.len() {
+        let h: str = objects_entries[i].key.clone();
+        let object_text: str = objects_entries[i].value.clone();
+        if identity.digest(object_text) != h { return .Err("object ${h} does not match its content") }
+        let score_val: std.json.Value = try {
+            std.json.Value.parse(object_text)?
+        } catch {
+            std.json.Bad { .. } => return .Err("object ${h} is not valid JSON"),
+        };
+        if !(score_val is .Object { .. }) { return .Err("object ${h} must be an object") }
+        validate_score(score_val)?
+        match member(score_val, "devices") {
+            .None => {},
+            .Some(dv) => match dv {
+                .Null => {},
+                .List { items } => {
+                    for j in 0..items.len() {
+                        let device: std.json.Value = items.get(j).clone();
+                        let did: str = device_id(device);
+                        match member(device, "state") {
+                            .None => {},
+                            .Some(sv) => {
+                                let st: str = match sv.as_str() {
+                                    .Some(s) => s,
+                                    .None => return .Err("device ${did} has a bad state digest"),
+                                };
+                                if !paths.valid_digest(st) { return .Err("device ${did} has a bad state digest") }
+                                if !blob_keys.contains_str(st) { return .Err("object ${h} references missing blob ${st}") }
+                            },
+                        }
+                    }
+                },
+                .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => return .Err("Expected devices array"),
+            },
+        }
+    }
+    let blobs: Vec<BinaryEntry> = Vec.with_capacity<BinaryEntry>(blob_entries.len());
+    for i in 0..blob_entries.len() {
+        let h: str = blob_entries[i].key.clone();
+        let b64: str = blob_entries[i].value.clone();
+        if obj_keys.contains_str(h) { return .Err("object ${h} is both score JSON and a blob") }
+        let bytes: Vec<u8> = try {
+            std.enc.base64_decode_vec(b64, std.enc.Base64.Standard)?
+        } catch {
+            std.Malformed { .. } => return .Err("blob ${h} is not valid base64"),
+        };
+        if identity.digest(bytes.view_of()) != h { return .Err("blob ${h} does not match its bytes") }
+        blobs.push(BinaryEntry { hash: h, bytes: bytes });
+    }
+    if !rev_keys.contains_str(head) { return .Err("head ${head} is not among the bundled revisions") }
+    for i in 0..snap_entries.len() {
+        let name: str = snap_entries[i].key.clone();
+        let rev: str = snap_entries[i].value.clone();
+        if !rev_keys.contains_str(rev) { return .Err("snapshot ${name} points at missing revision ${rev}") }
+    }
+    for i in 0..rev_entries.len() {
+        let id: str = rev_entries[i].key.clone();
+        let score_hash: str = rec_scores.lookup_str(id) ?? "";
+        let parent: str = rec_parents.lookup_str(id) ?? "";
+        if !parent.is_empty() && !rev_keys.contains_str(parent) { return .Err("revision ${id} has missing parent ${parent}") }
+        if !obj_keys.contains_str(score_hash) { return .Err("revision ${id} has missing object ${score_hash}") }
+    }
+    let assets: Vec<BinaryEntry> = Vec.with_capacity<BinaryEntry>(asset_entries.len());
+    for i in 0..asset_entries.len() {
+        let h: str = asset_entries[i].key.clone();
+        let b64: str = asset_entries[i].value.clone();
+        let bytes: Vec<u8> = try {
+            std.enc.base64_decode_vec(b64, std.enc.Base64.Standard)?
+        } catch {
+            std.Malformed { .. } => return .Err("asset ${h} is not valid base64"),
+        };
+        if identity.digest(bytes.view_of()) != h { return .Err("asset ${h} does not match its bytes") }
+        assets.push(BinaryEntry { hash: h, bytes: bytes });
+    }
+    let target: str = std.path.normalize(project_dir);
+    let leaf: str = std.path.file_name(target) ?? "";
+    if leaf.is_empty() { return .Err("INVALID_TARGET: import target must name a directory") }
+    let parent_raw: str = std.path.parent(target) ?? "";
+    let parent_dir: str = if parent_raw.is_empty() { "." } else { parent_raw };
+    match lstat_opt(target)? {
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: import target must not be a symbolic link") }
+            if !(st.kind is std.sys.FileKind.Dir) { return .Err("import target <target> is not a directory") }
+            let entries: Vec<std.sys.DirEntry> = try {
+                std.sys.Fs.list(target)?
+            } catch {
+                std.sys.IoError { .. } => return .Err("IO_ERROR: import target could not be read"),
+            };
+            if entries.len() > 0u64 { return .Err("import target <target> is not empty") }
+        },
+        .None => {},
+    }
+    match lstat_opt(parent_dir)? {
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: import parent directory must not be a symbolic link") }
+            if !(st.kind is std.sys.FileKind.Dir) { return .Err("NOT_DIR: import parent directory is not a directory") }
+        },
+        .None => {
+            try {
+                std.sys.Fs.make_dir_all(parent_dir)?;
+            } catch {
+                std.sys.IoError { .. } => return .Err("IO_ERROR: import parent directory could not be created"),
+            };
+            match lstat_opt(parent_dir)? {
+                .Some(st) => {
+                    if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: import parent directory must not be a symbolic link") }
+                    if !(st.kind is std.sys.FileKind.Dir) { return .Err("NOT_DIR: import parent directory is not a directory") }
+                },
+                .None => return .Err("IO_ERROR: import parent directory could not be created"),
+            }
+        },
+    }
+    let snaps_out: std.json.ObjectBuilder = std.json.object();
+    for i in 0..snap_entries.len() {
+        snaps_out.push(snap_entries[i].key.clone(), .Str { value: snap_entries[i].value.clone() });
+    }
+    let manifest_obj: std.json.ObjectBuilder = std.json.object();
+    manifest_obj.push("format", .Number { value: std.json.Number { text: "1" } });
+    manifest_obj.push("head", .Str { value: head.clone() });
+    manifest_obj.push("snapshots", snaps_out.finish());
+    manifest_obj.push("requests", std.json.object().finish());
+    let manifest_text: str = try {
+        std.json.format_pretty(std.json.Value.encode(manifest_obj.finish()))?
+    } catch {
+        std.json.Bad { .. } => return .Err("manifest could not be encoded"),
+    };
+    let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed("import");
+    let tries: u64 = 0u64;
+    let stage: str = "";
+    let made: bool = false;
+    while tries < 64u64 && !made {
+        let candidate: str = std.path.join(parent_dir, "${leaf}.import-${pid}-${nonce}-${tries}");
+        let created: bool = try {
+            std.sys.Fs.create_dir_mode(candidate, 448u32)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.Exists { false }
+                else { return .Err("IO_ERROR: import staging directory could not be created") }
+            },
+        };
+        if created {
+            stage = candidate;
+            made = true;
+        } else {
+            tries += 1u64;
+        }
+    }
+    if !made { return .Err("IO_ERROR: import staging directory could not be created") }
+    match populate_stage(stage, manifest_text, credits, mut objects_entries, mut rev_entries, mut blobs, mut assets) {
+        .Ok(()) => {},
+        .Err(reason) => {
+            cleanup_stage(stage);
+            return .Err(reason);
+        },
+    }
+    let published: bool = try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(stage))?
+        std.sys.Fs.rename(stage, target)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+    if !published {
+        cleanup_stage(stage);
+        return .Err("IO_ERROR: import could not be published");
+    }
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_dir))?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: import is visible but directory sync failed", kind)),
+    }
+    .Ok(head)
+}

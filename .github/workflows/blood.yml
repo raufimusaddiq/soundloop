@@ -1,0 +1,95 @@
+name: Linux x86-64 checks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: "1.93.1"
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Preserve shipped guidance and refuse temporary plans
+        run: tools/check-guidance
+      - name: Refuse committed audio
+        run: tools/check-audio
+      - name: Check script syntax
+        run: |
+          for script in tools/* blood/pluginhost/*.sh; do
+            if [[ -f $script ]]; then bash -n "$script"; fi
+          done
+      - name: Check the version pins match entry.blood and workspace.blood
+        run: tools/release-versions --check
+      - name: Install pinned Rust compiler for plugin tests
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version --verbose
+      - name: Download pinned legacy release binary for the rollback drill
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o legacy.tar.gz https://github.com/raufimusaddiq/soundloop/releases/download/v0.1.0/soundloop-0.1.0-linux-x64.tar.gz
+          echo '84ac605d3fa21b92e8f69eee2cd3da49f6a0b90ebe9ca7329108a450db39e695  legacy.tar.gz' | sha256sum -c -
+          mkdir legacy
+          tar -xzf legacy.tar.gz -C legacy
+          echo "SOUNDLOOP_PEER=$RUNNER_TEMP/legacy/soundloop-0.1.0-linux-x64/soundloop" >> "$GITHUB_ENV"
+      - name: Install pinned Blood compiler
+        working-directory: ${{ runner.temp }}
+        run: |
+          version="$($GITHUB_WORKSPACE/tools/release-versions blood)"
+          echo "blood version $version"
+          curl -fsSL --retry 3 -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-linux-x86_64.tar.gz"
+          echo "$($GITHUB_WORKSPACE/tools/release-versions blood-sha256)  blood.tar.gz" | sha256sum -c -
+          mkdir blood
+          tar -xzf blood.tar.gz -C blood
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          printf '%s\n' '#!/bin/sh' 'exec clang -fuse-ld=lld "$@"' > blood-cc
+          chmod +x blood-cc
+          echo "BLOOD_CC=$RUNNER_TEMP/blood-cc" >> "$GITHUB_ENV"
+      - name: Verify unmodified Blood dependencies
+        run: |
+          tools/blood-deps --fetch
+      - name: Test the comment checker
+        working-directory: tools/no-comments
+        run: |
+          blood test --engine native
+          blood check
+          blood lint
+      - name: Test and lint first-party Blood packages
+        run: |
+          mkdir "$RUNNER_TEMP/native-path"
+          for tool in bash sh env git tar diff grep mkdir rm mktemp dirname find tr paste xargs chmod cat sort head sed ln file mv sha256sum ld as ar gcc cc realpath pwd clang rustc rustup cp strip sleep cut readlink uname ls; do
+            ln -s "$(type -P "$tool")" "$RUNNER_TEMP/native-path/$tool"
+          done
+          ln -s "$(clang -print-prog-name=ld.lld)" "$RUNNER_TEMP/native-path/ld.lld"
+          export PATH="$RUNNER_TEMP/blood:$RUNNER_TEMP/native-path"
+          tools/check-blood
+      - name: Build and verify the standalone Blood executable
+        run: |
+          export PATH="$RUNNER_TEMP/blood:$RUNNER_TEMP/native-path"
+          tools/check-candidate
+
+      - name: Stage the native release archive and run the offline smoke check
+        run: |
+          tools/release-stage --out "$RUNNER_TEMP/release" artifacts
+          tools/release-test-plugins "$RUNNER_TEMP/test-plugins"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap python3
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          tools/release-smoke "$RUNNER_TEMP/release/soundloop-$(tools/release-versions app)-linux-x64.tar.gz" --plugins "$RUNNER_TEMP/test-plugins"
+      - name: Upload the checked archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: soundloop-linux-x64
+          path: |
+            ${{ runner.temp }}/release/soundloop-*-linux-x64.tar.gz
+            ${{ runner.temp }}/release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7

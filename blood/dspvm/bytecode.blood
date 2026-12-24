@@ -1,0 +1,1383 @@
+namespace dspvm
+
+priv const MK_PARAM: u64 = 1
+priv const MK_STATE: u64 = 2
+priv const MK_STATE_ARRAY: u64 = 3
+priv const MK_VOICE: u64 = 4
+priv const MK_CTX: u64 = 5
+priv const MK_MATH_CONST: u64 = 6
+priv const MK_TABLE: u64 = 7
+priv const MK_DELAY: u64 = 8
+
+priv struct LoopInfo {
+    start: f64,
+    end: f64,
+    count: u64,
+    var: str,
+}
+
+priv struct Special {
+    v: str,
+    p: str,
+    s: str,
+    d: str,
+    ctx: str,
+    t: str,
+    in_l: str,
+    in_r: str,
+}
+
+@derive(Copy)
+priv struct LocalSlot {
+    slot: u64,
+    mutable: bool,
+    loop_var: bool,
+}
+
+priv struct LocalBinding {
+    name: str,
+    slot: u64,
+    mutable: bool,
+    loop_var: bool,
+}
+
+@derive(Copy)
+priv struct MemberRef {
+    kind: u64,
+    index: u64,
+    extra: u64,
+}
+
+priv struct Compiler {
+    mode: Mode,
+    is_entry: bool,
+    helpers: Vec<FnDecl>,
+    params: Vec<ParamSpec>,
+    state: Vec<StateSpec>,
+    arrays: Vec<StateArray>,
+    delays: Vec<DelaySpec>,
+    tables: Vec<TableSpec>,
+    special: Special,
+    locals: Vec<LocalBinding>,
+    scope_marks: Vec<u64>,
+    local_count: u64,
+    code: Vec<Op>,
+}
+
+priv fn empty_special() -> Special {
+    Special { v: "", p: "", s: "", d: "", ctx: "", t: "", in_l: "", in_r: "" }
+}
+
+priv fn normalize_loop(node: std.json.Value) -> LoopInfo fails { Error } {
+    let nil: std.json.Value = .Null
+    let init = jget(node, "init", nil)
+    if jtype(init) != "VariableDeclaration" || jstr(init, "kind") != "let" {
+        fail node_err(node, ErrorKind.Unsupported, "for loops must use the fixed form for (let i = 0; i < N; i++) with N <= 64")
+    }
+    let decls = jget(init, "declarations", nil)
+    if jlist_len(decls) != 1 {
+        fail node_err(node, ErrorKind.Unsupported, "for loops must use the fixed form for (let i = 0; i < N; i++) with N <= 64")
+    }
+    let decl = jat(decls, 0, nil)
+    let id = jget(decl, "id", nil)
+    if jtype(id) != "Identifier" {
+        fail node_err(node, ErrorKind.Unsupported, "for loops must use the fixed form for (let i = 0; i < N; i++) with N <= 64")
+    }
+    let name = jstr(id, "name")
+    let init_expr = jget(decl, "init", nil)
+    if jtype(init_expr) == "" {
+        fail node_err(node, ErrorKind.Unsupported, "for loops must use the fixed form for (let i = 0; i < N; i++) with N <= 64")
+    }
+    let start = const_num(init_expr)?
+    if !std.f64.is_finite(start) || start != std.f64.floor(start) {
+        fail node_err(init_expr, ErrorKind.Unsupported, "for loop start must be an integer")
+    }
+    let test_node = jget(node, "test", nil)
+    if jtype(test_node) != "BinaryExpression" {
+        fail node_err(node, ErrorKind.Unsupported, "for loops must use the fixed form for (let i = 0; i < N; i++) with N <= 64")
+    }
+    let top = jstr(test_node, "operator")
+    let tleft = jget(test_node, "left", nil)
+    if (top != "<" && top != "<=") || jtype(tleft) != "Identifier" || jstr(tleft, "name") != name {
+        fail node_err(test_node, ErrorKind.Unsupported, "for loops must use the fixed form for (let i = 0; i < N; i++) with N <= 64")
+    }
+    let bound = const_num(jget(test_node, "right", nil))?
+    if !std.f64.is_finite(bound) || bound != std.f64.floor(bound) {
+        fail node_err(jget(test_node, "right", nil), ErrorKind.Unsupported, "for loop bound must be a compile-time constant integer")
+    }
+    let end: f64 = if top == "<" { bound } else { bound + 1.0 }
+    let count_f: f64 = end - start
+    if !std.f64.is_finite(count_f) || count_f != std.f64.floor(count_f) {
+        fail node_err(node, ErrorKind.Unsupported, "for loop iteration count overflows the safe integer range")
+    }
+    if count_f < 0.0 || count_f > MAX_REPEAT.to_f64() {
+        let count_u: i64 = if count_f < 0.0 { 0 } else { count_f.to_i64() }
+        fail node_err(node, ErrorKind.Unsupported, "for loop runs ${count_u} times, limit is ${MAX_REPEAT}")
+    }
+    let upd = jget(node, "update", nil)
+    let uty = jtype(upd)
+    let upd_ok: bool = false
+    let bad_step: bool = false
+    if uty == "UpdateExpression" && jstr(upd, "operator") == "++" {
+        let arg = jget(upd, "argument", nil)
+        if jtype(arg) == "Identifier" && jstr(arg, "name") == name { upd_ok = true }
+    } else if uty == "AssignmentExpression" {
+        let left = jget(upd, "left", nil)
+        if jtype(left) == "Identifier" && jstr(left, "name") == name {
+            let uop = jstr(upd, "operator")
+            if uop == "+=" {
+                if const_num(jget(upd, "right", nil))? == 1.0 { upd_ok = true } else { bad_step = true }
+            } else if uop == "=" {
+                let rhs = jget(upd, "right", nil)
+                if jtype(rhs) == "BinaryExpression" && jstr(rhs, "operator") == "+" {
+                    let rl = jget(rhs, "left", nil)
+                    let rr = jget(rhs, "right", nil)
+                    if jtype(rl) == "Identifier" && jstr(rl, "name") == name && const_num(rr)? == 1.0 { upd_ok = true }
+                    else if jtype(rr) == "Identifier" && jstr(rr, "name") == name && const_num(rl)? == 1.0 { upd_ok = true }
+                    else { bad_step = true }
+                } else { bad_step = true }
+            } else { bad_step = true }
+        }
+    }
+    if !upd_ok {
+        let msg: str = if bad_step { "for loop update must step the counter by 1" } else { "for loop update must increment the counter by 1 (i++, ++i, i += 1, i = i + 1)" }
+        fail node_err(upd, ErrorKind.Unsupported, msg)
+    }
+    LoopInfo { start: start, end: end, count: count_f.to_u64(), var: name }
+}
+
+priv fn c_emit(mut c: Compiler, node: std.json.Value, op: Op) fails { Error } {
+    if c.code.len() >= MAX_CODE_OPS {
+        fail node_err(node, ErrorKind.Limit, "DSP code expands past the ${MAX_CODE_OPS}-operation compile limit")
+    }
+    c.code.push(op)
+}
+
+priv fn c_emit_raw(mut c: Compiler, op: Op) {
+    c.code.push(op)
+}
+
+priv fn c_current(c: Compiler) -> u64 {
+    c.code.len()
+}
+
+priv fn c_patch(mut c: Compiler, at: u64, op: Op) {
+    c.code[at] = op
+}
+
+priv fn c_push_scope(mut c: Compiler) {
+    c.scope_marks.push(c.locals.len())
+}
+
+priv fn c_pop_scope(mut c: Compiler) {
+    if c.scope_marks.len() > 0 {
+        let mark = c.scope_marks[c.scope_marks.len() - 1]
+        c.locals.truncate(mark)
+        c.scope_marks.truncate(c.scope_marks.len() - 1)
+    }
+}
+
+priv fn c_is_special_name(c: Compiler, name: str) -> bool {
+    let sp = c.special
+    if sp.v != "" && sp.v == name { return true }
+    if sp.p != "" && sp.p == name { return true }
+    if sp.s != "" && sp.s == name { return true }
+    if sp.d != "" && sp.d == name { return true }
+    if sp.ctx != "" && sp.ctx == name { return true }
+    if sp.t != "" && sp.t == name { return true }
+    if sp.in_l != "" && sp.in_l == name { return true }
+    if sp.in_r != "" && sp.in_r == name { return true }
+    false
+}
+
+priv fn c_new_local(mut c: Compiler, node: std.json.Value, name: str, mutable: bool, loop_var: bool) -> u64 fails { Error } {
+    if c_is_special_name(c, name) {
+        fail node_err(node, ErrorKind.Unsupported, "cannot redeclare DSP object name \"${name}\"")
+    }
+    let mark: u64 = if c.scope_marks.len() > 0 { c.scope_marks[c.scope_marks.len() - 1] } else { 0 }
+    for i in mark..c.locals.len() {
+        if c.locals[i].name == name {
+            fail node_err(node, ErrorKind.Unsupported, "duplicate local \"${name}\"")
+        }
+    }
+    if c.local_count >= MAX_LOCALS {
+        fail node_err(node, ErrorKind.Limit, "DSP function exceeds ${MAX_LOCALS} local slots")
+    }
+    let slot = c.local_count
+    c.local_count += 1
+    c.locals.push(LocalBinding { name: name.clone(), slot: slot, mutable: mutable, loop_var: loop_var })
+    slot
+}
+
+priv fn c_new_temp(mut c: Compiler, node: std.json.Value) -> u64 fails { Error } {
+    if c.local_count >= MAX_LOCALS {
+        fail node_err(node, ErrorKind.Limit, "DSP function exceeds ${MAX_LOCALS} local slots")
+    }
+    let slot = c.local_count
+    c.local_count += 1
+    slot
+}
+
+priv fn c_lookup(c: Compiler, name: str) -> Option<LocalSlot> {
+    let i: u64 = c.locals.len()
+    while i > 0 {
+        i -= 1
+        if c.locals[i].name == name {
+            return .Some(LocalSlot { slot: c.locals[i].slot, mutable: c.locals[i].mutable, loop_var: c.locals[i].loop_var })
+        }
+    }
+    .None
+}
+
+priv fn voice_field_id(name: str) -> Option<u64> {
+    if name == "freq" { return .Some(VF_FREQ) }
+    if name == "pitch" { return .Some(VF_PITCH) }
+    if name == "bendCents" { return .Some(VF_BEND_CENTS) }
+    if name == "expression" { return .Some(VF_EXPRESSION) }
+    if name == "gate" { return .Some(VF_GATE) }
+    if name == "vel" { return .Some(VF_VEL) }
+    if name == "age" { return .Some(VF_AGE) }
+    if name == "duration" { return .Some(VF_DURATION) }
+    if name == "releaseAge" { return .Some(VF_RELEASE_AGE) }
+    if name == "voiceId" { return .Some(VF_VOICE_ID) }
+    if name == "sr" { return .Some(VF_SR) }
+    if name == "bpm" { return .Some(VF_BPM) }
+    if name == "bend" { return .Some(VF_BEND) }
+    if name == "expr" { return .Some(VF_EXPR) }
+    if name == "mod" { return .Some(VF_MOD) }
+    if name == "pressure" { return .Some(VF_PRESSURE) }
+    if name == "bright" { return .Some(VF_BRIGHT) }
+    if name == "sustain" { return .Some(VF_SUSTAIN) }
+    if name == "legato" { return .Some(VF_LEGATO) }
+    if name == "pan" { return .Some(VF_PAN) }
+    .None
+}
+
+priv fn ctx_field_id(name: str) -> Option<u64> {
+    if name == "sr" { return .Some(CTX_SR) }
+    if name == "bpm" { return .Some(CTX_BPM) }
+    if name == "sidechainL" { return .Some(CTX_SIDECHAIN_L) }
+    if name == "sidechainR" { return .Some(CTX_SIDECHAIN_R) }
+    .None
+}
+
+priv fn math_id(name: str) -> Option<u64> {
+    if name == "sin" { return .Some(MATH_SIN) }
+    if name == "cos" { return .Some(MATH_COS) }
+    if name == "tan" { return .Some(MATH_TAN) }
+    if name == "tanh" { return .Some(MATH_TANH) }
+    if name == "exp" { return .Some(MATH_EXP) }
+    if name == "log" { return .Some(MATH_LOG) }
+    if name == "pow" { return .Some(MATH_POW) }
+    if name == "sqrt" { return .Some(MATH_SQRT) }
+    if name == "abs" { return .Some(MATH_ABS) }
+    if name == "sign" { return .Some(MATH_SIGN) }
+    if name == "floor" { return .Some(MATH_FLOOR) }
+    if name == "ceil" { return .Some(MATH_CEIL) }
+    if name == "round" { return .Some(MATH_ROUND) }
+    if name == "min" { return .Some(MATH_MIN) }
+    if name == "max" { return .Some(MATH_MAX) }
+    .None
+}
+
+priv fn find_param(c: Compiler, name: str) -> Option<u64> {
+    for i in 0..c.params.len() {
+        if c.params[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_state(c: Compiler, name: str) -> Option<u64> {
+    for i in 0..c.state.len() {
+        if c.state[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_state_array_idx(c: Compiler, name: str) -> Option<u64> {
+    for i in 0..c.arrays.len() {
+        if c.arrays[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_delay(c: Compiler, name: str) -> Option<u64> {
+    for i in 0..c.delays.len() {
+        if c.delays[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_table(c: Compiler, name: str) -> Option<u64> {
+    for i in 0..c.tables.len() {
+        if c.tables[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn classify_member(c: Compiler, node: std.json.Value) -> MemberRef fails { Error } {
+    let nil: std.json.Value = .Null
+    if jbool(node, "computed") {
+        let inner = jget(node, "object", nil)
+        if jtype(inner) == "MemberExpression" && !jbool(inner, "computed") {
+            let iobj = jget(inner, "object", nil)
+            let iprop = jget(inner, "property", nil)
+            if jtype(iobj) == "Identifier" && jstr(iobj, "name") == c.special.s && jtype(iprop) == "Identifier" {
+                let name = jstr(iprop, "name")
+                match find_state_array_idx(c, name) {
+                    .Some(idx) => return MemberRef { kind: MK_STATE_ARRAY, index: c.arrays[idx].base, extra: c.arrays[idx].len },
+                    .None => fail node_err(node, ErrorKind.Unsupported, "unknown state array \"${name}\""),
+                }
+            }
+        }
+        fail node_err(node, ErrorKind.Unsupported, "computed property access is not allowed in DSP code")
+    }
+    let obj = jget(node, "object", nil)
+    let prop_node = jget(node, "property", nil)
+    if jtype(obj) != "Identifier" {
+        fail node_err(node, ErrorKind.Unsupported, "unsupported property access in DSP code")
+    }
+    if jtype(prop_node) != "Identifier" {
+        fail node_err(prop_node, ErrorKind.Unsupported, "property name must be an identifier")
+    }
+    let obj_name = jstr(obj, "name")
+    let prop = jstr(prop_node, "name")
+    if obj_name == "Math" {
+        if prop == "PI" { return MemberRef { kind: MK_MATH_CONST, index: 0, extra: 0 } }
+        if prop == "E" { return MemberRef { kind: MK_MATH_CONST, index: 1, extra: 0 } }
+        fail node_err(prop_node, ErrorKind.Unsupported, "Math.${prop} must be called with arguments")
+    }
+    if c.mode == .Instrument && c.is_entry && obj_name == c.special.v {
+        match voice_field_id(prop) {
+            .Some(id) => return MemberRef { kind: MK_VOICE, index: id, extra: 0 },
+            .None => fail node_err(prop_node, ErrorKind.Unsupported, "unknown voice field v.${prop}"),
+        }
+    }
+    if c.mode == .Effect && c.is_entry && obj_name == c.special.ctx {
+        match ctx_field_id(prop) {
+            .Some(id) => return MemberRef { kind: MK_CTX, index: id, extra: 0 },
+            .None => fail node_err(prop_node, ErrorKind.Unsupported, "unknown context field ctx.${prop}"),
+        }
+    }
+    if c.special.p != "" && obj_name == c.special.p {
+        match find_param(c, prop) {
+            .Some(idx) => return MemberRef { kind: MK_PARAM, index: idx, extra: 0 },
+            .None => fail node_err(prop_node, ErrorKind.Unsupported, "unknown param \"${prop}\""),
+        }
+    }
+    if c.special.s != "" && obj_name == c.special.s {
+        match find_state(c, prop) {
+            .Some(idx) => return MemberRef { kind: MK_STATE, index: idx, extra: 0 },
+            .None => fail node_err(prop_node, ErrorKind.Unsupported, "unknown state \"${prop}\""),
+        }
+    }
+    if c.special.t != "" && obj_name == c.special.t {
+        match find_table(c, prop) {
+            .Some(idx) => return MemberRef { kind: MK_TABLE, index: idx, extra: 0 },
+            .None => fail node_err(prop_node, ErrorKind.Unsupported, "unknown table \"${prop}\""),
+        }
+    }
+    if c.special.d != "" && obj_name == c.special.d {
+        match find_delay(c, prop) {
+            .Some(idx) => return MemberRef { kind: MK_DELAY, index: idx, extra: 0 },
+            .None => fail node_err(prop_node, ErrorKind.Unsupported, "unknown delay \"${prop}\""),
+        }
+    }
+    if c_lookup(c, obj_name).is_some() {
+        fail node_err(node, ErrorKind.Unsupported, "cannot access properties of local \"${obj_name}\"")
+    }
+    fail node_err(node, ErrorKind.Unsupported, "unknown object \"${obj_name}\" in property access")
+}
+
+priv fn emit_binary_op(mut c: Compiler, node: std.json.Value, op: str) fails { Error } {
+    if op == "+" { c_emit(mut c, node, Op.Add)? }
+    else if op == "-" { c_emit(mut c, node, Op.Sub)? }
+    else if op == "*" { c_emit(mut c, node, Op.Mul)? }
+    else if op == "/" { c_emit(mut c, node, Op.Div)? }
+    else if op == "%" { c_emit(mut c, node, Op.Mod)? }
+    else if op == "**" { c_emit(mut c, node, Op.Pow)? }
+    else { fail node_err(node, ErrorKind.Unsupported, "unsupported operator ${op} in DSP code") }
+}
+
+priv fn c_stmt(mut c: Compiler, node: std.json.Value) fails { Error } {
+    let nil: std.json.Value = .Null
+    let ty = jtype(node)
+    if ty == "" || ty == "EmptyStatement" { return }
+    if ty == "BlockStatement" {
+        c_push_scope(mut c)
+        let body = jget(node, "body", nil)
+        for i in 0..jlist_len(body) {
+            c_stmt(mut c, jat(body, i, nil))?
+        }
+        c_pop_scope(mut c)
+        return
+    }
+    if ty == "VariableDeclaration" {
+        let kind = jstr(node, "kind")
+        if kind != "const" && kind != "let" {
+            fail node_err(node, ErrorKind.Unsupported, "only const and let declarations are allowed in DSP code")
+        }
+        let decls = jget(node, "declarations", nil)
+        for i in 0..jlist_len(decls) {
+            let d = jat(decls, i, nil)
+            let id = jget(d, "id", nil)
+            if jtype(id) != "Identifier" {
+                fail node_err(d, ErrorKind.Unsupported, "declaration must bind a plain identifier")
+            }
+            let name = jstr(id, "name")
+            let init = jget(d, "init", nil)
+            if jtype(init) == "" {
+                fail node_err(d, ErrorKind.Unsupported, "local \"${name}\" needs an initializer")
+            }
+            c_expr(mut c, init)?
+            let slot = c_new_local(mut c, id, name, kind == "let", false)?
+            c_emit(mut c, d, Op.StoreLocal(slot))?
+        }
+        return
+    }
+    if ty == "ExpressionStatement" {
+        let e = jget(node, "expression", nil)
+        let ety = jtype(e)
+        if ety == "AssignmentExpression" {
+            c_assign(mut c, e, false)?
+            return
+        }
+        if ety == "UpdateExpression" {
+            c_update(mut c, e, false)?
+            return
+        }
+        if ety == "CallExpression" {
+            c_expr(mut c, e)?
+            c_emit(mut c, e, Op.Pop)?
+            return
+        }
+        fail node_err(e, ErrorKind.Unsupported, "unsupported expression statement (${ety})")
+    }
+    if ty == "IfStatement" {
+        c_expr(mut c, jget(node, "test", nil))?
+        let jump_else = c_current(c)
+        c_emit(mut c, node, Op.JumpIfFalse(0))?
+        c_stmt(mut c, jget(node, "consequent", nil))?
+        let alt = jget(node, "alternate", nil)
+        if jtype(alt) != "" {
+            let jump_end = c_current(c)
+            c_emit(mut c, node, Op.Jump(0))?
+            c_patch(mut c, jump_else, Op.JumpIfFalse(c_current(c)))
+            c_stmt(mut c, alt)?
+            c_patch(mut c, jump_end, Op.Jump(c_current(c)))
+        } else {
+            c_patch(mut c, jump_else, Op.JumpIfFalse(c_current(c)))
+        }
+        return
+    }
+    if ty == "ForStatement" {
+        let info = normalize_loop(node)?
+        c_push_scope(mut c)
+        c_emit(mut c, node, Op.Const(info.start))?
+        let slot = c_new_local(mut c, node, info.var, true, true)?
+        c_emit(mut c, node, Op.StoreLocal(slot))?
+        let check = c_current(c)
+        c_emit(mut c, node, Op.LoadLocal(slot))?
+        c_emit(mut c, node, Op.Const(info.end))?
+        c_emit(mut c, node, Op.Lt)?
+        let exit_jump = c_current(c)
+        c_emit(mut c, node, Op.JumpIfFalse(0))?
+        c_stmt(mut c, jget(node, "body", nil))?
+        c_emit(mut c, node, Op.LoadLocal(slot))?
+        c_emit(mut c, node, Op.Const(1.0))?
+        c_emit(mut c, node, Op.Add)?
+        c_emit(mut c, node, Op.StoreLocal(slot))?
+        c_emit(mut c, node, Op.Jump(check))?
+        c_patch(mut c, exit_jump, Op.JumpIfFalse(c_current(c)))
+        c_pop_scope(mut c)
+        return
+    }
+    if ty == "ReturnStatement" {
+        let arg = jget(node, "argument", nil)
+        if jtype(arg) == "" {
+            fail node_err(node, ErrorKind.Unsupported, "return needs a numeric expression")
+        }
+        if c.is_entry && c.mode == .Effect {
+            if jtype(arg) != "ArrayExpression" || jlist_len(jget(arg, "elements", nil)) != 2 {
+                fail node_err(arg, ErrorKind.Unsupported, "process must return [outL, outR]")
+            }
+            let elems = jget(arg, "elements", nil)
+            c_expr(mut c, jat(elems, 0, nil))?
+            c_expr(mut c, jat(elems, 1, nil))?
+            c_emit(mut c, node, Op.ReturnPair)?
+            return
+        }
+        if c.is_entry && c.mode == .Instrument && jtype(arg) == "ArrayExpression" {
+            let elems = jget(arg, "elements", nil)
+            if jlist_len(elems) != 2 {
+                fail node_err(arg, ErrorKind.Unsupported, "stereo voice must return [outL, outR]")
+            }
+            c_expr(mut c, jat(elems, 0, nil))?
+            c_expr(mut c, jat(elems, 1, nil))?
+            c_emit(mut c, node, Op.ReturnPair)?
+            return
+        }
+        c_expr(mut c, arg)?
+        c_emit(mut c, node, Op.Return)?
+        return
+    }
+    if ty == "FunctionDeclaration" {
+        fail node_err(node, ErrorKind.Unsupported, "nested functions are not allowed in DSP code")
+    }
+    if ty == "WhileStatement" || ty == "DoWhileStatement" {
+        fail node_err(node, ErrorKind.Unsupported, "while loops are not allowed in DSP code")
+    }
+    if ty == "SwitchStatement" {
+        fail node_err(node, ErrorKind.Unsupported, "switch is not allowed in DSP code")
+    }
+    if ty == "BreakStatement" || ty == "ContinueStatement" {
+        fail node_err(node, ErrorKind.Unsupported, "break/continue is not allowed in DSP code")
+    }
+    if ty == "ThrowStatement" || ty == "TryStatement" {
+        fail node_err(node, ErrorKind.Unsupported, "exceptions are not allowed in DSP code")
+    }
+    fail node_err(node, ErrorKind.Unsupported, "unsupported statement (${ty})")
+}
+
+priv fn c_assign(mut c: Compiler, node: std.json.Value, want_value: bool) fails { Error } {
+    let nil: std.json.Value = .Null
+    let op = jstr(node, "operator")
+    if op != "=" && op != "+=" && op != "-=" && op != "*=" && op != "/=" && op != "%=" && op != "**=" {
+        fail node_err(node, ErrorKind.Unsupported, "unsupported assignment operator ${op}")
+    }
+    let left = jget(node, "left", nil)
+    let right = jget(node, "right", nil)
+    let lty = jtype(left)
+    if lty == "Identifier" {
+        let name = jstr(left, "name")
+        match c_lookup(c, name) {
+            .Some(local) => {
+                if !local.mutable {
+                    fail node_err(left, ErrorKind.Unsupported, "cannot assign to const \"${name}\"")
+                }
+                if local.loop_var {
+                    fail node_err(left, ErrorKind.Unsupported, "for loop counter \"${name}\" cannot be assigned inside the loop body")
+                }
+                if op == "=" {
+                    c_expr(mut c, right)?
+                } else {
+                    c_emit(mut c, left, Op.LoadLocal(local.slot))?
+                    c_expr(mut c, right)?
+                    let base = op[0..op.len() - 1]
+                    emit_binary_op(mut c, node, base)?
+                }
+                c_emit(mut c, node, Op.StoreLocal(local.slot))?
+                if want_value { c_emit(mut c, node, Op.LoadLocal(local.slot))? }
+                return
+            },
+            .None => {
+                if c_is_special_name(c, name) {
+                    fail node_err(left, ErrorKind.Unsupported, "cannot assign to \"${name}\"")
+                }
+                fail node_err(left, ErrorKind.Unsupported, "unknown variable \"${name}\"")
+            },
+        }
+    }
+    if lty == "MemberExpression" {
+        let ref = classify_member(c, left)?
+        if ref.kind == MK_STATE_ARRAY {
+            let prop = jget(left, "property", nil)
+            let idx_slot = c_new_temp(mut c, left)?
+            c_expr(mut c, prop)?
+            c_emit(mut c, left, Op.StoreLocal(idx_slot))?
+            if op == "=" {
+                let val_slot = c_new_temp(mut c, left)?
+                c_expr(mut c, right)?
+                c_emit(mut c, node, Op.StoreLocal(val_slot))?
+                c_emit(mut c, node, Op.LoadLocal(idx_slot))?
+                c_emit(mut c, node, Op.LoadLocal(val_slot))?
+                c_emit(mut c, node, Op.StoreStateAt(ref.index, ref.extra))?
+                if want_value { c_emit(mut c, node, Op.LoadLocal(val_slot))? }
+            } else {
+                let val_slot = c_new_temp(mut c, left)?
+                c_emit(mut c, left, Op.LoadLocal(idx_slot))?
+                c_emit(mut c, left, Op.LoadStateAt(ref.index, ref.extra))?
+                c_expr(mut c, right)?
+                let base = op[0..op.len() - 1]
+                emit_binary_op(mut c, node, base)?
+                c_emit(mut c, node, Op.StoreLocal(val_slot))?
+                c_emit(mut c, node, Op.LoadLocal(idx_slot))?
+                c_emit(mut c, node, Op.LoadLocal(val_slot))?
+                c_emit(mut c, node, Op.StoreStateAt(ref.index, ref.extra))?
+                if want_value { c_emit(mut c, node, Op.LoadLocal(val_slot))? }
+            }
+            return
+        }
+        if ref.kind == MK_STATE {
+            if op == "=" {
+                c_expr(mut c, right)?
+            } else {
+                c_emit(mut c, left, Op.LoadState(ref.index))?
+                c_expr(mut c, right)?
+                let base = op[0..op.len() - 1]
+                emit_binary_op(mut c, node, base)?
+            }
+            c_emit(mut c, node, Op.StoreState(ref.index))?
+            if want_value { c_emit(mut c, node, Op.LoadState(ref.index))? }
+            return
+        }
+        if ref.kind == MK_PARAM {
+            fail node_err(node, ErrorKind.Unsupported, "cannot assign to param")
+        }
+        if ref.kind == MK_VOICE || ref.kind == MK_CTX {
+            fail node_err(left, ErrorKind.Unsupported, "only state properties (s.<name>) and local variables are assignable")
+        }
+        fail node_err(left, ErrorKind.Unsupported, "unsupported assignment target")
+    }
+    fail node_err(left, ErrorKind.Unsupported, "unsupported assignment target")
+}
+
+priv fn c_update(mut c: Compiler, node: std.json.Value, want_value: bool) fails { Error } {
+    let nil: std.json.Value = .Null
+    let arg = jget(node, "argument", nil)
+    let prefix = jbool(node, "prefix")
+    let delta: f64 = if jstr(node, "operator") == "++" { 1.0 } else { -1.0 }
+    if jstr(node, "operator") != "++" && jstr(node, "operator") != "--" {
+        fail node_err(node, ErrorKind.Unsupported, "unsupported ++/-- operator")
+    }
+    let aty = jtype(arg)
+    if aty == "Identifier" {
+        let name = jstr(arg, "name")
+        match c_lookup(c, name) {
+            .Some(local) => {
+                if !local.mutable {
+                    fail node_err(arg, ErrorKind.Unsupported, "cannot modify const \"${name}\"")
+                }
+                if local.loop_var {
+                    fail node_err(arg, ErrorKind.Unsupported, "for loop counters cannot be modified inside the loop body")
+                }
+                if !want_value {
+                    c_emit(mut c, node, Op.LoadLocal(local.slot))?
+                    c_emit(mut c, node, Op.Const(delta))?
+                    c_emit(mut c, node, Op.Add)?
+                    c_emit(mut c, node, Op.StoreLocal(local.slot))?
+                    return
+                }
+                if prefix {
+                    c_emit(mut c, node, Op.LoadLocal(local.slot))?
+                    c_emit(mut c, node, Op.Const(delta))?
+                    c_emit(mut c, node, Op.Add)?
+                    c_emit(mut c, node, Op.Dup)?
+                    c_emit(mut c, node, Op.StoreLocal(local.slot))?
+                } else {
+                    c_emit(mut c, node, Op.LoadLocal(local.slot))?
+                    c_emit(mut c, node, Op.LoadLocal(local.slot))?
+                    c_emit(mut c, node, Op.Const(delta))?
+                    c_emit(mut c, node, Op.Add)?
+                    c_emit(mut c, node, Op.StoreLocal(local.slot))?
+                }
+                return
+            },
+            .None => fail node_err(arg, ErrorKind.Unsupported, "unknown variable \"${name}\""),
+        }
+    }
+    if aty == "MemberExpression" {
+        let ref = classify_member(c, arg)?
+        if ref.kind == MK_STATE {
+            if !want_value {
+                c_emit(mut c, node, Op.LoadState(ref.index))?
+                c_emit(mut c, node, Op.Const(delta))?
+                c_emit(mut c, node, Op.Add)?
+                c_emit(mut c, node, Op.StoreState(ref.index))?
+                return
+            }
+            if prefix {
+                c_emit(mut c, node, Op.LoadState(ref.index))?
+                c_emit(mut c, node, Op.Const(delta))?
+                c_emit(mut c, node, Op.Add)?
+                c_emit(mut c, node, Op.Dup)?
+                c_emit(mut c, node, Op.StoreState(ref.index))?
+            } else {
+                c_emit(mut c, node, Op.LoadState(ref.index))?
+                c_emit(mut c, node, Op.LoadState(ref.index))?
+                c_emit(mut c, node, Op.Const(delta))?
+                c_emit(mut c, node, Op.Add)?
+                c_emit(mut c, node, Op.StoreState(ref.index))?
+            }
+            return
+        }
+        if ref.kind == MK_STATE_ARRAY {
+            let prop = jget(arg, "property", nil)
+            let idx_slot = c_new_temp(mut c, arg)?
+            c_expr(mut c, prop)?
+            c_emit(mut c, arg, Op.StoreLocal(idx_slot))?
+            let old_slot = c_new_temp(mut c, arg)?
+            let new_slot = c_new_temp(mut c, arg)?
+            c_emit(mut c, arg, Op.LoadLocal(idx_slot))?
+            c_emit(mut c, arg, Op.LoadStateAt(ref.index, ref.extra))?
+            c_emit(mut c, arg, Op.StoreLocal(old_slot))?
+            c_emit(mut c, arg, Op.LoadLocal(old_slot))?
+            c_emit(mut c, arg, Op.Const(delta))?
+            c_emit(mut c, arg, Op.Add)?
+            c_emit(mut c, arg, Op.StoreLocal(new_slot))?
+            c_emit(mut c, arg, Op.LoadLocal(idx_slot))?
+            c_emit(mut c, arg, Op.LoadLocal(new_slot))?
+            c_emit(mut c, arg, Op.StoreStateAt(ref.index, ref.extra))?
+            if want_value {
+                c_emit(mut c, arg, Op.LoadLocal(if prefix { new_slot } else { old_slot }))?
+            }
+            return
+        }
+        fail node_err(arg, ErrorKind.Unsupported, "only state properties (s.<name>) can be incremented")
+    }
+    fail node_err(node, ErrorKind.Unsupported, "unsupported ++/-- target")
+}
+
+priv fn c_expr(mut c: Compiler, node: std.json.Value) fails { Error } {
+    let nil: std.json.Value = .Null
+    let ty = jtype(node)
+    if ty == "Literal" {
+        let v = jget(node, "value", nil)
+        match v {
+            .Number { .. } => {
+                let x = jnum(v)
+                if !std.f64.is_finite(x) { fail node_err(node, ErrorKind.Unsupported, "numeric literal must be finite") }
+                c_emit(mut c, node, Op.Const(x))?
+                return
+            },
+            .Bool { value } => {
+                c_emit(mut c, node, Op.Const(if value { 1.0 } else { 0.0 }))?
+                return
+            },
+            .Str { .. } => fail node_err(node, ErrorKind.Unsupported, "strings are not allowed in DSP expressions"),
+            .Null | .List { .. } | .Object { .. } => fail node_err(node, ErrorKind.Unsupported, "unsupported literal in DSP code"),
+        }
+    }
+    if ty == "Identifier" {
+        let name = jstr(node, "name")
+        match c_lookup(c, name) {
+            .Some(local) => {
+                c_emit(mut c, node, Op.LoadLocal(local.slot))?
+                return
+            },
+            .None => {},
+        }
+        if c.mode == .Effect && c.is_entry && name == c.special.in_l {
+            c_emit(mut c, node, Op.LoadInL)?
+            return
+        }
+        if c.mode == .Effect && c.is_entry && name == c.special.in_r {
+            c_emit(mut c, node, Op.LoadInR)?
+            return
+        }
+        if c_is_special_name(c, name) {
+            fail node_err(node, ErrorKind.Unsupported, "\"${name}\" is a DSP object, not a number")
+        }
+        if name == "undefined" || name == "null" {
+            fail node_err(node, ErrorKind.Unsupported, "\"${name}\" is not allowed in DSP code")
+        }
+        fail node_err(node, ErrorKind.Unsupported, "unknown variable \"${name}\"")
+    }
+    if ty == "UnaryExpression" {
+        let op = jstr(node, "operator")
+        if op == "-" {
+            c_expr(mut c, jget(node, "argument", nil))?
+            c_emit(mut c, node, Op.Neg)?
+            return
+        }
+        if op == "+" {
+            c_expr(mut c, jget(node, "argument", nil))?
+            return
+        }
+        if op == "!" {
+            c_expr(mut c, jget(node, "argument", nil))?
+            c_emit(mut c, node, Op.Not)?
+            return
+        }
+        fail node_err(node, ErrorKind.Unsupported, "unsupported unary operator ${op} in DSP code")
+    }
+    if ty == "BinaryExpression" {
+        let op = jstr(node, "operator")
+        if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "**" {
+            c_expr(mut c, jget(node, "left", nil))?
+            c_expr(mut c, jget(node, "right", nil))?
+            emit_binary_op(mut c, node, op)?
+            return
+        }
+        if op == "<" || op == ">" || op == "<=" || op == ">=" || op == "==" || op == "===" || op == "!=" || op == "!==" {
+            c_expr(mut c, jget(node, "left", nil))?
+            c_expr(mut c, jget(node, "right", nil))?
+            if op == "<" { c_emit(mut c, node, Op.Lt)? }
+            else if op == ">" { c_emit(mut c, node, Op.Gt)? }
+            else if op == "<=" { c_emit(mut c, node, Op.Le)? }
+            else if op == ">=" { c_emit(mut c, node, Op.Ge)? }
+            else if op == "==" { c_emit(mut c, node, Op.Eq)? }
+            else if op == "===" { c_emit(mut c, node, Op.StrictEq)? }
+            else if op == "!=" { c_emit(mut c, node, Op.Ne)? }
+            else { c_emit(mut c, node, Op.StrictNe)? }
+            return
+        }
+        fail node_err(node, ErrorKind.Unsupported, "unsupported operator ${op} in DSP code")
+    }
+    if ty == "LogicalExpression" {
+        let op = jstr(node, "operator")
+        if op == "&&" {
+            c_expr(mut c, jget(node, "left", nil))?
+            let j1 = c_current(c)
+            c_emit(mut c, node, Op.JumpIfFalse(0))?
+            c_expr(mut c, jget(node, "right", nil))?
+            let j2 = c_current(c)
+            c_emit(mut c, node, Op.JumpIfFalse(0))?
+            c_emit(mut c, node, Op.Const(1.0))?
+            let jend = c_current(c)
+            c_emit(mut c, node, Op.Jump(0))?
+            let lfalse = c_current(c)
+            c_patch(mut c, j1, Op.JumpIfFalse(lfalse))
+            c_patch(mut c, j2, Op.JumpIfFalse(lfalse))
+            c_emit(mut c, node, Op.Const(0.0))?
+            c_patch(mut c, jend, Op.Jump(c_current(c)))
+            return
+        }
+        if op == "||" {
+            c_expr(mut c, jget(node, "left", nil))?
+            let j1 = c_current(c)
+            c_emit(mut c, node, Op.JumpIfTrue(0))?
+            c_expr(mut c, jget(node, "right", nil))?
+            let j2 = c_current(c)
+            c_emit(mut c, node, Op.JumpIfTrue(0))?
+            c_emit(mut c, node, Op.Const(0.0))?
+            let jend = c_current(c)
+            c_emit(mut c, node, Op.Jump(0))?
+            let ltrue = c_current(c)
+            c_patch(mut c, j1, Op.JumpIfTrue(ltrue))
+            c_patch(mut c, j2, Op.JumpIfTrue(ltrue))
+            c_emit(mut c, node, Op.Const(1.0))?
+            c_patch(mut c, jend, Op.Jump(c_current(c)))
+            return
+        }
+        fail node_err(node, ErrorKind.Unsupported, "operator \"${op}\" is not allowed in DSP code")
+    }
+    if ty == "ConditionalExpression" {
+        c_expr(mut c, jget(node, "test", nil))?
+        let jelse = c_current(c)
+        c_emit(mut c, node, Op.JumpIfFalse(0))?
+        c_expr(mut c, jget(node, "consequent", nil))?
+        let jend = c_current(c)
+        c_emit(mut c, node, Op.Jump(0))?
+        c_patch(mut c, jelse, Op.JumpIfFalse(c_current(c)))
+        c_expr(mut c, jget(node, "alternate", nil))?
+        c_patch(mut c, jend, Op.Jump(c_current(c)))
+        return
+    }
+    if ty == "MemberExpression" {
+        let ref = classify_member(c, node)?
+        if ref.kind == MK_STATE_ARRAY {
+            c_expr(mut c, jget(node, "property", nil))?
+            c_emit(mut c, node, Op.LoadStateAt(ref.index, ref.extra))?
+            return
+        }
+        if ref.kind == MK_MATH_CONST {
+            let v: f64 = if ref.index == 0 { 3.141592653589793 } else { 2.718281828459045 }
+            c_emit(mut c, node, Op.Const(v))?
+            return
+        }
+        if ref.kind == MK_PARAM { c_emit(mut c, node, Op.LoadParam(ref.index))?; return }
+        if ref.kind == MK_STATE { c_emit(mut c, node, Op.LoadState(ref.index))?; return }
+        if ref.kind == MK_VOICE { c_emit(mut c, node, Op.LoadVoice(ref.index))?; return }
+        if ref.kind == MK_CTX { c_emit(mut c, node, Op.LoadCtx(ref.index))?; return }
+        if ref.kind == MK_TABLE { fail node_err(node, ErrorKind.Unsupported, "tables cannot be read as values") }
+        if ref.kind == MK_DELAY { fail node_err(node, ErrorKind.Unsupported, "delay lines cannot be read as values") }
+        fail node_err(node, ErrorKind.Unsupported, "unsupported property access")
+    }
+    if ty == "CallExpression" {
+        if jbool(node, "optional") { fail node_err(node, ErrorKind.Unsupported, "optional calls are not allowed in DSP code") }
+        let args = jget(node, "arguments", nil)
+        for i in 0..jlist_len(args) {
+            if jtype(jat(args, i, nil)) == "SpreadElement" {
+                fail node_err(node, ErrorKind.Unsupported, "spread arguments are not allowed in DSP code")
+            }
+        }
+        let callee = jget(node, "callee", nil)
+        let cty = jtype(callee)
+        if cty == "MemberExpression" {
+            let obj = jget(callee, "object", nil)
+            let prop = jget(callee, "property", nil)
+            if jtype(obj) == "Identifier" && jstr(obj, "name") == "Math" && !jbool(callee, "computed") && jtype(prop) == "Identifier" {
+                let mname = jstr(prop, "name")
+                match math_id(mname) {
+                    .Some(id) => {
+                        if id == MATH_POW {
+                            if jlist_len(args) != 2 { fail node_err(node, ErrorKind.Unsupported, "Math.pow() expects 2 arguments: Math.pow(x, y)") }
+                            c_expr(mut c, jat(args, 0, nil))?
+                            c_expr(mut c, jat(args, 1, nil))?
+                            c_emit(mut c, node, Op.CallMath(id))?
+                        } else if id == MATH_MIN || id == MATH_MAX {
+                            if jlist_len(args) < 1 { fail node_err(node, ErrorKind.Unsupported, "Math.${mname}() needs at least one argument") }
+                            c_expr(mut c, jat(args, 0, nil))?
+                            for ai in 1..jlist_len(args) {
+                                c_expr(mut c, jat(args, ai, nil))?
+                                c_emit(mut c, node, Op.CallMath(id))?
+                            }
+                        } else {
+                            if jlist_len(args) != 1 { fail node_err(node, ErrorKind.Unsupported, "Math.${mname}() expects 1 argument") }
+                            c_expr(mut c, jat(args, 0, nil))?
+                            c_emit(mut c, node, Op.CallMath(id))?
+                        }
+                        return
+                    },
+                    .None => fail node_err(node, ErrorKind.Unsupported, "unsupported Math.${mname} in DSP code"),
+                }
+            }
+            if jtype(obj) == "Identifier" && jstr(obj, "name") == "console" {
+                fail node_err(node, ErrorKind.Unsupported, "console is not available in DSP code")
+            }
+            fail node_err(node, ErrorKind.Unsupported, "only Math.* and built-in DSP functions can be called with property syntax")
+        }
+        if cty != "Identifier" {
+            fail node_err(node, ErrorKind.Unsupported, "closures are not allowed in DSP code")
+        }
+        let name = jstr(callee, "name")
+        let argc = jlist_len(args)
+        if name == "fract" {
+            if argc != 1 { fail node_err(node, ErrorKind.Unsupported, "fract() expects 1 argument: fract(x)") }
+            c_expr(mut c, jat(args, 0, nil))?
+            c_emit(mut c, node, Op.CallBuiltin(BUILTIN_FRACT))?
+            return
+        }
+        if name == "clamp" {
+            if argc != 3 { fail node_err(node, ErrorKind.Unsupported, "clamp() expects 3 arguments: clamp(x, lo, hi)") }
+            c_expr(mut c, jat(args, 0, nil))?
+            c_expr(mut c, jat(args, 1, nil))?
+            c_expr(mut c, jat(args, 2, nil))?
+            c_emit(mut c, node, Op.CallBuiltin(BUILTIN_CLAMP))?
+            return
+        }
+        if name == "saw" || name == "square" || name == "tri" {
+            if argc != 2 { fail node_err(node, ErrorKind.Unsupported, "${name}() expects 2 arguments: ${name}(phase, dt)") }
+            c_expr(mut c, jat(args, 0, nil))?
+            c_expr(mut c, jat(args, 1, nil))?
+            let bid: u64 = if name == "saw" { BUILTIN_SAW } else if name == "square" { BUILTIN_SQUARE } else { BUILTIN_TRI }
+            c_emit(mut c, node, Op.CallBuiltin(bid))?
+            return
+        }
+        if name == "noise" || name == "whiteNoise" {
+            if argc != 0 { fail node_err(node, ErrorKind.Unsupported, "${name}() expects 0 arguments") }
+            if !c.is_entry { fail node_err(node, ErrorKind.Unsupported, "${name}() is only available in voice or process mode") }
+            c_emit(mut c, node, Op.CallBuiltin(if name == "whiteNoise" { BUILTIN_WHITE_NOISE } else { BUILTIN_NOISE }))?
+            return
+        }
+        if name == "adsr" || name == "expAdsr" {
+            if argc != 5 { fail node_err(node, ErrorKind.Unsupported, "${name}() expects 5 arguments: ${name}(v, attackS, decayS, sustain, releaseS) in voice mode") }
+            if !(c.is_entry && c.mode == .Instrument) {
+                fail node_err(node, ErrorKind.Unsupported, "${name}() is only available in voice mode")
+            }
+            let first = jat(args, 0, nil)
+            if jtype(first) != "Identifier" || jstr(first, "name") != c.special.v {
+                fail node_err(first, ErrorKind.Unsupported, "${name}() first argument must be v")
+            }
+            c_expr(mut c, jat(args, 1, nil))?
+            c_expr(mut c, jat(args, 2, nil))?
+            c_expr(mut c, jat(args, 3, nil))?
+            c_expr(mut c, jat(args, 4, nil))?
+            c_emit(mut c, node, Op.CallBuiltin(if name == "adsr" { BUILTIN_ADSR } else { BUILTIN_EXP_ADSR }))?
+            return
+        }
+        if name == "pinkNoise" {
+            if argc != 0 { fail node_err(node, ErrorKind.Unsupported, "pinkNoise() expects 0 arguments") }
+            if !c.is_entry { fail node_err(node, ErrorKind.Unsupported, "pinkNoise() is only available in voice or process mode") }
+            c_emit(mut c, node, Op.CallBuiltin(BUILTIN_PINK_NOISE))?
+            return
+        }
+        if name == "readDelay" || name == "writeDelay" {
+            if argc != 2 { fail node_err(node, ErrorKind.Unsupported, "${name}() expects 2 arguments") }
+            if !c.is_entry { fail node_err(node, ErrorKind.Unsupported, "${name}() is only available in voice or process mode") }
+            let darg = jat(args, 0, nil)
+            if jtype(darg) != "MemberExpression" || jbool(darg, "computed") || jtype(jget(darg, "object", nil)) != "Identifier" || jstr(jget(darg, "object", nil), "name") != c.special.d || jtype(jget(darg, "property", nil)) != "Identifier" {
+                fail node_err(darg, ErrorKind.Unsupported, "delay argument must be d.<delayName>")
+            }
+            let dname = jstr(jget(darg, "property", nil), "name")
+            match find_delay(c, dname) {
+                .Some(idx) => {
+                    c_expr(mut c, jat(args, 1, nil))?
+                    if name == "readDelay" { c_emit(mut c, node, Op.ReadDelay(idx))? }
+                    else { c_emit(mut c, node, Op.WriteDelay(idx))? }
+                    return
+                },
+                .None => fail node_err(darg, ErrorKind.Unsupported, "unknown delay \"${dname}\""),
+            }
+        }
+        if name == "readTable" || name == "readTable2D" {
+            let is2d = name == "readTable2D"
+            let want_read: u64 = if is2d { 3 } else { 2 }
+            if argc != want_read {
+                fail node_err(node, ErrorKind.Unsupported, "${name}() expects ${want_read} arguments")
+            }
+            if !c.is_entry { fail node_err(node, ErrorKind.Unsupported, "${name}() is only available in voice or process mode") }
+            let targ = jat(args, 0, nil)
+            if c.special.t == "" {
+                fail node_err(targ, ErrorKind.Unsupported, "${name}() needs the table parameter")
+            }
+            if jtype(targ) != "MemberExpression" || jbool(targ, "computed") || jtype(jget(targ, "object", nil)) != "Identifier" || jstr(jget(targ, "object", nil), "name") != c.special.t || jtype(jget(targ, "property", nil)) != "Identifier" {
+                fail node_err(targ, ErrorKind.Unsupported, "table argument must be t.<tableName>")
+            }
+            let tname = jstr(jget(targ, "property", nil), "name")
+            match find_table(c, tname) {
+                .Some(idx) => {
+                    if is2d {
+                        c_expr(mut c, jat(args, 1, nil))?
+                        c_expr(mut c, jat(args, 2, nil))?
+                        c_emit(mut c, node, Op.ReadTable2D(idx))?
+                    } else {
+                        c_expr(mut c, jat(args, 1, nil))?
+                        c_emit(mut c, node, Op.ReadTable(idx))?
+                    }
+                    return
+                },
+                .None => fail node_err(targ, ErrorKind.Unsupported, "unknown table \"${tname}\""),
+            }
+        }
+        match helper_index(c.helpers, name) {
+            .Some(idx) => {
+                let want = c.helpers[idx].params.len()
+                if argc != want {
+                    fail node_err(node, ErrorKind.Unsupported, "${name}() expects ${want} arguments")
+                }
+                for ai in 0..argc {
+                    c_expr(mut c, jat(args, ai, nil))?
+                }
+                c_emit(mut c, node, Op.CallHelper(idx))?
+                return
+            },
+            .None => {},
+        }
+        match model_id(name) {
+            .Some(mid) => {
+                let want = model_arity(name)
+                if argc != want {
+                    fail node_err(node, ErrorKind.Unsupported, "${name}() expects ${want} arguments: see lab for ${name} parameters")
+                }
+                if !c.is_entry {
+                    fail node_err(node, ErrorKind.Unsupported, "${name} requires voice or process state")
+                }
+                let darg = jat(args, 0, nil)
+                if jtype(darg) != "MemberExpression" || jbool(darg, "computed") || jtype(jget(darg, "object", nil)) != "Identifier" || jtype(jget(darg, "property", nil)) != "Identifier" {
+                    fail node_err(darg, ErrorKind.Unsupported, "delay argument must be d.<delayName>")
+                }
+                if jstr(jget(darg, "object", nil), "name") != c.special.d {
+                    fail node_err(darg, ErrorKind.Unsupported, "delay argument must reference the d parameter")
+                }
+                let dname = jstr(jget(darg, "property", nil), "name")
+                let didx: u64 = 0
+                match find_delay(c, dname) {
+                    .Some(idx) => { didx = idx },
+                    .None => fail node_err(darg, ErrorKind.Unsupported, "unknown delay \"${dname}\"")
+                }
+                let min = model_min_delay(name)
+                if c.delays[didx].max_samples < min {
+                    fail node_err(node, ErrorKind.Unsupported, "${name} needs a delay line of at least ${min} samples")
+                }
+                for ai in 1..argc {
+                    c_expr(mut c, jat(args, ai, nil))?
+                }
+                c_emit(mut c, node, Op.CallModel(mid, didx))?
+                return
+            },
+            .None => {},
+        }
+        fail node_err(node, ErrorKind.Unsupported, "unknown function \"${name}\"")
+    }
+    if ty == "AssignmentExpression" {
+        c_assign(mut c, node, true)?
+        return
+    }
+    if ty == "UpdateExpression" {
+        c_update(mut c, node, true)?
+        return
+    }
+    if ty == "ArrayExpression" {
+        fail node_err(node, ErrorKind.Unsupported, "arrays are not allowed in DSP expressions")
+    }
+    if ty == "ObjectExpression" {
+        fail node_err(node, ErrorKind.Unsupported, "objects cannot be created in DSP code")
+    }
+    if ty == "ArrowFunctionExpression" || ty == "FunctionExpression" {
+        fail node_err(node, ErrorKind.Unsupported, "closures are not allowed in DSP code")
+    }
+    if ty == "TemplateLiteral" {
+        fail node_err(node, ErrorKind.Unsupported, "template strings are not allowed in DSP code")
+    }
+    if ty == "SequenceExpression" {
+        fail node_err(node, ErrorKind.Unsupported, "comma expressions are not allowed in DSP code")
+    }
+    if ty == "NewExpression" || ty == "ThisExpression" || ty == "ClassExpression" {
+        fail node_err(node, ErrorKind.Unsupported, "${ty} is not allowed in DSP code")
+    }
+    fail node_err(node, ErrorKind.Unsupported, "unsupported expression (${ty}) in DSP code")
+}
+
+priv const BIN_ADD: u64 = 0
+priv const BIN_SUB: u64 = 1
+priv const BIN_MUL: u64 = 2
+priv const BIN_DIV: u64 = 3
+priv const BIN_MOD: u64 = 4
+priv const BIN_POW: u64 = 5
+priv const BIN_LT: u64 = 6
+priv const BIN_LE: u64 = 7
+priv const BIN_GT: u64 = 8
+priv const BIN_GE: u64 = 9
+priv const BIN_EQ: u64 = 10
+priv const BIN_NE: u64 = 11
+priv const BIN_STRICT_EQ: u64 = 12
+priv const BIN_STRICT_NE: u64 = 13
+
+@inline(always)
+priv fn bin_apply(op: u64, a: f64, b: f64) -> f64 {
+    if op == BIN_ADD { return a + b }
+    if op == BIN_SUB { return a - b }
+    if op == BIN_MUL { return a * b }
+    if op == BIN_DIV { return a / b }
+    if op == BIN_MOD { return js_rem(a, b) }
+    if op == BIN_POW { return js_pow(a, b) }
+    if op == BIN_LT { return if a < b { 1.0 } else { 0.0 } }
+    if op == BIN_LE { return if a <= b { 1.0 } else { 0.0 } }
+    if op == BIN_GT { return if a > b { 1.0 } else { 0.0 } }
+    if op == BIN_GE { return if a >= b { 1.0 } else { 0.0 } }
+    if op == BIN_EQ { return if a == b { 1.0 } else { 0.0 } }
+    if op == BIN_NE { return if a != b { 1.0 } else { 0.0 } }
+    if op == BIN_STRICT_EQ { return if a == b { 1.0 } else { 0.0 } }
+    if op == BIN_STRICT_NE { return if a != b { 1.0 } else { 0.0 } }
+    0.0
+}
+
+priv fn const_of(op: Op) -> Option<f64> {
+    match op {
+        .Const(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+priv fn bin_id_of(op: Op) -> Option<u64> {
+    match op {
+        .Add => .Some(BIN_ADD),
+        .Sub => .Some(BIN_SUB),
+        .Mul => .Some(BIN_MUL),
+        .Div => .Some(BIN_DIV),
+        .Mod => .Some(BIN_MOD),
+        .Pow => .Some(BIN_POW),
+        .Lt => .Some(BIN_LT),
+        .Le => .Some(BIN_LE),
+        .Gt => .Some(BIN_GT),
+        .Ge => .Some(BIN_GE),
+        .Eq => .Some(BIN_EQ),
+        .Ne => .Some(BIN_NE),
+        .StrictEq => .Some(BIN_STRICT_EQ),
+        .StrictNe => .Some(BIN_STRICT_NE),
+        _ => .None,
+    }
+}
+
+priv fn load_spec_of(op: Op) -> Option<u64> {
+    match op {
+        .LoadLocal(s) => .Some(s),
+        .LoadState(s) => .Some((1u64 << 56) | s),
+        .LoadParam(s) => .Some((2u64 << 56) | s),
+        .LoadVoice(s) => .Some((3u64 << 56) | s),
+        .LoadCtx(s) => .Some((4u64 << 56) | s),
+        .LoadInL => .Some(5u64 << 56),
+        .LoadInR => .Some(6u64 << 56),
+        _ => .None,
+    }
+}
+
+priv fn peephole(code: Vec<Op>) -> Vec<Op> {
+    let n = code.len()
+    let targets: Vec<bool> = Vec.filled<bool>(n + 1, false)
+    for i in 0..n {
+        match code[i] {
+            .Jump(t) => { if t <= n { targets[t] = true } },
+            .JumpIfFalse(t) => { if t <= n { targets[t] = true } },
+            .JumpIfTrue(t) => { if t <= n { targets[t] = true } },
+            _ => {},
+        }
+    }
+    let out: Vec<Op> = Vec.with_capacity<Op>(n)
+    let remap: Vec<u64> = Vec.filled<u64>(n + 1, 0)
+    let patches: Vec<(u64, u64, u64)> = []
+    let i: u64 = 0
+    while i < n {
+        remap[i] = out.len()
+        if i + 2 < n && !targets[i + 1] && !targets[i + 2] {
+            let c0 = const_of(code[i])
+            let c1 = const_of(code[i + 1])
+            let l0 = load_spec_of(code[i])
+            let l1 = load_spec_of(code[i + 1])
+            let bop = bin_id_of(code[i + 2])
+            if c0 is .Some(ca) {
+                if c1 is .Some(cb) {
+                    if bop is .Some(opid) {
+                        let at = out.len()
+                        out.push(Op.Const(bin_apply(opid, ca, cb)))
+                        remap[i + 1] = at
+                        remap[i + 2] = at
+                        i += 3
+                        continue
+                    }
+                }
+            }
+            if c0 is .Some(ca) {
+                if l1 is .Some(sb) {
+                    if bop is .Some(opid) {
+                        if opid == BIN_MUL || opid == BIN_ADD {
+                            let at = out.len()
+                            out.push(Op.LoadConstOp((opid << 60) | sb, ca))
+                            remap[i + 1] = at
+                            remap[i + 2] = at
+                            i += 3
+                            continue
+                        }
+                    }
+                }
+            }
+            if l0 is .Some(sa) {
+                if l1 is .Some(sb) {
+                    if bop is .Some(opid) {
+                        let at = out.len()
+                        out.push(Op.BinLoads((opid << 60) | sa, sb))
+                        remap[i + 1] = at
+                        remap[i + 2] = at
+                        i += 3
+                        continue
+                    }
+                }
+            }
+            if l0 is .Some(sa) {
+                if c1 is .Some(cb) {
+                    if bop is .Some(opid) {
+                        let at = out.len()
+                        out.push(Op.LoadConstOp((opid << 60) | sa, cb))
+                        remap[i + 1] = at
+                        remap[i + 2] = at
+                        i += 3
+                        continue
+                    }
+                }
+            }
+        }
+        if i + 1 < n && !targets[i + 1] {
+            let c0 = const_of(code[i])
+            if c0 is .Some(ca) {
+                if code[i + 1] is .Neg {
+                    let at = out.len()
+                    out.push(Op.Const(-ca))
+                    remap[i + 1] = at
+                    i += 2
+                    continue
+                }
+                if code[i + 1] is .Not {
+                    let at = out.len()
+                    out.push(Op.Const(if ca == 0.0 { 1.0 } else { 0.0 }))
+                    remap[i + 1] = at
+                    i += 2
+                    continue
+                }
+                let bop = bin_id_of(code[i + 1])
+                if bop is .Some(opid) {
+                    let at = out.len()
+                    out.push(Op.TopConstOp(ca, opid))
+                    remap[i + 1] = at
+                    i += 2
+                    continue
+                }
+            }
+        }
+        let at = out.len()
+        let cur = code[i]
+        out.push(cur)
+        match cur {
+            .Jump(t) => { patches.push((at, 0, t)) },
+            .JumpIfFalse(t) => { patches.push((at, 1, t)) },
+            .JumpIfTrue(t) => { patches.push((at, 2, t)) },
+            _ => {},
+        }
+        i += 1
+    }
+    remap[n] = out.len()
+    for k in 0..patches.len() {
+        let pair = patches[k]
+        let at = pair.0
+        let kind = pair.1
+        let old = pair.2
+        let nt = remap[old]
+        if kind == 0 { out[at] = Op.Jump(nt) }
+        else if kind == 1 { out[at] = Op.JumpIfFalse(nt) }
+        else { out[at] = Op.JumpIfTrue(nt) }
+    }
+    out
+}
+
+priv fn compile_function(
+    f: FnDecl,
+    is_entry: bool,
+    mode: Mode,
+    helpers: Vec<FnDecl>,
+    params: Vec<ParamSpec>,
+    state: Vec<StateSpec>,
+    arrays: Vec<StateArray>,
+    delays: Vec<DelaySpec>,
+    tables: Vec<TableSpec>,
+) -> FunctionIr fails { Error } {
+    let nil: std.json.Value = .Null
+    let sp = empty_special()
+    if is_entry {
+        if mode == .Instrument {
+            sp.v = f.params[0].clone()
+            sp.p = f.params[1].clone()
+            sp.s = f.params[2].clone()
+            sp.d = f.params[3].clone()
+            if f.params.len() == 5 { sp.t = f.params[4].clone() }
+        } else {
+            sp.in_l = f.params[0].clone()
+            sp.in_r = f.params[1].clone()
+            sp.p = f.params[2].clone()
+            sp.s = f.params[3].clone()
+            sp.d = f.params[4].clone()
+            sp.ctx = f.params[5].clone()
+            if f.params.len() == 7 { sp.t = f.params[6].clone() }
+        }
+    }
+    let c = Compiler {
+        mode: mode,
+        is_entry: is_entry,
+        helpers: helpers.clone(),
+        params: params.clone(),
+        state: state.clone(),
+        arrays: arrays.clone(),
+        delays: delays.clone(),
+        tables: tables.clone(),
+        special: sp,
+        locals: [],
+        scope_marks: [],
+        local_count: 0,
+        code: [],
+    }
+    if !is_entry {
+        for i in 0..f.params.len() {
+            if c.local_count >= MAX_LOCALS { fail mk_err(ErrorKind.Limit, 1, 1, "DSP function exceeds local slot limit") }
+            c.locals.push(LocalBinding { name: f.params[i].clone(), slot: i, mutable: true, loop_var: false })
+            c.local_count += 1
+        }
+    }
+    let body = jget(f.body, "body", nil)
+    for i in 0..jlist_len(body) {
+        c_stmt(mut c, jat(body, i, nil))?
+    }
+    if is_entry && mode == .Effect {
+        c_emit_raw(mut c, Op.Const(0.0))
+        c_emit_raw(mut c, Op.Const(0.0))
+        c_emit_raw(mut c, Op.ReturnPair)
+    } else {
+        c_emit_raw(mut c, Op.Const(0.0))
+        c_emit_raw(mut c, Op.Return)
+    }
+    FunctionIr {
+        name: f.name.clone(),
+        param_count: if is_entry { 0 } else { f.params.len() },
+        local_count: c.local_count,
+        code: peephole(c.code),
+    }
+}

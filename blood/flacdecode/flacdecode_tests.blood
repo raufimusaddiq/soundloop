@@ -1,0 +1,589 @@
+namespace flacdecode_tests
+
+priv struct BitOut {
+    bytes: std.bytes.Bytes,
+    acc: u64,
+    used: u64,
+}
+
+priv fn bw_new(cap: u64) -> BitOut {
+    BitOut { bytes: std.bytes.Bytes.with_capacity(cap), acc: 0u64, used: 0u64 }
+}
+
+priv fn bw_bits(mut w: BitOut, n: u64, v: u64) {
+    if n == 0u64 { return }
+    let mask: u64 = (1u64 << n) - 1u64
+    w.acc = (w.acc << n) | (v & mask)
+    w.used += n
+    while w.used >= 8u64 {
+        w.used -= 8u64
+        w.bytes.push_byte(((w.acc >> w.used) & 255u64).to_u8())
+    }
+    w.acc = if w.used == 0u64 { 0u64 } else { w.acc & ((1u64 << w.used) - 1u64) }
+}
+
+priv fn bw_signed(mut w: BitOut, n: u64, v: i64) {
+    let mask: u64 = (1u64 << n) - 1u64
+    let u: u64 = if v < 0i64 {
+        ((1u64 << n) - (0i64 - v).to_u64()) & mask
+    } else {
+        v.to_u64() & mask
+    }
+    bw_bits(mut w, n, u)
+}
+
+priv fn bw_unary(mut w: BitOut, zeros: u64) {
+    for _ in 0..zeros {
+        bw_bits(mut w, 1u64, 0u64)
+    }
+    bw_bits(mut w, 1u64, 1u64)
+}
+
+priv fn bw_align(mut w: BitOut) {
+    if w.used != 0u64 {
+        let pad: u64 = 8u64 - w.used
+        bw_bits(mut w, pad, 0u64)
+    }
+}
+
+priv fn bw_finish(move w: BitOut) -> Vec<u8> {
+    w.bytes.into_vec()
+}
+
+priv fn write_magic(mut w: BitOut) {
+    bw_bits(mut w, 8u64, 102u64)
+    bw_bits(mut w, 8u64, 76u64)
+    bw_bits(mut w, 8u64, 97u64)
+    bw_bits(mut w, 8u64, 67u64)
+}
+
+priv fn meta_header(mut w: BitOut, last: bool, kind: u8, len: u64) {
+    let h: u64 = (if last { 128u64 } else { 0u64 }) | kind.to_u64()
+    bw_bits(mut w, 8u64, h)
+    bw_bits(mut w, 24u64, len)
+}
+
+priv fn streaminfo_block(mut w: BitOut, last: bool, channels: u64, rate: u64, bps: u64, total: u64) {
+    meta_header(mut w, last, 0u8, 34u64)
+    for _ in 0..10u64 {
+        bw_bits(mut w, 8u64, 0u64)
+    }
+    bw_bits(mut w, 20u64, rate)
+    bw_bits(mut w, 3u64, channels - 1u64)
+    bw_bits(mut w, 5u64, bps - 1u64)
+    bw_bits(mut w, 36u64, total)
+    for _ in 0..16u64 {
+        bw_bits(mut w, 8u64, 0u64)
+    }
+}
+
+priv fn file_begin(cap: u64, channels: u64, rate: u64, bps: u64, total: u64) -> BitOut {
+    let w: BitOut = bw_new(cap)
+    write_magic(mut w)
+    streaminfo_block(mut w, true, channels, rate, bps, total)
+    w
+}
+
+priv fn frame_header(mut w: BitOut, bs_code: u64, sr_code: u64, ch_code: u64, sz_code: u64, n: u64) {
+    bw_bits(mut w, 14u64, 0x3ffe)
+    bw_bits(mut w, 1u64, 0u64)
+    bw_bits(mut w, 1u64, 0u64)
+    bw_bits(mut w, 4u64, bs_code)
+    bw_bits(mut w, 4u64, sr_code)
+    bw_bits(mut w, 4u64, ch_code)
+    bw_bits(mut w, 3u64, sz_code)
+    bw_bits(mut w, 1u64, 0u64)
+    bw_bits(mut w, 8u64, 0u64)
+    if bs_code == 6u64 {
+        bw_bits(mut w, 8u64, n - 1u64)
+    } else if bs_code == 7u64 {
+        bw_bits(mut w, 16u64, n - 1u64)
+    }
+    if sr_code == 12u64 {
+        bw_bits(mut w, 8u64, 12u64)
+    } else if sr_code == 13u64 {
+        bw_bits(mut w, 16u64, 12000u64)
+    } else if sr_code == 14u64 {
+        bw_bits(mut w, 16u64, 1200u64)
+    }
+    bw_bits(mut w, 8u64, 0u64)
+}
+
+priv fn frame_end(mut w: BitOut) {
+    bw_align(mut w)
+    bw_bits(mut w, 16u64, 0u64)
+}
+
+priv fn sub_head(mut w: BitOut, kind: u64, wasted: u64) {
+    bw_bits(mut w, 1u64, 0u64)
+    bw_bits(mut w, 6u64, kind)
+    if wasted > 0u64 {
+        bw_bits(mut w, 1u64, 1u64)
+        bw_unary(mut w, wasted - 1u64)
+    } else {
+        bw_bits(mut w, 1u64, 0u64)
+    }
+}
+
+priv fn sub_const(mut w: BitOut, nbits: u64, val: i64, wasted: u64) {
+    sub_head(mut w, 0u64, wasted)
+    bw_signed(mut w, nbits - wasted, val)
+}
+
+priv fn sub_verbatim(mut w: BitOut, nbits: u64, vals: [i64], wasted: u64) {
+    sub_head(mut w, 1u64, wasted)
+    for v in vals {
+        bw_signed(mut w, nbits - wasted, v)
+    }
+}
+
+priv fn residual_rice(mut w: BitOut, residuals: [i64], k: u64, method: u64) {
+    let pbits: u64 = if method == 0u64 { 4u64 } else { 5u64 }
+    bw_bits(mut w, 2u64, method)
+    bw_bits(mut w, 4u64, 0u64)
+    bw_bits(mut w, pbits, k)
+    for r in residuals {
+        let folded: u64 = if r >= 0i64 {
+            r.to_u64() * 2u64
+        } else {
+            (0i64 - r).to_u64() * 2u64 - 1u64
+        }
+        let q: u64 = folded >> k
+        bw_unary(mut w, q)
+        if k > 0u64 {
+            bw_bits(mut w, k, folded & ((1u64 << k) - 1u64))
+        }
+    }
+}
+
+priv fn residual_escape(mut w: BitOut, residuals: [i64], nb: u64, method: u64) {
+    let pbits: u64 = if method == 0u64 { 4u64 } else { 5u64 }
+    let esc: u64 = if method == 0u64 { 15u64 } else { 31u64 }
+    bw_bits(mut w, 2u64, method)
+    bw_bits(mut w, 4u64, 0u64)
+    bw_bits(mut w, pbits, esc)
+    bw_bits(mut w, 5u64, nb)
+    if nb > 0u64 {
+        for r in residuals {
+            bw_signed(mut w, nb, r)
+        }
+    }
+}
+
+priv fn fixed_sub(mut w: BitOut, order: u64, nbits: u64, warm: [i64], residuals: [i64], k: u64, method: u64, escape: bool, nb: u64) {
+    sub_head(mut w, 8u64 + order, 0u64)
+    for v in warm {
+        bw_signed(mut w, nbits, v)
+    }
+    if escape {
+        residual_escape(mut w, residuals, nb, method)
+    } else {
+        residual_rice(mut w, residuals, k, method)
+    }
+}
+
+priv fn lpc_begin(mut w: BitOut, order: u64, nbits: u64, warm: [i64], prec: u64, shift: i64, coefs: [i64]) {
+    sub_head(mut w, 32u64 + order - 1u64, 0u64)
+    for v in warm {
+        bw_signed(mut w, nbits, v)
+    }
+    bw_bits(mut w, 4u64, prec - 1u64)
+    bw_signed(mut w, 5u64, shift)
+    for c in coefs {
+        bw_signed(mut w, prec, c)
+    }
+}
+
+priv fn norm(v: f64, bits: u64) -> f32 {
+    (v / (1u64 << (bits - 1u64)).to_f64()).to_f32()
+}
+
+priv fn rate_err(r: Result<u64, str>) -> str {
+    match r {
+        .Ok(_) => "<ok>",
+        .Err(e) => e.clone(),
+    }
+}
+
+priv fn block_err(r: Result<signal.Block, str>) -> str {
+    match r {
+        .Ok(_) => "<ok>",
+        .Err(e) => e.clone(),
+    }
+}
+
+priv fn val_rate(r: Result<u64, str>) -> u64 fails { NotFound } {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => fail NotFound {},
+    }
+}
+
+priv fn val_block(move r: Result<signal.Block, str>) -> signal.Block fails { NotFound } {
+    match r {
+        .Ok(b) => b,
+        .Err(_) => fail NotFound {},
+    }
+}
+
+test "native-flac-metadata-sample-rate-and-bounds" {
+    let w: BitOut = bw_new(128u64)
+    write_magic(mut w)
+    streaminfo_block(mut w, false, 2u64, 22050u64, 16u64, 4u64)
+    meta_header(mut w, true, 1u8, 3u64)
+    for _ in 0..3u64 {
+        bw_bits(mut w, 8u64, 0u64)
+    }
+    let bytes: Vec<u8> = bw_finish(move w)
+    assert val_rate(flacdecode.sample_rate(bytes.view_of()))? == 22050u64
+    assert rate_err(flacdecode.sample_rate(bytes.view_of()[0..20])) == "Not a FLAC file"
+    let bad = file_begin(64u64, 1u64, 44100u64, 16u64, 0u64)
+    bad.bytes.set(0u64, 88u8)
+    assert rate_err(flacdecode.sample_rate(bad.bytes.view_of())) == "Not a FLAC file"
+    let noseek: BitOut = bw_new(64u64)
+    write_magic(mut noseek)
+    meta_header(mut noseek, true, 1u8, 34u64)
+    for _ in 0..34u64 {
+        bw_bits(mut noseek, 8u64, 0u64)
+    }
+    let noinfo: Vec<u8> = bw_finish(move noseek)
+    assert rate_err(flacdecode.sample_rate(noinfo.view_of())) == "FLAC: STREAMINFO must be first"
+    let zero_rate = file_begin(64u64, 1u64, 0u64, 16u64, 1u64)
+    assert rate_err(flacdecode.sample_rate(zero_rate.bytes.view_of())) == "FLAC: missing STREAMINFO"
+    let bad_bps = file_begin(64u64, 1u64, 44100u64, 7u64, 1u64)
+    assert rate_err(flacdecode.sample_rate(bad_bps.bytes.view_of())) == "FLAC: unsupported bit depth 7"
+    let bad_bps_hi = file_begin(64u64, 1u64, 44100u64, 25u64, 1u64)
+    assert rate_err(flacdecode.sample_rate(bad_bps_hi.bytes.view_of())) == "FLAC: unsupported bit depth 25"
+    let huge = file_begin(64u64, 2u64, 44100u64, 16u64, 33_554_433u64)
+    assert rate_err(flacdecode.sample_rate(huge.bytes.view_of())) == "FLAC: decoded audio exceeds 256 MiB"
+    let trunc: BitOut = bw_new(64u64)
+    write_magic(mut trunc)
+    meta_header(mut trunc, true, 1u8, 40u64)
+    for _ in 0..34u64 {
+        bw_bits(mut trunc, 8u64, 0u64)
+    }
+    let short_meta: Vec<u8> = bw_finish(move trunc)
+    assert rate_err(flacdecode.sample_rate(short_meta.view_of())) == "FLAC: truncated metadata"
+    let empty = file_begin(64u64, 1u64, 8000u64, 16u64, 0u64)
+    let blk = val_block(flacdecode.decode(empty.bytes.view_of()))?
+    assert blk.left.len() == 0u64 && blk.right.len() == 0u64
+}
+
+test "native-flac-mono-8-12-16-20-bit-constant-verbatim-wasted" {
+    let w8: BitOut = file_begin(128u64, 1u64, 8000u64, 8u64, 3u64)
+    frame_header(mut w8, 6u64, 0u64, 0u64, 0u64, 4u64)
+    sub_const(mut w8, 8u64, 64i64, 0u64)
+    frame_end(mut w8)
+    let b8 = val_block(flacdecode.decode(w8.bytes.view_of()))?
+    assert b8.left.len() == 3u64 && b8.right.len() == 3u64
+    for i in 0..3u64 {
+        assert b8.left[i] == 0.5f32 && b8.right[i] == 0.5f32
+    }
+    let v8: BitOut = file_begin(128u64, 1u64, 8000u64, 8u64, 3u64)
+    frame_header(mut v8, 6u64, 0u64, 0u64, 0u64, 3u64)
+    sub_verbatim(mut v8, 8u64, [-128i64, -1i64, 127i64], 0u64)
+    frame_end(mut v8)
+    let bv = val_block(flacdecode.decode(v8.bytes.view_of()))?
+    assert bv.left[0] == -1.0f32
+    assert bv.left[1] == norm(-1.0f64, 8u64)
+    assert bv.left[2] == norm(127.0f64, 8u64)
+    assert bv.right[1] == bv.left[1]
+    let v12: BitOut = file_begin(128u64, 1u64, 11025u64, 12u64, 2u64)
+    frame_header(mut v12, 6u64, 0u64, 0u64, 0u64, 2u64)
+    sub_verbatim(mut v12, 12u64, [2047i64, -2048i64], 0u64)
+    frame_end(mut v12)
+    let b12 = val_block(flacdecode.decode(v12.bytes.view_of()))?
+    assert b12.left[0] == norm(2047.0f64, 12u64)
+    assert b12.left[1] == -1.0f32
+    let v16: BitOut = file_begin(128u64, 1u64, 44100u64, 16u64, 2u64)
+    frame_header(mut v16, 6u64, 0u64, 0u64, 0u64, 2u64)
+    sub_verbatim(mut v16, 16u64, [250i64, -251i64], 2u64)
+    frame_end(mut v16)
+    let bw = val_block(flacdecode.decode(v16.bytes.view_of()))?
+    assert bw.left[0] == norm(1000.0f64, 16u64)
+    assert bw.left[1] == norm(-1004.0f64, 16u64)
+    let v20: BitOut = file_begin(128u64, 1u64, 48000u64, 16u64, 1u64)
+    frame_header(mut v20, 6u64, 0u64, 0u64, 5u64, 1u64)
+    sub_const(mut v20, 20u64, 524_287i64, 0u64)
+    frame_end(mut v20)
+    let b20 = val_block(flacdecode.decode(v20.bytes.view_of()))?
+    assert b20.left[0] == norm(524_287.0f64, 20u64)
+}
+
+test "native-flac-stereo-16-fixed-escape-and-24-lpc" {
+    let w16: BitOut = file_begin(128u64, 2u64, 44100u64, 16u64, 4u64)
+    frame_header(mut w16, 6u64, 0u64, 1u64, 0u64, 4u64)
+    fixed_sub(mut w16, 2u64, 16u64, [100i64, -100i64], [-1i64, 2i64], 0u64, 0u64, true, 8u64)
+    sub_const(mut w16, 16u64, -32768i64, 0u64)
+    frame_end(mut w16)
+    let b16 = val_block(flacdecode.decode(w16.bytes.view_of()))?
+    assert b16.left[0] == norm(100.0f64, 16u64)
+    assert b16.left[1] == norm(-100.0f64, 16u64)
+    assert b16.left[2] == norm(-301.0f64, 16u64)
+    assert b16.left[3] == norm(-500.0f64, 16u64)
+    for i in 0..4u64 {
+        assert b16.right[i] == -1.0f32
+    }
+    let w24: BitOut = file_begin(128u64, 1u64, 48000u64, 24u64, 3u64)
+    frame_header(mut w24, 6u64, 0u64, 0u64, 0u64, 3u64)
+    lpc_begin(mut w24, 2u64, 24u64, [1000i64, 2000i64], 5u64, 1i64, [2i64, 1i64])
+    residual_rice(mut w24, [7i64], 2u64, 1u64)
+    frame_end(mut w24)
+    let b24 = val_block(flacdecode.decode(w24.bytes.view_of()))?
+    assert b24.left[0] == norm(1000.0f64, 24u64)
+    assert b24.left[2] == norm(2507.0f64, 24u64)
+    assert b24.right[2] == b24.left[2]
+    let wn: BitOut = file_begin(128u64, 1u64, 44100u64, 16u64, 3u64)
+    frame_header(mut wn, 6u64, 0u64, 0u64, 0u64, 3u64)
+    lpc_begin(mut wn, 2u64, 16u64, [1001i64, 0i64], 5u64, 1i64, [1i64, -1i64])
+    residual_rice(mut wn, [0i64], 0u64, 0u64)
+    frame_end(mut wn)
+    let bn = val_block(flacdecode.decode(wn.bytes.view_of()))?
+    assert bn.left[2] == norm(-501.0f64, 16u64)
+}
+
+test "native-flac-channel-modes-and-multichannel" {
+    let ls: BitOut = file_begin(128u64, 2u64, 44100u64, 16u64, 2u64)
+    frame_header(mut ls, 6u64, 0u64, 8u64, 0u64, 2u64)
+    sub_verbatim(mut ls, 16u64, [1000i64, -1000i64], 0u64)
+    sub_verbatim(mut ls, 17u64, [200i64, -300i64], 0u64)
+    frame_end(mut ls)
+    let bls = val_block(flacdecode.decode(ls.bytes.view_of()))?
+    assert bls.left[0] == norm(1000.0f64, 16u64)
+    assert bls.right[0] == norm(800.0f64, 16u64)
+    assert bls.left[1] == norm(-1000.0f64, 16u64)
+    assert bls.right[1] == norm(-700.0f64, 16u64)
+    let rs: BitOut = file_begin(128u64, 2u64, 44100u64, 16u64, 1u64)
+    frame_header(mut rs, 6u64, 0u64, 9u64, 0u64, 1u64)
+    sub_verbatim(mut rs, 17u64, [200i64], 0u64)
+    sub_verbatim(mut rs, 16u64, [800i64], 0u64)
+    frame_end(mut rs)
+    let brs = val_block(flacdecode.decode(rs.bytes.view_of()))?
+    assert brs.left[0] == norm(1000.0f64, 16u64)
+    assert brs.right[0] == norm(800.0f64, 16u64)
+    let ms: BitOut = file_begin(128u64, 2u64, 44100u64, 16u64, 1u64)
+    frame_header(mut ms, 6u64, 0u64, 10u64, 0u64, 1u64)
+    sub_verbatim(mut ms, 16u64, [900i64], 0u64)
+    sub_verbatim(mut ms, 17u64, [-3i64], 0u64)
+    frame_end(mut ms)
+    let bms = val_block(flacdecode.decode(ms.bytes.view_of()))?
+    assert bms.left[0] == norm(899.0f64, 16u64)
+    assert bms.right[0] == norm(902.0f64, 16u64)
+    let mc: BitOut = file_begin(128u64, 3u64, 44100u64, 16u64, 1u64)
+    frame_header(mut mc, 6u64, 0u64, 2u64, 0u64, 1u64)
+    sub_verbatim(mut mc, 16u64, [1000i64], 0u64)
+    sub_verbatim(mut mc, 16u64, [-1000i64], 0u64)
+    sub_verbatim(mut mc, 16u64, [500i64], 0u64)
+    frame_end(mut mc)
+    let bmc = val_block(flacdecode.decode(mc.bytes.view_of()))?
+    assert bmc.left[0] == norm(1000.0f64, 16u64)
+    assert bmc.right[0] == norm(-1000.0f64, 16u64)
+}
+
+test "native-flac-rejects-invalid-frames" {
+    let sync: BitOut = file_begin(128u64, 1u64, 8000u64, 16u64, 1u64)
+    for _ in 0..5u64 {
+        bw_bits(mut sync, 8u64, 0u64)
+    }
+    assert block_err(flacdecode.decode(sync.bytes.view_of())) == "FLAC: lost frame sync"
+    let rbs: BitOut = file_begin(128u64, 1u64, 8000u64, 16u64, 1u64)
+    frame_header(mut rbs, 0u64, 0u64, 0u64, 0u64, 1u64)
+    frame_end(mut rbs)
+    assert block_err(flacdecode.decode(rbs.bytes.view_of())) == "FLAC: reserved block size"
+    let badsr: BitOut = file_begin(128u64, 1u64, 8000u64, 16u64, 1u64)
+    frame_header(mut badsr, 6u64, 15u64, 0u64, 0u64, 1u64)
+    frame_end(mut badsr)
+    assert block_err(flacdecode.decode(badsr.bytes.view_of())) == "FLAC: invalid sample rate code"
+    let badsz: BitOut = file_begin(128u64, 1u64, 8000u64, 16u64, 1u64)
+    frame_header(mut badsz, 6u64, 0u64, 0u64, 3u64, 1u64)
+    frame_end(mut badsz)
+    assert block_err(flacdecode.decode(badsz.bytes.view_of())) == "FLAC: unsupported sample size"
+    let badch: BitOut = file_begin(128u64, 2u64, 8000u64, 16u64, 1u64)
+    frame_header(mut badch, 6u64, 0u64, 0u64, 0u64, 1u64)
+    frame_end(mut badch)
+    assert block_err(flacdecode.decode(badch.bytes.view_of())) == "FLAC: channel layout mismatch"
+    let badch2: BitOut = file_begin(128u64, 2u64, 8000u64, 16u64, 1u64)
+    frame_header(mut badch2, 6u64, 0u64, 11u64, 0u64, 1u64)
+    frame_end(mut badch2)
+    assert block_err(flacdecode.decode(badch2.bytes.view_of())) == "FLAC: channel layout mismatch"
+    let pad: BitOut = file_begin(128u64, 1u64, 8000u64, 16u64, 1u64)
+    frame_header(mut pad, 6u64, 0u64, 0u64, 0u64, 1u64)
+    bw_bits(mut pad, 1u64, 1u64)
+    frame_end(mut pad)
+    assert block_err(flacdecode.decode(pad.bytes.view_of())) == "FLAC: bad subframe padding"
+    let rst: BitOut = file_begin(128u64, 1u64, 8000u64, 16u64, 1u64)
+    frame_header(mut rst, 6u64, 0u64, 0u64, 0u64, 1u64)
+    sub_head(mut rst, 2u64, 0u64)
+    frame_end(mut rst)
+    assert block_err(flacdecode.decode(rst.bytes.view_of())) == "FLAC: reserved subframe type"
+    let prec: BitOut = file_begin(128u64, 1u64, 8000u64, 16u64, 1u64)
+    frame_header(mut prec, 6u64, 0u64, 0u64, 0u64, 1u64)
+    sub_head(mut prec, 32u64, 0u64)
+    bw_signed(mut prec, 16u64, 0i64)
+    bw_bits(mut prec, 4u64, 15u64)
+    frame_end(mut prec)
+    assert block_err(flacdecode.decode(prec.bytes.view_of())) == "FLAC: invalid LPC precision"
+    let neg: BitOut = file_begin(128u64, 1u64, 8000u64, 16u64, 1u64)
+    frame_header(mut neg, 6u64, 0u64, 0u64, 0u64, 1u64)
+    sub_head(mut neg, 32u64, 0u64)
+    bw_signed(mut neg, 16u64, 0i64)
+    bw_bits(mut neg, 4u64, 3u64)
+    bw_signed(mut neg, 5u64, -1i64)
+    frame_end(mut neg)
+    assert block_err(flacdecode.decode(neg.bytes.view_of())) == "FLAC: negative LPC shift"
+    let meth: BitOut = file_begin(128u64, 1u64, 8000u64, 16u64, 1u64)
+    frame_header(mut meth, 6u64, 0u64, 0u64, 0u64, 1u64)
+    sub_head(mut meth, 8u64, 0u64)
+    bw_bits(mut meth, 2u64, 2u64)
+    frame_end(mut meth)
+    assert block_err(flacdecode.decode(meth.bytes.view_of())) == "FLAC: reserved residual coding"
+    let early: BitOut = file_begin(128u64, 1u64, 8000u64, 16u64, 2u64)
+    frame_header(mut early, 6u64, 0u64, 0u64, 0u64, 1u64)
+    sub_const(mut early, 16u64, 100i64, 0u64)
+    frame_end(mut early)
+    assert block_err(flacdecode.decode(early.bytes.view_of())) == "FLAC: stream ended early"
+    let cut: BitOut = file_begin(128u64, 1u64, 8000u64, 16u64, 1u64)
+    frame_header(mut cut, 6u64, 0u64, 0u64, 0u64, 1u64)
+    bw_bits(mut cut, 8u64, 0u64)
+    assert block_err(flacdecode.decode(cut.bytes.view_of())) == "FLAC: truncated stream"
+    let badpart: BitOut = file_begin(128u64, 1u64, 8000u64, 16u64, 3u64)
+    frame_header(mut badpart, 6u64, 0u64, 0u64, 0u64, 3u64)
+    sub_head(mut badpart, 8u64, 0u64)
+    bw_bits(mut badpart, 2u64, 0u64)
+    bw_bits(mut badpart, 4u64, 1u64)
+    frame_end(mut badpart)
+    assert block_err(flacdecode.decode(badpart.bytes.view_of())) == "FLAC: invalid residual partition"
+}
+
+test "native-flac-frame-sample-rate-codes" {
+    let w12: BitOut = file_begin(128u64, 1u64, 12000u64, 16u64, 1u64)
+    frame_header(mut w12, 6u64, 12u64, 0u64, 0u64, 1u64)
+    sub_const(mut w12, 16u64, 16384i64, 0u64)
+    frame_end(mut w12)
+    let b12 = val_block(flacdecode.decode(w12.bytes.view_of()))?
+    assert b12.left.len() == 1u64 && b12.left[0] == 0.5f32 && b12.right[0] == 0.5f32
+    let w13: BitOut = file_begin(128u64, 1u64, 12000u64, 16u64, 1u64)
+    frame_header(mut w13, 6u64, 13u64, 0u64, 0u64, 1u64)
+    sub_const(mut w13, 16u64, -16384i64, 0u64)
+    frame_end(mut w13)
+    let b13 = val_block(flacdecode.decode(w13.bytes.view_of()))?
+    assert b13.left.len() == 1u64 && b13.left[0] == -0.5f32 && b13.right[0] == -0.5f32
+    let w14: BitOut = file_begin(128u64, 1u64, 12000u64, 16u64, 1u64)
+    frame_header(mut w14, 6u64, 14u64, 0u64, 0u64, 1u64)
+    sub_const(mut w14, 16u64, 8192i64, 0u64)
+    frame_end(mut w14)
+    let b14 = val_block(flacdecode.decode(w14.bytes.view_of()))?
+    assert b14.left.len() == 1u64 && b14.left[0] == 0.25f32 && b14.right[0] == 0.25f32
+    let w: BitOut = file_begin(64u64, 1u64, 12000u64, 16u64, 1u64)
+    w.bytes.push_bytes([
+        0xffu8, 0xf8u8, 0x6cu8, 0x08u8, 0x00u8, 0x00u8,
+        0x0cu8, 0x00u8, 0x00u8, 0x40u8, 0x00u8, 0x00u8,
+        0x00u8,
+    ])
+    assert block_err(flacdecode.decode(w.bytes.view_of())) == "<ok>"
+    let b = val_block(flacdecode.decode(w.bytes.view_of()))?
+    assert b.left.len() == 1u64 && b.right.len() == 1u64
+    assert b.left[0] == 0.5f32 && b.right[0] == 0.5f32
+}
+
+priv fn media_field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn media_str(v: std.json.Value, key: str) -> str {
+    media_field(v, key).as_str() ?? ""
+}
+
+priv fn media_u64(v: std.json.Value, key: str) -> u64 {
+    media_field(v, key).as_u64() ?? 0u64
+}
+
+priv fn channel_hash(ch: [f32]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ch.len() * 4u64)
+    for i in 0..ch.len() {
+        b.push_u32_le(std.f32.to_bits(ch[i]))
+    }
+    std.enc.hex_32(std.crypto.sha256(b.view_of()))
+}
+
+priv fn recipe_flac(which: u64) -> Vec<u8> needs { std.test.Asserts } {
+    if which == 0u64 {
+        let w: BitOut = file_begin(4096u64, 2u64, 22050u64, 16u64, 600u64)
+        frame_header(mut w, 7u64, 0u64, 1u64, 0u64, 600u64)
+        let l: Vec<i64> = Vec.with_capacity(600u64)
+        let r: Vec<i64> = Vec.with_capacity(600u64)
+        for i in 0..600u64 {
+            l.push(((i * 53u64) % 4000u64).to_i64() - 2000i64)
+            r.push((3u64 * ((i * 29u64) % 1500u64)).to_i64() - 2250i64)
+        }
+        sub_verbatim(mut w, 16u64, l.view_of(), 0u64)
+        sub_verbatim(mut w, 16u64, r.view_of(), 0u64)
+        frame_end(mut w)
+        w.bytes.into_vec()
+    } else if which == 1u64 {
+        let w: BitOut = file_begin(4096u64, 1u64, 48000u64, 24u64, 500u64)
+        frame_header(mut w, 7u64, 0u64, 0u64, 0u64, 500u64)
+        let x: Vec<i64> = Vec.with_capacity(500u64)
+        for i in 0..500u64 {
+            x.push((((i * 12345u64) % 1000000u64).to_i64()) - 500000i64)
+        }
+        sub_verbatim(mut w, 24u64, x.view_of(), 0u64)
+        frame_end(mut w)
+        w.bytes.into_vec()
+    } else {
+        std.test.fail_msg("unknown flac recipe")
+        Vec.new<u8>()
+    }
+}
+
+test "native-flac-fixture-media-decodes-both-entries" {
+    provide { std.sys.SystemFs } {
+        let text: str = try {
+            std.sys.Fs.read_text("../fixtures/blood/media.json")?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => std.sys.Fs.read_text("../../fixtures/blood/media.json")?
+        }
+        let root: std.json.Value = std.json.Value.parse(text) ?? .Null
+        let entries = match media_field(root, "flac") {
+            .List { items } => items,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert entries.len() == 2u64
+        for idx in 0..2u64 {
+            let e = entries.get(idx).clone()
+            let rate = media_u64(e, "sampleRate")
+            let want_frames = media_u64(e, "frames")
+            let gen_name = media_str(e, "generator")
+            let raw: Vec<u8> = if gen_name == "flac-verbatim-stereo16-v1" { recipe_flac(0u64) } else if gen_name == "flac-verbatim-mono24-v1" { recipe_flac(1u64) } else {
+                std.test.fail_msg("unknown flac generator ${gen_name}")
+                Vec.new<u8>()
+            }
+            let got_sha: str = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+            assert got_sha == media_str(e, "sha256")
+            assert val_rate(flacdecode.sample_rate(raw.view_of()))? == rate
+            let block = val_block(flacdecode.decode(raw.view_of()))?
+            assert block.left.len() == want_frames && block.right.len() == want_frames
+            let hashes = media_field(e, "channels")
+            match hashes {
+                .List { items } => {
+                    if idx == 0u64 {
+                        assert items.len() == 2u64
+                        assert channel_hash(block.left.view_of()) == (items.get(0u64).as_str() ?? "")
+                        assert channel_hash(block.right.view_of()) == (items.get(1u64).as_str() ?? "")
+                    } else {
+                        assert items.len() == 1u64
+                        assert channel_hash(block.left.view_of()) == (items.get(0u64).as_str() ?? "")
+                        assert block.right.len() == block.left.len()
+                        for j in 0..block.left.len() {
+                            assert block.right[j] == block.left[j]
+                        }
+                    }
+                },
+                _ => assert false,
+            }
+        }
+    }
+}

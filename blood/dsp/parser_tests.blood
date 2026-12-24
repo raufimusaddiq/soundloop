@@ -1,0 +1,525 @@
+namespace dsp_tests
+
+priv fn member(v: std.json.Value, key: str) -> std.json.Value {
+    try { std.json.Value.get(v, key)? } catch { NotFound {} => .Null }
+}
+
+priv fn at(v: std.json.Value, i: u64) -> std.json.Value {
+    try { std.json.Value.at(v, i)? } catch { NotFound {} => .Null }
+}
+
+priv fn text_of(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+priv fn bool_of(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+priv fn list_len(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        _ => 0,
+    }
+}
+
+priv fn ty(v: std.json.Value) -> str {
+    text_of(member(v, "type"))
+}
+
+priv fn name_of(v: std.json.Value) -> str {
+    text_of(member(v, "name"))
+}
+
+priv fn line_of(v: std.json.Value) -> u64 {
+    let loc = member(v, "loc")
+    let start = member(loc, "start")
+    match member(start, "line") {
+        .Number { value } => try { std.num.parse_f64(value.text)?.to_u64() } catch { std.Malformed { .. } => 0 },
+        _ => 0,
+    }
+}
+
+priv fn col_of(v: std.json.Value) -> u64 {
+    let loc = member(v, "loc")
+    let start = member(loc, "start")
+    match member(start, "column") {
+        .Number { value } => try { std.num.parse_f64(value.text)?.to_u64() } catch { std.Malformed { .. } => 999 },
+        _ => 999,
+    }
+}
+
+priv fn end_col_of(v: std.json.Value) -> u64 {
+    let loc = member(v, "loc")
+    let end = member(loc, "end")
+    match member(end, "column") {
+        .Number { value } => try { std.num.parse_f64(value.text)?.to_u64() } catch { std.Malformed { .. } => 999 },
+        _ => 999,
+    }
+}
+
+priv fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if (c & 0xC0) != 0x80 {
+            n += if c >= 0xF0 { 2u64 } else { 1u64 }
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn u64_of(v: std.json.Value) -> u64 {
+    match v {
+        .Number { value } => try { std.num.parse_f64(value.text)?.to_u64() } catch { std.Malformed { .. } => 0u64 },
+        _ => 0u64,
+    }
+}
+
+priv fn num_of(v: std.json.Value) -> f64 {
+    match v {
+        .Number { value } => try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => -1.0 },
+        _ => -1.0,
+    }
+}
+
+priv fn ok_parse(source: str) -> std.json.Value needs { std.test.Asserts } {
+    match dsp.parse(source) {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg("unexpected parse error: ${e}")
+            .Null
+        },
+    }
+}
+
+priv fn err_parse(source: str) -> str needs { std.test.Asserts } {
+    match dsp.parse(source) {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            std.test.fail_msg("expected parse error")
+            ""
+        },
+    }
+}
+
+test "native-ast-shapes-precedence-and-locations" {
+    let src = "const params = { cutoff: { default: 0.5, min: 0, max: 1, unit: \"Hz\" }, on: true, off: false, none: null }\nconst state = { bank: [0, 1.5, -2] }\nfunction voice(v, p, s, d) {\n  let x = 0\n  for (let i = 0; i < 4; i++) {\n    x += i * (p.cutoff > 0.25 ? 1 : -1)\n  }\n  s.bank[1] = Math.max(x, 0 - 2 ** 2 ** 3)\n  s.bank[0]++\n  return [s.bank[0], x]\n}\n"
+    let prog = ok_parse(src)
+    let body = member(prog, "body")
+    assert list_len(body) == 3u64
+    let pdecl = at(body, 0)
+    assert ty(pdecl) == "VariableDeclaration"
+    assert text_of(member(pdecl, "kind")) == "const"
+    let pinit = member(at(member(pdecl, "declarations"), 0), "init")
+    assert ty(pinit) == "ObjectExpression"
+    assert list_len(member(pinit, "properties")) == 4u64
+    let p0 = at(member(pinit, "properties"), 0)
+    assert ty(p0) == "Property"
+    assert name_of(member(p0, "key")) == "cutoff"
+    let p0v = member(p0, "value")
+    assert ty(p0v) == "ObjectExpression"
+    let dflt = at(member(p0v, "properties"), 0)
+    assert name_of(member(dflt, "key")) == "default"
+    assert text_of(member(member(dflt, "value"), "raw")) == "0.5"
+    let unit = at(member(p0v, "properties"), 3)
+    assert name_of(member(unit, "key")) == "unit"
+    assert text_of(member(member(unit, "value"), "value")) == "Hz"
+    assert text_of(member(member(unit, "value"), "raw")) == "\"Hz\""
+    let onvalue = member(at(member(pinit, "properties"), 1), "value")
+    assert ty(onvalue) == "Literal" && bool_of(member(onvalue, "value"))
+    let nullvalue = member(at(member(pinit, "properties"), 3), "value")
+    assert ty(nullvalue) == "Literal" && member(nullvalue, "value") is .Null
+    let sdecl = at(body, 1)
+    let sarr = member(at(member(sdecl, "declarations"), 0), "init")
+    let bank = at(member(sarr, "properties"), 0)
+    let arr = member(bank, "value")
+    assert ty(arr) == "ArrayExpression" && list_len(member(arr, "elements")) == 3u64
+    let fnode = at(body, 2)
+    assert ty(fnode) == "FunctionDeclaration"
+    assert name_of(member(fnode, "id")) == "voice"
+    assert line_of(member(fnode, "id")) == 3u64 && col_of(member(fnode, "id")) == 9u64
+    assert !bool_of(member(fnode, "async")) && !bool_of(member(fnode, "generator"))
+    let params = member(fnode, "params")
+    assert list_len(params) == 4u64
+    assert name_of(at(params, 0)) == "v" && name_of(at(params, 3)) == "d"
+    let fbody = member(fnode, "body")
+    assert ty(fbody) == "BlockStatement" && list_len(member(fbody, "body")) == 5u64
+    let letdecl = at(member(fbody, "body"), 0)
+    assert ty(letdecl) == "VariableDeclaration" && text_of(member(letdecl, "kind")) == "let"
+    let loopnode = at(member(fbody, "body"), 1)
+    assert ty(loopnode) == "ForStatement"
+    assert ty(member(loopnode, "init")) == "VariableDeclaration"
+    assert ty(member(loopnode, "test")) == "BinaryExpression"
+    assert ty(member(loopnode, "update")) == "UpdateExpression"
+    let loopbody = member(loopnode, "body")
+    assert ty(loopbody) == "BlockStatement"
+    let expr_stmt = at(member(loopbody, "body"), 0)
+    let assign = member(expr_stmt, "expression")
+    assert ty(assign) == "AssignmentExpression"
+    assert text_of(member(assign, "operator")) == "+="
+    let mul = member(assign, "right")
+    assert ty(mul) == "BinaryExpression" && text_of(member(mul, "operator")) == "*"
+    let tern = member(mul, "right")
+    assert ty(tern) == "ConditionalExpression"
+    assert ty(member(tern, "test")) == "BinaryExpression"
+    assert text_of(member(member(tern, "test"), "operator")) == ">"
+    let state_assign = member(at(member(fbody, "body"), 2), "expression")
+    assert ty(state_assign) == "AssignmentExpression"
+    let lhs = member(state_assign, "left")
+    assert ty(lhs) == "MemberExpression" && bool_of(member(lhs, "computed"))
+    assert ty(member(lhs, "object")) == "MemberExpression"
+    assert name_of(member(member(lhs, "object"), "object")) == "s"
+    assert ty(member(lhs, "property")) == "Literal"
+    let call = member(state_assign, "right")
+    assert ty(call) == "CallExpression"
+    assert text_of(member(member(member(call, "callee"), "property"), "name")) == "max"
+    assert list_len(member(call, "arguments")) == 2u64
+    let minus_pow = at(member(call, "arguments"), 1)
+    assert ty(minus_pow) == "BinaryExpression" && text_of(member(minus_pow, "operator")) == "-"
+    assert ty(member(minus_pow, "left")) == "Literal"
+    let pow = member(minus_pow, "right")
+    assert ty(pow) == "BinaryExpression" && text_of(member(pow, "operator")) == "**"
+    let right_pow = member(pow, "right")
+    assert ty(right_pow) == "BinaryExpression" && text_of(member(right_pow, "operator")) == "**"
+    assert ty(member(right_pow, "right")) == "Literal"
+    let upd = member(at(member(fbody, "body"), 3), "expression")
+    assert ty(upd) == "UpdateExpression" && !bool_of(member(upd, "prefix"))
+    assert text_of(member(upd, "operator")) == "++"
+    let ret = at(member(fbody, "body"), 4)
+    assert ty(ret) == "ReturnStatement"
+    let retarr = member(ret, "argument")
+    assert ty(retarr) == "ArrayExpression" && list_len(member(retarr, "elements")) == 2u64
+    assert col_of(fnode) == 0u64
+    assert end_col_of(prog) == 0u64
+}
+
+test "native-parse-operators-comments-newlines-and-crlf-like-space" {
+    let src = "// lead comment\nconst a = 1.25e2; /* block */ const b = .5;\nfunction helper(x, y) { return !(x <= y) || x === y && x !== -y }\nfunction voice(v,p,s,d) {\n let z = 1\n z **= 2\n z = z > 0 ? z - 1 : z + 1\n return z\n}\n"
+    let prog = ok_parse(src)
+    assert list_len(member(prog, "body")) == 4u64
+    let bdecl = at(member(prog, "body"), 1)
+    let bnum = member(at(member(bdecl, "declarations"), 0), "init")
+    assert text_of(member(bnum, "raw")) == ".5"
+    assert line_of(bdecl) == 2u64 && col_of(bdecl) == 30u64
+    let helper = at(member(prog, "body"), 2)
+    let hret = at(member(member(helper, "body"), "body"), 0)
+    let logical = member(hret, "argument")
+    assert ty(logical) == "LogicalExpression"
+    assert text_of(member(logical, "operator")) == "||"
+    let l = member(logical, "left")
+    assert ty(l) == "UnaryExpression" && text_of(member(l, "operator")) == "!"
+    let andexpr = member(logical, "right")
+    assert ty(andexpr) == "LogicalExpression"
+    assert text_of(member(andexpr, "operator")) == "&&"
+    let eq = member(andexpr, "left")
+    assert text_of(member(eq, "operator")) == "==="
+    let neq = member(andexpr, "right")
+    assert text_of(member(neq, "operator")) == "!=="
+    let voice_fn = at(member(prog, "body"), 3)
+    let vbody = member(member(voice_fn, "body"), "body")
+    let pow_assign = member(at(vbody, 1), "expression")
+    assert ty(pow_assign) == "AssignmentExpression"
+    assert text_of(member(pow_assign, "operator")) == "**="
+    let assign2 = member(at(vbody, 2), "expression")
+    assert ty(member(assign2, "right")) == "ConditionalExpression"
+}
+
+test "native-parse-rejects-unsupported-and-malformed-syntax" {
+    let while_err = err_parse("function voice(v,p,s,d){while(true){}return 0}")
+    assert while_err == "1:25 while loops are not allowed in DSP code — use a fixed small for loop: for (let i = 0; i < N; i++) with N <= 64"
+    let tmpl_err = err_parse("function voice(v,p,s,d){return `x`}")
+    assert tmpl_err.contains("template strings are not allowed in DSP code")
+    assert err_parse("function f(a = 1) {}") == "1:14 function parameters must be plain identifiers — defaults, destructuring and rest are not allowed"
+    assert err_parse("const {a} = x") == "1:7 declaration must bind a plain identifier — destructuring is not allowed"
+    assert err_parse("function* f() {}") == "1:1 async/generator functions are not allowed in DSP code"
+    let closure_err = err_parse("const f = (x) => x")
+    assert closure_err.contains("closures are not allowed in DSP code")
+    let malformed = err_parse("function voice(v, p, s, d) { return 1 + }")
+    assert malformed.starts_with("1:") && malformed.contains("Unexpected token '}'")
+    let no_semi = err_parse("function voice(v,p,s,d) { return 1 2 }")
+    assert no_semi.contains("Unexpected number")
+    assert err_parse("function voice(v,p,s,d) { break }").contains("break is not allowed in DSP code")
+    assert err_parse("function voice(v,p,s,d) { switch (1) {} }").contains("switch is not allowed in DSP code")
+    assert err_parse("function voice(v,p,s,d) { try { return 1 } catch (e) { return 0 } }").contains("exceptions are not allowed in DSP code")
+    assert err_parse("function voice(v,p,s,d) { return [1, 2 }").starts_with("1:")
+    assert err_parse("function voice(v,p,s,d) { return new Thing() }").contains("NewExpression is not allowed in DSP code")
+    assert err_parse("function voice(v,p,s,d) { return f(...xs) }").contains("spread arguments are not allowed in DSP code")
+    assert err_parse("function voice(v,p,s,d) { 1 = 2 }").contains("Invalid left-hand side in assignment")
+}
+
+test "native-parse-state-arrays-inline-tables-and-empty-blocks" {
+    let src = "const state = { bank: [0, 0.5, -1.25] }\nconst tables = { wt: [0, 1, 0.5, -0.5] }\nfunction process(inL, inR, p, s, d, ctx) {\n if (inL > 0) { s.bank[0] = readTable(t.wt, 0.25) } else if (inL < 0) { s.bank[1] += inR } else { s.bank[2] = 0 }\n return [inL * p.mix, inR * p.mix]\n}\n"
+    let prog = ok_parse(src)
+    assert list_len(member(prog, "body")) == 3u64
+    let proc = at(member(prog, "body"), 2)
+    assert name_of(member(proc, "id")) == "process"
+    assert list_len(member(proc, "params")) == 6u64
+    let stmt = at(member(member(proc, "body"), "body"), 0)
+    assert ty(stmt) == "IfStatement"
+    let alt = member(stmt, "alternate")
+    assert ty(alt) == "IfStatement"
+    assert ty(member(alt, "alternate")) == "BlockStatement"
+    let ret = at(member(member(proc, "body"), "body"), 1)
+    let arr = member(ret, "argument")
+    assert ty(arr) == "ArrayExpression" && list_len(member(arr, "elements")) == 2u64
+    let bad = ok_parse("function voice(v,p,s,d) { if (true) {} return 0 }")
+    assert ty(bad) == "Program"
+}
+
+test "native-parser-bump-ends-newlines-and-paren-starts" {
+    let prog = ok_parse("a + b;")
+    let stmt = at(member(prog, "body"), 0)
+    let expr = member(stmt, "expression")
+    assert ty(expr) == "BinaryExpression"
+    assert u64_of(member(expr, "start")) == 0u64
+    assert u64_of(member(expr, "end")) == 5u64
+    let nl = ok_parse("const a = 1\nconst b = 2\n")
+    let first = at(member(nl, "body"), 0)
+    let second = at(member(nl, "body"), 1)
+    assert u64_of(member(first, "end")) == 11u64
+    assert line_of(second) == 2u64
+    assert u64_of(member(second, "end")) == 23u64
+    let par = ok_parse("(a + b) * c;")
+    let pexpr = member(at(member(par, "body"), 0), "expression")
+    assert ty(pexpr) == "BinaryExpression"
+    assert text_of(member(pexpr, "operator")) == "*"
+    assert u64_of(member(pexpr, "start")) == 0u64
+    assert col_of(pexpr) == 0u64
+    let pl = member(pexpr, "left")
+    assert ty(pl) == "BinaryExpression"
+    assert u64_of(member(pl, "start")) == 1u64
+}
+
+test "native-parser-operator-syntax-restrictions" {
+    assert err_parse("let x = -2 ** 2").contains("left operand of **")
+    assert err_parse("let x = -a ** 2 ** 3").contains("left operand of **")
+    assert err_parse("let x = 1 ?? 2 || 3").contains("Cannot mix ??")
+    assert err_parse("let x = 1 ?? 2 && 3").contains("Cannot mix ??")
+    assert err_parse("let x = 1 || 2 ?? 3").contains("Cannot mix ??")
+    assert err_parse("let x = 1 && 2 ?? 3").contains("Cannot mix ??")
+    assert err_parse("let x = 1 ?? 2 ?? 3 || 4").contains("Cannot mix ??")
+    let p1 = ok_parse("(-2) ** 2")
+    let e1 = member(at(member(p1, "body"), 0), "expression")
+    assert text_of(member(e1, "operator")) == "**"
+    let p2 = ok_parse("2 ** -2")
+    let e2 = member(at(member(p2, "body"), 0), "expression")
+    assert text_of(member(e2, "operator")) == "**"
+    assert ty(member(e2, "right")) == "UnaryExpression"
+    let p3 = ok_parse("(1 ?? 2) || 3")
+    let e3 = member(at(member(p3, "body"), 0), "expression")
+    assert text_of(member(e3, "operator")) == "||"
+    let p4 = ok_parse("1 ?? (2 && 3)")
+    let e4 = member(at(member(p4, "body"), 0), "expression")
+    assert text_of(member(e4, "operator")) == "??"
+    let p5 = ok_parse("1 && 2 || 3")
+    let e5 = member(at(member(p5, "body"), 0), "expression")
+    assert text_of(member(e5, "operator")) == "||"
+}
+
+test "native-parser-const-initializers-and-numeric-literals" {
+    assert err_parse("const a;").contains("Missing initializer in const declaration")
+    assert err_parse("const a = 1, b;").contains("Missing initializer in const declaration")
+    assert err_parse("for (const i; i < 2; i++) {}").contains("Missing initializer in const declaration")
+    let ok_let = ok_parse("let a;")
+    assert ty(at(member(ok_let, "body"), 0)) == "VariableDeclaration"
+    let sep = ok_parse("let a = 1_000")
+    let sep_decl = at(member(at(member(sep, "body"), 0), "declarations"), 0)
+    let sep_init = member(sep_decl, "init")
+    assert num_of(member(sep_init, "value")) == 1000.0
+    assert text_of(member(sep_init, "raw")) == "1_000"
+    let bin = ok_parse("let b = 0b101")
+    let bin_init = member(at(member(at(member(bin, "body"), 0), "declarations"), 0), "init")
+    assert num_of(member(bin_init, "value")) == 5.0
+    assert text_of(member(bin_init, "raw")) == "0b101"
+    let bsep = ok_parse("let c = 0b1_010")
+    let bsep_init = member(at(member(at(member(bsep, "body"), 0), "declarations"), 0), "init")
+    assert num_of(member(bsep_init, "value")) == 10.0
+    let hexsep = ok_parse("let d = 0x1_F")
+    let hex_init = member(at(member(at(member(hexsep, "body"), 0), "declarations"), 0), "init")
+    assert num_of(member(hex_init, "value")) == 31.0
+    let flt = ok_parse("let e = 1_0.5_0e1_0")
+    let flt_init = member(at(member(at(member(flt, "body"), 0), "declarations"), 0), "init")
+    assert num_of(member(flt_init, "value")) > 0.0
+    assert err_parse("let a = 1__0").contains("1:")
+    assert err_parse("let a = 1_").contains("1:")
+    assert err_parse("let a = 1._5").contains("1:")
+    assert err_parse("let a = 1e_2").contains("Invalid number")
+    assert err_parse("let a = 0x_1").contains("Invalid number")
+    assert err_parse("let a = 0b").contains("Invalid number")
+    assert err_parse("let a = 0b102").contains("1:")
+}
+
+test "native-parser-rejects-deep-and-oversized-sources" {
+    let deep: str = ""
+    let i: u64 = 0u64
+    while i < 200u64 {
+        deep.push("(")
+        i += 1u64
+    }
+    deep.push("1")
+    i = 0u64
+    while i < 200u64 {
+        deep.push(")")
+        i += 1u64
+    }
+    assert err_parse(deep).contains("depth limit")
+    let unary: str = ""
+    i = 0u64
+    while i < 200u64 {
+        unary.push("!")
+        i += 1u64
+    }
+    unary.push("1")
+    assert err_parse(unary).contains("depth limit")
+    let chain: str = "1"
+    i = 0u64
+    while i < 200u64 {
+        chain.push("+1")
+        i += 1u64
+    }
+    assert err_parse(chain).contains("depth limit")
+    let arrs: str = ""
+    i = 0u64
+    while i < 200u64 {
+        arrs.push("[")
+        i += 1u64
+    }
+    arrs.push("1")
+    i = 0u64
+    while i < 200u64 {
+        arrs.push("]")
+        i += 1u64
+    }
+    assert err_parse(arrs).contains("depth limit")
+    let big: str = "a"
+    while big.len() <= 32768u64 {
+        let part = big.clone()
+        big.push(part)
+    }
+    assert err_parse(big).contains("32768 byte limit")
+}
+
+test "native-parser-accepts-ts-valid-nesting-and-chains" {
+    let nested: str = ""
+    let i: u64 = 0u64
+    while i < 50u64 {
+        nested.push("(")
+        i += 1u64
+    }
+    nested.push("0.1")
+    i = 0u64
+    while i < 50u64 {
+        nested.push(")")
+        i += 1u64
+    }
+    let np = ok_parse(nested)
+    assert list_len(member(np, "body")) == 1u64
+    let ne = member(at(member(np, "body"), 0), "expression")
+    assert ty(ne) == "Literal"
+    assert num_of(member(ne, "value")) == 0.1
+    assert text_of(member(ne, "raw")) == "0.1"
+    assert u64_of(member(np, "start")) == 0u64
+    assert u64_of(member(np, "end")) == nested.len()
+    assert u64_of(member(ne, "start")) == 50u64
+    assert u64_of(member(ne, "end")) == 53u64
+    let chain: str = "0.1"
+    i = 0u64
+    while i < 130u64 {
+        chain.push("+0.1")
+        i += 1u64
+    }
+    let cp = ok_parse(chain)
+    let ce = member(at(member(cp, "body"), 0), "expression")
+    assert ty(ce) == "BinaryExpression"
+    let terms: u64 = 1u64
+    let cur = ce.clone()
+    while ty(cur) == "BinaryExpression" {
+        assert ty(member(cur, "right")) == "Literal"
+        cur = member(cur, "left").clone()
+        terms += 1u64
+    }
+    assert ty(cur) == "Literal"
+    assert terms == 131u64
+    assert u64_of(member(ce, "start")) == 0u64
+    assert u64_of(member(ce, "end")) == chain.len()
+    assert u64_of(member(cp, "end")) == chain.len()
+}
+
+test "native-parser-bounds-right-assoc-assignment-and-conditional-chains" {
+    let pow: str = "2"
+    let i: u64 = 0u64
+    while i < 200u64 {
+        pow.push("**2")
+        i += 1u64
+    }
+    assert err_parse(pow).contains("depth limit")
+    let assign: str = "a"
+    i = 0u64
+    while i < 200u64 {
+        assign.push("=a")
+        i += 1u64
+    }
+    assert err_parse(assign).contains("depth limit")
+    let cond: str = "a"
+    i = 0u64
+    while i < 200u64 {
+        cond.push("?a:a")
+        i += 1u64
+    }
+    assert err_parse(cond).contains("depth limit")
+}
+
+test "native-parser-reference-positions-fixture" {
+    provide { std.sys.SystemFs } {
+        let root = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/positions.json")?)?
+        let examples = member(root, "examples")
+        match examples {
+            .List { items } => {
+                assert items.len() == 11u64
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let ex = items.get(i).clone()
+                    let source = text_of(member(ex, "source"))
+                    let err = member(ex, "error")
+                    match err {
+                        .Null => {
+                            let prog = ok_parse(source)
+                            let pn = at(member(ex, "nodes"), 0)
+                            let loc = member(prog, "loc")
+                            let ls = member(loc, "start")
+                            let le = member(loc, "end")
+                            assert text_of(at(pn, 0)) == "Program"
+                            assert u64_of(at(pn, 1)) == u64_of(member(prog, "start"))
+                            assert u64_of(at(pn, 2)) == u64_of(member(prog, "end"))
+                            assert u64_of(at(pn, 3)) == u64_of(member(ls, "line"))
+                            assert u64_of(at(pn, 4)) == u64_of(member(ls, "column"))
+                            assert u64_of(at(pn, 5)) == u64_of(member(le, "line"))
+                            assert u64_of(at(pn, 6)) == u64_of(member(le, "column"))
+                            assert u64_of(member(prog, "start")) == 0u64
+                            assert u64_of(member(prog, "end")) == utf16_len(source)
+                            assert u64_of(member(ls, "line")) == 1u64
+                            assert u64_of(member(ls, "column")) == 0u64
+                            assert u64_of(member(le, "line")) == source.lines().len()
+                        },
+                        _ => {
+                            let got = err_parse(source)
+                            let wanted = "${u64_of(member(err, "line"))}:${u64_of(member(err, "column"))} "
+                            assert got.starts_with(wanted)
+                        },
+                    }
+                    i += 1u64
+                }
+            },
+            _ => assert false,
+        }
+    }
+}

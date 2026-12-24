@@ -1,0 +1,1872 @@
+namespace spacefx
+
+priv const PI: f64 = 3.141592653589793
+priv const DENORMAL: f64 = 1e-25
+
+@derive(Copy, Eq)
+priv enum Kind {
+    Delay,
+    Reverb,
+    Convolver,
+    Chorus,
+    Flanger,
+    Phaser,
+}
+
+@derive(Copy)
+priv struct TimeSpec {
+    kind: u8 = 0,
+    ms: f64 = 250.0,
+    num: u64 = 0,
+    den: u64 = 1,
+    dot: bool = false,
+    trip: bool = false,
+}
+
+priv struct Biq {
+    x1: f64 = 0.0,
+    x2: f64 = 0.0,
+    y1: f64 = 0.0,
+    y2: f64 = 0.0,
+    b0: f64 = 1.0,
+    b1: f64 = 0.0,
+    b2: f64 = 0.0,
+    a1: f64 = 0.0,
+    a2: f64 = 0.0,
+}
+
+pub struct Device {
+    priv kind: Kind = .Delay,
+    priv rate: u64 = 1,
+    priv latency_frames: u64 = 0,
+    priv hp_l: Biq = Biq {},
+    priv hp_r: Biq = Biq {},
+    priv lp_l: Biq = Biq {},
+    priv lp_r: Biq = Biq {},
+    priv hc_l: Biq = Biq {},
+    priv hc_r: Biq = Biq {},
+    priv d_buf_l: Vec<f32> = [],
+    priv d_buf_r: Vec<f32> = [],
+    priv d_wp: u64 = 0,
+    priv d_started: bool = false,
+    priv d_current: f64 = 0.0,
+    priv d_echo_ms: f64 = 250.0,
+    priv d_time: TimeSpec = TimeSpec {},
+    priv d_feedback: f64 = 0.3,
+    priv d_ping: bool = false,
+    priv d_mix: f64 = 1.0,
+    priv d_smooth: f64 = 0.0,
+    priv d_hp_hz: f64 = 20.0,
+    priv d_lp_hz: f64 = 20000.0,
+    priv r_lines: Vec<f64> = [],
+    priv r_phase: Vec<f64> = [],
+    priv r_lp: Vec<f64> = [],
+    priv r_len: Vec<f64> = [],
+    priv r_gain: Vec<f64> = [],
+    priv r_d: Vec<f64> = [],
+    priv r_n: u64 = 0,
+    priv r_ring_l: Vec<f32> = [],
+    priv r_ring_r: Vec<f32> = [],
+    priv r_ring_size: u64 = 0,
+    priv r_rp: u64 = 0,
+    priv r_wp: u64 = 0,
+    priv r_pre: u64 = 0,
+    priv r_pre_ms: f64 = 20.0,
+    priv r_decay: f64 = 1.5,
+    priv r_damp_db: f64 = 6.0,
+    priv r_low_cut: f64 = 200.0,
+    priv r_high_cut: f64 = 20000.0,
+    priv r_track_hc: bool = false,
+    priv r_plate: bool = false,
+    priv r_room: f64 = 1.0,
+    priv r_hc_hz: f64 = -1.0,
+    priv r_sm: Vec<f64> = [],
+    priv r_mix: f64 = 1.0,
+    priv r_width: f64 = 1.0,
+    priv r_er_mix: f64 = 0.3,
+    priv r_wet_norm: f64 = 1.0,
+    priv r_mod_inc: f64 = 0.0,
+    priv r_mod_depth: f64 = 0.0,
+    priv r_er_tap_l: Vec<u64> = [],
+    priv r_er_tap_r: Vec<u64> = [],
+    priv r_er_lp_l: f64 = 0.0,
+    priv r_er_lp_r: f64 = 0.0,
+    priv r_dc_x_l: f64 = 0.0,
+    priv r_dc_x_r: f64 = 0.0,
+    priv r_dc_y_l: f64 = 0.0,
+    priv r_dc_y_r: f64 = 0.0,
+    priv c_spec_l: Vec<f64> = [],
+    priv c_spec_r: Vec<f64> = [],
+    priv c_hist_l: Vec<f64> = [],
+    priv c_hist_r: Vec<f64> = [],
+    priv c_block_re: Vec<f64> = [],
+    priv c_block_im: Vec<f64> = [],
+    priv c_acc_re: Vec<f64> = [],
+    priv c_acc_im: Vec<f64> = [],
+    priv c_plan: spectral.FftPlan = spectral.fft_plan_pow2(1),
+    priv c_prev_l: Vec<f32> = [],
+    priv c_prev_r: Vec<f32> = [],
+    priv c_nparts: u64 = 0,
+    priv c_hist_pos: u64 = 0,
+    priv c_hist_filled: u64 = 0,
+    priv c_ir_frames: u64 = 0,
+    priv c_pre_l: Vec<f32> = [],
+    priv c_pre_r: Vec<f32> = [],
+    priv c_pre_wp: u64 = 0,
+    priv c_max_pre: u64 = 0,
+    priv c_pre_frames: u64 = 0,
+    priv c_in_l: Vec<f32> = [],
+    priv c_in_r: Vec<f32> = [],
+    priv c_wet_l: Vec<f32> = [],
+    priv c_wet_r: Vec<f32> = [],
+    priv c_dry_l: Vec<f32> = [],
+    priv c_dry_r: Vec<f32> = [],
+    priv c_dry_pos: u64 = 0,
+    priv c_fill: u64 = 0,
+    priv c_wet_pos: u64 = 0,
+    priv c_mix: f64 = 1.0,
+    priv c_width: f64 = 1.0,
+    priv c_out_gain: f64 = 1.0,
+    priv c_peak: f64 = 0.0,
+    priv c_hp_hz: f64 = 20.0,
+    priv c_lp_hz: f64 = 20000.0,
+    priv c_pre_ms: f64 = 10.0,
+    priv c_trim: f64 = 1.0,
+    priv c_preset: u8 = 0,
+    priv ch_buf_l: Vec<f32> = [],
+    priv ch_buf_r: Vec<f32> = [],
+    priv ch_size: u64 = 0,
+    priv ch_wp: u64 = 0,
+    priv ch_ph: f64 = 0.0,
+    priv ch_rate: f64 = 0.5,
+    priv ch_depth: f64 = 3.0,
+    priv ch_voices: u64 = 2,
+    priv ch_mix: f64 = 0.5,
+    priv ch_stereo: bool = true,
+    priv fl_buf_l: Vec<f32> = [],
+    priv fl_buf_r: Vec<f32> = [],
+    priv fl_size: u64 = 0,
+    priv fl_wp: u64 = 0,
+    priv fl_ph: f64 = 0.0,
+    priv fl_rate: f64 = 0.5,
+    priv fl_depth: f64 = 3.0,
+    priv fl_base: f64 = 5.0,
+    priv fl_fb: f64 = 0.4,
+    priv fl_st: f64 = 0.25,
+    priv fl_mix: f64 = 0.5,
+    priv ph_x: Vec<f64> = [],
+    priv ph_y: Vec<f64> = [],
+    priv ph_wet_l: f64 = 0.0,
+    priv ph_wet_r: f64 = 0.0,
+    priv ph_ph: f64 = 0.0,
+    priv ph_rate: f64 = 0.5,
+    priv ph_depth: f64 = 0.5,
+    priv ph_center: f64 = 800.0,
+    priv ph_fb: f64 = 0.4,
+    priv ph_stages: u64 = 4,
+    priv ph_st: f64 = 0.25,
+    priv ph_mix: f64 = 0.5,
+}
+
+priv fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    let v = if x < lo { lo } else { x }
+    if v > hi { hi } else { v }
+}
+
+priv fn js_round(x: f64) -> f64 {
+    let f = std.f64.floor(x)
+    if x - f >= 0.5 { f + 1.0 } else { f }
+}
+
+priv fn flush(x: f64) -> f64 {
+    if x.abs() < DENORMAL { 0.0 } else { x }
+}
+
+priv fn smooth_frames(rate: u64) -> u64 {
+    let n = js_round((5.0 * rate.to_f64()) / 1000.0)
+    if n < 1.0 { 1 } else { n.to_u64() }
+}
+
+priv fn sm_snap(mut st: Vec<f64>, o: u64, v: f64) {
+    st[o] = v
+    st[o + 1] = v
+    st[o + 2] = 0.0
+    st[o + 3] = 0.0
+}
+
+priv fn sm_set_target(mut st: Vec<f64>, o: u64, v: f64, frames: u64) {
+    if frames == 0 {
+        sm_snap(mut st, o, v)
+        return
+    }
+    if v == st[o + 1] { return }
+    if v == st[o] {
+        sm_snap(mut st, o, v)
+        return
+    }
+    let n = frames.to_f64()
+    st[o + 1] = v
+    st[o + 3] = n
+    st[o + 2] = (v - st[o]) / n
+}
+
+priv fn sm_next(mut st: Vec<f64>, o: u64) -> f64 {
+    let rem = st[o + 3]
+    if rem > 0.0 {
+        let nx = st[o] + st[o + 2]
+        let left = rem - 1.0
+        if left <= 0.0 {
+            st[o] = st[o + 1]
+            st[o + 3] = 0.0
+            st[o]
+        } else {
+            st[o] = nx
+            st[o + 3] = left
+            nx
+        }
+    } else {
+        st[o]
+    }
+}
+
+priv fn sm_active(st: Vec<f64>, o: u64) -> bool {
+    st[o + 3] > 0.0
+}
+
+priv fn need_finite(name: str, value: f64) -> Result<(), str> {
+    if !std.f64.is_finite(value) {
+        return .Err("INVALID_INPUT: ${name} must be a finite number")
+    }
+    .Ok(())
+}
+
+priv fn check_range(name: str, value: f64, lo: f64, hi: f64) -> Result<(), str> {
+    need_finite(name, value)?
+    if value < lo || value > hi {
+        return .Err("INVALID_INPUT: ${name} out of range")
+    }
+    .Ok(())
+}
+
+priv fn check_bool(name: str, value: f64) -> Result<bool, str> {
+    need_finite(name, value)?
+    if value == 0.0 {
+        .Ok(false)
+    } else if value == 1.0 {
+        .Ok(true)
+    } else {
+        .Err("INVALID_INPUT: ${name} must be 0 or 1")
+    }
+}
+
+priv fn check_choice(name: str, value: f64, count: u64) -> Result<u64, str> {
+    need_finite(name, value)?
+    if value < 0.0 || value > (count - 1).to_f64() || js_round(value) != value {
+        return .Err("INVALID_INPUT: ${name} must be a choice index 0..${count - 1}")
+    }
+    .Ok(value.to_u64())
+}
+
+priv fn damp_of(db: f64, sr: f64) -> f64 {
+    let fc = clamp(20000.0 * std.f64.pow(10.0, -db / 20.0), 200.0, 20000.0)
+    if db <= 0.0 { 1.0 } else { clamp(1.0 - std.f64.exp((-2.0 * PI * fc) / sr), 0.001, 1.0) }
+}
+
+priv fn pnum(params: std.json.Value, key: str, def: f64, lo: f64, hi: f64) -> f64 {
+    if params.get_view(key) is .Some(v) {
+        let x = v.as_f64() ?? def
+        if std.f64.is_finite(x) && x >= lo && x <= hi { x } else { def }
+    } else {
+        def
+    }
+}
+
+priv fn pbool(params: std.json.Value, key: str, def: bool) -> bool {
+    if params.get_view(key) is .Some(v) {
+        match v.as_bool() {
+            .Some(b) => b,
+            .None => def,
+        }
+    } else {
+        def
+    }
+}
+
+priv fn pstr(params: std.json.Value, key: str, def: str) -> str {
+    if params.get_view(key) is .Some(v) {
+        match v.as_str() {
+            .Some(s) => s,
+            .None => def.clone(),
+        }
+    } else {
+        def.clone()
+    }
+}
+
+priv fn Biq.set(mut b: Biq, kind: u8, hz: f64, q: f64, sr: u64) {
+    let sf = sr.to_f64()
+    let nyq = sf * 0.49
+    let h = if nyq <= 10.0 { nyq } else { clamp(hz, 10.0, nyq) }
+    let w = (2.0 * PI * h) / sf
+    let c = std.f64.cos(w)
+    let al = std.f64.sin(w) / (2.0 * (if q > 0.05 { q } else { 0.05 }))
+    let b0 = 1.0
+    let b1 = 0.0
+    let b2 = 0.0
+    if kind == 1 {
+        b0 = (1.0 + c) * 0.5
+        b1 = -(1.0 + c)
+        b2 = b0
+    } else {
+        b0 = (1.0 - c) * 0.5
+        b1 = 1.0 - c
+        b2 = b0
+    }
+    let a0 = 1.0 + al
+    b.b0 = b0 / a0
+    b.b1 = b1 / a0
+    b.b2 = b2 / a0
+    b.a1 = (-2.0 * c) / a0
+    b.a2 = (1.0 - al) / a0
+}
+
+priv fn Biq.reset(mut b: Biq) {
+    b.x1 = 0.0
+    b.x2 = 0.0
+    b.y1 = 0.0
+    b.y2 = 0.0
+}
+
+priv fn Biq.tick(mut b: Biq, x: f64) -> f64 {
+    let y = b.b0 * x + b.b1 * b.x1 + b.b2 * b.x2 - b.a1 * b.y1 - b.a2 * b.y2
+    b.x2 = b.x1
+    b.x1 = x
+    b.y2 = b.y1
+    b.y1 = y
+    y
+}
+
+priv fn Biq.flush_state(mut b: Biq) {
+    b.x1 = flush(b.x1)
+    b.x2 = flush(b.x2)
+    b.y1 = flush(b.y1)
+    b.y2 = flush(b.y2)
+}
+
+priv fn parse_division(text: str) -> Option<TimeSpec> {
+    let t = text.trim()
+    let n = t.len()
+    if n < 3 { return .None }
+    let dot = false
+    let trip = false
+    let end = n
+    let last = t.byte(n - 1)
+    if last == 't' {
+        trip = true
+        end = n - 1
+    } else if last == '.' {
+        dot = true
+        end = n - 1
+    }
+    if end < 3 { return .None }
+    if trip && t.byte(end - 1) == '.' { return .None }
+    let slash: u64 = 0
+    let count: u64 = 0
+    for i in 0..end {
+        if t.byte(i) == '/' {
+            slash = i
+            count += 1
+        }
+    }
+    if count != 1 || slash == 0 || slash + 1 >= end { return .None }
+    let num = try { std.num.parse_u64(t[0..slash])? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    let den = try { std.num.parse_u64(t[slash + 1..end])? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if num == 0 || den == 0 || num > den { return .None }
+    .Some(TimeSpec { kind: 1, ms: 0.0, num, den, dot, trip })
+}
+
+priv fn parse_time(params: std.json.Value) -> TimeSpec {
+    if params.get_view("time") is .Some(v) {
+        match v.as_f64() {
+            .Some(x) => {
+                if std.f64.is_finite(x) && x >= 0.0 && x <= 2000.0 {
+                    return TimeSpec { kind: 0, ms: x }
+                }
+                return TimeSpec {}
+            },
+            .None => match v.as_str() {
+                .Some(s) => return parse_division(s) ?? TimeSpec {},
+                .None => return TimeSpec {},
+            },
+        }
+    }
+    TimeSpec {}
+}
+
+priv fn time_ms(t: TimeSpec, bpm: f64) -> Result<f64, str> {
+    if t.kind == 0 { return .Ok(t.ms) }
+    if !(bpm > 0.0) || !std.f64.is_finite(bpm) {
+        return .Err("bad bpm for division")
+    }
+    let base = (60000.0 / bpm) * (4.0 * t.num.to_f64()) / t.den.to_f64()
+    let v = base
+    if t.dot { v = v * 1.5 }
+    if t.trip { v = v * (2.0 / 3.0) }
+    .Ok(v)
+}
+
+priv fn wrap_sub(a: u64, b: u64, n: u64) -> u64 {
+    if a >= b { a - b } else { a + n - b }
+}
+
+priv fn open_delay(rate: u64, params: std.json.Value) -> Device {
+    let d = Device { kind: .Delay, rate }
+    d.d_time = parse_time(params)
+    d.d_feedback = clamp(pnum(params, "feedback", 0.3, 0.0, 0.95), 0.0, 0.95)
+    d.d_ping = pbool(params, "pingPong", false)
+    d.d_mix = clamp(pnum(params, "mix", 1.0, 0.0, 1.0), 0.0, 1.0)
+    let hp = clamp(pnum(params, "hpHz", 20.0, 20.0, 20000.0), 20.0, 20000.0)
+    let lp = clamp(pnum(params, "lpHz", 20000.0, 200.0, 20000.0), 200.0, 20000.0)
+    let sr = d.rate
+    let cap = 10 * sr + 1
+    d.d_buf_l = [0.0f32 for _ in 0..cap]
+    d.d_buf_r = [0.0f32 for _ in 0..cap]
+    d.d_smooth = 1.0 - std.f64.exp(-1.0 / (0.005 * sr.to_f64()))
+    d.d_hp_hz = hp
+    d.d_lp_hz = lp
+    d.hp_l.set(1, hp, 0.707, sr)
+    d.hp_r.set(1, hp, 0.707, sr)
+    d.lp_l.set(0, lp, 0.707, sr)
+    d.lp_r.set(0, lp, 0.707, sr)
+    if d.d_time.kind == 0 {
+        d.d_echo_ms = d.d_time.ms
+    } else {
+        d.d_echo_ms = 250.0
+    }
+    d.latency_frames = 0
+    d
+}
+
+priv fn delay_reset(mut d: Device) {
+    let cap = d.d_buf_l.len()
+    for i in 0..cap {
+        d.d_buf_l[i] = 0.0
+        d.d_buf_r[i] = 0.0
+    }
+    d.d_wp = 0
+    d.d_started = false
+    d.d_current = 0.0
+    d.hp_l.reset()
+    d.hp_r.reset()
+    d.lp_l.reset()
+    d.lp_r.reset()
+}
+
+priv fn delay_process(mut d: Device, mut block: signal.Block, bpm: f64) -> Result<(), str> {
+    let ms = match time_ms(d.d_time, bpm) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    d.d_echo_ms = ms
+    let sr_f = d.rate.to_f64()
+    let max_frames = 10 * d.rate
+    let raw_frames = js_round((ms * sr_f) / 1000.0)
+    let target_f = clamp(raw_frames, 1.0, max_frames.to_f64())
+    let target = target_f.to_u64()
+    if !d.d_started {
+        d.d_current = target_f
+        d.d_started = true
+    }
+    let cap = d.d_buf_l.len()
+    let n = block.left.len()
+    let fb = d.d_feedback
+    let mix = d.d_mix
+    let ping = d.d_ping
+    let wp = d.d_wp
+    if d.d_current == target_f {
+        let q = wrap_sub(wp, target, cap)
+        for i in 0..n {
+            let raw_l = d.d_buf_l[q].to_f64()
+            let raw_r = d.d_buf_r[q].to_f64()
+            let fl = d.hp_l.tick(raw_l)
+            let dl = d.lp_l.tick(fl)
+            let fr = d.hp_r.tick(raw_r)
+            let dr = d.lp_r.tick(fr)
+            let x = block.left[i].to_f64()
+            let y = block.right[i].to_f64()
+            if ping {
+                d.d_buf_l[wp] = ((x + y) * 0.5 + fb * dr).to_f32()
+                d.d_buf_r[wp] = (fb * dl).to_f32()
+            } else {
+                d.d_buf_l[wp] = (x + fb * dl).to_f32()
+                d.d_buf_r[wp] = (y + fb * dr).to_f32()
+            }
+            block.left[i] = (x * (1.0 - mix) + mix * dl).to_f32()
+            block.right[i] = (y * (1.0 - mix) + mix * dr).to_f32()
+            q += 1
+            if q >= cap { q = 0 }
+            wp += 1
+            if wp >= cap { wp = 0 }
+        }
+        d.d_wp = wp
+        d.hp_l.flush_state()
+        d.hp_r.flush_state()
+        d.lp_l.flush_state()
+        d.lp_r.flush_state()
+        return .Ok(())
+    }
+    let smooth = d.d_smooth
+    let cur = d.d_current
+    for i in 0..n {
+        cur += (target_f - cur) * smooth
+        if (target_f - cur).abs() < 1e-4 { cur = target_f }
+        let whole_f = std.f64.floor(cur)
+        let whole = whole_f.to_u64()
+        let frac = cur - whole_f
+        let i0 = wrap_sub(wp, whole, cap)
+        let raw_l = d.d_buf_l[i0].to_f64()
+        let raw_r = d.d_buf_r[i0].to_f64()
+        if frac > 0.0 {
+            let i1 = wrap_sub(i0, 1, cap)
+            raw_l += (d.d_buf_l[i1].to_f64() - raw_l) * frac
+            raw_r += (d.d_buf_r[i1].to_f64() - raw_r) * frac
+        }
+        let fl = d.hp_l.tick(raw_l)
+        let dl = d.lp_l.tick(fl)
+        let fr = d.hp_r.tick(raw_r)
+        let dr = d.lp_r.tick(fr)
+        let x = block.left[i].to_f64()
+        let y = block.right[i].to_f64()
+        if ping {
+            d.d_buf_l[wp] = ((x + y) * 0.5 + fb * dr).to_f32()
+            d.d_buf_r[wp] = (fb * dl).to_f32()
+        } else {
+            d.d_buf_l[wp] = (x + fb * dl).to_f32()
+            d.d_buf_r[wp] = (y + fb * dr).to_f32()
+        }
+        block.left[i] = (x * (1.0 - mix) + mix * dl).to_f32()
+        block.right[i] = (y * (1.0 - mix) + mix * dr).to_f32()
+        wp += 1
+        if wp >= cap { wp = 0 }
+    }
+    d.d_wp = wp
+    d.d_current = cur
+    d.hp_l.flush_state()
+    d.hp_r.flush_state()
+    d.lp_l.flush_state()
+    d.lp_r.flush_state()
+    .Ok(())
+}
+
+priv fn fdn_ms() -> Vec<f64> {
+    [31.7, 37.3, 41.9, 47.3, 53.9, 61.1, 67.7, 73.9]
+}
+
+priv fn er_ms_l() -> Vec<f64> {
+    [3.7, 8.9, 13.3, 19.1, 24.7, 31.3, 38.9, 47.9]
+}
+
+priv fn er_ms_r() -> Vec<f64> {
+    [5.3, 10.7, 15.9, 21.7, 28.1, 35.3, 43.1, 52.7]
+}
+
+priv fn er_gain(j: u64) -> f64 {
+    match j {
+        0 => 0.9,
+        1 => -0.8,
+        2 => 0.7,
+        3 => 0.62,
+        4 => -0.55,
+        5 => 0.48,
+        6 => -0.42,
+        _ => -0.36,
+    }
+}
+
+priv fn fdn_in_m(j: u64) -> f64 {
+    match j {
+        0 => 1.0,
+        1 => -1.0,
+        2 => 1.0,
+        3 => 1.0,
+        4 => -1.0,
+        5 => 1.0,
+        6 => -1.0,
+        _ => -1.0,
+    }
+}
+
+priv fn fdn_in_s(j: u64) -> f64 {
+    match j {
+        0 => 1.0,
+        1 => 1.0,
+        2 => -1.0,
+        3 => -1.0,
+        4 => -1.0,
+        5 => 1.0,
+        6 => 1.0,
+        _ => -1.0,
+    }
+}
+
+priv fn fdn_out_l(j: u64) -> f64 {
+    match j {
+        0 => 1.0,
+        1 => 1.0,
+        2 => -1.0,
+        3 => -1.0,
+        4 => 1.0,
+        5 => 1.0,
+        6 => -1.0,
+        _ => -1.0,
+    }
+}
+
+priv fn fdn_out_r(j: u64) -> f64 {
+    match j {
+        0 => 1.0,
+        1 => -1.0,
+        2 => -1.0,
+        3 => 1.0,
+        4 => 1.0,
+        5 => -1.0,
+        6 => -1.0,
+        _ => 1.0,
+    }
+}
+
+priv fn next_prime(n: f64, mut used: Vec<u64>) -> u64 {
+    let c: u64 = js_round(n).to_u64()
+    if c < 3 { c = 3 }
+    while true {
+        let already = false
+        for u in used {
+            if u == c { already = true }
+        }
+        if !already {
+            let ok = true
+            let d: u64 = 2
+            while d * d <= c {
+                if c % d == 0 {
+                    ok = false
+                    break
+                }
+                d += 1
+            }
+            if ok {
+                used.push(c)
+                return c
+            }
+        }
+        c += 1
+    }
+    3
+}
+
+priv fn reverb_layout(mut d: Device) {
+    let sf = d.rate.to_f64()
+    let sr = d.rate
+    let ms = fdn_ms()
+    let used: Vec<u64> = []
+    let g2 = 0.0
+    let g_ref = 0.0
+    let scale = if d.r_plate { 0.75 } else { 1.0 }
+    for k in 0..8 {
+        let len = next_prime((ms[k] * sf * d.r_room * scale) / 1000.0, mut used)
+        let len_f = len.to_f64()
+        d.r_len[k] = len_f
+        let gain = std.f64.pow(10.0, (-3.0 * (len_f / sf)) / d.r_decay)
+        d.r_gain[k] = gain
+        g2 += 1.0 - gain * gain
+        let gref = std.f64.pow(10.0, (-3.0 * (len_f / sf)) / 1.5)
+        g_ref += 1.0 - gref * gref
+    }
+    d.r_wet_norm = std.f64.pow(g2 / g_ref, 0.5)
+    let tap_l = er_ms_l()
+    let tap_r = er_ms_r()
+    for j in 0..8 {
+        d.r_er_tap_l[j] = js_round((tap_l[j] * sf * d.r_room) / 1000.0).to_u64()
+        d.r_er_tap_r[j] = js_round((tap_r[j] * sf * d.r_room) / 1000.0).to_u64()
+    }
+    d.hp_l.set(1, d.r_low_cut, 0.707, sr)
+    d.hp_r.set(1, d.r_low_cut, 0.707, sr)
+}
+
+priv fn open_reverb(rate: u64, params: std.json.Value) -> Device {
+    let d = Device { kind: .Reverb, rate }
+    let sr = rate
+    let sf = sr.to_f64()
+    let algorithm = pstr(params, "algorithm", "room")
+    d.r_plate = algorithm == "plate"
+    d.r_decay = clamp(pnum(params, "decayS", 1.5, 0.05, 30.0), 0.05, 30.0)
+    d.r_pre_ms = pnum(params, "preDelayMs", 20.0, 0.0, 500.0)
+    d.r_damp_db = clamp(pnum(params, "dampingDb", 6.0, 0.0, 24.0), 0.0, 24.0)
+    d.r_low_cut = clamp(pnum(params, "lowCutHz", 200.0, 20.0, 2000.0), 20.0, 2000.0)
+    d.r_high_cut = clamp(pnum(params, "highCutHz", 20000.0, 1000.0, 20000.0), 1000.0, 20000.0)
+    d.r_mix = clamp(pnum(params, "mix", 1.0, 0.0, 1.0), 0.0, 1.0)
+    d.r_width = clamp(pnum(params, "width", 1.0, 0.0, 2.0), 0.0, 2.0)
+    d.r_er_mix = clamp(pnum(params, "erMix", 0.3, 0.0, 1.0), 0.0, 1.0)
+    d.r_room = clamp(pnum(params, "roomSize", 1.0, 0.5, 2.0), 0.5, 2.0)
+    let mod_rate = clamp(pnum(params, "modRateHz", 0.6, 0.05, 5.0), 0.05, 5.0)
+    let mod_depth_ms = clamp(pnum(params, "modDepthMs", 0.4, 0.0, 5.0), 0.0, 5.0)
+    let n = std.f64.ceil(0.16 * sf).to_u64() + 16
+    d.r_n = n
+    let ring = js_round(0.62 * sf).to_u64() + 4
+    d.r_ring_size = ring
+    d.r_lines = [0.0f64 for _ in 0..n * 8]
+    d.r_phase = [0.0f64 for _ in 0..8]
+    d.r_lp = [0.0f64 for _ in 0..8]
+    d.r_len = [0.0f64 for _ in 0..8]
+    d.r_gain = [0.0f64 for _ in 0..8]
+    d.r_d = [0.0f64 for _ in 0..8]
+    d.r_ring_l = [0.0f32 for _ in 0..ring]
+    d.r_ring_r = [0.0f32 for _ in 0..ring]
+    d.r_er_tap_l = [0u64 for _ in 0..8]
+    d.r_er_tap_r = [0u64 for _ in 0..8]
+    for k in 0..8 {
+        d.r_phase[k] = k.to_f64() / 8.0
+    }
+    reverb_layout(mut d)
+    d.r_track_hc = d.r_high_cut < 20000.0
+    d.r_hc_hz = if d.r_track_hc { d.r_high_cut } else { -1.0 }
+    if d.r_track_hc {
+        d.hc_l.set(0, d.r_high_cut, 0.707, sr)
+        d.hc_r.set(0, d.r_high_cut, 0.707, sr)
+    }
+    d.r_mod_inc = mod_rate / sf
+    d.r_mod_depth = (mod_depth_ms * sf) / 1000.0
+    let pre_max = js_round(0.5 * sf)
+    d.r_pre = clamp(js_round((d.r_pre_ms * sf) / 1000.0), 0.0, pre_max).to_u64()
+    d.r_sm = [0.0f64 for _ in 0..20]
+    sm_snap(mut d.r_sm, 0, d.r_mix)
+    sm_snap(mut d.r_sm, 4, d.r_width)
+    sm_snap(mut d.r_sm, 8, d.r_er_mix)
+    sm_snap(mut d.r_sm, 12, d.r_damp_db)
+    let hc_init = if d.r_track_hc { d.r_high_cut } else { 20000.0 }
+    let hc_cl = clamp(hc_init, 10.0, sf * 0.49)
+    sm_snap(mut d.r_sm, 16, std.f64.log2(hc_cl))
+    if !d.r_track_hc {
+        d.hc_l.set(0, 20000.0, 0.707, sr)
+        d.hc_r.set(0, 20000.0, 0.707, sr)
+    }
+    d.latency_frames = 0
+    d
+}
+
+priv fn reverb_reset(mut d: Device) {
+    let n = d.r_n
+    for i in 0..n * 8 { d.r_lines[i] = 0.0 }
+    for j in 0..8 {
+        d.r_lp[j] = 0.0
+        d.r_d[j] = 0.0
+        d.r_phase[j] = j.to_f64() / 8.0
+    }
+    for i in 0..d.r_ring_size {
+        d.r_ring_l[i] = 0.0
+        d.r_ring_r[i] = 0.0
+    }
+    d.r_rp = 0
+    d.r_wp = 0
+    d.r_er_lp_l = 0.0
+    d.r_er_lp_r = 0.0
+    d.r_dc_x_l = 0.0
+    d.r_dc_x_r = 0.0
+    d.r_dc_y_l = 0.0
+    d.r_dc_y_r = 0.0
+    for o in [0u64, 4, 8, 12, 16] {
+        d.r_sm[o] = d.r_sm[o + 1]
+        d.r_sm[o + 2] = 0.0
+        d.r_sm[o + 3] = 0.0
+    }
+    if d.r_track_hc {
+        let hz = std.f64.pow(2.0, d.r_sm[16])
+        d.hc_l.set(0, hz, 0.707, d.rate)
+        d.hc_r.set(0, hz, 0.707, d.rate)
+    }
+    d.hp_l.reset()
+    d.hp_r.reset()
+    d.hc_l.reset()
+    d.hc_r.reset()
+}
+
+priv fn ring_idx(rp: u64, back: u64, size: u64) -> u64 {
+    let b = back % size
+    if rp >= b { rp - b } else { rp + size - b }
+}
+
+priv fn reverb_process(mut d: Device, mut block: signal.Block) -> Result<(), str> {
+    let n = block.left.len()
+    let n_f = d.r_n
+    let sr = d.r_ring_size
+    let sf = d.rate.to_f64()
+    let pre = d.r_pre
+    let mod_inc = d.r_mod_inc
+    let mod_depth = d.r_mod_depth
+    let wet_norm = d.r_wet_norm
+    let track_hc = d.r_track_hc
+    let rp = d.r_rp
+    let wp = d.r_wp
+    for i in 0..n {
+        let dry_l = block.left[i].to_f64()
+        let dry_r = block.right[i].to_f64()
+        d.r_ring_l[rp] = block.left[i]
+        d.r_ring_r[rp] = block.right[i]
+        let xl = d.r_ring_l[ring_idx(rp, pre, sr)].to_f64()
+        let xr = d.r_ring_r[ring_idx(rp, pre, sr)].to_f64()
+        let damp = damp_of(sm_next(mut d.r_sm, 12), sf)
+        let e_l = 0.0
+        let e_r = 0.0
+        for j in 0..8 {
+            e_l += er_gain(j) * d.r_ring_l[ring_idx(rp, pre + d.r_er_tap_l[j], sr)].to_f64()
+            e_r += er_gain(j) * d.r_ring_r[ring_idx(rp, pre + d.r_er_tap_r[j], sr)].to_f64()
+        }
+        rp += 1
+        if rp >= sr { rp = 0 }
+        d.r_er_lp_l += damp * (e_l * 0.35 - d.r_er_lp_l)
+        d.r_er_lp_r += damp * (e_r * 0.35 - d.r_er_lp_r)
+        let dl = d.r_er_lp_l - d.r_dc_x_l + 0.995 * d.r_dc_y_l
+        d.r_dc_x_l = d.r_er_lp_l
+        d.r_dc_y_l = dl
+        let dr = d.r_er_lp_r - d.r_dc_x_r + 0.995 * d.r_dc_y_r
+        d.r_dc_x_r = d.r_er_lp_r
+        d.r_dc_y_r = dr
+        let mid = (xl + xr) * 0.5
+        let side = (xl - xr) * 0.5
+        let w_l = 0.0
+        let w_r = 0.0
+        for j in 0..8 {
+            let ph_raw = d.r_phase[j] + mod_inc * (0.83 + 0.093 * j.to_f64())
+            let ph = ph_raw - std.f64.floor(ph_raw)
+            d.r_phase[j] = ph
+            let rd = wp.to_f64() - (d.r_len[j] + mod_depth * std.f64.sin(2.0 * PI * ph))
+            while rd < 0.0 { rd += n_f.to_f64() }
+            let i0 = std.f64.floor(rd).to_u64()
+            let fr = rd - i0.to_f64()
+            let ym = d.r_lines[j * n_f + (if i0 == 0 { n_f - 1 } else { i0 - 1 })]
+            let y0 = d.r_lines[j * n_f + i0]
+            let y1 = d.r_lines[j * n_f + (if i0 + 1 >= n_f { i0 + 1 - n_f } else { i0 + 1 })]
+            let y2 = d.r_lines[j * n_f + (if i0 + 2 >= n_f { i0 + 2 - n_f } else { i0 + 2 })]
+            let sm = y0 + fr * (0.5 * (y1 - ym) + fr * (ym - 2.5 * y0 + 2.0 * y1 - 0.5 * y2 + fr * (0.5 * (y2 - ym) + 1.5 * (y0 - y1))))
+            w_l += fdn_out_l(j) * sm
+            w_r += fdn_out_r(j) * sm
+            d.r_lp[j] += damp * (sm - d.r_lp[j])
+            d.r_d[j] = d.r_gain[j] * d.r_lp[j]
+        }
+        let h: u64 = 1
+        while h < 8 {
+            let a: u64 = 0
+            while a < 8 {
+                let b = a
+                while b < a + h {
+                    let x0 = d.r_d[b]
+                    let x1 = d.r_d[b + h]
+                    d.r_d[b] = x0 + x1
+                    d.r_d[b + h] = x0 - x1
+                    b += 1
+                }
+                a += h * 2
+            }
+            h *= 2
+        }
+        for j in 0..8 {
+            d.r_lines[j * n_f + wp] = d.r_d[j] * 0.35355339 + 0.5 * (mid * fdn_in_m(j) + side * fdn_in_s(j))
+        }
+        wp += 1
+        if wp >= n_f { wp = 0 }
+        let er_mix = sm_next(mut d.r_sm, 8)
+        let width = sm_next(mut d.r_sm, 4)
+        let mix = sm_next(mut d.r_sm, 0)
+        let wl0 = w_l * 0.7071 * wet_norm + er_mix * dl
+        let wr0 = w_r * 0.7071 * wet_norm + er_mix * dr
+        let wlc = d.hp_l.tick(wl0)
+        let wrc = d.hp_r.tick(wr0)
+        if track_hc {
+            if sm_active(d.r_sm, 16) {
+                let hz = std.f64.pow(2.0, sm_next(mut d.r_sm, 16))
+                d.hc_l.set(0, hz, 0.707, d.rate)
+                d.hc_r.set(0, hz, 0.707, d.rate)
+            }
+            wlc = d.hc_l.tick(wlc)
+            wrc = d.hc_r.tick(wrc)
+        }
+        let b_l = wlc * 0.82 + wrc * 0.18
+        let b_r = wrc * 0.82 + wlc * 0.18
+        let m = (b_l + b_r) * 0.5
+        let sd = ((b_l - b_r) * 0.5) * width
+        block.left[i] = (dry_l * (1.0 - mix) + mix * (m + sd)).to_f32()
+        block.right[i] = (dry_r * (1.0 - mix) + mix * (m - sd)).to_f32()
+    }
+    d.r_rp = rp
+    d.r_wp = wp
+    d.hp_l.flush_state()
+    d.hp_r.flush_state()
+    if track_hc {
+        d.hc_l.flush_state()
+        d.hc_r.flush_state()
+    }
+    d.r_er_lp_l = flush(d.r_er_lp_l)
+    d.r_er_lp_r = flush(d.r_er_lp_r)
+    d.r_dc_x_l = flush(d.r_dc_x_l)
+    d.r_dc_x_r = flush(d.r_dc_x_r)
+    d.r_dc_y_l = flush(d.r_dc_y_l)
+    d.r_dc_y_r = flush(d.r_dc_y_r)
+    for j in 0..8 {
+        d.r_lp[j] = flush(d.r_lp[j])
+    }
+    let lines_len = d.r_lines.len()
+    for i in 0..lines_len {
+        d.r_lines[i] = flush(d.r_lines[i])
+    }
+    .Ok(())
+}
+
+priv const CONV_PART: u64 = 512
+priv const CONV_SIZE: u64 = 1024
+
+priv struct IrSpec {
+    frames_s: f64,
+    rt60: f64,
+    damp_hz: f64,
+    velvet: f64,
+    early: Vec<f64>,
+}
+
+priv fn ir_spec(preset: u8) -> IrSpec {
+    if preset == 1 {
+        IrSpec { frames_s: 2.4, rt60: 1.4, damp_hz: 3500.0, velvet: 120.0, early: [0.007, 0.013, 0.021, 0.034, 0.052] }
+    } else if preset == 2 {
+        IrSpec { frames_s: 3.8, rt60: 2.2, damp_hz: 4500.0, velvet: 260.0, early: [0.017, 0.029, 0.043, 0.067, 0.098, 0.141, 0.203] }
+    } else if preset == 3 {
+        IrSpec { frames_s: 0.7, rt60: 0.35, damp_hz: 9000.0, velvet: 320.0, early: [0.005, 0.009, 0.015, 0.023] }
+    } else {
+        IrSpec { frames_s: 1.8, rt60: 0.9, damp_hz: 6000.0, velvet: 180.0, early: [0.011, 0.019, 0.027, 0.041, 0.063, 0.089] }
+    }
+}
+
+priv fn preset_len(preset: u8) -> u32 {
+    if preset == 1 { 10u32 } else if preset == 2 { 12u32 } else if preset == 3 { 13u32 } else { 11u32 }
+}
+
+@derive(Copy)
+priv struct Rng {
+    state: u32,
+}
+
+@overflow(wrap)
+priv fn Rng.next(mut r: Rng) -> f64 {
+    r.state = r.state + 0x6d2b79f5u32
+    let t0 = (r.state ^ (r.state >> 15u32)) * (r.state | 1u32)
+    let t1 = t0 ^ (t0 + ((t0 ^ (t0 >> 7u32)) * (t0 | 61u32)))
+    (t1 ^ (t1 >> 14u32)).to_f64() / 4294967296.0
+}
+
+priv fn synth_channel(spec: IrSpec, plen: u32, sr: u64, frames: u64, rt: f64, seed_off: u32, early_sign: f64) -> Vec<f64> {
+    let sf = sr.to_f64()
+    let base = 0x5eed1234u32 ^ (plen * 7919u32) ^ sr.to_u32()
+    let r = Rng { state: base ^ seed_off }
+    let ir = [0.0f64 for _ in 0..frames]
+    for i in 0..frames {
+        let decay = std.f64.pow(10.0, (-3.0 * (i.to_f64() / sf)) / rt)
+        let rv = r.next()
+        ir[i] = (rv * 2.0 - 1.0) * decay * 0.35
+    }
+    let win_f = std.f64.floor(frames.to_f64() / spec.velvet)
+    let win = if win_f < 1.0 { 1u64 } else { win_f.to_u64() }
+    let w: u64 = 0
+    while w < frames {
+        let rv1 = r.next()
+        let rv2 = r.next()
+        let off = std.f64.floor(rv1 * win.to_f64()).to_u64()
+        let pos = w + off
+        if pos >= frames { pos = frames - 1 }
+        let sign = if rv2 < 0.5 { -1.0 } else { 1.0 }
+        let decay = std.f64.pow(10.0, (-3.0 * (pos.to_f64() / sf)) / rt)
+        ir[pos] = ir[pos] + sign * decay * 0.9
+        if pos + 1 < frames { ir[pos + 1] = ir[pos + 1] + sign * 0.3 * decay }
+        w += win
+    }
+    for k in 0..spec.early.len() {
+        let at = js_round(spec.early[k] * sf).to_u64()
+        if at < frames {
+            let alt = if k % 2 == 0 { 1.0 } else { -0.7 }
+            let amp = early_sign * alt * 0.28 * std.f64.pow(10.0, (-3.0 * (at.to_f64() / sf)) / rt)
+            ir[at] = ir[at] + amp
+            if at + 1 < frames { ir[at + 1] = ir[at + 1] + amp * 0.35 }
+        }
+    }
+    let lp = 1.0 - std.f64.exp((-2.0 * PI * spec.damp_hz) / sf)
+    let lp_state = 0.0
+    for i in 0..frames {
+        lp_state += lp * (ir[i] - lp_state)
+        ir[i] = lp_state
+    }
+    let e = 0.0
+    for i in 0..frames { e += ir[i] * ir[i] }
+    let nrm = if e > 0.0 { 1.0 / e.sqrt() } else { 0.0 }
+    let sum = 0.0
+    for i in 0..frames {
+        ir[i] = ir[i] * nrm
+        sum += ir[i]
+    }
+    let mean = sum / frames.to_f64()
+    for i in 0..frames { ir[i] = ir[i] - mean }
+    let s: u64 = 0
+    while s < frames {
+        let end = if s + 4800 < frames { s + 4800 } else { frames }
+        let count = end - s
+        let wsum = 0.0
+        for i in s..end { wsum += ir[i] }
+        let m = wsum / (if count > 0 { count.to_f64() } else { 1.0 })
+        for i in s..end { ir[i] = ir[i] - m }
+        s += 4800
+    }
+    ir
+}
+
+priv fn synthetic_ir(preset: u8, sr: u64, trim: f64) -> (Vec<f64>, Vec<f64>) {
+    let spec = ir_spec(preset)
+    let sf = sr.to_f64()
+    let raw = js_round(spec.frames_s * trim * sf)
+    let max_f = 30.0 * sf
+    let frames_f = if raw < 16.0 { 16.0 } else { raw }
+    if frames_f > max_f { frames_f = max_f }
+    let frames = frames_f.to_u64()
+    let rt_raw = spec.rt60 * trim
+    let rt = if rt_raw < 0.05 { 0.05 } else { rt_raw }
+    let plen = preset_len(preset)
+    let l = synth_channel(spec, plen, sr, frames, rt, 0u32, 1.0)
+    let r = synth_channel(spec, plen, sr, frames, rt, 1u32, -1.0)
+    (l, r)
+}
+
+priv fn trim_ir(src: Vec<f32>, trim: f64) -> Vec<f64> {
+    let frames = src.len()
+    let target = js_round(frames.to_f64() * trim)
+    let out_len = if target < 16.0 { 16.0 } else { target }
+    if out_len > frames.to_f64() { out_len = frames.to_f64() }
+    let n = out_len.to_u64()
+    let out = [0.0f64 for _ in 0..n]
+    for i in 0..n { out[i] = src[i].to_f64() }
+    let trimmed = n < frames
+    let fade_len = if trimmed {
+        let f = js_round(n.to_f64() * 0.2)
+        if f < 1.0 { 1u64 } else { f.to_u64() }
+    } else { 0u64 }
+    let exp_k = if trimmed { 3.0 * (1.0 / trim - 1.0) } else { 0.0 }
+    if trimmed {
+        for i in 0..n {
+            let k = i.to_i64() - (n - fade_len).to_i64()
+            let fv = if k < 0 {
+                1.0
+            } else {
+                let denom = if fade_len <= 1 { 1.0 } else { (fade_len - 1).to_f64() }
+                0.5 * (1.0 + std.f64.cos(PI * (if fade_len <= 1 { 1.0 } else { k.to_f64() / denom })))
+            }
+            out[i] = out[i] * std.f64.exp((-exp_k * i.to_f64()) / n.to_f64()) * fv
+        }
+    }
+    let e = 0.0
+    for i in 0..n { e += out[i] * out[i] }
+    let nrm = if e > 0.0 { 1.0 / e.sqrt() } else { 0.0 }
+    let sum = 0.0
+    for i in 0..n {
+        out[i] = out[i] * nrm
+        sum += out[i]
+    }
+    let mean = sum / n.to_f64()
+    for i in 0..n { out[i] = out[i] - mean }
+    if trimmed && fade_len > 0 {
+        let start = n - fade_len
+        for i in start..n {
+            let k = (i - start).to_i64()
+            let denom = if fade_len <= 1 { 1.0 } else { (fade_len - 1).to_f64() }
+            let fv = 0.5 * (1.0 + std.f64.cos(PI * (if fade_len <= 1 { 1.0 } else { k.to_f64() / denom })))
+            out[i] = out[i] * fv
+        }
+    }
+    out
+}
+
+priv fn conv_clear(mut d: Device) {
+    for i in 0..d.c_hist_l.len() {
+        d.c_hist_l[i] = 0.0
+        d.c_hist_r[i] = 0.0
+    }
+    for i in 0..CONV_SIZE {
+        d.c_block_re[i] = 0.0
+        d.c_block_im[i] = 0.0
+        d.c_acc_re[i] = 0.0
+        d.c_acc_im[i] = 0.0
+    }
+    for i in 0..CONV_PART {
+        d.c_prev_l[i] = 0.0
+        d.c_prev_r[i] = 0.0
+        d.c_in_l[i] = 0.0
+        d.c_in_r[i] = 0.0
+        d.c_wet_l[i] = 0.0
+        d.c_wet_r[i] = 0.0
+        d.c_dry_l[i] = 0.0
+        d.c_dry_r[i] = 0.0
+    }
+    for i in 0..d.c_pre_l.len() {
+        d.c_pre_l[i] = 0.0
+        d.c_pre_r[i] = 0.0
+    }
+    d.c_hist_pos = 0
+    d.c_hist_filled = 0
+    d.c_pre_wp = 0
+    d.c_dry_pos = 0
+    d.c_fill = 0
+    d.c_wet_pos = 0
+    d.c_peak = 0.0
+    d.hp_l.reset()
+    d.hp_r.reset()
+    d.lp_l.reset()
+    d.lp_r.reset()
+}
+
+priv fn build_convolver(mut d: Device, ir_l: Vec<f64>, ir_r: Vec<f64>) {
+    let frames = ir_l.len()
+    let nparts = (frames + CONV_PART - 1) / CONV_PART
+    d.c_ir_frames = frames
+    d.c_nparts = nparts
+    d.c_spec_l = [0.0f64 for _ in 0..nparts * CONV_SIZE * 2]
+    d.c_spec_r = [0.0f64 for _ in 0..nparts * CONV_SIZE * 2]
+    d.c_hist_l = [0.0f64 for _ in 0..nparts * CONV_SIZE * 2]
+    d.c_hist_r = [0.0f64 for _ in 0..nparts * CONV_SIZE * 2]
+    d.c_block_re = [0.0f64 for _ in 0..CONV_SIZE]
+    d.c_block_im = [0.0f64 for _ in 0..CONV_SIZE]
+    d.c_acc_re = [0.0f64 for _ in 0..CONV_SIZE]
+    d.c_acc_im = [0.0f64 for _ in 0..CONV_SIZE]
+    d.c_plan = spectral.fft_plan_pow2(CONV_SIZE)
+    d.c_prev_l = [0.0f32 for _ in 0..CONV_PART]
+    d.c_prev_r = [0.0f32 for _ in 0..CONV_PART]
+    let pre_alloc = if d.c_max_pre < 2 { 2u64 } else { d.c_max_pre }
+    d.c_pre_l = [0.0f32 for _ in 0..pre_alloc]
+    d.c_pre_r = [0.0f32 for _ in 0..pre_alloc]
+    d.c_in_l = [0.0f32 for _ in 0..CONV_PART]
+    d.c_in_r = [0.0f32 for _ in 0..CONV_PART]
+    d.c_wet_l = [0.0f32 for _ in 0..CONV_PART]
+    d.c_wet_r = [0.0f32 for _ in 0..CONV_PART]
+    d.c_dry_l = [0.0f32 for _ in 0..CONV_PART]
+    d.c_dry_r = [0.0f32 for _ in 0..CONV_PART]
+    for out in 0..2 {
+        for part in 0..nparts {
+            for i in 0..CONV_SIZE { d.c_block_re[i] = 0.0; d.c_block_im[i] = 0.0 }
+            let start = part * CONV_PART
+            for i in 0..CONV_PART {
+                if start + i < frames {
+                    d.c_block_re[i] = if out == 0 { ir_l[start + i] } else { ir_r[start + i] }
+                }
+            }
+            spectral.fft_exec(mut d.c_block_re, mut d.c_block_im, d.c_plan, false)
+            let base = part * CONV_SIZE * 2
+            if out == 0 {
+                for b in 0..CONV_SIZE { d.c_spec_l[base + b * 2] = d.c_block_re[b]; d.c_spec_l[base + b * 2 + 1] = d.c_block_im[b] }
+            } else {
+                for b in 0..CONV_SIZE { d.c_spec_r[base + b * 2] = d.c_block_re[b]; d.c_spec_r[base + b * 2 + 1] = d.c_block_im[b] }
+            }
+        }
+    }
+    conv_clear(mut d)
+}
+
+priv fn conv_process_block(mut d: Device) {
+    let nparts = d.c_nparts
+    for ch in 0..2 {
+        for b in 0..CONV_SIZE { d.c_block_re[b] = 0.0; d.c_block_im[b] = 0.0 }
+        for i in 0..CONV_PART {
+            let pv = if ch == 0 { d.c_prev_l[i] } else { d.c_prev_r[i] }
+            let sv = if ch == 0 { d.c_in_l[i] } else { d.c_in_r[i] }
+            d.c_block_re[i] = pv.to_f64()
+            d.c_block_re[CONV_PART + i] = sv.to_f64()
+        }
+        spectral.fft_exec(mut d.c_block_re, mut d.c_block_im, d.c_plan, false)
+        let pos = d.c_hist_pos
+        let base = pos * CONV_SIZE * 2
+        if ch == 0 {
+            for b in 0..CONV_SIZE { d.c_hist_l[base + b * 2] = d.c_block_re[b]; d.c_hist_l[base + b * 2 + 1] = d.c_block_im[b] }
+            for i in 0..CONV_PART { d.c_prev_l[i] = d.c_in_l[i] }
+        } else {
+            for b in 0..CONV_SIZE { d.c_hist_r[base + b * 2] = d.c_block_re[b]; d.c_hist_r[base + b * 2 + 1] = d.c_block_im[b] }
+            for i in 0..CONV_PART { d.c_prev_r[i] = d.c_in_r[i] }
+        }
+    }
+    let pos = d.c_hist_pos + 1
+    if pos >= nparts { pos = 0 }
+    d.c_hist_pos = pos
+    if d.c_hist_filled < nparts { d.c_hist_filled += 1 }
+    let filled = d.c_hist_filled
+    for out in 0..2 {
+        for b in 0..CONV_SIZE { d.c_acc_re[b] = 0.0; d.c_acc_im[b] = 0.0 }
+        for lag in 0..filled {
+            let hi = (pos + nparts - 1 - lag) % nparts
+            let base_h = hi * CONV_SIZE * 2
+            let base_s = lag * CONV_SIZE * 2
+            for b in 0..CONV_SIZE {
+                let hr = if out == 0 { d.c_hist_l[base_h + b * 2] } else { d.c_hist_r[base_h + b * 2] }
+                let h_i = if out == 0 { d.c_hist_l[base_h + b * 2 + 1] } else { d.c_hist_r[base_h + b * 2 + 1] }
+                let sr_re = if out == 0 { d.c_spec_l[base_s + b * 2] } else { d.c_spec_r[base_s + b * 2] }
+                let sr_im = if out == 0 { d.c_spec_l[base_s + b * 2 + 1] } else { d.c_spec_r[base_s + b * 2 + 1] }
+                d.c_acc_re[b] = d.c_acc_re[b] + (hr * sr_re - h_i * sr_im)
+                d.c_acc_im[b] = d.c_acc_im[b] + (hr * sr_im + h_i * sr_re)
+            }
+        }
+        spectral.fft_exec(mut d.c_acc_re, mut d.c_acc_im, d.c_plan, true)
+        for i in 0..CONV_PART {
+            let v = d.c_acc_re[CONV_PART + i].to_f32()
+            if out == 0 { d.c_wet_l[i] = v } else { d.c_wet_r[i] = v }
+        }
+    }
+}
+
+priv fn open_convolver(rate: u64, params: std.json.Value) -> Result<Device, str> {
+    if params.get_view("asset") is .Some(v) {
+        if v.as_str() is .Some(_) {
+            return .Err("convolver asset IR is not resolvable; use set_ir")
+        }
+    }
+    let d = Device { kind: .Convolver, rate }
+    let preset_s = pstr(params, "preset", "studio_room")
+    if preset_s == "warm_plate" {
+        d.c_preset = 1
+    } else if preset_s == "concert_hall" {
+        d.c_preset = 2
+    } else if preset_s == "tight_chamber" {
+        d.c_preset = 3
+    } else {
+        d.c_preset = 0
+    }
+    d.c_pre_ms = pnum(params, "preDelayMs", 10.0, 0.0, 500.0)
+    d.c_trim = clamp(pnum(params, "decayTrimS", 1.0, 0.1, 4.0), 0.1, 4.0)
+    d.c_hp_hz = clamp(pnum(params, "hpHz", 20.0, 20.0, 20000.0), 20.0, 20000.0)
+    d.c_lp_hz = clamp(pnum(params, "lpHz", 20000.0, 20.0, 20000.0), 20.0, 20000.0)
+    d.c_width = clamp(pnum(params, "width", 1.0, 0.0, 2.0), 0.0, 2.0)
+    d.c_mix = clamp(pnum(params, "mix", 1.0, 0.0, 1.0), 0.0, 1.0)
+    let out_db = clamp(pnum(params, "outputGainDb", 0.0, -24.0, 24.0), -24.0, 24.0)
+    d.c_out_gain = std.f64.pow(10.0, out_db / 20.0)
+    let sf = rate.to_f64()
+    let max_pre_raw = js_round((500.0 * sf) / 1000.0) + 2.0
+    d.c_max_pre = if max_pre_raw < 2.0 { 2u64 } else { max_pre_raw.to_u64() }
+    d.c_pre_frames = clamp(js_round((d.c_pre_ms * sf) / 1000.0), 0.0, (d.c_max_pre - 2).to_f64()).to_u64()
+    d.hp_l.set(1, d.c_hp_hz, 0.707, rate)
+    d.hp_r.set(1, d.c_hp_hz, 0.707, rate)
+    d.lp_l.set(0, d.c_lp_hz, 0.707, rate)
+    d.lp_r.set(0, d.c_lp_hz, 0.707, rate)
+    d.latency_frames = CONV_PART
+    let pair = synthetic_ir(d.c_preset, rate, d.c_trim)
+    build_convolver(mut d, pair.0, pair.1)
+    .Ok(d)
+}
+
+priv fn convolver_process(mut d: Device, mut block: signal.Block) -> Result<(), str> {
+    let n = block.left.len()
+    let mix = d.c_mix
+    let width = d.c_width
+    let out_gain = d.c_out_gain
+    let pre = d.c_pre_frames
+    let max_pre = d.c_max_pre
+    for i in 0..n {
+        let in_l = block.left[i]
+        let in_r = block.right[i]
+        let dry_l = d.c_dry_l[d.c_dry_pos].to_f64()
+        let dry_r = d.c_dry_r[d.c_dry_pos].to_f64()
+        d.c_dry_l[d.c_dry_pos] = in_l
+        d.c_dry_r[d.c_dry_pos] = in_r
+        d.c_dry_pos += 1
+        if d.c_dry_pos >= CONV_PART { d.c_dry_pos = 0 }
+        d.c_pre_l[d.c_pre_wp] = in_l
+        d.c_pre_r[d.c_pre_wp] = in_r
+        let rp = wrap_sub(d.c_pre_wp, pre, max_pre)
+        let x_l = d.c_pre_l[rp].to_f64()
+        let x_r = d.c_pre_r[rp].to_f64()
+        d.c_pre_wp += 1
+        if d.c_pre_wp >= max_pre { d.c_pre_wp = 0 }
+        let t_l = d.hp_l.tick(x_l)
+        x_l = d.lp_l.tick(t_l)
+        let t_r = d.hp_r.tick(x_r)
+        x_r = d.lp_r.tick(t_r)
+        let fill = d.c_fill
+        d.c_in_l[fill] = x_l.to_f32()
+        d.c_in_r[fill] = x_r.to_f32()
+        d.c_fill = fill + 1
+        let wp = d.c_wet_pos
+        let w_l = d.c_wet_l[wp].to_f64()
+        let w_r = d.c_wet_r[wp].to_f64()
+        d.c_wet_pos += 1
+        if d.c_wet_pos >= CONV_PART { d.c_wet_pos = 0 }
+        let m = (w_l + w_r) * 0.5
+        let s = ((w_l - w_r) * 0.5) * width
+        let o_l = (dry_l * (1.0 - mix) + mix * (m + s)) * out_gain
+        let o_r = (dry_r * (1.0 - mix) + mix * (m - s)) * out_gain
+        block.left[i] = o_l.to_f32()
+        block.right[i] = o_r.to_f32()
+        let al = o_l.abs()
+        let ar = o_r.abs()
+        let a = if al > ar { al } else { ar }
+        if a > d.c_peak { d.c_peak = a }
+        if d.c_fill == CONV_PART {
+            conv_process_block(mut d)
+            d.c_fill = 0
+            for j in 0..CONV_PART {
+                d.c_in_l[j] = 0.0
+                d.c_in_r[j] = 0.0
+            }
+        }
+    }
+    d.hp_l.flush_state()
+    d.hp_r.flush_state()
+    d.lp_l.flush_state()
+    d.lp_r.flush_state()
+    .Ok(())
+}
+
+priv fn chorus_read(buf: Vec<f32>, pos: f64) -> f64 {
+    let size = buf.len()
+    let size_f = size.to_f64()
+    let q = pos - std.f64.trunc(pos / size_f) * size_f
+    if q < 0.0 { q += size_f }
+    if q == size_f { q = 0.0 }
+    let i0 = std.f64.floor(q).to_u64()
+    let i1 = if i0 + 1 >= size { 0 } else { i0 + 1 }
+    let f = q - i0.to_f64()
+    buf[i0].to_f64() * (1.0 - f) + buf[i1].to_f64() * f
+}
+
+priv fn open_chorus(rate: u64, params: std.json.Value) -> Device {
+    let d = Device { kind: .Chorus, rate }
+    d.ch_rate = clamp(pnum(params, "rateHz", 0.5, 0.05, 10.0), 0.05, 10.0)
+    d.ch_depth = clamp(pnum(params, "depthMs", 3.0, 0.0, 20.0), 0.0, 20.0)
+    let voices_f = clamp(js_round(pnum(params, "voices", 2.0, 1.0, 4.0)), 1.0, 4.0)
+    d.ch_voices = voices_f.to_u64()
+    d.ch_mix = clamp(pnum(params, "mix", 0.5, 0.0, 1.0), 0.0, 1.0)
+    d.ch_stereo = pbool(params, "stereo", true)
+    let size = std.f64.ceil((42.0 * rate.to_f64()) / 1000.0).to_u64() + 8
+    d.ch_size = size
+    d.ch_buf_l = [0.0f32 for _ in 0..size]
+    d.ch_buf_r = [0.0f32 for _ in 0..size]
+    d
+}
+
+priv fn chorus_reset(mut d: Device) {
+    for i in 0..d.ch_size {
+        d.ch_buf_l[i] = 0.0
+        d.ch_buf_r[i] = 0.0
+    }
+    d.ch_wp = 0
+    d.ch_ph = 0.0
+}
+
+priv fn chorus_process(mut d: Device, mut block: signal.Block) -> Result<(), str> {
+    let n = block.left.len()
+    let sf = d.rate.to_f64()
+    let rate = d.ch_rate
+    let depth = d.ch_depth
+    let voices = d.ch_voices
+    let mix = d.ch_mix
+    let stereo = d.ch_stereo
+    let size = d.ch_size
+    let size_f = size.to_f64()
+    let base_ms = 2.0 + depth
+    let voices_f = voices.to_f64()
+    let wp = d.ch_wp
+    let ph = d.ch_ph
+    for i in 0..n {
+        let dry_l = block.left[i].to_f64()
+        let dry_r = block.right[i].to_f64()
+        d.ch_buf_l[wp] = block.left[i]
+        d.ch_buf_r[wp] = block.right[i]
+        let w_l = 0.0
+        let w_r = 0.0
+        let wp_f = wp.to_f64()
+        for v in 0..voices {
+            let off = v.to_f64() / voices_f
+            let ph_l = ph + off
+            let ph_r = ph + off + (if stereo { 0.25 } else { 0.0 })
+            let dl = clamp(((base_ms + depth * std.f64.sin(2.0 * PI * ph_l)) * sf) / 1000.0, 0.1, size_f - 2.0)
+            let dr = clamp(((base_ms + depth * std.f64.sin(2.0 * PI * ph_r)) * sf) / 1000.0, 0.1, size_f - 2.0)
+            w_l += chorus_read(d.ch_buf_l, wp_f - dl)
+            w_r += chorus_read(d.ch_buf_r, wp_f - dr)
+        }
+        w_l /= voices_f
+        w_r /= voices_f
+        block.left[i] = (dry_l * (1.0 - mix) + w_l * mix).to_f32()
+        block.right[i] = (dry_r * (1.0 - mix) + w_r * mix).to_f32()
+        ph += rate / sf
+        if ph >= 1.0 { ph -= std.f64.floor(ph) }
+        wp += 1
+        if wp >= size { wp = 0 }
+    }
+    d.ch_wp = wp
+    d.ch_ph = ph
+    .Ok(())
+}
+
+priv fn open_flanger(rate: u64, params: std.json.Value) -> Device {
+    let d = Device { kind: .Flanger, rate }
+    d.fl_rate = clamp(pnum(params, "rateHz", 0.5, 0.05, 10.0), 0.05, 10.0)
+    d.fl_depth = clamp(pnum(params, "depthMs", 3.0, 0.0, 10.0), 0.0, 10.0)
+    d.fl_base = clamp(pnum(params, "delayMs", 5.0, 0.0, 20.0), 0.0, 20.0)
+    d.fl_fb = clamp(pnum(params, "feedback", 0.4, 0.0, 0.95), 0.0, 0.95)
+    d.fl_st = clamp(pnum(params, "stereoPhase", 0.25, 0.0, 1.0), 0.0, 1.0)
+    d.fl_mix = clamp(pnum(params, "mix", 0.5, 0.0, 1.0), 0.0, 1.0)
+    let size = std.f64.ceil((32.0 * rate.to_f64()) / 1000.0).to_u64() + 8
+    d.fl_size = size
+    d.fl_buf_l = [0.0f32 for _ in 0..size]
+    d.fl_buf_r = [0.0f32 for _ in 0..size]
+    d
+}
+
+priv fn flanger_reset(mut d: Device) {
+    for i in 0..d.fl_size {
+        d.fl_buf_l[i] = 0.0
+        d.fl_buf_r[i] = 0.0
+    }
+    d.fl_wp = 0
+    d.fl_ph = 0.0
+}
+
+priv fn flanger_process(mut d: Device, mut block: signal.Block) -> Result<(), str> {
+    let n = block.left.len()
+    let sf = d.rate.to_f64()
+    let rate = d.fl_rate
+    let depth = d.fl_depth
+    let base = d.fl_base
+    let fb = d.fl_fb
+    let st = d.fl_st
+    let mix = d.fl_mix
+    let size = d.fl_size
+    let size_f = size.to_f64()
+    let wp = d.fl_wp
+    let ph = d.fl_ph
+    for i in 0..n {
+        let dry_l = block.left[i].to_f64()
+        let dry_r = block.right[i].to_f64()
+        let wp_f = wp.to_f64()
+        let dl = clamp(((base + depth * std.f64.sin(2.0 * PI * ph)) * sf) / 1000.0, 1.0, size_f - 2.0)
+        let dr = clamp(((base + depth * std.f64.sin(2.0 * PI * (ph + st))) * sf) / 1000.0, 1.0, size_f - 2.0)
+        let wet_l = chorus_read(d.fl_buf_l, wp_f - dl)
+        let wet_r = chorus_read(d.fl_buf_r, wp_f - dr)
+        d.fl_buf_l[wp] = (dry_l + fb * wet_l).to_f32()
+        d.fl_buf_r[wp] = (dry_r + fb * wet_r).to_f32()
+        block.left[i] = (dry_l * (1.0 - mix) + wet_l * mix).to_f32()
+        block.right[i] = (dry_r * (1.0 - mix) + wet_r * mix).to_f32()
+        ph += rate / sf
+        if ph >= 1.0 { ph -= std.f64.floor(ph) }
+        wp += 1
+        if wp >= size { wp = 0 }
+    }
+    d.fl_wp = wp
+    d.fl_ph = ph
+    .Ok(())
+}
+
+priv fn open_phaser(rate: u64, params: std.json.Value) -> Device {
+    let d = Device { kind: .Phaser, rate }
+    d.ph_rate = clamp(pnum(params, "rateHz", 0.5, 0.05, 10.0), 0.05, 10.0)
+    d.ph_depth = clamp(pnum(params, "depth", 0.5, 0.0, 1.0), 0.0, 1.0)
+    d.ph_center = clamp(pnum(params, "centerHz", 800.0, 20.0, 20000.0), 20.0, rate.to_f64() * 0.49)
+    d.ph_fb = clamp(pnum(params, "feedback", 0.4, 0.0, 0.95), 0.0, 0.95)
+    let stages_s = pstr(params, "stages", "4")
+    if stages_s == "6" {
+        d.ph_stages = 6
+    } else if stages_s == "8" {
+        d.ph_stages = 8
+    } else {
+        d.ph_stages = 4
+    }
+    d.ph_st = clamp(pnum(params, "stereoPhase", 0.25, 0.0, 1.0), 0.0, 1.0)
+    d.ph_mix = clamp(pnum(params, "mix", 0.5, 0.0, 1.0), 0.0, 1.0)
+    d.ph_x = [0.0f64 for _ in 0..16]
+    d.ph_y = [0.0f64 for _ in 0..16]
+    d
+}
+
+priv fn phaser_reset(mut d: Device) {
+    for i in 0..16 {
+        d.ph_x[i] = 0.0
+        d.ph_y[i] = 0.0
+    }
+    d.ph_wet_l = 0.0
+    d.ph_wet_r = 0.0
+    d.ph_ph = 0.0
+}
+
+priv fn phaser_process(mut d: Device, mut block: signal.Block) -> Result<(), str> {
+    let n = block.left.len()
+    let sf = d.rate.to_f64()
+    let nyq = sf * 0.49
+    let rate = d.ph_rate
+    let depth = d.ph_depth
+    let center = d.ph_center
+    let fb = d.ph_fb
+    let stages = d.ph_stages
+    let st = d.ph_st
+    let mix = d.ph_mix
+    let stag = 0.5 / stages.to_f64()
+    let ph = d.ph_ph
+    let wet_l = d.ph_wet_l
+    let wet_r = d.ph_wet_r
+    for i in 0..n {
+        let dry_l = block.left[i].to_f64()
+        let dry_r = block.right[i].to_f64()
+        let w_l = dry_l + fb * wet_l
+        let w_r = dry_r + fb * wet_r
+        for k in 0..stages {
+            let arg_l = ph + k.to_f64() * stag
+            let arg_r = ph + st + k.to_f64() * stag
+            let step = std.f64.pow(2.0, k.to_f64() / 4.0)
+            let f_l = clamp(center * step * std.f64.pow(2.0, depth * std.f64.sin(2.0 * PI * arg_l)), 20.0, nyq)
+            let f_r = clamp(center * step * std.f64.pow(2.0, depth * std.f64.sin(2.0 * PI * arg_r)), 20.0, nyq)
+            let t_l = std.f64.tan((PI * f_l) / sf)
+            let a_l = (1.0 - t_l) / (1.0 + t_l)
+            let t_r = std.f64.tan((PI * f_r) / sf)
+            let a_r = (1.0 - t_r) / (1.0 + t_r)
+            let ix = k * 2
+            let y_l = a_l * w_l + d.ph_x[ix] - a_l * d.ph_y[ix]
+            d.ph_x[ix] = w_l
+            d.ph_y[ix] = y_l
+            let y_r = a_r * w_r + d.ph_x[ix + 1] - a_r * d.ph_y[ix + 1]
+            d.ph_x[ix + 1] = w_r
+            d.ph_y[ix + 1] = y_r
+            w_l = y_l
+            w_r = y_r
+        }
+        wet_l = w_l
+        wet_r = w_r
+        block.left[i] = (dry_l * (1.0 - mix) + w_l * mix).to_f32()
+        block.right[i] = (dry_r * (1.0 - mix) + w_r * mix).to_f32()
+        ph += rate / sf
+        if ph >= 1.0 { ph -= std.f64.floor(ph) }
+    }
+    d.ph_ph = ph
+    d.ph_wet_l = wet_l
+    d.ph_wet_r = wet_r
+    .Ok(())
+}
+
+priv fn set_delay_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    if name == "time" {
+        check_range(name, value, 0.0, 2000.0)?
+        d.d_time = TimeSpec { kind: 0, ms: value }
+    } else if name == "feedback" {
+        check_range(name, value, 0.0, 0.95)?
+        d.d_feedback = value
+    } else if name == "pingPong" {
+        d.d_ping = check_bool(name, value)?
+    } else if name == "hpHz" {
+        check_range(name, value, 20.0, 20000.0)?
+        d.d_hp_hz = value
+        d.hp_l.set(1, value, 0.707, d.rate)
+        d.hp_r.set(1, value, 0.707, d.rate)
+    } else if name == "lpHz" {
+        check_range(name, value, 200.0, 20000.0)?
+        d.d_lp_hz = value
+        d.lp_l.set(0, value, 0.707, d.rate)
+        d.lp_r.set(0, value, 0.707, d.rate)
+    } else if name == "mix" {
+        check_range(name, value, 0.0, 1.0)?
+        d.d_mix = value
+    } else {
+        return .Err("UNSUPPORTED: parameter ${name} is not supported by stock.delay")
+    }
+    .Ok(())
+}
+
+priv fn set_reverb_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    let frames = smooth_frames(d.rate)
+    if name == "algorithm" {
+        let idx = check_choice(name, value, 2)?
+        let plate = idx == 1
+        if plate != d.r_plate {
+            d.r_plate = plate
+            reverb_layout(mut d)
+        }
+    } else if name == "preDelayMs" {
+        check_range(name, value, 0.0, 500.0)?
+        let sf = d.rate.to_f64()
+        d.r_pre_ms = value
+        d.r_pre = clamp(js_round((value * sf) / 1000.0), 0.0, js_round(0.5 * sf)).to_u64()
+    } else if name == "decayS" {
+        check_range(name, value, 0.05, 30.0)?
+        if value != d.r_decay {
+            d.r_decay = value
+            reverb_layout(mut d)
+        }
+    } else if name == "dampingDb" {
+        check_range(name, value, 0.0, 24.0)?
+        d.r_damp_db = value
+        sm_set_target(mut d.r_sm, 12, value, frames)
+    } else if name == "lowCutHz" {
+        check_range(name, value, 20.0, 2000.0)?
+        if value != d.r_low_cut {
+            d.r_low_cut = value
+            reverb_layout(mut d)
+        }
+    } else if name == "highCutHz" {
+        check_range(name, value, 1000.0, 20000.0)?
+        d.r_high_cut = value
+        if d.r_track_hc || value < 20000.0 {
+            d.r_track_hc = true
+            if value != d.r_hc_hz {
+                d.r_hc_hz = value
+                let nyq = d.rate.to_f64() * 0.49
+                let hz = clamp(value, 10.0, nyq)
+                sm_set_target(mut d.r_sm, 16, std.f64.log2(hz), frames)
+                if !sm_active(d.r_sm, 16) {
+                    let cur = std.f64.pow(2.0, d.r_sm[16])
+                    d.hc_l.set(0, cur, 0.707, d.rate)
+                    d.hc_r.set(0, cur, 0.707, d.rate)
+                }
+            }
+        }
+    } else if name == "mix" {
+        check_range(name, value, 0.0, 1.0)?
+        d.r_mix = value
+        sm_set_target(mut d.r_sm, 0, value, frames)
+    } else if name == "width" {
+        check_range(name, value, 0.0, 2.0)?
+        d.r_width = value
+        sm_set_target(mut d.r_sm, 4, value, frames)
+    } else if name == "erMix" {
+        check_range(name, value, 0.0, 1.0)?
+        d.r_er_mix = value
+        sm_set_target(mut d.r_sm, 8, value, frames)
+    } else if name == "roomSize" {
+        check_range(name, value, 0.5, 2.0)?
+        if value != d.r_room {
+            d.r_room = value
+            reverb_layout(mut d)
+        }
+    } else if name == "modRateHz" {
+        check_range(name, value, 0.05, 5.0)?
+        d.r_mod_inc = value / d.rate.to_f64()
+    } else if name == "modDepthMs" {
+        check_range(name, value, 0.0, 5.0)?
+        d.r_mod_depth = (value * d.rate.to_f64()) / 1000.0
+    } else {
+        return .Err("UNSUPPORTED: parameter ${name} is not supported by stock.reverb")
+    }
+    .Ok(())
+}
+
+priv fn set_convolver_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    if name == "preset" || name == "decayTrimS" {
+        return .Err("UNSUPPORTED: parameter ${name} requires rebuilding the convolver IR")
+    } else if name == "preDelayMs" {
+        check_range(name, value, 0.0, 500.0)?
+        let sf = d.rate.to_f64()
+        d.c_pre_ms = value
+        d.c_pre_frames = clamp(js_round((value * sf) / 1000.0), 0.0, (d.c_max_pre - 2).to_f64()).to_u64()
+    } else if name == "hpHz" {
+        check_range(name, value, 20.0, 20000.0)?
+        d.c_hp_hz = value
+        d.hp_l.set(1, value, 0.707, d.rate)
+        d.hp_r.set(1, value, 0.707, d.rate)
+    } else if name == "lpHz" {
+        check_range(name, value, 20.0, 20000.0)?
+        d.c_lp_hz = value
+        d.lp_l.set(0, value, 0.707, d.rate)
+        d.lp_r.set(0, value, 0.707, d.rate)
+    } else if name == "width" {
+        check_range(name, value, 0.0, 2.0)?
+        d.c_width = value
+    } else if name == "mix" {
+        check_range(name, value, 0.0, 1.0)?
+        d.c_mix = value
+    } else if name == "outputGainDb" {
+        check_range(name, value, -24.0, 24.0)?
+        d.c_out_gain = std.f64.pow(10.0, value / 20.0)
+    } else {
+        return .Err("UNSUPPORTED: parameter ${name} is not supported by stock.convolver")
+    }
+    .Ok(())
+}
+
+priv fn set_chorus_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    if name == "rateHz" {
+        check_range(name, value, 0.05, 10.0)?
+        d.ch_rate = value
+    } else if name == "depthMs" {
+        check_range(name, value, 0.0, 20.0)?
+        d.ch_depth = value
+    } else if name == "voices" {
+        check_range(name, value, 1.0, 4.0)?
+        d.ch_voices = clamp(js_round(value), 1.0, 4.0).to_u64()
+    } else if name == "mix" {
+        check_range(name, value, 0.0, 1.0)?
+        d.ch_mix = value
+    } else if name == "stereo" {
+        d.ch_stereo = check_bool(name, value)?
+    } else {
+        return .Err("UNSUPPORTED: parameter ${name} is not supported by stock.chorus")
+    }
+    .Ok(())
+}
+
+priv fn set_flanger_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    if name == "rateHz" {
+        check_range(name, value, 0.05, 10.0)?
+        d.fl_rate = value
+    } else if name == "depthMs" {
+        check_range(name, value, 0.0, 10.0)?
+        d.fl_depth = value
+    } else if name == "delayMs" {
+        check_range(name, value, 0.0, 20.0)?
+        d.fl_base = value
+    } else if name == "feedback" {
+        check_range(name, value, 0.0, 0.95)?
+        d.fl_fb = value
+    } else if name == "stereoPhase" {
+        check_range(name, value, 0.0, 1.0)?
+        d.fl_st = value
+    } else if name == "mix" {
+        check_range(name, value, 0.0, 1.0)?
+        d.fl_mix = value
+    } else {
+        return .Err("UNSUPPORTED: parameter ${name} is not supported by stock.flanger")
+    }
+    .Ok(())
+}
+
+priv fn set_phaser_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    if name == "rateHz" {
+        check_range(name, value, 0.05, 10.0)?
+        d.ph_rate = value
+    } else if name == "depth" {
+        check_range(name, value, 0.0, 1.0)?
+        d.ph_depth = value
+    } else if name == "centerHz" {
+        check_range(name, value, 20.0, 20000.0)?
+        d.ph_center = clamp(value, 20.0, d.rate.to_f64() * 0.49)
+    } else if name == "feedback" {
+        check_range(name, value, 0.0, 0.95)?
+        d.ph_fb = value
+    } else if name == "stages" {
+        let idx = if value == 4.0 { 0.0 } else if value == 6.0 { 1.0 } else if value == 8.0 { 2.0 } else { value }
+        let c = check_choice(name, idx, 3)?
+        d.ph_stages = if c == 0 { 4 } else if c == 1 { 6 } else { 8 }
+    } else if name == "stereoPhase" {
+        check_range(name, value, 0.0, 1.0)?
+        d.ph_st = value
+    } else if name == "mix" {
+        check_range(name, value, 0.0, 1.0)?
+        d.ph_mix = value
+    } else {
+        return .Err("UNSUPPORTED: parameter ${name} is not supported by stock.phaser")
+    }
+    .Ok(())
+}
+
+pub fn set_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    match d.kind {
+        .Delay => set_delay_param(mut d, name, value),
+        .Reverb => set_reverb_param(mut d, name, value),
+        .Convolver => set_convolver_param(mut d, name, value),
+        .Chorus => set_chorus_param(mut d, name, value),
+        .Flanger => set_flanger_param(mut d, name, value),
+        .Phaser => set_phaser_param(mut d, name, value),
+    }
+}
+
+pub fn set_ir(mut d: Device, left: Vec<f32>, right: Vec<f32>) -> Result<(), str> {
+    match d.kind {
+        .Convolver => {},
+        _ => return .Err("set_ir requires stock.convolver"),
+    }
+    if left.len() == 0 || left.len() != right.len() {
+        return .Err("convolver IR channels must be non-empty and equal length")
+    }
+    for i in 0..left.len() {
+        if !std.f32.is_finite(left[i]) || !std.f32.is_finite(right[i]) {
+            return .Err("convolver IR contains non-finite samples")
+        }
+    }
+    let ir_l = trim_ir(left, d.c_trim)
+    let ir_r = trim_ir(right, d.c_trim)
+    build_convolver(mut d, ir_l, ir_r)
+    .Ok(())
+}
+
+pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str> {
+    if rate == 0 { return .Err("sample rate must be positive") }
+    if !params.is_null() && !params.is_object() {
+        return .Err("params must be a JSON object")
+    }
+    if kind == "stock.delay" {
+        let d = open_delay(rate, params)
+        return .Ok(d)
+    }
+    if kind == "stock.reverb" {
+        let d = open_reverb(rate, params)
+        return .Ok(d)
+    }
+    if kind == "stock.convolver" {
+        return open_convolver(rate, params)
+    }
+    if kind == "stock.chorus" {
+        let d = open_chorus(rate, params)
+        return .Ok(d)
+    }
+    if kind == "stock.flanger" {
+        let d = open_flanger(rate, params)
+        return .Ok(d)
+    }
+    if kind == "stock.phaser" {
+        let d = open_phaser(rate, params)
+        return .Ok(d)
+    }
+    .Err("unsupported device kind")
+}
+
+pub fn reset(mut d: Device) {
+    match d.kind {
+        .Delay => delay_reset(mut d),
+        .Reverb => reverb_reset(mut d),
+        .Convolver => conv_clear(mut d),
+        .Chorus => chorus_reset(mut d),
+        .Flanger => flanger_reset(mut d),
+        .Phaser => phaser_reset(mut d),
+    }
+}
+
+pub fn latency(d: Device) -> u64 {
+    d.latency_frames
+}
+
+pub fn telemetry(d: Device) -> std.json.Value {
+    let o = std.json.object()
+    match d.kind {
+        .Delay => o.push("echoMs", std.json.Value.from_f64(d.d_echo_ms)),
+        .Reverb => o.push("tailMs", std.json.Value.from_f64(d.r_pre_ms + d.r_decay * 1000.0)),
+        .Convolver => {
+            o.push("tailMs", std.json.Value.from_f64(d.c_pre_ms + d.c_ir_frames.to_f64() * 1000.0 / d.rate.to_f64()))
+            o.push("peak", std.json.Value.from_f64(d.c_peak))
+        },
+        _ => {},
+    }
+    o.finish()
+}
+
+pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    if block.left.len() != block.right.len() {
+        return .Err("block left and right lengths differ")
+    }
+    if signal.first_invalid(block) is .Some(_) {
+        return .Err("non-finite input sample")
+    }
+    match d.kind {
+        .Delay => delay_process(mut d, mut block, ctx.bpm),
+        .Reverb => reverb_process(mut d, mut block),
+        .Convolver => convolver_process(mut d, mut block),
+        .Chorus => chorus_process(mut d, mut block),
+        .Flanger => flanger_process(mut d, mut block),
+        .Phaser => phaser_process(mut d, mut block),
+    }
+}

@@ -1,0 +1,4890 @@
+namespace catalog
+
+priv const DESCRIBE_JSON: str = r####"{
+  "guide": {
+    "topics": [
+      {
+        "topic": "instruments",
+        "question": "Which sounds are available here, including synths, percussion, SFZ samples, effects and plugins?",
+        "tools": [
+          "capabilities",
+          "patches",
+          "dsl",
+          "lab",
+          "generate",
+          "device",
+          "packages",
+          "samples",
+          "ensure",
+          "plugins.list",
+          "probe"
+        ]
+      },
+      {
+        "topic": "design",
+        "question": "What makes this track's signature sound specific to the brief?",
+        "tools": [
+          "patches",
+          "dsl",
+          "lab",
+          "generate",
+          "probe",
+          "timbre",
+          "palette",
+          "critique"
+        ]
+      },
+      {
+        "topic": "restoration",
+        "question": "Is there unwanted noise in a recording, and what would cleanup remove?",
+        "tools": [
+          "diagnose",
+          "denoise",
+          "compare",
+          "audition",
+          "asset.adopt",
+          "edit"
+        ]
+      },
+      {
+        "topic": "timeline",
+        "question": "Which score positions should follow tempo and which should stay fixed?",
+        "tools": [
+          "schema",
+          "plan",
+          "consolidate",
+          "transport.swap",
+          "transport.status",
+          "fingerprint"
+        ]
+      },
+      {
+        "topic": "plugins",
+        "question": "Which devices can this host actually run?",
+        "tools": [
+          "lab",
+          "plugins.scan",
+          "plugins.list",
+          "plugins.describe",
+          "plugins.state",
+          "ensure",
+          "freeze",
+          "thaw"
+        ]
+      },
+      {
+        "topic": "brief",
+        "question": "What should the listener notice, and when?",
+        "tools": [
+          "workflow",
+          "schema",
+          "preflight"
+        ]
+      },
+      {
+        "topic": "synthesis",
+        "question": "Does the instrument keep its identity across its intended range?",
+        "tools": [
+          "capabilities",
+          "device",
+          "patches",
+          "lab",
+          "dsl",
+          "probe",
+          "timbre"
+        ]
+      },
+      {
+        "topic": "performance",
+        "question": "Do the attacks, sustains and releases support the phrase?",
+        "tools": [
+          "probe",
+          "layers",
+          "transients",
+          "audition"
+        ]
+      },
+      {
+        "topic": "drums",
+        "question": "How hard is each hit driving the bus?",
+        "tools": [
+          "device",
+          "probe",
+          "mix",
+          "phase",
+          "transients",
+          "master"
+        ]
+      },
+      {
+        "topic": "vocals",
+        "question": "Where can a voice fit without sacrificing the arrangement?",
+        "tools": [
+          "vocalSpace",
+          "vocal",
+          "mix",
+          "audibility",
+          "contribution",
+          "audition"
+        ]
+      },
+      {
+        "topic": "layering",
+        "question": "Which parts add a new line, color, pulse or depth?",
+        "tools": [
+          "layers",
+          "palette",
+          "mix",
+          "masking",
+          "contribution"
+        ]
+      },
+      {
+        "topic": "spatial",
+        "question": "Can the foreground, room and distant layers be distinguished?",
+        "tools": [
+          "probe",
+          "audibility",
+          "contribution",
+          "translation",
+          "phase"
+        ]
+      },
+      {
+        "topic": "mixing",
+        "question": "What competes with the foreground in the same place and time?",
+        "tools": [
+          "mix",
+          "masking",
+          "phase",
+          "transients",
+          "translation",
+          "contribution",
+          "master"
+        ]
+      },
+      {
+        "topic": "evaluation",
+        "question": "What changed at the listener's output, and does it serve the brief?",
+        "tools": [
+          "review",
+          "audition",
+          "compare",
+          "reference",
+          "verify",
+          "status",
+          "deliver"
+        ]
+      },
+      {
+        "topic": "delivery",
+        "question": "Is this exact file technically ready, and what remains a listening judgment?",
+        "tools": [
+          "master",
+          "preflight",
+          "bounce",
+          "review",
+          "verify",
+          "status",
+          "deliver",
+          "encode",
+          "dawproject",
+          "film",
+          "pack"
+        ]
+      },
+      {
+        "topic": "film",
+        "question": "How should audio hand off to a picture cut or timeline edit?",
+        "tools": [
+          "film",
+          "encode",
+          "preflight",
+          "review",
+          "deliver"
+        ]
+      },
+      {
+        "topic": "metrics",
+        "question": "What do the numbers mean?",
+        "tools": [
+          "inspect",
+          "fingerprint",
+          "contribution",
+          "compare",
+          "rules"
+        ]
+      }
+    ],
+    "use": "guide <topic> or guide {topic}. Follow the evidence back to any stage. Set textOnly:true to omit MCP attachments without losing numeric results.",
+    "capabilities": {
+      "text": "Measurements, time windows, rules and next tools",
+      "image": "sheet or review PNG",
+      "audio": "audition, probe and contribution WAV",
+      "requiresAI": false
+    }
+  },
+  "workflow": [
+    {
+      "tool": "preflight",
+      "purpose": "Check the written score, layers and brief before rendering",
+      "optional": [
+        "lab",
+        "probe",
+        "layers",
+        "arrangement",
+        "critique"
+      ]
+    },
+    {
+      "tool": "bounce",
+      "purpose": "Render the full master from frame zero after preflight",
+      "optional": [
+        "plan",
+        "mix"
+      ]
+    },
+    {
+      "tool": "review",
+      "purpose": "Inspect the waveform, spectrogram, dynamics and musical checks together. Use detailed:true to compare tones and true peaks across playback profiles, then isolate the passage using mix with monoTones:true. sectionBars entries may be {bar, role}; role is a free lowercase name (intro, breakdown, outro, interlude, verse, prechorus, chorus, drop, bridge have defaults; custom names like hook or build carry none) and quiet defaults suppress lift warnings; explicit intents, expectLift and energyTarget always win. compare accepts a/b aliases and summaryOnly.",
+      "includes": [
+        "sheet",
+        "inspect",
+        "fingerprint",
+        "translation",
+        "critique"
+      ],
+      "optional": [
+        "impact",
+        "transients",
+        "phase",
+        "masking",
+        "audibility",
+        "vocalSpace",
+        "vocal",
+        "contribution",
+        "audition",
+        "compare",
+        "reference"
+      ]
+    },
+    {
+      "tool": "verify",
+      "purpose": "Check the reviewed WAV against delivery limits including a peak ceiling"
+    },
+    {
+      "tool": "deliver",
+      "purpose": "Check readiness and return the existing master by ID",
+      "optional": [
+        "pack",
+        "dawproject"
+      ]
+    }
+  ],
+  "tools": {
+    "capabilities": {
+      "description": "Discover stock instruments, SFZ, DSP patches and effects, installed packages, plugin readiness and engineering tools. Optional project inventory. No rendering or scans.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "guide": {
+      "description": "Start here for production decisions. Omit topic to discover all topics, including timeline, plugins, vocals and delivery. Use textOnly:true on media tools to omit MCP attachments.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "topic": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "lab": {
+      "description": "Instrument lab: physical modeling, expression, spatial DSP, scoring helpers, plugin availability, audition tools and host-lifetime block-cache stats.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "probe": {
+      "description": "Read-only device test at the session base BPM. Use capabilities for SFZ and modeled instrument examples. PsychoScript source + params or ordered stock/DSL/CLAP/VST3 chain. Compare isolated notes (ticks) or default A4. Effects alone get an impulse with arrival, C80 clarity, D50 and decay estimates. Returns audio, timbre, partials and DC.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "session"
+        ],
+        "properties": {
+          "session": {
+            "type": "string",
+            "minLength": 1,
+            "description": "non-empty unique id"
+          },
+          "revision": {
+            "type": "string",
+            "minLength": 1,
+            "description": "non-empty unique id"
+          },
+          "source": {
+            "type": "string"
+          },
+          "params": {
+            "type": "object",
+            "description": "device-specific params; dsl params come from dsl {source}, plugin params are param ID strings from plugins.describe",
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "tables": {
+            "type": "object",
+            "maxProperties": 16,
+            "description": "dsl const-tables bindings by table name: builtin:<analog_morph|vocal_formant|glass_bell>, an imported WAV/FLAC asset sha256 (optionally asset:-prefixed), a literal sample array (up to 8192), or { ref | data, frames } (frames = wavetable frame count)",
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "maxItems": 8192
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "ref": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "number"
+                      },
+                      "maxItems": 8192
+                    },
+                    "frames": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 1024
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "textOnly": {
+            "type": "boolean"
+          },
+          "seconds": {
+            "type": "number",
+            "minimum": 0.05,
+            "maximum": 8
+          },
+          "chain": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "type"
+              ],
+              "description": "type \"dsl\" requires source or patch; type \"plugin\" requires plugin (optionally binaryDigest to pin the exact binary); type \"stock.multisampler\" needs exactly one of preset, pack, sfz or asset (an SFZ text asset); stock devices require params.",
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "type": {
+                        "const": "dsl"
+                      }
+                    },
+                    "required": [
+                      "type"
+                    ]
+                  },
+                  "then": {
+                    "anyOf": [
+                      {
+                        "required": [
+                          "source"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "patch"
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "type": {
+                        "const": "plugin"
+                      }
+                    },
+                    "required": [
+                      "type"
+                    ]
+                  },
+                  "then": {
+                    "required": [
+                      "plugin"
+                    ]
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "type": {
+                        "not": {
+                          "enum": [
+                            "dsl",
+                            "plugin"
+                          ]
+                        }
+                      }
+                    },
+                    "required": [
+                      "type"
+                    ]
+                  },
+                  "then": {
+                    "required": [
+                      "params"
+                    ]
+                  }
+                }
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "non-empty unique id"
+                },
+                "type": {
+                  "type": "string",
+                  "description": "Stock device, dsl (PsychoScript), or plugin (CLAP or VST3). Use device and plugins.list for available IDs."
+                },
+                "asset": {
+                  "type": "string",
+                  "description": "asset id/hash for stock.sampler, stock.convolver IR, or stock.multisampler SFZ text (use sfz.import)"
+                },
+                "preset": {
+                  "type": "string",
+                  "description": "stock.multisampler built-in SFZ preset ID. See capabilities or device stock.multisampler."
+                },
+                "pack": {
+                  "type": "string",
+                  "description": "stock.multisampler: id of an installed instrument-pack that is locked in score.packages (SHA-256 pinned)"
+                },
+                "sfz": {
+                  "type": "string",
+                  "maxLength": 262144,
+                  "description": "stock.multisampler: inline SFZ text; custom material must reference project/imported samples (asset hashes), while inline SFZ using only built-in gen/ names is a stock placeholder"
+                },
+                "source": {
+                  "type": "string",
+                  "description": "PsychoScript DSP source for type \"dsl\" (instrument or effect chosen by source); or \"patch:<name>\" / a bare patch name for a built-in (committed as that patch's exact source)"
+                },
+                "patch": {
+                  "type": "string",
+                  "description": "built-in patch name from patches (e.g. \"rhodes_tine\") for type \"dsl\"; alternative to inline source. Committing replaces it with the patch's exact source in source, so the revision keeps its sound when the library changes"
+                },
+                "plugin": {
+                  "type": "string",
+                  "pattern": "^(clap|vst3|lv2):\\S+$",
+                  "description": "\"<format>:<plugin id>\" for type \"plugin\" (e.g. clap:soundloop.testsynth)"
+                },
+                "version": {
+                  "type": "string",
+                  "description": "optional plugin version recorded with the device"
+                },
+                "state": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$",
+                  "description": "optional sha256 digest of a plugin state object in the project object store"
+                },
+                "binaryDigest": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$",
+                  "description": "optional sha256 hex digest pinning the plugin binary (record from plugins.list/plugins.describe)"
+                },
+                "tables": {
+                  "type": "object",
+                  "maxProperties": 16,
+                  "description": "dsl const-tables bindings by table name: builtin:<analog_morph|vocal_formant|glass_bell>, an imported WAV/FLAC asset sha256 (optionally asset:-prefixed), a literal sample array (up to 8192), or { ref | data, frames } (frames = wavetable frame count)",
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "number"
+                        },
+                        "maxItems": 8192
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "ref": {
+                            "type": "string"
+                          },
+                          "data": {
+                            "type": "array",
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 8192
+                          },
+                          "frames": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 1024
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "params": {
+                  "type": "object",
+                  "description": "device-specific params; dsl params come from dsl {source}, plugin params are param ID strings from plugins.describe",
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "boolean"
+                      }
+                    ]
+                  }
+                },
+                "key": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "tap"
+                  ],
+                  "oneOf": [
+                    {
+                      "required": [
+                        "track"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "bus"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "return"
+                      ]
+                    }
+                  ],
+                  "properties": {
+                    "track": {
+                      "type": "string",
+                      "description": "track id to tap"
+                    },
+                    "bus": {
+                      "type": "string",
+                      "description": "bus id to tap"
+                    },
+                    "return": {
+                      "type": "string",
+                      "description": "return id to tap"
+                    },
+                    "tap": {
+                      "type": "string",
+                      "enum": [
+                        "postInsert",
+                        "postFader"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "maxItems": 16
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "at",
+                "duration",
+                "pitch",
+                "velocity"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "non-empty unique id"
+                },
+                "at": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "pattern-relative tick; 0..pattern.length-1"
+                },
+                "duration": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "ticks; 1..pattern.length-at"
+                },
+                "pitch": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 127,
+                  "description": "MIDI note, C4 = 60"
+                },
+                "velocity": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 127
+                },
+                "articulation": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "description": "instrument articulation / SFZ keyswitch name"
+                },
+                "legato": {
+                  "type": "boolean",
+                  "description": "glide into this note without a hard re-attack"
+                },
+                "detuneCents": {
+                  "type": "number",
+                  "minimum": -1200,
+                  "maximum": 1200,
+                  "description": "micro-pitch offset in cents"
+                },
+                "pan": {
+                  "type": "number",
+                  "minimum": -1,
+                  "maximum": 1,
+                  "description": "per-note stereo placement"
+                },
+                "bendCents": {
+                  "type": "object",
+                  "description": "Linear per-voice pitch bend in cents for DSP and stock pitched sources",
+                  "required": [
+                    "from",
+                    "to",
+                    "ticks"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "from": {
+                      "type": "number",
+                      "minimum": -4800,
+                      "maximum": 4800
+                    },
+                    "to": {
+                      "type": "number",
+                      "minimum": -4800,
+                      "maximum": 4800
+                    },
+                    "at": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 268435455,
+                      "description": "Ticks after note onset; default zero"
+                    },
+                    "ticks": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 268435455,
+                      "description": "Ramp length in ticks; endpoints hold"
+                    }
+                  }
+                },
+                "expression": {
+                  "description": "either per-note curves {bend semitones, pressure, brightness}, or a linear per-voice amplitude ramp {from,to,ticks,at?} (0..1, including release; applied automatically)",
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "description": "per-note curves (bend semitones, pressure, brightness)",
+                      "properties": {
+                        "bend": {
+                          "type": "array",
+                          "maxItems": 256,
+                          "description": "points relative to the note start, offsetTick increasing in 0..duration",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "offsetTick",
+                              "semitones"
+                            ],
+                            "properties": {
+                              "offsetTick": {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              "semitones": {
+                                "type": "number",
+                                "minimum": -48,
+                                "maximum": 48
+                              }
+                            }
+                          }
+                        },
+                        "pressure": {
+                          "type": "array",
+                          "maxItems": 256,
+                          "description": "points relative to the note start, offsetTick increasing in 0..duration",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "offsetTick",
+                              "value"
+                            ],
+                            "properties": {
+                              "offsetTick": {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              "value": {
+                                "type": "number",
+                                "minimum": 0,
+                                "maximum": 1
+                              }
+                            }
+                          }
+                        },
+                        "brightness": {
+                          "type": "array",
+                          "maxItems": 256,
+                          "description": "points relative to the note start, offsetTick increasing in 0..duration",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "offsetTick",
+                              "value"
+                            ],
+                            "properties": {
+                              "offsetTick": {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              "value": {
+                                "type": "number",
+                                "minimum": 0,
+                                "maximum": 1
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "Linear per-voice amplitude multiplier including release; applied automatically",
+                      "required": [
+                        "from",
+                        "to",
+                        "ticks"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "from": {
+                          "type": "number",
+                          "minimum": 0,
+                          "maximum": 1
+                        },
+                        "to": {
+                          "type": "number",
+                          "minimum": 0,
+                          "maximum": 1
+                        },
+                        "at": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 268435455,
+                          "description": "Ticks after note onset; default zero"
+                        },
+                        "ticks": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 268435455,
+                          "description": "Ramp length in ticks; endpoints hold"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "minItems": 1,
+            "maxItems": 128
+          },
+          "packages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "version",
+                "hash"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "non-empty unique id"
+                },
+                "version": {
+                  "type": "string"
+                },
+                "hash": {
+                  "type": "string",
+                  "pattern": "^sha256-[0-9a-f]{64}$"
+                }
+              }
+            },
+            "maxItems": 16,
+            "description": "lock entries for stock.multisampler chain devices that name a pack"
+          }
+        },
+        "examples": [
+          {
+            "session": "ID",
+            "chain": [
+              {
+                "id": "drum",
+                "type": "stock.drum",
+                "params": {
+                  "mode": "kick"
+                }
+              }
+            ],
+            "notes": [
+              {
+                "id": "hit",
+                "pitch": 36,
+                "velocity": 100,
+                "at": 0,
+                "duration": 240
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "layers": {
+      "description": "Written register, shared DSP, pan, onset alignment and melodic motion. Optional [fromBar,untilBar) and up to 128 tracks. Lists the top 128 matching pairs.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "fromBar": {
+            "type": "integer"
+          },
+          "untilBar": {
+            "type": "integer"
+          },
+          "tracks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "contribution": {
+      "description": "A/B the original master with and without one node or effect ID. Includes audibility; profile applies to that estimate only. Up to 8 seconds. Deterministic plugins only.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "fromBar": {
+            "type": "integer"
+          },
+          "untilBar": {
+            "type": "integer"
+          },
+          "node": {
+            "type": "string"
+          },
+          "effect": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "textOnly": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session",
+          "fromBar",
+          "untilBar"
+        ],
+        "additionalProperties": false,
+        "examples": [
+          {
+            "session": "ID",
+            "effect": "echo",
+            "fromBar": 5,
+            "untilBar": 7
+          }
+        ]
+      }
+    },
+    "audibility": {
+      "description": "Estimate when a track, bus, return (node) or insert (effect) changes the master above masking. Select one ID and up to 8 seconds in bars. No WAV needed. Profile: original|mono|phone|laptop|bassLight.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "fromBar": {
+            "type": "integer"
+          },
+          "untilBar": {
+            "type": "integer"
+          },
+          "node": {
+            "type": "string"
+          },
+          "effect": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "fromBar",
+          "untilBar"
+        ],
+        "additionalProperties": false,
+        "examples": [
+          {
+            "session": "ID",
+            "node": "hall",
+            "fromBar": 5,
+            "untilBar": 7,
+            "profile": "phone"
+          }
+        ]
+      }
+    },
+    "vocalSpace": {
+      "description": "Measure center occupancy of an instrumental WAV in [fromBar,untilBar), up to 32 seconds. Band defaults to 250–4000 Hz. Optional vocalAudio is a separate aligned vocal WAV ID at its actual mix level.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "fromBar": {
+            "type": "integer"
+          },
+          "untilBar": {
+            "type": "integer"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "audioStartBar": {
+            "type": "integer"
+          },
+          "lowHz": {
+            "type": "number"
+          },
+          "highHz": {
+            "type": "number"
+          },
+          "vocalAudio": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "fromBar",
+          "untilBar",
+          "audio"
+        ],
+        "additionalProperties": false,
+        "examples": [
+          {
+            "session": "ID",
+            "audio": "WAV_ID",
+            "fromBar": 1,
+            "untilBar": 5,
+            "lowHz": 250,
+            "highHz": 4000
+          }
+        ]
+      }
+    },
+    "workflow": {
+      "description": "Start here: ordered production stages, required checks and optional diagnostics",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "status": {
+      "description": "Progress for the current revision and WAV (default: latest full master). Includes next tool and missing checks.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "review": {
+      "description": "After bounce: prioritized findings with evidence and next tools, numeric and PNG log spectra, dynamics, translation, score critique and section-role checks (explicit sectionIntents, expectLift and energyTarget override role defaults; setup sections judged on headroom with the ending described, lift sections on level, brightness or width, prechorus/bridge on preparation before a lift; findings carry rule ids, thresholds and measured values). Set detailed:true for per-profile peaks and stereo-channel tone analysis. Optional sectionBars starts with 1. Optional sectionIntents maps a bar to lift|contrast|reduction|sustain|release|breakdown, e.g. {\"21\":\"breakdown\"}, so deliberate quiet sections are judged against their intent. Optional reference (WAV/asset ID) adds mix-vs-reference findings; optional vocal (vocal stem WAV ID) with bed adds vocal findings. Optional PsychoScript source assesses score and review against the brief; advisory.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "detailed": {
+            "type": "boolean"
+          },
+          "sectionBars": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1024,
+            "description": "Ordered section starts including bar 1; entries can be integers or {bar, role}.",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "bar"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "bar": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "role": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]{0,63}$",
+                      "description": "Free-form role name; known roles with defaults: intro, verse, prechorus, chorus, drop, bridge, breakdown, outro, interlude"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "sectionIntents": {
+            "type": "object"
+          },
+          "source": {
+            "type": "string"
+          },
+          "textOnly": {
+            "type": "boolean"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "vocal": {
+            "type": "string"
+          },
+          "bed": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "audio"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "deliver": {
+      "description": "Check current revision and exact master ID. Returns an artifact only after preflight, full bounce, review and successful peak-inclusive verify. includeDawproject also exports the revision as an open .dawproject. Does not score taste.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "includeDawproject": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session",
+          "audio"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "dawproject": {
+      "description": "Export the revision as an open-standard .dawproject (ZIP: metadata.xml, project.xml, optional audio stems). Tracks, buses/returns/master with gain, pan, sends and routing, tempo/meter automation, section markers, note clips with CC1/CC11/CC64/pitchBend lanes. includeStems adds aligned float32 per-track stems (post-fader; maxSeconds caps the length). Returns the artifact, size, counts and a decompress-and-parse verification.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "includeStems": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          },
+          "artist": {
+            "type": "string"
+          },
+          "maxSeconds": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "additionalProperties": false,
+        "examples": [
+          {
+            "session": "ID",
+            "includeStems": true
+          }
+        ]
+      }
+    },
+    "rules": {
+      "description": "Measurement rules: metric, comparison, threshold, unit, reason and next check, plus section intents. Optional tool filters include impact, master, translation, masking, audibility, contribution, vocalSpace, reference, vocal, section and review.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tool": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "schema": {
+      "description": "JSON Schema for the full score and script's edit result, including timeline maps. Unknown fields are rejected. Plugin devices accept binaryDigest (sha256 hex) to pin the plugin binary.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "create": {
+      "description": "Create a session from PsychoScript returning a score, or start empty. Run preflight before rendering.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "list": {
+      "description": "List persisted session IDs",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "transport.status": {
+      "description": "Native monitor transport: frame, playing, underruns, loop, active revision, swap count. {open:false} until transport.swap starts it.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "transport.play": {
+      "description": "Play or pause the native monitor (start it with transport.swap first).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "playing": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session",
+          "playing"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "transport.seek": {
+      "description": "Seek the native monitor to one of: bar, tick or audio frame (frame 0 = swap fromBar).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "bar": {
+            "type": "integer"
+          },
+          "tick": {
+            "type": "integer"
+          },
+          "frame": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "transport.loop": {
+      "description": "Loop bars [startBar,endBar) on the native monitor, or clear:true.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "startBar": {
+            "type": "integer"
+          },
+          "endBar": {
+            "type": "integer"
+          },
+          "clear": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "transport.swap": {
+      "description": "Render [fromBar,untilBar) of a revision and hot-swap it into the native monitor: click-free crossfade, on the next bar boundary unless atBar:false. Bars, ticks and frames follow tempoMap/meterMap. When bars in the window differ in length (tempo or meter change) a quantized swap waits for the loop wrap (swapQuantum \"loop\"); without a loop it is rejected (TRANSPORT_SWAP_UNQUANTIZABLE). A new tempo/meter map restarts the transport. Starts the transport (device default|null|offline) on first use; offline bounce stays hardware-free.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "fromBar": {
+            "type": "integer"
+          },
+          "untilBar": {
+            "type": "integer"
+          },
+          "atBar": {
+            "type": "boolean"
+          },
+          "device": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "fromBar",
+          "untilBar"
+        ],
+        "additionalProperties": false,
+        "examples": [
+          {
+            "session": "ID",
+            "fromBar": 1,
+            "untilBar": 5,
+            "device": "offline"
+          }
+        ]
+      }
+    },
+    "close": {
+      "description": "Release a warm session. The project stays on disk and remains in list.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "read": {
+      "description": "Inspect the head, a revision or a named snapshot without restoring it",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "snapshot": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "edit": {
+      "description": "Apply entities and timeline in one commit. Supplied tempoMap, meterMap and sections replace those arrays; [] clears. Track gainDb is absolute. Booleans require true/false.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "session",
+          "base",
+          "requestId"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "session": {
+            "type": "string",
+            "minLength": 1,
+            "description": "non-empty unique id"
+          },
+          "base": {
+            "type": "string",
+            "minLength": 1,
+            "description": "non-empty unique id"
+          },
+          "requestId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "non-empty unique id"
+          },
+          "replace": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id",
+                    "length",
+                    "notes"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "pattern"
+                    },
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "non-empty unique id"
+                    },
+                    "length": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 268435455
+                    },
+                    "notes": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "id",
+                          "at",
+                          "duration",
+                          "pitch",
+                          "velocity"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "non-empty unique id"
+                          },
+                          "at": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "pattern-relative tick; 0..pattern.length-1"
+                          },
+                          "duration": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "ticks; 1..pattern.length-at"
+                          },
+                          "pitch": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 127,
+                            "description": "MIDI note, C4 = 60"
+                          },
+                          "velocity": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 127
+                          },
+                          "articulation": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 64,
+                            "description": "instrument articulation / SFZ keyswitch name"
+                          },
+                          "legato": {
+                            "type": "boolean",
+                            "description": "glide into this note without a hard re-attack"
+                          },
+                          "detuneCents": {
+                            "type": "number",
+                            "minimum": -1200,
+                            "maximum": 1200,
+                            "description": "micro-pitch offset in cents"
+                          },
+                          "pan": {
+                            "type": "number",
+                            "minimum": -1,
+                            "maximum": 1,
+                            "description": "per-note stereo placement"
+                          },
+                          "bendCents": {
+                            "type": "object",
+                            "description": "Linear per-voice pitch bend in cents for DSP and stock pitched sources",
+                            "required": [
+                              "from",
+                              "to",
+                              "ticks"
+                            ],
+                            "additionalProperties": false,
+                            "properties": {
+                              "from": {
+                                "type": "number",
+                                "minimum": -4800,
+                                "maximum": 4800
+                              },
+                              "to": {
+                                "type": "number",
+                                "minimum": -4800,
+                                "maximum": 4800
+                              },
+                              "at": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 268435455,
+                                "description": "Ticks after note onset; default zero"
+                              },
+                              "ticks": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 268435455,
+                                "description": "Ramp length in ticks; endpoints hold"
+                              }
+                            }
+                          },
+                          "expression": {
+                            "description": "either per-note curves {bend semitones, pressure, brightness}, or a linear per-voice amplitude ramp {from,to,ticks,at?} (0..1, including release; applied automatically)",
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "description": "per-note curves (bend semitones, pressure, brightness)",
+                                "properties": {
+                                  "bend": {
+                                    "type": "array",
+                                    "maxItems": 256,
+                                    "description": "points relative to the note start, offsetTick increasing in 0..duration",
+                                    "items": {
+                                      "type": "object",
+                                      "additionalProperties": false,
+                                      "required": [
+                                        "offsetTick",
+                                        "semitones"
+                                      ],
+                                      "properties": {
+                                        "offsetTick": {
+                                          "type": "integer",
+                                          "minimum": 0
+                                        },
+                                        "semitones": {
+                                          "type": "number",
+                                          "minimum": -48,
+                                          "maximum": 48
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "pressure": {
+                                    "type": "array",
+                                    "maxItems": 256,
+                                    "description": "points relative to the note start, offsetTick increasing in 0..duration",
+                                    "items": {
+                                      "type": "object",
+                                      "additionalProperties": false,
+                                      "required": [
+                                        "offsetTick",
+                                        "value"
+                                      ],
+                                      "properties": {
+                                        "offsetTick": {
+                                          "type": "integer",
+                                          "minimum": 0
+                                        },
+                                        "value": {
+                                          "type": "number",
+                                          "minimum": 0,
+                                          "maximum": 1
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "brightness": {
+                                    "type": "array",
+                                    "maxItems": 256,
+                                    "description": "points relative to the note start, offsetTick increasing in 0..duration",
+                                    "items": {
+                                      "type": "object",
+                                      "additionalProperties": false,
+                                      "required": [
+                                        "offsetTick",
+                                        "value"
+                                      ],
+                                      "properties": {
+                                        "offsetTick": {
+                                          "type": "integer",
+                                          "minimum": 0
+                                        },
+                                        "value": {
+                                          "type": "number",
+                                          "minimum": 0,
+                                          "maximum": 1
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "description": "Linear per-voice amplitude multiplier including release; applied automatically",
+                                "required": [
+                                  "from",
+                                  "to",
+                                  "ticks"
+                                ],
+                                "additionalProperties": false,
+                                "properties": {
+                                  "from": {
+                                    "type": "number",
+                                    "minimum": 0,
+                                    "maximum": 1
+                                  },
+                                  "to": {
+                                    "type": "number",
+                                    "minimum": 0,
+                                    "maximum": 1
+                                  },
+                                  "at": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 268435455,
+                                    "description": "Ticks after note onset; default zero"
+                                  },
+                                  "ticks": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 268435455,
+                                    "description": "Ramp length in ticks; endpoints hold"
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    },
+                    "allowOverlap": {
+                      "type": "boolean",
+                      "description": "permit same-pitch overlap (polyphonic layering); default strict"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id",
+                    "name",
+                    "clips"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "track"
+                    },
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "non-empty unique id"
+                    },
+                    "name": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    },
+                    "clips": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "pattern",
+                          "at",
+                          "repeats",
+                          "transpose"
+                        ],
+                        "properties": {
+                          "pattern": {
+                            "type": "string",
+                            "description": "id of a pattern in score.patterns"
+                          },
+                          "at": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 268435455,
+                            "description": "timeline start in ticks"
+                          },
+                          "repeats": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "positive repeats; depends on pattern length and at"
+                          },
+                          "transpose": {
+                            "type": "integer",
+                            "minimum": -127,
+                            "maximum": 127,
+                            "description": "semitones added to every note pitch"
+                          }
+                        }
+                      }
+                    },
+                    "audioClips": {
+                      "type": "array",
+                      "maxItems": 10000,
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "id",
+                          "asset",
+                          "anchor"
+                        ],
+                        "description": "timeline audio region; the track needs no instrument. Same-lane/overlapping takes crossfade; higher lane wins over a contained take; muted takes are skipped",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "non-empty unique id"
+                          },
+                          "asset": {
+                            "type": "string",
+                            "pattern": "^[a-f0-9]{64}$",
+                            "description": "sha256 id of a WAV (8/16/24/32/float) or FLAC asset; converted to the session rate"
+                          },
+                          "anchor": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "minProperties": 1,
+                            "maxProperties": 1,
+                            "description": "{tick} follows tempoMap/meterMap; {frame} is a session-rate frame that survives tempo changes",
+                            "properties": {
+                              "tick": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 268435455
+                              },
+                              "frame": {
+                                "type": "integer",
+                                "minimum": 0
+                              }
+                            }
+                          },
+                          "sourceStartFrame": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "trim start in the asset's native frames"
+                          },
+                          "sourceEndFrame": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "trim end (exclusive) in the asset's native frames"
+                          },
+                          "gainDb": {
+                            "type": "number",
+                            "minimum": -120,
+                            "maximum": 60
+                          },
+                          "fadeInFrames": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "fadeOutFrames": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "fadeCurve": {
+                            "enum": [
+                              "linear",
+                              "equalPower",
+                              "exp"
+                            ],
+                            "description": "explicit fades and overlap crossfades; default equalPower"
+                          },
+                          "reverse": {
+                            "type": "boolean"
+                          },
+                          "warp": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "mode"
+                            ],
+                            "description": "none | repitch (varispeed) | beats (transient preserving) | vocal (formant preserving) | poly (stereo-coherent phase vocoder)",
+                            "properties": {
+                              "mode": {
+                                "enum": [
+                                  "none",
+                                  "repitch",
+                                  "beats",
+                                  "vocal",
+                                  "poly"
+                                ]
+                              },
+                              "targetTicks": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 268435455,
+                                "description": "stretch the selection to exactly this many ticks (tempoMap aware)"
+                              },
+                              "pitchSt": {
+                                "type": "number",
+                                "minimum": -24,
+                                "maximum": 24
+                              },
+                              "formantPreserve": {
+                                "type": "boolean",
+                                "description": "vocal defaults true; poly false; ignored by repitch/beats"
+                              },
+                              "warpMarkers": {
+                                "type": "array",
+                                "maxItems": 4096,
+                                "description": "tempo-locked anchors: sourceSec (from selection start) lands on beat (quarter notes from clip start); beats derived from tempoMap when omitted and targetTicks crosses a tempo change",
+                                "items": {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "sourceSec",
+                                    "beat"
+                                  ],
+                                  "properties": {
+                                    "sourceSec": {
+                                      "type": "number",
+                                      "minimum": 0
+                                    },
+                                    "beat": {
+                                      "type": "number",
+                                      "minimum": 0
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          "lane": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 255,
+                            "description": "comping take lane (default 0)"
+                          },
+                          "muted": {
+                            "type": "boolean"
+                          }
+                        }
+                      }
+                    },
+                    "output": {
+                      "type": "string",
+                      "description": "output node; default premaster"
+                    },
+                    "gainDb": {
+                      "type": "number"
+                    },
+                    "pan": {
+                      "type": "number",
+                      "minimum": -1,
+                      "maximum": 1
+                    },
+                    "mute": {
+                      "type": "boolean"
+                    },
+                    "solo": {
+                      "type": "boolean"
+                    },
+                    "allowOverlap": {
+                      "type": "boolean",
+                      "description": "permit same-pitch overlap on this track (implied by a cc64 sustain lane)"
+                    },
+                    "frozen": {
+                      "type": "object",
+                      "description": "frozen track record written by freeze and consumed by thaw"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id",
+                    "type"
+                  ],
+                  "description": "type \"dsl\" requires source or patch; type \"plugin\" requires plugin (optionally binaryDigest to pin the exact binary); type \"stock.multisampler\" needs exactly one of preset, pack, sfz or asset (an SFZ text asset); stock devices require params.",
+                  "allOf": [
+                    {
+                      "if": {
+                        "properties": {
+                          "type": {
+                            "const": "dsl"
+                          }
+                        },
+                        "required": [
+                          "type"
+                        ]
+                      },
+                      "then": {
+                        "anyOf": [
+                          {
+                            "required": [
+                              "source"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "patch"
+                            ]
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "if": {
+                        "properties": {
+                          "type": {
+                            "const": "plugin"
+                          }
+                        },
+                        "required": [
+                          "type"
+                        ]
+                      },
+                      "then": {
+                        "required": [
+                          "plugin"
+                        ]
+                      }
+                    },
+                    {
+                      "if": {
+                        "properties": {
+                          "type": {
+                            "not": {
+                              "enum": [
+                                "dsl",
+                                "plugin"
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "type"
+                        ]
+                      },
+                      "then": {
+                        "required": [
+                          "params"
+                        ]
+                      }
+                    }
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "device"
+                    },
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "non-empty unique id"
+                    },
+                    "type": {
+                      "type": "string",
+                      "description": "Stock device, dsl (PsychoScript), or plugin (CLAP or VST3). Use device and plugins.list for available IDs."
+                    },
+                    "asset": {
+                      "type": "string",
+                      "description": "asset id/hash for stock.sampler, stock.convolver IR, or stock.multisampler SFZ text (use sfz.import)"
+                    },
+                    "preset": {
+                      "type": "string",
+                      "description": "stock.multisampler built-in SFZ preset ID. See capabilities or device stock.multisampler."
+                    },
+                    "pack": {
+                      "type": "string",
+                      "description": "stock.multisampler: id of an installed instrument-pack that is locked in score.packages (SHA-256 pinned)"
+                    },
+                    "sfz": {
+                      "type": "string",
+                      "maxLength": 262144,
+                      "description": "stock.multisampler: inline SFZ text; custom material must reference project/imported samples (asset hashes), while inline SFZ using only built-in gen/ names is a stock placeholder"
+                    },
+                    "source": {
+                      "type": "string",
+                      "description": "PsychoScript DSP source for type \"dsl\" (instrument or effect chosen by source); or \"patch:<name>\" / a bare patch name for a built-in (committed as that patch's exact source)"
+                    },
+                    "patch": {
+                      "type": "string",
+                      "description": "built-in patch name from patches (e.g. \"rhodes_tine\") for type \"dsl\"; alternative to inline source. Committing replaces it with the patch's exact source in source, so the revision keeps its sound when the library changes"
+                    },
+                    "plugin": {
+                      "type": "string",
+                      "pattern": "^(clap|vst3|lv2):\\S+$",
+                      "description": "\"<format>:<plugin id>\" for type \"plugin\" (e.g. clap:soundloop.testsynth)"
+                    },
+                    "version": {
+                      "type": "string",
+                      "description": "optional plugin version recorded with the device"
+                    },
+                    "state": {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{64}$",
+                      "description": "optional sha256 digest of a plugin state object in the project object store"
+                    },
+                    "binaryDigest": {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{64}$",
+                      "description": "optional sha256 hex digest pinning the plugin binary (record from plugins.list/plugins.describe)"
+                    },
+                    "tables": {
+                      "type": "object",
+                      "maxProperties": 16,
+                      "description": "dsl const-tables bindings by table name: builtin:<analog_morph|vocal_formant|glass_bell>, an imported WAV/FLAC asset sha256 (optionally asset:-prefixed), a literal sample array (up to 8192), or { ref | data, frames } (frames = wavetable frame count)",
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 8192
+                          },
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "ref": {
+                                "type": "string"
+                              },
+                              "data": {
+                                "type": "array",
+                                "items": {
+                                  "type": "number"
+                                },
+                                "maxItems": 8192
+                              },
+                              "frames": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 1024
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    "params": {
+                      "type": "object",
+                      "description": "device-specific params; dsl params come from dsl {source}, plugin params are param ID strings from plugins.describe",
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "boolean"
+                          }
+                        ]
+                      }
+                    },
+                    "key": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "tap"
+                      ],
+                      "oneOf": [
+                        {
+                          "required": [
+                            "track"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "bus"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "return"
+                          ]
+                        }
+                      ],
+                      "properties": {
+                        "track": {
+                          "type": "string",
+                          "description": "track id to tap"
+                        },
+                        "bus": {
+                          "type": "string",
+                          "description": "bus id to tap"
+                        },
+                        "return": {
+                          "type": "string",
+                          "description": "return id to tap"
+                        },
+                        "tap": {
+                          "type": "string",
+                          "enum": [
+                            "postInsert",
+                            "postFader"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id",
+                    "owner",
+                    "order"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "chain"
+                    },
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "non-empty unique id"
+                    },
+                    "owner": {
+                      "type": "string",
+                      "description": "track or return id, \"premaster\", or \"master\" for the master rack"
+                    },
+                    "order": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "ordered device ids"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id",
+                    "from",
+                    "to",
+                    "tap",
+                    "gainDb"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "send"
+                    },
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "non-empty unique id"
+                    },
+                    "from": {
+                      "type": "string",
+                      "description": "track, bus or return id, or \"premaster\" or \"master\""
+                    },
+                    "to": {
+                      "type": "string",
+                      "description": "track, bus or return id, or \"premaster\" or \"master\""
+                    },
+                    "tap": {
+                      "type": "string",
+                      "enum": [
+                        "postFader",
+                        "postInsert"
+                      ]
+                    },
+                    "gainDb": {
+                      "type": "number"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id",
+                    "output"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "return"
+                    },
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "non-empty unique id"
+                    },
+                    "output": {
+                      "type": "string",
+                      "description": "track, bus or return id, or \"premaster\" or \"master\""
+                    },
+                    "gainDb": {
+                      "type": "number"
+                    },
+                    "pan": {
+                      "type": "number",
+                      "minimum": -1,
+                      "maximum": 1
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id",
+                    "output"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "bus"
+                    },
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "non-empty unique id"
+                    },
+                    "name": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    },
+                    "output": {
+                      "type": "string",
+                      "description": "\"premaster\" or another bus id (cycles rejected)"
+                    },
+                    "gainDb": {
+                      "type": "number"
+                    },
+                    "pan": {
+                      "type": "number",
+                      "minimum": -1,
+                      "maximum": 1
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id",
+                    "unit",
+                    "curve",
+                    "points"
+                  ],
+                  "oneOf": [
+                    {
+                      "required": [
+                        "device",
+                        "parameter"
+                      ],
+                      "not": {
+                        "required": [
+                          "target"
+                        ]
+                      }
+                    },
+                    {
+                      "required": [
+                        "target"
+                      ],
+                      "not": {
+                        "anyOf": [
+                          {
+                            "required": [
+                              "device"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "parameter"
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "automation"
+                    },
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "non-empty unique id"
+                    },
+                    "device": {
+                      "type": "string",
+                      "description": "device id (device-parameter lane; mutually exclusive with target)"
+                    },
+                    "parameter": {
+                      "type": "string",
+                      "description": "param name from device {type}"
+                    },
+                    "target": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "kind",
+                        "id",
+                        "parameter"
+                      ],
+                      "allOf": [
+                        {
+                          "if": {
+                            "properties": {
+                              "kind": {
+                                "const": "send"
+                              }
+                            },
+                            "required": [
+                              "kind"
+                            ]
+                          },
+                          "then": {
+                            "properties": {
+                              "parameter": {
+                                "const": "gainDb"
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "if": {
+                            "properties": {
+                              "kind": {
+                                "enum": [
+                                  "bus",
+                                  "return"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "kind"
+                            ]
+                          },
+                          "then": {
+                            "properties": {
+                              "parameter": {
+                                "enum": [
+                                  "gainDb",
+                                  "pan"
+                                ]
+                              }
+                            }
+                          }
+                        }
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "track",
+                            "bus",
+                            "return",
+                            "send"
+                          ]
+                        },
+                        "id": {
+                          "type": "string",
+                          "minLength": 1,
+                          "description": "non-empty unique id"
+                        },
+                        "parameter": {
+                          "type": "string",
+                          "enum": [
+                            "gainDb",
+                            "pan",
+                            "cc1",
+                            "cc11",
+                            "cc64",
+                            "pitchBend"
+                          ],
+                          "description": "sends support gainDb only; cc1 (mod), cc11 (expression), cc64 (sustain, unit \"cc\" 0..127) and pitchBend (unit \"semitones\" ±12) target tracks only. Build curves with music.modulate"
+                        }
+                      }
+                    },
+                    "unit": {
+                      "type": "string",
+                      "description": "\"normalized\" (0..1); \"dB\" for gainDb or \"pan\" (-1..1) for target lanes; the param's unit from device {type}; dsl params use their declared unit; plugin params \"normalized\" or \"native\""
+                    },
+                    "curve": {
+                      "type": "string",
+                      "enum": [
+                        "linear",
+                        "step",
+                        "exp",
+                        "log",
+                        "scurve",
+                        "hold"
+                      ],
+                      "description": "step is required for bool/choice params"
+                    },
+                    "points": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "tick",
+                          "value"
+                        ],
+                        "properties": {
+                          "tick": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 268435455,
+                            "description": "ascending, strictly increasing"
+                          },
+                          "value": {
+                            "type": "number"
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id",
+                    "hash"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "asset"
+                    },
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "non-empty unique id"
+                    },
+                    "hash": {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{64}$",
+                      "description": "sha256 hex of the asset bytes"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "source": {
+                          "type": "string"
+                        },
+                        "tags": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "bpm": {
+                          "type": "number"
+                        },
+                        "key": {
+                          "type": "string"
+                        },
+                        "role": {
+                          "type": "string"
+                        },
+                        "engine": {
+                          "type": "string"
+                        },
+                        "sourceDigest": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "type": "string"
+                        },
+                        "sampleRate": {
+                          "type": "number"
+                        },
+                        "channels": {
+                          "type": "number"
+                        },
+                        "frames": {
+                          "type": "number"
+                        },
+                        "wavetable": {
+                          "type": "object"
+                        },
+                        "features": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "attackMs": {
+                              "type": "number"
+                            },
+                            "centroidHz": {
+                              "type": "number"
+                            },
+                            "decayMs": {
+                              "type": "number"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id",
+                    "version",
+                    "hash"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "package"
+                    },
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "non-empty unique id"
+                    },
+                    "version": {
+                      "type": "string"
+                    },
+                    "hash": {
+                      "type": "string",
+                      "pattern": "^sha256-[0-9a-f]{64}$"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "remove": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "id"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "pattern",
+                    "track",
+                    "device",
+                    "chain",
+                    "send",
+                    "return",
+                    "bus",
+                    "automation",
+                    "asset",
+                    "package"
+                  ]
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "non-empty unique id"
+                }
+              }
+            }
+          },
+          "bpm": {
+            "type": "integer",
+            "minimum": 30,
+            "maximum": 300
+          },
+          "tempoMap": {
+            "type": "array",
+            "maxItems": 1024,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "atTick",
+                "bpm"
+              ],
+              "properties": {
+                "atTick": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 268435455
+                },
+                "bpm": {
+                  "type": "integer",
+                  "minimum": 30,
+                  "maximum": 300
+                },
+                "curve": {
+                  "type": "string",
+                  "enum": [
+                    "step",
+                    "linear"
+                  ],
+                  "description": "bpm between this point and the next; default step"
+                }
+              }
+            }
+          },
+          "meterMap": {
+            "type": "array",
+            "maxItems": 1024,
+            "description": "Changes must land on a bar line of the preceding meter (initially 4/4).",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "atTick",
+                "numerator",
+                "denominator"
+              ],
+              "properties": {
+                "atTick": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 268435455
+                },
+                "numerator": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 32
+                },
+                "denominator": {
+                  "type": "integer",
+                  "enum": [
+                    1,
+                    2,
+                    4,
+                    8,
+                    16,
+                    32
+                  ]
+                }
+              }
+            }
+          },
+          "sections": {
+            "type": "array",
+            "maxItems": 1024,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "role",
+                "startBar"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "non-empty unique id"
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "role": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9-]{0,63}$",
+                  "description": "Free-form role name; known roles with default review expectations: intro, verse, prechorus, chorus, drop, bridge, breakdown, outro, interlude. Other names (hook, build) carry no implicit rules."
+                },
+                "startBar": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 268435455,
+                  "description": "1-based; first section should start at 1"
+                },
+                "energyTarget": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "expectLift": {
+                  "type": "boolean",
+                  "description": "false marks an intentional pre-drop pullback: no lift/attack-lift warnings"
+                }
+              }
+            }
+          }
+        },
+        "examples": [
+          {
+            "session": "ID",
+            "base": "REVISION",
+            "requestId": "custom-voice",
+            "replace": [
+              {
+                "kind": "device",
+                "id": "lead",
+                "type": "dsl",
+                "source": "function voice(v,p,s,d){ return 0.2 * Math.sin(2 * Math.PI * v.freq * v.age) * v.gate }",
+                "params": {}
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "script": {
+      "description": "PsychoScript receives score and music; return an edit object with replace, remove, bpm, tempoMap, meterMap or sections.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "base": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "base",
+          "requestId",
+          "source"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "snapshot": {
+      "description": "Name the current revision",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "name"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "restore": {
+      "description": "Restore a named snapshot",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "base": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "base",
+          "requestId",
+          "name"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "diff": {
+      "description": "Compare revisions and list affected mixer nodes",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "before": {
+            "type": "string"
+          },
+          "after": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "before",
+          "after"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "graph": {
+      "description": "Inspect signal paths and latency",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "device": {
+      "description": "List stock devices or inspect one with its params, defaults and selectors (stock instruments, effects, stock.multisampler presets/SFZ, stock.sampler, stock.convolver, stock.synth, stock.drum)",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "engine": {
+      "description": "Check for installed UAPMD executables without launching them",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "plan": {
+      "description": "Calculate timing and routing without rendering",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "tap": {
+            "type": "string"
+          },
+          "fromFrame": {
+            "type": "integer"
+          },
+          "untilFrame": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "midi": {
+      "description": "Export type-1 MIDI, up to 16 tracks. Linear tempo segments become up to 128 steps each (8192 total tempo events); use dawproject to retain ramps. Use pack or bounce to preserve independent note expression.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "pack": {
+      "description": "Export project history and assets",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "sfz.import": {
+      "description": "Save SFZ text referencing existing project sample IDs or generated names. No file paths.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "base": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "sfz": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "base",
+          "requestId",
+          "sfz"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "samples": {
+      "description": "Search imported WAV/FLAC by metadata. Use capabilities with session for SFZ mappings",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "query": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "packages": {
+      "description": "Search configured host registry; capabilities lists installed packages separately",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "install": {
+      "description": "Install a pinned artifact from the host registry",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "version"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "ensure": {
+      "description": "Install locked project packages and report missing live plugin dependencies separately from frozen-track dependencies",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "preflight": {
+      "description": "Score first, without rendering or editing. Optional PsychoScript source assesses score, music, review.checks and review.layers.density. The signature-sound check counts authored dsl, custom sampled/SFZ material (stock.sampler asset, custom stock.multisampler sfz referencing project/imported samples/pack/asset), adapted library patches, or plugin state/non-default params; stock presets, inline gen/ SFZ placeholders and stock parameter tweaks only warn. review.arrangement requires all three: fromBar, untilBar (exclusive), againstBar. Optional sectionIntents {\"bar\":\"lift|contrast|reduction|sustain|release|breakdown\"} informs transition and arrangement checks.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "fromBar": {
+            "type": "integer"
+          },
+          "untilBar": {
+            "type": "integer"
+          },
+          "againstBar": {
+            "type": "integer"
+          },
+          "sectionBars": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1024,
+            "description": "Ordered section starts including bar 1; entries can be integers or {bar, role}.",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "bar"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "bar": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "role": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]{0,63}$",
+                      "description": "Free-form role name; known roles with defaults: intro, verse, prechorus, chorus, drop, bridge, breakdown, outro, interlude"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "sectionIntents": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "arrangement": {
+      "description": "Compare expanded parts in [fromBar,untilBar) against the same length starting at againstBar. Use intent sustain for deliberate continuation.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "fromBar": {
+            "type": "integer"
+          },
+          "untilBar": {
+            "type": "integer"
+          },
+          "againstBar": {
+            "type": "integer"
+          },
+          "intent": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "fromBar",
+          "untilBar",
+          "againstBar"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "bounce": {
+      "description": "Render after preflight. Default length includes tails. For exact duration set untilFrame (seconds × 48000 from frame zero). Default float32; optionally pcm24. onNonFinite \"abort\" (default) throws on any NaN/Infinity; \"contain\" zeroes the offending block, resets the device, keeps rendering and reports nonFinite findings. verifyCache:true checks the output bytes against an independent render with no scheduler, stem or block cache before publishing (deterministic devices only). blockCache reports cumulative host-lifetime block-cache stats, not per-render counts. Next run review.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "tap": {
+            "type": "string"
+          },
+          "fromFrame": {
+            "type": "integer"
+          },
+          "untilFrame": {
+            "type": "integer"
+          },
+          "format": {
+            "type": "string"
+          },
+          "maxSeconds": {
+            "type": "number"
+          },
+          "verifyCache": {
+            "type": "boolean"
+          },
+          "onNonFinite": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "diagnose": {
+      "description": "Inspect a WAV or asset ID for clipping, DC, noise floor and tonal interference. Includes evidence, thresholds and Welch metadata by default; raw Welch psdDbfs bins are omitted unless includeSpectrum:true. Evidence is advisory: sustained musical notes may resemble hum.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "includeSpectrum": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session",
+          "audio"
+        ],
+        "additionalProperties": false,
+        "examples": [
+          {
+            "session": "ID",
+            "audio": "WAV_ID"
+          }
+        ]
+      }
+    },
+    "denoise": {
+      "description": "Adaptive spectral noise reduction on a mono/stereo WAV or asset. Returns a new float32 WAV ID; the source and score stay intact. strength 0..1 (0 bypasses); floorDb limits attenuation. Diagnosis fields concern the INPUT and processing reports changes; run diagnose on the new output for after diagnostics. Raw Welch psdDbfs bins require includeSpectrum:true. Compare before adopting.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "strength": {
+            "type": "number"
+          },
+          "floorDb": {
+            "type": "number"
+          },
+          "includeSpectrum": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session",
+          "audio"
+        ],
+        "additionalProperties": false,
+        "examples": [
+          {
+            "session": "ID",
+            "audio": "WAV_ID",
+            "strength": 0.5,
+            "floorDb": -12
+          }
+        ]
+      }
+    },
+    "asset.adopt": {
+      "description": "Add an exported WAV ID from this session to its sample library as a new asset. Use after comparing a denoised take. Existing clips are not replaced. Idempotent for the same base and requestId.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "base": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "base",
+          "requestId",
+          "audio"
+        ],
+        "additionalProperties": false,
+        "examples": [
+          {
+            "session": "ID",
+            "audio": "WAV_ID",
+            "base": "REVISION",
+            "requestId": "keep-take-1"
+          }
+        ]
+      }
+    },
+    "encode": {
+      "description": "Encode a WAV or asset ID as AAC (M4A) or MP3 with local FFmpeg (SOUNDLOOP_FFMPEG or PATH; optional, timeout SOUNDLOOP_FFMPEG_TIMEOUT_MS default 15000ms). Verify decoded ceilingDbtp, optional targetLufs within ±0.5 LU, sample rate/channels, alignment and codec padding (AAC <=2048, MP3 <=2304 frames). Up to 4 attempts plus at most 2 alternate gains after a loudness boost overshoots. Publishes only verified bytes and returns source, artifact id/name and report. This does not complete the WAV delivery workflow.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "format": {
+            "type": "string"
+          },
+          "ceilingDbtp": {
+            "type": "number"
+          },
+          "targetLufs": {
+            "type": "number"
+          },
+          "bitrateKbps": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session",
+          "audio",
+          "format",
+          "ceilingDbtp"
+        ],
+        "additionalProperties": false,
+        "examples": [
+          {
+            "session": "ID",
+            "audio": "WAV_ID",
+            "format": "aac",
+            "ceilingDbtp": -1.5
+          }
+        ]
+      }
+    },
+    "film": {
+      "description": "Create a self-contained film audio handoff ZIP: aligned 48 kHz stereo float32 WAV stems and a cues.json timeline manifest. Default master; supply tracks for aligned post-fader track taps instead (no downstream buses, returns or master). fps is a rational string such as 24000/1001 (default 24/1); drop-frame ; is only valid at fractional 29.97 (30000/1001) or 59.94 (60000/1001). startTimecode is the absolute timeline timecode of sample zero. roles maps selected IDs to arbitrary non-empty role labels (default music). Each stem carries a verified sha256 and a content-digest sl-<index>-<sha256>.wav filename shared by cues.json files and stem metadata, so older extracted files are not overwritten. The ZIP contains only the WAV stems and cues.json.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "tracks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "roles": {
+            "type": "object"
+          },
+          "fps": {
+            "type": "string"
+          },
+          "startTimecode": {
+            "type": "string"
+          },
+          "maxSeconds": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "additionalProperties": false,
+        "examples": [
+          {
+            "session": "ID",
+            "tracks": [
+              "MUSIC_ID",
+              "DIALOGUE_ID"
+            ],
+            "roles": {
+              "DIALOGUE_ID": "dialogue"
+            },
+            "fps": "24000/1001",
+            "startTimecode": "00:00:05:00"
+          }
+        ]
+      }
+    },
+    "impact": {
+      "description": "Bar vs previous bar, raw attack and active build baseline excluding the trailing gap. baselineBars defaults to 1, total range <=32s. audioStartBar defaults to 1. quietSection/role breakdown|outro|intro suppresses lift warnings when no intent is given. Profile: original|mono|phone|laptop|bassLight. Optional intent (lift|contrast|reduction|sustain|release|breakdown) evaluates the boundary against that expectation and reports suppressed rules; rules lists every metric, threshold and status.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "bar": {
+            "type": "integer"
+          },
+          "baselineBars": {
+            "type": "integer"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "audioStartBar": {
+            "type": "integer"
+          },
+          "intent": {
+            "type": "string"
+          },
+          "quietSection": {
+            "type": "boolean"
+          },
+          "role": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "audio",
+          "bar"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "transients": {
+      "description": "Supply a WAV ID (audio), a score track ID (track), fromBar and exclusive untilBar. Measures the mix 55 ms before vs 30 ms after track onsets. Set audioStartBar for excerpts. excludeEntry omits first bar, skipGaps omits hits after quiet gaps. Range <=32s. Profile: original|mono|phone|laptop|bassLight.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "fromBar": {
+            "type": "integer"
+          },
+          "untilBar": {
+            "type": "integer"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "audioStartBar": {
+            "type": "integer"
+          },
+          "track": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "excludeEntry": {
+            "type": "boolean"
+          },
+          "skipGaps": {
+            "type": "boolean"
+          },
+          "summaryOnly": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session",
+          "fromBar",
+          "untilBar",
+          "audio",
+          "track"
+        ],
+        "additionalProperties": false,
+        "examples": [
+          {
+            "session": "ID",
+            "audio": "WAV_ID",
+            "track": "snare",
+            "fromBar": 5,
+            "untilBar": 7,
+            "summaryOnly": true
+          }
+        ]
+      }
+    },
+    "phase": {
+      "description": "Render two aligned tracks directly from the score. Pass track IDs a and b plus one 1-based bar (no WAV). Check sub-120 Hz cancellation and tails 100 ms before/after that downbeat.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "a": {
+            "type": "string"
+          },
+          "b": {
+            "type": "string"
+          },
+          "bar": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session",
+          "a",
+          "b",
+          "bar"
+        ],
+        "additionalProperties": false,
+        "examples": [
+          {
+            "session": "ID",
+            "a": "kick",
+            "b": "sub",
+            "bar": 5
+          }
+        ]
+      }
+    },
+    "masking": {
+      "description": "Render 2–16 aligned track taps from the score (no WAV ID). Estimate directional simultaneous and forward masking in ERB bands. Inspect aMaskedByB and bMaskedByA. [fromBar,untilBar), up to 16 s. Above 16 tracks the default selects tracks whose notes or audio clips sound in range (tempo/meter aware); name tracks explicitly to check tails or reduce a crowded selection.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "fromBar": {
+            "type": "integer"
+          },
+          "untilBar": {
+            "type": "integer"
+          },
+          "tracks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "session",
+          "fromBar",
+          "untilBar"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "translation": {
+      "description": "Measure unmatched RMS loss under mono and simulated speakers, plus persistent mono tones with WAV timestamps. Set detailed:true for sample peak position, true peak, crest and channel tone measurements by profile; device behavior is unknown. Whole WAV by default, or [fromBar,untilBar).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "detailed": {
+            "type": "boolean"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "audioStartBar": {
+            "type": "integer"
+          },
+          "fromBar": {
+            "type": "integer"
+          },
+          "untilBar": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session",
+          "audio"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "audition": {
+      "description": "Extract a listening clip from a timeline-aligned WAV, bars [fromBar,untilBar), up to 12 s. Returns levels, bands and WAV ID; MCP attaches audio unless textOnly. Profile: original|mono|phone|laptop|bassLight.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "fromBar": {
+            "type": "integer"
+          },
+          "untilBar": {
+            "type": "integer"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "audioStartBar": {
+            "type": "integer"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "textOnly": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session",
+          "fromBar",
+          "untilBar",
+          "audio"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "inspect": {
+      "description": "Analyze WAV artifact or asset by SHA-256. file reports header facts: encoding, format (e.g. pcm24, float32), bitDepth, channels, sampleRate, exact frames and durationMs.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "audio"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "sheet": {
+      "description": "Waveform, log spectrogram, stereo scope and section energy. SVG/PNG IDs plus numeric band timeline and peak/RMS envelope. Also included in review.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "textOnly": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session",
+          "audio"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "fingerprint": {
+      "description": "Analyze a WAV. Optional sectionBars: ordered 1-based section starts including 1 (numbers or {bar,role}); otherwise inferred. summaryOnly omits per-bar detail.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "sectionBars": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1024,
+            "description": "Ordered section starts including bar 1; entries can be integers or {bar, role}.",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "bar"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "bar": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "role": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]{0,63}$",
+                      "description": "Free-form role name; known roles with defaults: intro, verse, prechorus, chorus, drop, bridge, breakdown, outro, interlude"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "summaryOnly": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session",
+          "audio"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "verify": {
+      "description": "Check WAV duration and level limits. limits keys: minLufs, maxLufs, maxTruePeakDbtp, maxSamplePeakDbfs, minDurationMs, maxDurationMs, maxTailMs, maxTrailingSilenceMs, maxEndPeakDbfs, lufsTolerance (LUFS, dBTP, dBFS, ms, LU tolerance); every checked limit is reported pass/fail/unknown",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "limits": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "valid keys: minLufs, maxLufs, maxTruePeakDbtp, maxSamplePeakDbfs, minDurationMs, maxDurationMs, maxTailMs, maxTrailingSilenceMs, maxEndPeakDbfs, lufsTolerance",
+            "properties": {
+              "minLufs": {
+                "type": "number"
+              },
+              "maxLufs": {
+                "type": "number"
+              },
+              "maxTruePeakDbtp": {
+                "type": "number"
+              },
+              "maxSamplePeakDbfs": {
+                "type": "number"
+              },
+              "minDurationMs": {
+                "type": "number"
+              },
+              "maxDurationMs": {
+                "type": "number"
+              },
+              "maxTailMs": {
+                "type": "number",
+                "description": "Legacy name for maxTrailingSilenceMs. Zero disallows any trailing silence."
+              },
+              "maxTrailingSilenceMs": {
+                "type": "number",
+                "description": "Maximum consecutive time at or below -60 dBFS on all channels at EOF"
+              },
+              "maxEndPeakDbfs": {
+                "type": "number",
+                "description": "Maximum sample peak over the last 20 ms. Use this to check a quiet ending."
+              },
+              "lufsTolerance": {
+                "type": "number"
+              }
+            }
+          }
+        },
+        "required": [
+          "session",
+          "audio",
+          "limits"
+        ]
+      }
+    },
+    "compare": {
+      "description": "Compare two WAV IDs at matched loudness. a/b alias audio/other. summaryOnly omits envelope frames. mode \"reference\" treats other as a reference track and runs reference.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "a": {
+            "type": "string"
+          },
+          "b": {
+            "type": "string"
+          },
+          "other": {
+            "type": "string"
+          },
+          "alignMs": {
+            "type": "number"
+          },
+          "summaryOnly": {
+            "type": "boolean"
+          },
+          "mode": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "anyOf": [
+              {
+                "required": [
+                  "audio"
+                ]
+              },
+              {
+                "required": [
+                  "a"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "required": [
+                  "other"
+                ]
+              },
+              {
+                "required": [
+                  "b"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "reference": {
+      "description": "Match a mix to a reference WAV or imported asset (same session audio or library digest): 28-band 1/3-octave tilt at matched loudness with EQ hints, PLR/LRA, sub/low-mid/presence/air stereo width and mono-ness, loudness arc, ranked findings. summaryOnly omits per-band and arc series. A comparison, not a target.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "summaryOnly": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session",
+          "audio",
+          "reference"
+        ],
+        "additionalProperties": false,
+        "examples": [
+          {
+            "session": "ID",
+            "audio": "WAV_ID",
+            "reference": "REFERENCE_ID",
+            "summaryOnly": true
+          }
+        ]
+      }
+    },
+    "vocal": {
+      "description": "Analyze a vocal stem WAV ID: pitch contour (voiced ratio, median F0, stability, drift, vibrato), sibilance events with a stock.deesser suggestion, and with optional bed (backing WAV ID) 1-5 kHz masking and carve suggestions. Relative cues.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "bed": {
+            "type": "string"
+          },
+          "sibilanceThresholdDb": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "session",
+          "audio"
+        ],
+        "additionalProperties": false,
+        "examples": [
+          {
+            "session": "ID",
+            "audio": "VOCAL_ID",
+            "bed": "INSTRUMENTAL_ID"
+          }
+        ]
+      }
+    },
+    "dsl": {
+      "description": "Author or adapt custom PsychoScript instruments or effects for a brief-specific signature sound. Use patches and patch as references to adapt; don't ship library patches at defaults. Compile-check here, then probe to audition. Compile-check numeric PsychoScript DSP (CRLF tolerated). voice(v,p,s,d) returns mono or stereo [outL,outR]; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.duration, v.releaseAge, v.voiceId (slot index), v.pitch (scheduled MIDI note number, not Hz), v.bendCents (per-note bend ramp; already applied to v.freq), v.expression (per-note gain ramp; applied to the output automatically), v.sr, v.gate, v.bpm, and expression v.bend (semitones), v.expr (CC11, default 1), v.mod (CC1), v.pressure, v.bright (CC74, default 0.5), v.sustain (CC64 pedal 0/1; holds notes past note-off), v.legato, v.pan (-1..1). Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numbers or fixed numeric arrays: s.bank[i], 1..256 entries, integer indices), delays (sizes), polyphony, tables (read-only wavetables: \"builtin:analog_morph\" | \"asset:<sha256>\" | {asset|builtin,frames}; add t as the last voice/process parameter, then readTable(t.wt, phase) / readTable2D(t.wt, morph, phase), 4-point Hermite, phase wraps, morph clamps). Math, whiteNoise(), noise(), pinkNoise(), fract, clamp, adsr(v,a,d,s,r), expAdsr(v,a,d,s,r), svf(d.line,x,hz,res,mode), ladder(d.line,x,hz,res,drive), resonate, waveguide, reflect, coupledBody. See lab for modeling. source may be a built-in patch name (\"rhodes_tine\") or \"patch:rhodes_tine\".",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "additionalProperties": false,
+        "examples": [
+          {
+            "source": "function voice(v,p,s,d){ return 0.2 * Math.sin(2 * Math.PI * v.freq * v.age) * v.gate }"
+          }
+        ]
+      }
+    },
+    "patches": {
+      "description": "Search built-in DSP patches as reference material by instrument, genre or character, e.g. bass, pluck, pad or strings. Adapt or copy a patch to author a project-specific voice rather than using it verbatim at defaults; use patch to read its source.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "patch": {
+      "description": "Return the PsychoScript source of one built-in DSP patch",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "generate": {
+      "description": "Run confined generator code to a WAV and import it as a project asset with provenance metadata. Use for custom source material when built-in samples or patches do not fit the brief. kind: oneshot (default, pitched/percussive hit), wavetable (frames for readTable), or ir (impulse response for stock.convolver).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "base": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "seconds": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "session",
+          "base",
+          "requestId",
+          "source",
+          "kind"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "plugins.scan": {
+      "description": "Scan configured CLAP, VST3 and LV2 roots. Check lab for native hosts and plugins.list for supported entries. LV2 is discovery-only. Paths stay host-side.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "plugins.list": {
+      "description": "List scanned plugins by query, format or kind, paged",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "format": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "limit": {
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "plugins.describe": {
+      "description": "Describe a plugin's parameters by plugin ID; query filters param id/name/module",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "limit": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "plugins.presets": {
+      "description": "List native CLAP presets of a plugin by plugin ID via CLAP preset discovery; query filters preset names",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "plugins.presetLoad": {
+      "description": "Load a native preset (loadKey from plugins.presets) into a fresh plugin instance and report the resulting params",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "loadKey": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "loadKey"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "plugins.state": {
+      "description": "Instantiate a plugin device from the score and capture its state into the project object store (returns sha256 digest)",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "device": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "device"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "freeze": {
+      "description": "Render a track tap through its chain to an asset, replace the track with a stock.sampler playing it, and keep the original chain in track.frozen",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "base": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "track": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "base",
+          "requestId",
+          "track"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "consolidate": {
+      "description": "Bounce a track's AudioClip layer (comp lanes, crossfades, warp, reverse, gain, fades) into one content-addressed float32 WAV asset and replace its audioClips with a single frame-anchored clip. Inserts and fader are untouched; the baked clip no longer follows tempo. MIDI tracks: use freeze",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "base": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "track": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "base",
+          "requestId",
+          "track"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "thaw": {
+      "description": "Restore a frozen track's original clips, chain and device wiring",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "base": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "track": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "base",
+          "requestId",
+          "track"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "preset.save": {
+      "description": "Save a device's type/params (plus dsl source or plugin state/binaryDigest) as a named user preset; plugin binaryDigest pins the exact binary",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "device": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "device",
+          "name"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "preset.list": {
+      "description": "List user presets, optionally filtered by query",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "preset.apply": {
+      "description": "Apply a named user preset to an existing device ID",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "base": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "device": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "base",
+          "requestId",
+          "device",
+          "name"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "mix": {
+      "description": "Measure levels, clipping, dynamics and band leaders by track in a frame range. Set monoTones:true for persistent narrow peaks per node and master with timeline frame positions. dynamics lists compressor/limiter gain reduction per bounded, latency-aligned window with trigger times and master peak clusters. Check simultaneous overlap with masking, then actual master change with contribution. Sidechains can act during rests.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "monoTones": {
+            "type": "boolean"
+          },
+          "verifyTails": {
+            "type": "boolean"
+          },
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "fromFrame": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "untilFrame": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "session"
+        ]
+      }
+    },
+    "timbre": {
+      "description": "Post-fader peaks, ERB timbre motion, stereo coherence, envelope and early/late partials for isolated score notes. Compare pitches and velocities. Use probe for overlapping parts.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "tracks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "optional track ids; default all tracks"
+          }
+        },
+        "required": [
+          "session"
+        ]
+      }
+    },
+    "palette": {
+      "description": "Compare timbre across tracks and optional sessions. Pass intentionalPairs as [{a,b}] to identify deliberate doublings. Confirm possible redundancy with layers and contribution.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "compareSessions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "other session ids to include"
+          },
+          "intentionalPairs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "a",
+                "b"
+              ],
+              "properties": {
+                "a": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "non-empty unique id"
+                },
+                "b": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "non-empty unique id"
+                }
+              }
+            }
+          }
+        },
+        "required": [
+          "session"
+        ]
+      }
+    },
+    "critique": {
+      "description": "The same craft checklist as preflight.checks (velocity, humanization, voicing, arrangement, register, transitions, repetition, signature sound). The signature-sound check counts authored dsl, custom sampled/SFZ material (stock.sampler asset, custom stock.multisampler sfz referencing project/imported samples/pack/asset), adapted library patches, or plugin state/non-default params; stock presets, inline gen/ SFZ placeholders and stock parameter tweaks only warn. Use preflight with source for a brief-specific rubric.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "sectionBars": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1024,
+            "description": "Ordered section starts including bar 1; entries can be integers or {bar, role}.",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "bar"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "bar": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "role": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]{0,63}$",
+                      "description": "Free-form role name; known roles with defaults: intro, verse, prechorus, chorus, drop, bridge, breakdown, outro, interlude"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "sectionIntents": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Bar → intent (lift|contrast|reduction|sustain|release|breakdown), e.g. {\"21\":\"breakdown\"}"
+          }
+        },
+        "required": [
+          "session"
+        ]
+      }
+    },
+    "master": {
+      "description": "Loudness assist: ensures the master chain ends with stock.limiter, solves limiter inputGainDb over multiple measurement passes for targetLufs within ±0.3 LU, commits one revision and reports lraLu (EBU Tech 3342), GR (gainReduction.dynamics: per-window reduction, trigger times, peak clusters) and premaster→master centroid shift. Optional midSideEq (stock.eq params, M/S bands) and multiband (\"gentle\"/\"glue\" preset or stock.multiband params) insert pre-limiter stages committed with the master; omitted stages leave the master unchanged. mastering carries advisory evidence from the same render: alignment check, crest and transient loss, monoTones before and after mastering, sustained limiting/compression, each with its rule threshold; warnings never block the commit. Multi-pass renders require every live plugin to be certified deterministic — scanning alone does not certify. On NONDETERMINISTIC_MULTIPASS, freeze the affected tracks (including keyed compression) or retry with maxIterations: 1 for a single measurement.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "base": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "targetLufs": {
+            "type": "number",
+            "description": "target integrated LUFS"
+          },
+          "ceilingDbtp": {
+            "type": "number",
+            "default": -1,
+            "description": "limiter ceiling dBTP (-12..0)"
+          },
+          "maxIterations": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 12,
+            "default": 4,
+            "description": "measurement passes; >1 (default) requires deterministic live plugins, 1 renders once and skips that guard"
+          },
+          "midSideEq": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Optional M/S EQ before the limiter (stock.eq band1..8 params, Channel mid/side/stereo); inserted then committed with the master",
+            "properties": {
+              "band1Type": {
+                "type": "string"
+              },
+              "band1Hz": {
+                "type": "number"
+              },
+              "band1GainDb": {
+                "type": "number"
+              },
+              "band1Q": {
+                "type": "number"
+              },
+              "band1Channel": {
+                "type": "string"
+              },
+              "band1Slope": {
+                "type": "string"
+              },
+              "band2Type": {
+                "type": "string"
+              },
+              "band2Hz": {
+                "type": "number"
+              },
+              "band2GainDb": {
+                "type": "number"
+              },
+              "band2Q": {
+                "type": "number"
+              },
+              "band2Channel": {
+                "type": "string"
+              },
+              "band2Slope": {
+                "type": "string"
+              },
+              "band3Type": {
+                "type": "string"
+              },
+              "band3Hz": {
+                "type": "number"
+              },
+              "band3GainDb": {
+                "type": "number"
+              },
+              "band3Q": {
+                "type": "number"
+              },
+              "band3Channel": {
+                "type": "string"
+              },
+              "band3Slope": {
+                "type": "string"
+              },
+              "band4Type": {
+                "type": "string"
+              },
+              "band4Hz": {
+                "type": "number"
+              },
+              "band4GainDb": {
+                "type": "number"
+              },
+              "band4Q": {
+                "type": "number"
+              },
+              "band4Channel": {
+                "type": "string"
+              },
+              "band4Slope": {
+                "type": "string"
+              },
+              "band5Type": {
+                "type": "string"
+              },
+              "band5Hz": {
+                "type": "number"
+              },
+              "band5GainDb": {
+                "type": "number"
+              },
+              "band5Q": {
+                "type": "number"
+              },
+              "band5Channel": {
+                "type": "string"
+              },
+              "band5Slope": {
+                "type": "string"
+              },
+              "band6Type": {
+                "type": "string"
+              },
+              "band6Hz": {
+                "type": "number"
+              },
+              "band6GainDb": {
+                "type": "number"
+              },
+              "band6Q": {
+                "type": "number"
+              },
+              "band6Channel": {
+                "type": "string"
+              },
+              "band6Slope": {
+                "type": "string"
+              },
+              "band7Type": {
+                "type": "string"
+              },
+              "band7Hz": {
+                "type": "number"
+              },
+              "band7GainDb": {
+                "type": "number"
+              },
+              "band7Q": {
+                "type": "number"
+              },
+              "band7Channel": {
+                "type": "string"
+              },
+              "band7Slope": {
+                "type": "string"
+              },
+              "band8Type": {
+                "type": "string"
+              },
+              "band8Hz": {
+                "type": "number"
+              },
+              "band8GainDb": {
+                "type": "number"
+              },
+              "band8Q": {
+                "type": "number"
+              },
+              "band8Channel": {
+                "type": "string"
+              },
+              "band8Slope": {
+                "type": "string"
+              }
+            }
+          },
+          "multiband": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "gentle",
+                  "glue"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "stock.multiband params (bands/lowHz/midHz/highHz/mix + per-band threshold/ratio/attack/release/makeup/bypass)",
+                "properties": {
+                  "bands": {
+                    "type": "string"
+                  },
+                  "lowHz": {
+                    "type": "number"
+                  },
+                  "midHz": {
+                    "type": "number"
+                  },
+                  "highHz": {
+                    "type": "number"
+                  },
+                  "mix": {
+                    "type": "number"
+                  },
+                  "band1ThresholdDb": {
+                    "type": "number"
+                  },
+                  "band1Ratio": {
+                    "type": "number"
+                  },
+                  "band1AttackMs": {
+                    "type": "number"
+                  },
+                  "band1ReleaseMs": {
+                    "type": "number"
+                  },
+                  "band1MakeupDb": {
+                    "type": "number"
+                  },
+                  "band1Bypass": {
+                    "type": "boolean"
+                  },
+                  "band2ThresholdDb": {
+                    "type": "number"
+                  },
+                  "band2Ratio": {
+                    "type": "number"
+                  },
+                  "band2AttackMs": {
+                    "type": "number"
+                  },
+                  "band2ReleaseMs": {
+                    "type": "number"
+                  },
+                  "band2MakeupDb": {
+                    "type": "number"
+                  },
+                  "band2Bypass": {
+                    "type": "boolean"
+                  },
+                  "band3ThresholdDb": {
+                    "type": "number"
+                  },
+                  "band3Ratio": {
+                    "type": "number"
+                  },
+                  "band3AttackMs": {
+                    "type": "number"
+                  },
+                  "band3ReleaseMs": {
+                    "type": "number"
+                  },
+                  "band3MakeupDb": {
+                    "type": "number"
+                  },
+                  "band3Bypass": {
+                    "type": "boolean"
+                  },
+                  "band4ThresholdDb": {
+                    "type": "number"
+                  },
+                  "band4Ratio": {
+                    "type": "number"
+                  },
+                  "band4AttackMs": {
+                    "type": "number"
+                  },
+                  "band4ReleaseMs": {
+                    "type": "number"
+                  },
+                  "band4MakeupDb": {
+                    "type": "number"
+                  },
+                  "band4Bypass": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            ],
+            "description": "Optional stock.multiband before the limiter: preset \"gentle\"/\"glue\" or full params object; inserted then committed with the master"
+          }
+        },
+        "required": [
+          "session",
+          "base",
+          "requestId",
+          "targetLufs"
+        ]
+      }
+    }
+  },
+  "music": [
+    {
+      "name": "players",
+      "signature": "music.players(pattern, seed, options)",
+      "options": "count 1..32; optional atTicks, durationTicks, velocity, cents (max detune), width (0..1). Spreads default to 0.",
+      "returns": "{pattern,pan,cents}[]; place each pattern on its own track, set track.pan and pass cents to a DSP param used in tune(v.freq,p.cents)."
+    },
+    {
+      "name": "groove",
+      "signature": "music.groove(notes, template, amount?, options?)",
+      "options": "template mpc16|dilla|shuffle|bossa|neoSoul|tightPush|laidBack; amount 0..2 (default 1) scales pocket timing and velocity contour on the 16th grid of a 4/4 bar; options {clampToLength?: ticks} trims at the boundary (3rd arg after amount may be the number)",
+      "returns": "new Note[]; same-pitch overlaps from shifted notes are trimmed so strict validation holds"
+    },
+    {
+      "name": "strum",
+      "signature": "music.strum(chordNotes, options?)",
+      "options": "groups by start tick; {spreadMs?(with bpm, default 120) | spreadTicks? (default 60), direction?: \"down\"(low→high)|\"up\"|\"alternate\" (per chord), velTilt?: -1..1, curve?: timing exponent}",
+      "returns": "new Note[] rolled; note ends stay put (duration shortened by the offset)"
+    },
+    {
+      "name": "voiceLead",
+      "signature": "music.voiceLead(chordSpecs, options?)",
+      "options": "chordSpecs: symbols or {symbol, at?, duration?, velocity?}; {range?: [lo,hi] (default [48,76]), style?: \"close\"|\"drop2\"|\"open\"}",
+      "returns": "Note[][] one voicing per chord (ids c0.., at 0 unless given); each minimises voice movement from the previous chord"
+    },
+    {
+      "name": "phrase",
+      "signature": "music.phrase(notes, options?)",
+      "options": "arc: \"arch\"|\"crescendo\"|\"decrescendo\"|\"swell\"; accentBeats (1-based, default [1]); breatheTicks trims the last note; seed adds correlated (AR-1) timing/velocity drift. Compose before music.players",
+      "returns": "new Note[] in input order; deterministic per seed"
+    },
+    {
+      "name": "modulate",
+      "signature": "music.modulate(base, routes)",
+      "options": "1..32 {depth,points:[{tick,value}]} routes. Endpoints held. Depth is signed, in destination units.",
+      "returns": "Linear automation points for base + sum(depth × source). Check destination limits. Feeds target lanes {kind:\"track\",parameter:\"cc1\"|\"cc11\"|\"cc64\"|\"pitchBend\"} too (unit \"cc\" 0..127, pitchBend unit \"semitones\")."
+    },
+    {
+      "name": "chord",
+      "signature": "music.chord(symbol, options?)",
+      "options": "{duration?: ticks (default 960), octave?: MIDI octave (4=C4=60), inversion?: 0..tones-1, voicing?: \"close\"|\"open\" (raise alternate voices an octave)|\"drop2\" (lower second-highest an octave)|\"spread\" (root -12, top +12)}",
+      "returns": "Note[] simultaneous at tick 0, ids c0.., velocity 100",
+      "qualities": "6, 7, 9, 11, 13, major, m, dim, dim7, aug, maj7, 6/9, m7, m7b5, sus2, sus4, 7sus4, add9, add11, maj9, m9, m11"
+    },
+    {
+      "name": "note",
+      "signature": "music.note(name, options?)",
+      "options": "{duration?: ticks (default 960), velocity?: 1..127 (default 100), bendCents?, expression?}; each ramp {from,to,at?:0,ticks}. Name e.g. \"C4\" (60), \"F#3\" (54), \"Bb2\" (46)",
+      "returns": "single Note {id:\"n0\", at:0, duration, pitch, velocity} with any supplied note ramps"
+    },
+    {
+      "name": "scale",
+      "signature": "music.scale(tonic, mode)",
+      "options": "tonic: pitch-class \"F\", note name \"F3\", or MIDI number 53; modes: major, minor, dorian, phrygian, lydian, mixolydian, locrian, harmonicMinor, minorPentatonic, majorPentatonic, blues",
+      "returns": "Note[] 2 octaves + 1 on consecutive eighth notes (at = i*480, duration 480, velocity 100, ids s0..)"
+    },
+    {
+      "name": "bar",
+      "signature": "music.bar(bar)",
+      "options": "1-based bar number, always 4/4; use music.barTick(bar, score) when the score has a meterMap",
+      "returns": "tick index (bar 1 = 0, 3840 ticks per bar)"
+    },
+    {
+      "name": "barTick",
+      "signature": "music.barTick(bar, scoreOrMeterMap?)",
+      "options": "1-based bar; pass `score` (or its meterMap) so 3/4, 6/8 etc. bars are counted at their real length",
+      "returns": "tick index of the bar start; equals music.bar(bar) when the meter is 4/4"
+    },
+    {
+      "name": "tickToFrame",
+      "signature": "music.tickToFrame(tick, timing, sampleRate?)",
+      "options": "timing: score (bpm + tempoMap step/linear + meterMap), a tempo map [{atTick,bpm,curve?}] or a bpm number; sampleRate default 48000",
+      "returns": "session frame (rounded once), identical to the frame bounce renders the tick at"
+    },
+    {
+      "name": "frameToTick",
+      "signature": "music.frameToTick(frame, timing, sampleRate?)",
+      "options": "same timing forms as tickToFrame; sampleRate default 48000",
+      "returns": "nearest tick of a session frame"
+    },
+    {
+      "name": "seconds",
+      "signature": "music.seconds(tick, timing)",
+      "options": "same timing forms as tickToFrame",
+      "returns": "seconds from tick 0 (linear tempo ramps integrated exactly)"
+    },
+    {
+      "name": "bpmAt",
+      "signature": "music.bpmAt(tick, timing)",
+      "options": "same timing forms as tickToFrame",
+      "returns": "bpm in force at the tick (interpolated inside a linear segment)"
+    },
+    {
+      "name": "barAt",
+      "signature": "music.barAt(tick, scoreOrMeterMap?)",
+      "options": "pass `score` (or its meterMap) for 3/4, 6/8 etc.; omitted = 4/4",
+      "returns": "1-based bar holding the tick (inverse of barTick)"
+    },
+    {
+      "name": "swing",
+      "signature": "music.swing(notes, ratio?, options?)",
+      "options": "ratio 0..0.5 (default 1/3); delays offbeat eighths by round(ratio*480) ticks; options {clampToLength?: ticks} trims notes/durations at the boundary (3rd arg may be the number directly)",
+      "returns": "new Note[]; input untouched"
+    },
+    {
+      "name": "humanize",
+      "signature": "music.humanize(notes, seed, bounds?)",
+      "options": "seed integer 0..4294967295; bounds {atTicks?: 0..960 (default 12), velocity?: 0..126 (default 6)}",
+      "returns": "new Note[] deterministic per seed; timing clamped >= 0, velocity clamped 1..127"
+    }
+  ],
+  "local": [
+    "soundfont-list <bank.sf2|bank.sf3>",
+    "soundfont-import <session> <bank.sf2|bank.sf3> <bank> <program>",
+    "guide [topic]",
+    "new <score.js|@score.js|--file score.js|-|--stdin>",
+    "unpack <bundle.json>",
+    "import <session> <audio-file|file.sfz>",
+    "scan-plugins <dir...>",
+    "artifact-path <session> <artifact-id> [--raw]",
+    "mcp",
+    "sheet <json> [--stdout]",
+    "review <json> [--stdout]",
+    "probe <json> [--stdout]",
+    "contribution <json> [--stdout]",
+    "inspect-file <file.wav>",
+    "verify-file <file.wav> <limits-json>",
+    "compare-files <a.wav> <b.wav>",
+    "reference-file <mix.wav> <reference.wav> [--summary]",
+    "vocal-file <vocal.wav> [bed.wav]",
+    "audition <json> [--stdout]",
+    "version [--json]"
+  ]
+}"####

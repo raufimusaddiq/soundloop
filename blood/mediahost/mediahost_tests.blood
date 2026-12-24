@@ -1,0 +1,688 @@
+namespace mediahost.tests
+
+priv fn make_root() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix("mediahost")?
+}
+
+priv fn json(text: str) -> std.json.Value needs { std.test.Asserts } {
+    let out: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            std.test.fail_msg("invalid test JSON")
+            .Null
+        },
+    }
+    out
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) == key { return values.get(i).clone() }
+            }
+            .Null
+        },
+        _ => .Null,
+    }
+}
+
+priv fn txt(v: std.json.Value, key: str) -> str {
+    match field(v, key).as_str() {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn u64_at(v: std.json.Value, key: str) -> u64 {
+    field(v, key).as_u64() ?? 0u64
+}
+
+priv fn ok(r: Result<std.json.Value, std.json.Value>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg("unexpected error: ${e.encode()}")
+            .Null
+        },
+    }
+}
+
+priv fn err(r: Result<std.json.Value, std.json.Value>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => {
+            std.test.fail_msg("expected error, got: ${v.encode()}")
+            .Null
+        },
+        .Err(e) => e.clone(),
+    }
+}
+
+priv fn assert_no_home(e: std.json.Value, home: str) needs { std.test.Asserts } {
+    assert !e.encode().contains(home)
+    assert txt(e, "code").len() > 0u64
+}
+
+priv fn mkdir(path: str) needs { std.sys.Fs, std.test.Asserts } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => std.test.fail_msg("mkdir failed: ${kind.message()}"),
+    }
+}
+
+priv fn write_bytes(path: str, data: [u8]) needs { std.sys.Fs, std.test.Asserts } {
+    try {
+        std.sys.Fs.write_atomic(path, data)?
+    } catch {
+        std.sys.IoError { kind, .. } => std.test.fail_msg("write failed: ${kind.message()}"),
+    }
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.test.fail_msg("read failed: ${kind.message()}")
+            ""
+        },
+        std.Malformed { .. } => {
+            std.test.fail_msg("read failed: malformed")
+            ""
+        },
+    }
+}
+
+priv fn mono_wav(rate: u64, samples: [u16]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_byte('R')
+    b.push_byte('I')
+    b.push_byte('F')
+    b.push_byte('F')
+    let data_size: u64 = samples.len() * 2u64
+    b.push_u32_le((36u64 + data_size).to_u32())
+    b.push_byte('W')
+    b.push_byte('A')
+    b.push_byte('V')
+    b.push_byte('E')
+    b.push_byte('f')
+    b.push_byte('m')
+    b.push_byte('t')
+    b.push_byte(' ')
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(rate.to_u32())
+    b.push_u32_le((rate * 2u64).to_u32())
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    b.push_byte('d')
+    b.push_byte('a')
+    b.push_byte('t')
+    b.push_byte('a')
+    b.push_u32_le(data_size.to_u32())
+    for i in 0..samples.len() {
+        b.push_u16_le(samples[i])
+    }
+    b.into_vec()
+}
+
+priv fn create_session(home: str, id: str, score_text: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts } {
+    match store.create(home, id, json(score_text)) {
+        .Ok(rev) => rev,
+        .Err(e) => {
+            std.test.fail_msg("create failed: ${e}")
+            ""
+        },
+    }
+}
+
+priv fn session_dir(home: str, id: str) -> str {
+    std.path.join(std.path.join(home, "sessions"), id)
+}
+
+priv fn list_has(v: std.json.Value, name: str) -> bool {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items.get(i).as_str() {
+                    .Some(s) => if s == name { return true },
+                    .None => {},
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn verdict(v: std.json.Value, check: str) -> std.json.Value {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item: std.json.Value = items.get(i).clone()
+                if txt(item, "check") == check { return item }
+            }
+            .Null
+        },
+        _ => .Null,
+    }
+}
+
+test "native-mediahost-handles-known-names-and-rejects-unknown" {
+    assert mediahost.handles("inspect")
+    assert mediahost.handles("verify")
+    assert mediahost.handles("compare")
+    assert mediahost.handles("samples")
+    assert mediahost.handles("status")
+    assert mediahost.handles("artifact-path")
+    assert mediahost.handles("inspect-file")
+    assert mediahost.handles("compare-files")
+    assert mediahost.handles("verify-file")
+    assert mediahost.handles("reference")
+    assert mediahost.handles("vocal")
+    assert mediahost.handles("diagnose")
+    assert mediahost.handles("denoise")
+    assert mediahost.handles("vocal-file")
+    assert mediahost.handles("reference-file")
+    assert mediahost.handles("reference-files")
+    assert !mediahost.handles("bounce")
+    provide { std.sys.SystemFs } {
+        let home: str = "/nonexistent-mediahost-home"
+        let unknown: std.json.Value = err(mediahost.call(home, "bounce", json("{}")))
+        assert txt(unknown, "code") == "UNKNOWN_COMMAND"
+        let bad_args: std.json.Value = err(mediahost.call(home, "inspect", .Null))
+        assert txt(bad_args, "code") == "BAD_ARGUMENTS"
+        let missing: std.json.Value = err(mediahost.call(home, "inspect", json("{\"session\":\"s1\"}")))
+        assert txt(missing, "code") == "MISSING_ARGUMENT"
+        assert txt(missing, "message") == "Missing audio"
+    }
+}
+
+test "native-mediahost-inspect-verify-status-write-markers-and-validate-audio" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let rev: str = create_session(home, "s1", "{}")
+        let dir: str = session_dir(home, "s1")
+        let wav_a: Vec<u8> = mono_wav(8000u64, [0u16, 16384u16, 49152u16, 16384u16])
+        let id_a: str = identity.digest(wav_a.view_of())
+        mkdir(std.path.join(dir, "exports"))
+        write_bytes(std.path.join(std.path.join(dir, "exports"), "${id_a}.wav"), wav_a.view_of())
+        let report: std.json.Value = ok(mediahost.call(home, "inspect", json("{\"session\":\"s1\",\"audio\":\"${id_a}\"}")))
+        assert txt(report, "analyzer") == "dsp-v2"
+        let file: std.json.Value = field(report, "file")
+        assert txt(file, "container") == "RIFF/WAVE"
+        assert txt(file, "encoding") == "pcm"
+        assert txt(file, "format") == "pcm16"
+        assert u64_at(file, "bitDepth") == 16u64
+        assert u64_at(file, "channels") == 1u64
+        assert u64_at(file, "sampleRate") == 8000u64
+        assert u64_at(file, "frames") == 4u64
+        let marker_dir: str = std.path.join(std.path.join(std.path.join(std.path.join(dir, "production"), "v1"), rev), id_a)
+        assert read_text(std.path.join(marker_dir, "inspect.json")) == "true"
+        let limits_text: str = "{\"maxSamplePeakDbfs\":6,\"maxDurationMs\":1000}"
+        let verdicts: std.json.Value = ok(mediahost.call(home, "verify", json("{\"session\":\"s1\",\"audio\":\"${id_a}\",\"limits\":${limits_text}}")))
+        assert txt(verdict(verdicts, "samplePeakDbfs"), "status") == "pass"
+        assert txt(verdict(verdicts, "durationMax"), "status") == "pass"
+        let verify_marker: std.json.Value = json(read_text(std.path.join(marker_dir, "verify.json")))
+        assert u64_at(verify_marker, "truePeakVersion") == 2u64
+        assert u64_at(field(verify_marker, "limits"), "maxSamplePeakDbfs") == 6u64
+        assert u64_at(field(verify_marker, "limits"), "maxDurationMs") == 1000u64
+        match field(verify_marker, "verdicts") {
+            .List { items } => assert items.len() == 2u64,
+            _ => assert false,
+        }
+        let status: std.json.Value = ok(mediahost.call(home, "status", json("{\"session\":\"s1\",\"audio\":\"${id_a}\"}")))
+        assert txt(status, "revision") == rev
+        assert txt(status, "audio") == id_a
+        let completed: std.json.Value = field(status, "completed")
+        assert list_has(completed, "inspect")
+        assert list_has(completed, "verify")
+        let missing: std.json.Value = field(status, "missing")
+        assert !list_has(missing, "verify")
+        assert list_has(missing, "preflight")
+        assert txt(status, "next") == "preflight"
+        let no_audio: std.json.Value = ok(mediahost.call(home, "status", json("{\"session\":\"s1\"}")))
+        assert field(no_audio, "audio") is .Null
+        let bad_id: std.json.Value = err(mediahost.call(home, "inspect", json("{\"session\":\"s1\",\"audio\":\"abc\"}")))
+        assert txt(bad_id, "code") == "BAD_AUDIO_ID"
+        assert txt(bad_id, "message") == "Expected audio digest"
+        assert_no_home(bad_id, home)
+        let unknown_audio: str = "0000000000000000000000000000000000000000000000000000000000000000"
+        let missing_audio: std.json.Value = err(mediahost.call(home, "inspect", json("{\"session\":\"s1\",\"audio\":\"${unknown_audio}\"}")))
+        assert txt(missing_audio, "code") == "MISSING"
+        assert_no_home(missing_audio, home)
+        let path_rejected: std.json.Value = err(mediahost.call(home, "inspect", json("{\"session\":\"s1\",\"audio\":\"${id_a}\",\"path\":\"/etc/passwd\"}")))
+        assert txt(path_rejected, "code") == "UNKNOWN_ARGUMENT"
+        assert txt(path_rejected, "message") == "Invalid argument path"
+        let traversal: std.json.Value = err(mediahost.call(home, "status", json("{\"session\":\"../escape\"}")))
+        assert txt(traversal, "code") == "BAD_ID"
+        assert_no_home(traversal, home)
+        let bad_limits: std.json.Value = err(mediahost.call(home, "verify", json("{\"session\":\"s1\",\"audio\":\"${id_a}\",\"limits\":{\"bogus\":1}}")))
+        assert txt(bad_limits, "message").contains("Unknown limit key")
+        assert_no_home(bad_limits, home)
+    }
+}
+
+test "native-mediahost-compare-reads-exports-and-assets-checks-rates-and-records-markers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let rev: str = create_session(home, "s1", "{}")
+        let dir: str = session_dir(home, "s1")
+        let wav_a: Vec<u8> = mono_wav(8000u64, [0u16, 16384u16, 49152u16, 16384u16])
+        let wav_b: Vec<u8> = mono_wav(8000u64, [0u16, 8192u16, 40960u16, 8192u16])
+        let wav_c: Vec<u8> = mono_wav(16000u64, [0u16, 8192u16, 40960u16, 8192u16])
+        let id_a: str = identity.digest(wav_a.view_of())
+        let id_b: str = identity.digest(wav_b.view_of())
+        let id_c: str = identity.digest(wav_c.view_of())
+        mkdir(std.path.join(dir, "exports"))
+        mkdir(std.path.join(dir, "assets"))
+        write_bytes(std.path.join(std.path.join(dir, "exports"), "${id_a}.wav"), wav_a.view_of())
+        write_bytes(std.path.join(std.path.join(dir, "assets"), id_b), wav_b.view_of())
+        write_bytes(std.path.join(std.path.join(dir, "assets"), id_c), wav_c.view_of())
+        let cmp: std.json.Value = ok(mediahost.call(home, "compare", json("{\"session\":\"s1\",\"a\":\"${id_a}\",\"b\":\"${id_b}\",\"summaryOnly\":true}")))
+        let env: std.json.Value = field(cmp, "envelope")
+        assert field(env, "summaryOnly").as_bool() == .Some(true)
+        assert u64_at(env, "frameCount") > 0u64
+        match field(env, "frames") {
+            .List { items } => assert items.len() == 0u64,
+            _ => assert false,
+        }
+        let base: str = std.path.join(std.path.join(std.path.join(dir, "production"), "v1"), rev)
+        assert read_text(std.path.join(std.path.join(base, id_a), "compare.json")) == "true"
+        assert read_text(std.path.join(std.path.join(base, id_b), "compare.json")) == "true"
+        let mismatch: std.json.Value = err(mediahost.call(home, "compare", json("{\"session\":\"s1\",\"audio\":\"${id_a}\",\"other\":\"${id_c}\"}")))
+        assert txt(mismatch, "message") == "Comparison requires matching sample rates"
+        assert_no_home(mismatch, home)
+        let bad_other: std.json.Value = err(mediahost.call(home, "compare", json("{\"session\":\"s1\",\"audio\":\"${id_a}\",\"other\":\"nope\"}")))
+        assert txt(bad_other, "code") == "BAD_AUDIO_ID"
+        assert txt(field(bad_other, "entity"), "id") == "other"
+        assert_no_home(bad_other, home)
+        let missing_other: std.json.Value = err(mediahost.call(home, "compare", json("{\"session\":\"s1\",\"audio\":\"${id_a}\"}")))
+        assert txt(missing_other, "code") == "MISSING_ARGUMENT"
+        assert txt(missing_other, "message") == "Missing other"
+        let reference: std.json.Value = ok(mediahost.call(home, "compare", json("{\"session\":\"s1\",\"audio\":\"${id_a}\",\"other\":\"${id_b}\",\"mode\":\"reference\"}")))
+        assert txt(reference, "kind") == "estimate"
+        let unknown_mode: std.json.Value = err(mediahost.call(home, "compare", json("{\"session\":\"s1\",\"audio\":\"${id_a}\",\"other\":\"${id_b}\",\"mode\":\"bogus\"}")))
+        assert txt(unknown_mode, "message") == "Unknown compare mode (expected reference)"
+    }
+}
+
+test "native-mediahost-samples-filters-score-assets-by-query" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let wav_b: Vec<u8> = mono_wav(8000u64, [0u16, 8192u16, 40960u16, 8192u16])
+        let id_b: str = identity.digest(wav_b.view_of())
+        let score_text: str = "{\"assets\":[{\"id\":\"${id_b}\",\"hash\":\"${id_b}\",\"meta\":{\"source\":\"local\",\"tags\":[\"kick\"],\"bpm\":120,\"role\":\"kick\"}}]}"
+        let rev: str = create_session(home, "s2", score_text)
+        let dir: str = session_dir(home, "s2")
+        mkdir(std.path.join(dir, "assets"))
+        write_bytes(std.path.join(std.path.join(dir, "assets"), id_b), wav_b.view_of())
+        let found: std.json.Value = ok(mediahost.call(home, "samples", json("{\"session\":\"s2\",\"query\":{\"tags\":[\"kick\"],\"bpm\":{\"min\":110,\"max\":130}}}")))
+        match found {
+            .List { items } => {
+                assert items.len() == 1u64
+                let rec: std.json.Value = items.get(0).clone()
+                assert txt(rec, "id") == id_b
+                assert txt(rec, "hash") == id_b
+                assert txt(rec, "source") == "local"
+                assert txt(rec, "role") == "kick"
+                assert txt(rec, "format") == "wav"
+                assert u64_at(rec, "sampleRate") == 8000u64
+            },
+            _ => assert false,
+        }
+        let none: std.json.Value = ok(mediahost.call(home, "samples", json("{\"session\":\"s2\",\"revision\":\"${rev}\",\"query\":{\"format\":\"flac\"}}")))
+        match none {
+            .List { items } => assert items.len() == 0u64,
+            _ => assert false,
+        }
+        let bad_query: std.json.Value = err(mediahost.call(home, "samples", json("{\"session\":\"s2\",\"query\":{\"channels\":\"x\"}}")))
+        assert txt(bad_query, "code") == "INVALID_QUERY"
+        assert_no_home(bad_query, home)
+    }
+}
+
+test "native-mediahost-local-file-commands-artifact-path-and-session-containment" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let _rev: str = create_session(home, "s1", "{}")
+        let dir: str = session_dir(home, "s1")
+        let wav_a: Vec<u8> = mono_wav(8000u64, [0u16, 16384u16, 49152u16, 16384u16])
+        let wav_b: Vec<u8> = mono_wav(8000u64, [0u16, 8192u16, 40960u16, 8192u16])
+        let wav_c: Vec<u8> = mono_wav(16000u64, [0u16, 8192u16, 40960u16, 8192u16])
+        let path_a: str = std.path.join(home, "a.wav")
+        let path_b: str = std.path.join(home, "b.wav")
+        let path_c: str = std.path.join(home, "c.wav")
+        write_bytes(path_a, wav_a.view_of())
+        write_bytes(path_b, wav_b.view_of())
+        write_bytes(path_c, wav_c.view_of())
+        let inspected: std.json.Value = ok(mediahost.call(home, "inspect-file", json("{\"path\":\"${path_a}\"}")))
+        assert txt(inspected, "analyzer") == "dsp-v2"
+        assert u64_at(field(inspected, "file"), "sampleRate") == 8000u64
+        assert txt(field(inspected, "file"), "format") == "pcm16"
+        let verified: std.json.Value = ok(mediahost.call(home, "verify-file", json("{\"path\":\"${path_a}\",\"limits\":{\"maxSamplePeakDbfs\":6}}")))
+        assert txt(verdict(verified, "samplePeakDbfs"), "status") == "pass"
+        let compared: std.json.Value = ok(mediahost.call(home, "compare-files", json("{\"path\":\"${path_a}\",\"other\":\"${path_b}\"}")))
+        assert u64_at(field(compared, "applied"), "alignMs") == 0u64
+        let compared_aliases: std.json.Value = ok(mediahost.call(home, "compare-files", json("{\"a\":\"${path_a}\",\"b\":\"${path_b}\"}")))
+        assert u64_at(field(compared_aliases, "applied"), "alignMs") == 0u64
+        let mismatch: std.json.Value = err(mediahost.call(home, "compare-files", json("{\"path\":\"${path_a}\",\"other\":\"${path_c}\"}")))
+        assert txt(mismatch, "message") == "Comparison requires matching sample rates"
+        assert_no_home(mismatch, home)
+        let missing_file: str = std.path.join(home, "missing.wav")
+        let missing_read: std.json.Value = err(mediahost.call(home, "inspect-file", json("{\"path\":\"${missing_file}\"}")))
+        assert txt(missing_read, "code") == "NOT_FOUND"
+        assert_no_home(missing_read, home)
+        let missing_arg: std.json.Value = err(mediahost.call(home, "inspect-file", json("{}")))
+        assert txt(missing_arg, "code") == "MISSING_ARGUMENT"
+        let artifact_bytes: [u8] = [123u8, 125u8]
+        let published: std.json.Value = match libraries.publish(dir, artifact_bytes, "json") {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.test.fail_msg("publish failed: ${e}")
+                .Null
+            },
+        }
+        let artifact_id: str = txt(published, "id")
+        let resolved: std.json.Value = ok(mediahost.call(home, "artifact-path", json("{\"session\":\"s1\",\"artifact\":\"${artifact_id}\"}")))
+        assert resolved.as_str() == .Some(std.path.join(std.path.join(dir, "exports"), "${artifact_id}.json"))
+        let resolved_alias: std.json.Value = ok(mediahost.call(home, "artifact-path", json("{\"session\":\"s1\",\"id\":\"${artifact_id}\"}")))
+        assert resolved_alias.as_str() == .Some(std.path.join(std.path.join(dir, "exports"), "${artifact_id}.json"))
+        let bad_artifact: std.json.Value = err(mediahost.call(home, "artifact-path", json("{\"session\":\"s1\",\"artifact\":\"abc\"}")))
+        assert txt(bad_artifact, "code") == "INVALID_ARGUMENT"
+        assert_no_home(bad_artifact, home)
+        let unknown_artifact: str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        let no_artifact: std.json.Value = err(mediahost.call(home, "artifact-path", json("{\"session\":\"s1\",\"artifact\":\"${unknown_artifact}\"}")))
+        assert txt(no_artifact, "code") == "NOT_FOUND"
+        assert_no_home(no_artifact, home)
+        let linked: str = std.path.join(std.path.join(home, "sessions"), "linked")
+        try {
+            std.sys.Fs.symlink(dir, linked)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.test.fail_msg("symlink failed: ${kind.message()}")
+            },
+        }
+        let symlink_error: std.json.Value = err(mediahost.call(home, "status", json("{\"session\":\"linked\"}")))
+        assert txt(symlink_error, "code") == "SYMLINK"
+        assert_no_home(symlink_error, home)
+    }
+}
+
+test "native-mediahost-reference-vocal-and-restoration" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let rev: str = create_session(home, "s1", "{}")
+        let dir: str = session_dir(home, "s1")
+        let wav_a: Vec<u8> = mono_wav(8000u64, [0u16, 16384u16, 49152u16, 16384u16])
+        let wav_b: Vec<u8> = mono_wav(8000u64, [0u16, 8192u16, 40960u16, 8192u16])
+        let wav_c: Vec<u8> = mono_wav(16000u64, [0u16, 8192u16, 40960u16, 8192u16])
+        let id_a: str = identity.digest(wav_a.view_of())
+        let id_b: str = identity.digest(wav_b.view_of())
+        let id_c: str = identity.digest(wav_c.view_of())
+        mkdir(std.path.join(dir, "exports"))
+        write_bytes(std.path.join(std.path.join(dir, "exports"), "${id_a}.wav"), wav_a.view_of())
+        write_bytes(std.path.join(std.path.join(dir, "exports"), "${id_b}.wav"), wav_b.view_of())
+        write_bytes(std.path.join(std.path.join(dir, "exports"), "${id_c}.wav"), wav_c.view_of())
+        let ref_summary: std.json.Value = ok(mediahost.call(home, "reference", json("{\"session\":\"s1\",\"audio\":\"${id_a}\",\"reference\":\"${id_b}\",\"summaryOnly\":true}")))
+        assert txt(ref_summary, "kind") == "estimate"
+        assert field(field(ref_summary, "tone"), "bands") is .Null
+        let ref_full: std.json.Value = ok(mediahost.call(home, "reference", json("{\"session\":\"s1\",\"audio\":\"${id_a}\",\"reference\":\"${id_b}\"}")))
+        match field(field(ref_full, "tone"), "bands") {
+            .List { items } => assert items.len() == 28u64,
+            _ => assert false,
+        }
+        let bad_ref: std.json.Value = err(mediahost.call(home, "reference", json("{\"session\":\"s1\",\"audio\":\"${id_a}\",\"reference\":\"abc\"}")))
+        assert txt(bad_ref, "code") == "BAD_AUDIO_ID"
+        assert txt(bad_ref, "message") == "Expected reference audio digest"
+        assert_no_home(bad_ref, home)
+        let ref_missing: std.json.Value = err(mediahost.call(home, "reference", json("{\"session\":\"s1\",\"audio\":\"${id_a}\"}")))
+        assert txt(ref_missing, "code") == "MISSING_ARGUMENT"
+        assert txt(ref_missing, "message") == "Missing reference"
+        let ref_rate: std.json.Value = err(mediahost.call(home, "reference", json("{\"session\":\"s1\",\"audio\":\"${id_a}\",\"reference\":\"${id_c}\"}")))
+        assert txt(ref_rate, "message") == "Reference comparison requires matching sample rates"
+        assert_no_home(ref_rate, home)
+        let vocal: std.json.Value = ok(mediahost.call(home, "vocal", json("{\"session\":\"s1\",\"audio\":\"${id_a}\"}")))
+        assert txt(vocal, "kind") == "estimate"
+        assert field(vocal, "intelligibility") is .Null
+        let base: str = std.path.join(std.path.join(std.path.join(dir, "production"), "v1"), rev)
+        assert read_text(std.path.join(std.path.join(base, id_a), "vocal.json")) == "true"
+        let vocal_bed: std.json.Value = ok(mediahost.call(home, "vocal", json("{\"session\":\"s1\",\"audio\":\"${id_a}\",\"bed\":\"${id_b}\",\"sibilanceThresholdDb\":-6}")))
+        assert txt(vocal_bed, "kind") == "estimate"
+        let vocal_rate: std.json.Value = err(mediahost.call(home, "vocal", json("{\"session\":\"s1\",\"audio\":\"${id_a}\",\"bed\":\"${id_c}\"}")))
+        assert txt(vocal_rate, "message") == "Vocal and bed require matching sample rates"
+        assert_no_home(vocal_rate, home)
+        let diag: std.json.Value = ok(mediahost.call(home, "diagnose", json("{\"session\":\"s1\",\"audio\":\"${id_a}\"}")))
+        assert txt(diag, "source") == id_a
+        let welch: std.json.Value = field(field(diag, "report"), "welch")
+        assert field(welch, "psdDbfs") is .Null
+        let win: u64 = u64_at(welch, "windowSize")
+        assert win > 0u64
+        let diag_spec: std.json.Value = ok(mediahost.call(home, "diagnose", json("{\"session\":\"s1\",\"audio\":\"${id_a}\",\"includeSpectrum\":true}")))
+        let welch_spec: std.json.Value = field(field(diag_spec, "report"), "welch")
+        match field(welch_spec, "psdDbfs") {
+            .List { items } => assert items.len() == win / 2u64 + 1u64,
+            _ => assert false,
+        }
+        assert txt(welch_spec, "method").contains("Welch")
+        let bad_inc: std.json.Value = err(mediahost.call(home, "diagnose", json("{\"session\":\"s1\",\"audio\":\"${id_a}\",\"includeSpectrum\":\"yes\"}")))
+        assert txt(bad_inc, "code") == "INVALID_ARGUMENT"
+        assert_no_home(bad_inc, home)
+        let den: std.json.Value = ok(mediahost.call(home, "denoise", json("{\"session\":\"s1\",\"audio\":\"${id_a}\",\"strength\":0}")))
+        assert txt(den, "source") == id_a
+        let new_id: str = txt(den, "id")
+        assert new_id.len() == 64u64
+        assert txt(den, "name") == "exports/${new_id}.wav"
+        assert u64_at(den, "frames") == 4u64
+        assert u64_at(den, "sampleRate") == 8000u64
+        let den_report: std.json.Value = field(den, "report")
+        assert field(field(den_report, "welch"), "psdDbfs") is .Null
+        assert field(field(den_report, "processing"), "bypassed").as_bool() == .Some(true)
+        let diag_den: std.json.Value = ok(mediahost.call(home, "diagnose", json("{\"session\":\"s1\",\"audio\":\"${new_id}\"}")))
+        assert txt(diag_den, "source") == new_id
+        let den_spec: std.json.Value = ok(mediahost.call(home, "denoise", json("{\"session\":\"s1\",\"audio\":\"${id_a}\",\"strength\":0,\"includeSpectrum\":true}")))
+        match field(field(field(den_spec, "report"), "welch"), "psdDbfs") {
+            .List { items } => assert items.len() == win / 2u64 + 1u64,
+            _ => assert false,
+        }
+        let bad_strength: std.json.Value = err(mediahost.call(home, "denoise", json("{\"session\":\"s1\",\"audio\":\"${id_a}\",\"strength\":2}")))
+        assert txt(bad_strength, "message").contains("strength must be a finite number in [0, 1]")
+        assert_no_home(bad_strength, home)
+    }
+}
+
+test "native-mediahost-local-vocal-file-and-reference-files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let wav_a: Vec<u8> = mono_wav(8000u64, [0u16, 16384u16, 49152u16, 16384u16])
+        let wav_b: Vec<u8> = mono_wav(8000u64, [0u16, 8192u16, 40960u16, 8192u16])
+        let wav_c: Vec<u8> = mono_wav(16000u64, [0u16, 8192u16, 40960u16, 8192u16])
+        let path_a: str = std.path.join(home, "a.wav")
+        let path_b: str = std.path.join(home, "b.wav")
+        let path_c: str = std.path.join(home, "c.wav")
+        write_bytes(path_a, wav_a.view_of())
+        write_bytes(path_b, wav_b.view_of())
+        write_bytes(path_c, wav_c.view_of())
+        let vocal: std.json.Value = ok(mediahost.call(home, "vocal-file", json("{\"vocal\":\"${path_a}\"}")))
+        assert txt(vocal, "kind") == "estimate"
+        let vocal_path: std.json.Value = ok(mediahost.call(home, "vocal-file", json("{\"path\":\"${path_a}\"}")))
+        assert txt(vocal_path, "kind") == "estimate"
+        let vocal_bed: std.json.Value = ok(mediahost.call(home, "vocal-file", json("{\"path\":\"${path_a}\",\"bed\":\"${path_b}\"}")))
+        assert txt(vocal_bed, "kind") == "estimate"
+        let vocal_rate: std.json.Value = err(mediahost.call(home, "vocal-file", json("{\"vocal\":\"${path_a}\",\"bed\":\"${path_c}\"}")))
+        assert txt(vocal_rate, "message") == "Sample rates must match"
+        assert_no_home(vocal_rate, home)
+        let vocal_missing: std.json.Value = err(mediahost.call(home, "vocal-file", json("{\"bed\":\"${path_b}\"}")))
+        assert txt(vocal_missing, "code") == "MISSING_ARGUMENT"
+        assert txt(vocal_missing, "message") == "Missing vocal"
+        let vocal_unknown: std.json.Value = err(mediahost.call(home, "vocal-file", json("{\"vocal\":\"${path_a}\",\"reference\":\"${path_b}\"}")))
+        assert txt(vocal_unknown, "code") == "UNKNOWN_ARGUMENT"
+        let ref_summary: std.json.Value = ok(mediahost.call(home, "reference-file", json("{\"mix\":\"${path_a}\",\"reference\":\"${path_b}\",\"summary\":true}")))
+        assert txt(ref_summary, "kind") == "estimate"
+        assert field(field(ref_summary, "tone"), "bands") is .Null
+        let ref_plural: std.json.Value = ok(mediahost.call(home, "reference-files", json("{\"a\":\"${path_a}\",\"b\":\"${path_b}\",\"summaryOnly\":true}")))
+        assert txt(ref_plural, "kind") == "estimate"
+        assert field(field(ref_plural, "tone"), "bands") is .Null
+        let ref_path: std.json.Value = ok(mediahost.call(home, "reference-files", json("{\"path\":\"${path_a}\",\"other\":\"${path_b}\"}")))
+        match field(field(ref_path, "tone"), "bands") {
+            .List { items } => assert items.len() == 28u64,
+            _ => assert false,
+        }
+        let ref_single: std.json.Value = ok(mediahost.call(home, "reference-file", json("{\"mix\":\"${path_a}\",\"reference\":\"${path_b}\"}")))
+        assert txt(ref_single, "kind") == "estimate"
+        let ref_rate: std.json.Value = err(mediahost.call(home, "reference-files", json("{\"a\":\"${path_a}\",\"b\":\"${path_c}\"}")))
+        assert txt(ref_rate, "message") == "Sample rates must match"
+        assert_no_home(ref_rate, home)
+        let ref_missing: std.json.Value = err(mediahost.call(home, "reference-files", json("{\"mix\":\"${path_a}\"}")))
+        assert txt(ref_missing, "code") == "MISSING_ARGUMENT"
+        assert txt(ref_missing, "message") == "Missing reference"
+        let bad_summary: std.json.Value = err(mediahost.call(home, "reference-files", json("{\"mix\":\"${path_a}\",\"reference\":\"${path_b}\",\"summary\":\"yes\"}")))
+        assert txt(bad_summary, "code") == "INVALID_ARGUMENT"
+        assert_no_home(bad_summary, home)
+        let missing_path: str = std.path.join(home, "missing.wav")
+        let missing_file: std.json.Value = err(mediahost.call(home, "vocal-file", json("{\"vocal\":\"${missing_path}\"}")))
+        assert txt(missing_file, "code") == "NOT_FOUND"
+        assert_no_home(missing_file, home)
+    }
+}
+
+test "native-mediahost-reference-mix-sections-match-legacy" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let score = "{\"version\":1,\"bpm\":240,\"patterns\":[{\"id\":\"p\",\"length\":480,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":57,\"velocity\":100}]}],\"tracks\":[{\"id\":\"k\",\"name\":\"K\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"sections\":[{\"startBar\":1,\"role\":\"verse\"},{\"startBar\":2,\"role\":\"chorus\"}]}"
+        let _ = create_session(home, "s1", score)
+        let dir: str = session_dir(home, "s1")
+        let samples: Vec<u16> = Vec.new<u16>()
+        for i in 0..8000u64 {
+            if (i % 40u64) < 20u64 { samples.push(4000u16) } else { samples.push(61536u16) }
+        }
+        for i in 0..4000u64 {
+            if (i % 40u64) < 20u64 { samples.push(22000u16) } else { samples.push(43536u16) }
+        }
+        let bytes: Vec<u8> = mono_wav(8000u64, samples.view_of())
+        let id: str = identity.digest(bytes.view_of())
+        mkdir(std.path.join(dir, "exports"))
+        mkdir(std.path.join(dir, "assets"))
+        write_bytes(std.path.join(std.path.join(dir, "exports"), "${id}.wav"), bytes.view_of())
+        let report: std.json.Value = ok(mediahost.call(home, "reference", json("{\"session\":\"s1\",\"audio\":\"${id}\",\"reference\":\"${id}\"}")))
+        let secs: std.json.Value = field(field(report, "arc"), "mixSections")
+        let loud: std.json.Value = field(secs, "loudest")
+        let quiet: std.json.Value = field(secs, "quietest")
+        assert txt(loud, "role") == "chorus"
+        assert std.f64.abs(((field(loud, "fromMs")).as_f64() ?? 0.0) - 1000.0) <= 0.001
+        assert std.f64.abs(((field(loud, "lufs")).as_f64() ?? 0.0) + 3.846) <= 0.001
+        assert txt(quiet, "role") == "verse"
+        assert std.f64.abs(((field(quiet, "fromMs")).as_f64() ?? 0.0)) <= 0.001
+        assert std.f64.abs(((field(quiet, "lufs")).as_f64() ?? 0.0) + 18.65) <= 0.001
+        assert std.f64.abs(((field(secs, "deltaDb")).as_f64() ?? 0.0) - 14.8) <= 0.001
+    }
+}
+
+test "native-listening-uses-saved-meter-origin-and-validates-bounds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = make_root()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = r#"{"version":1,"bpm":120,"meterMap":[{"atTick":3840,"numerator":3,"denominator":4}],"tracks":[{"id":"t","name":"T","clips":[]}],"patterns":[]}"#
+        let rev = create_session(home, "main", source)
+        let project = session_dir(home, "main")
+        let samples: Vec<u16> = Vec.filled(12000, 0u16)
+        let bytes = mono_wav(8000, samples.view_of())
+        let id = identity.digest(bytes.view_of())
+        mkdir("$project/exports")
+        write_bytes("$project/exports/$id.wav", bytes.view_of())
+        let args = json("{\"session\":\"main\",\"audio\":\"$id\",\"audioStartBar\":2,\"fromBar\":2,\"untilBar\":3}")
+        for name in ["translation", "vocalSpace"] {
+            let report = ok(mediahost.call(home, name, args))
+            assert txt(report, "revision") == rev
+            assert u64_at(report, "fromFrame") == 0
+            assert u64_at(report, "untilFrame") == 12000
+            let before = json("{\"session\":\"main\",\"audio\":\"$id\",\"audioStartBar\":2,\"fromBar\":1,\"untilBar\":2}")
+            let failure = err(mediahost.call(home, name, before))
+            assert txt(failure, "code") == "BAD_BAR_RANGE"
+        }
+        let duplicate = json("{\"session\":\"main\",\"audio\":\"$id\",\"vocalAudio\":\"$id\",\"audioStartBar\":2,\"fromBar\":2,\"untilBar\":3}")
+        assert txt(err(mediahost.call(home, "vocalSpace", duplicate)), "message") == "Use a separate isolated vocal WAV"
+    }
+}
+
+test "native-mediahost-inspect-uses-session-bpm-hint" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let rev: str = create_session(home, "tempo", "{\"bpm\":130}")
+        let dir: str = session_dir(home, "tempo")
+        let rate: u64 = 48000u64
+        let n: u64 = rate * 4u64
+        let samples: Vec<u16> = Vec.with_capacity<u16>(n)
+        for i in 0..n {
+            let t: f64 = i.to_f64() / rate.to_f64()
+            let pos: f64 = t - std.f64.floor(t / 0.25) * 0.25
+            let env: f64 = if pos < 0.08 { std.f64.exp(-pos * 30.0) } else { 0.0 }
+            let raw: f64 = std.f64.sin(2.0 * std.f64.PI * 440.0 * t) * env * 0.5
+            let q: i64 = (raw * 32767.0).to_i64()
+            let clamped: i64 = if q < -32768i64 { -32768i64 } else if q > 32767i64 { 32767i64 } else { q }
+            samples.push(((clamped + 32768i64).to_u64()).to_u16())
+        }
+        let bytes: Vec<u8> = mono_wav(rate, samples.view_of())
+        let id: str = identity.digest(bytes.view_of())
+        mkdir("$dir/exports")
+        write_bytes("$dir/exports/$id.wav", bytes.view_of())
+        let report: std.json.Value = ok(mediahost.call(home, "inspect", json("{\"session\":\"tempo\",\"audio\":\"$id\"}")))
+        let tempo: std.json.Value = field(report, "tempo")
+        assert txt(tempo, "method") == "flux-autocorrelation with bpmHint prior"
+        assert (field(tempo, "value").as_f64() ?? 0.0) == 119.681
+        assert (field(field(report, "uncertainty"), "tempoBpm").as_f64() ?? 0.0) == 0.637
+        assert rev.len() > 0u64
+    }
+}
+
+test "native-mediahost-malformed-revision-says-what-legacy-says" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let .Ok(_) = store.create(home, "s", json("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[]}")) else { assert false; return }
+        let e: std.json.Value = err(mediahost.call(home.clone(), "samples", json("{\"session\":\"s\",\"revision\":\"bad\"}")))
+        assert txt(e, "code") == "ERROR"
+        assert txt(e, "message") == "Invalid revision digest"
+    }
+}
+
+test "native-mediahost-bars-past-the-wav-say-how-far-it-reaches" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let _ = create_session(home, "s1", "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[]}")
+        let wav_a: Vec<u8> = mono_wav(8000u64, [0u16, 16384u16, 49152u16, 16384u16])
+        let id: str = identity.digest(wav_a.view_of())
+        let exports: str = std.path.join(session_dir(home, "s1"), "exports")
+        mkdir(exports.clone())
+        write_bytes(std.path.join(exports, "${id}.wav"), wav_a.view_of())
+        let request: str = "{\"session\":\"s1\",\"audio\":\"${id}\",\"fromBar\":1,\"untilBar\":2}"
+        let e: std.json.Value = err(mediahost.call(home.clone(), "translation", json(request)))
+        assert txt(e, "code") == "BAD_BAR_RANGE"
+        assert field(e, "expected").encode() == "{\"untilFrame\":\"<= 4\"}"
+        assert field(e, "actual").encode() == "{\"fromFrame\":0,\"untilFrame\":16000}"
+    }
+}

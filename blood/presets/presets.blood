@@ -1,0 +1,929 @@
+namespace presets
+
+priv const MAX_PRESET_BYTES: u64 = 8_388_608u64
+priv const MAX_ASSET_BYTES: u64 = 134_217_728u64
+
+priv fn sval(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn roots(home: str) -> Vec<errors.Root> needs { std.sys.Fs } {
+    let out: Vec<errors.Root> = Vec.new<errors.Root>()
+    if home.len() > 0u64 {
+        out.push(errors.root(home, "<home>"))
+        let resolved: str = try {
+            std.sys.Fs.resolve(home)?
+        } catch {
+            std.sys.IoError { .. } => home.clone(),
+        }
+        if resolved != home { out.push(errors.root(resolved, "<home>")) }
+    }
+    out
+}
+
+priv fn err_value(home: str, reason: str) -> std.json.Value needs { std.sys.Fs } {
+    errors.scrub(errors.project(reason, ""), roots(home))
+}
+
+priv fn err_code(home: str, code: str, message: str) -> std.json.Value needs { std.sys.Fs } {
+    err_value(home, "${code}: ${message}")
+}
+
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn has_member(v: std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    match member(v, key) {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+}
+
+priv fn check_keys(home: str, args: std.json.Value, allowed: [str]) -> Result<(), std.json.Value> needs { std.sys.Fs } {
+    match args {
+        .Object { keys, values } => {
+            let _ = values
+            for i in 0..keys.len() {
+                let k: str = keys.get(i).clone()
+                let ok: bool = loop (j: u64 = 0u64) {
+                    if j >= allowed.len() { break false }
+                    if allowed[j] == k { break true }
+                    continue(j + 1u64)
+                }
+                if !ok { return .Err(err_code(home, "UNKNOWN_ARGUMENT", "Invalid argument ${k}")) }
+            }
+            .Ok(())
+        },
+        _ => .Err(err_code(home, "BAD_ARGUMENTS", "Expected a JSON object")),
+    }
+}
+
+priv fn need_str(home: str, args: std.json.Value, key: str) -> Result<str, std.json.Value> needs { std.sys.Fs } {
+    match member(args, key) {
+        .None => .Err(err_code(home, "MISSING_ARGUMENT", "Missing ${key}")),
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Ok(s),
+            .None => .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument ${key}")),
+        },
+    }
+}
+
+priv fn opt_query(home: str, args: std.json.Value) -> Result<str, std.json.Value> needs { std.sys.Fs } {
+    match member(args, "query") {
+        .None => .Ok(""),
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Ok(s),
+            .None => .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument query")),
+        },
+    }
+}
+
+priv fn alnum_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn name_byte(b: u8) -> bool {
+    alnum_byte(b) || b == 46u8 || b == 95u8 || b == 45u8
+}
+
+priv fn valid_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 64u64 { return false }
+    if !alnum_byte(name.byte(0u64)) { return false }
+    for i in 0..name.len() {
+        if !name_byte(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn fold(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn contains_ci(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > hay.len() { return false }
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    for i in 0..(hb.len() - nb.len() + 1u64) {
+        let ok: bool = loop (j: u64 = 0u64) {
+            if j >= nb.len() { break true }
+            if fold(hb[i + j]) != fold(nb[j]) { break false }
+            continue(j + 1u64)
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn presets_dir(home: str) -> str {
+    std.path.join(home, "presets")
+}
+
+priv fn file_for(home: str, name: str) -> Result<str, std.json.Value> needs { std.sys.Fs } {
+    if !valid_name(name) {
+        return .Err(err_code(home, "INVALID_PRESET_NAME", "preset name must be 1..64 chars of letters, digits, . _ - and start alphanumeric, got ${sval(name).encode()}"))
+    }
+    .Ok(std.path.join(presets_dir(home), "${name}.json"))
+}
+
+priv fn ensure_presets_dir(home: str) -> Result<str, std.json.Value> needs { std.sys.Fs } {
+    let dir: str = presets_dir(home)
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(dir)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { .None }
+            else { return .Err(err_code(home, "IO_ERROR", "could not inspect preset directory")) }
+        },
+    }
+    match st {
+        .Some(s) => {
+            if s.kind is std.sys.FileKind.Symlink {
+                return .Err(err_code(home, "SYMLINK", "preset directory must not be a symbolic link"))
+            }
+            if !(s.kind is std.sys.FileKind.Dir) {
+                return .Err(err_code(home, "INVALID_ROOT", "preset directory is not a directory"))
+            }
+        },
+        .None => {
+            try {
+                std.sys.Fs.make_dir_all(dir.clone())?
+            } catch {
+                std.sys.IoError { kind, .. } => return .Err(err_code(home, "IO_ERROR", "could not create preset directory: ${kind.message()}")),
+            }
+        },
+    }
+    .Ok(dir)
+}
+
+priv fn read_regular(home: str, path: str, max_bytes: u64, label: str) -> Result<Option<str>, std.json.Value> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { return .Ok(.None) }
+            return .Err(err_code(home, "IO_ERROR", "could not inspect ${label}"))
+        },
+    }
+    let .Some(s) = st else { return .Ok(.None) }
+    if s.kind is std.sys.FileKind.Symlink {
+        return .Err(err_code(home, "SYMLINK", "${label} must not be a symbolic link"))
+    }
+    if !(s.kind is std.sys.FileKind.File) {
+        return .Err(err_code(home, "NOT_FILE", "${label} must be a regular file"))
+    }
+    if s.len > max_bytes {
+        return .Err(err_code(home, "TOO_LARGE", "${label} exceeds the size limit"))
+    }
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(err_code(home, "IO_ERROR", "could not read ${label}: ${kind.message()}")),
+    }
+    let text: str = try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => return .Err(err_code(home, "CORRUPT", "${label} is not valid UTF-8")),
+    }
+    .Ok(.Some(text))
+}
+
+priv fn write_atomic(home: str, path: str, content: str, label: str) -> Result<(), std.json.Value> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    let staged: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(path, 420u32)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(err_code(home, "IO_ERROR", "could not write ${label}: ${kind.message()}")),
+    }
+    let write_err: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, bytes.view_of())?
+        .None
+    } catch {
+        e => .Some { value: e },
+    }
+    match write_err {
+        .Some(e) => {
+            std.sys.AtomicFile.abort(move staged)
+            return .Err(err_code(home, "IO_ERROR", "could not write ${label}: ${e.kind.message()}"))
+        },
+        .None => {},
+    }
+    let commit_err: Option<std.sys.AtomicCommitError> = try {
+        std.sys.AtomicFile.commit_durable_staged(move staged, std.os.SyncMode.Stable)?
+        .None
+    } catch {
+        e => .Some { value: e },
+    }
+    match commit_err {
+        .None => .Ok(()),
+        .Some(_) => .Err(err_code(home, "IO_ERROR", "could not write ${label}")),
+    }
+}
+
+priv fn inventory_offline(home: str) -> bool needs { std.sys.Fs } {
+    let path: str = std.path.join(std.path.join(home, "plugins"), "inventory.json")
+    try {
+        !std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+}
+
+priv fn pinned(device: std.json.Value) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(device.clone())
+    let score = std.json.object()
+    score.push("version", std.json.Value.from_u64(1))
+    score.push("devices", .List { items: items })
+    match binder.pin_score(score.finish()) {
+        .Ok(v) => match member(v, "devices") {
+            .Some(.List { items: out }) => {
+                if out.len() > 0u64 { out.get(0u64).clone() } else { device.clone() }
+            },
+            _ => device.clone(),
+        },
+        .Err(_) => device.clone(),
+    }
+}
+
+priv fn device_of(score: std.json.Value, id: str) -> Option<std.json.Value> {
+    match member(score, "devices") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let d: std.json.Value = items.get(i).clone()
+                if text_of(d, "id") == id { return .Some(d) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn find_param_spec(detail: std.json.Value, name: str) -> Option<std.json.Value> {
+    match member(detail, "params") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let p: std.json.Value = items.get(i).clone()
+                if text_of(p.clone(), "name") == name { return .Some(p) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn choice_ok(spec: std.json.Value, value: std.json.Value) -> bool {
+    let got: Option<str> = value.as_str()
+    let .Some(text) = got else { return false }
+    match member(spec, "choices") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                if items.get(i).as_str() == .Some(text.clone()) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn digits_only(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+priv fn division_ok(s: str) -> bool {
+    let parts: Vec<str> = s.split("/")
+    if parts.len() != 2u64 { return false }
+    let a: str = parts.get(0u64) ?? ""
+    let raw: str = parts.get(1u64) ?? ""
+    if raw.len() == 0u64 { return false }
+    let last: u8 = raw.byte(raw.len() - 1u64)
+    let b: str = if last == 46u8 || last == 116u8 {
+        raw[0u64..(raw.len() - 1u64)].clone()
+    } else {
+        raw.clone()
+    }
+    if !digits_only(a) || !digits_only(b) { return false }
+    let x: Option<u64> = try {
+        .Some(std.num.parse_u64(a)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let y: Option<u64> = try {
+        .Some(std.num.parse_u64(b)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match (x, y) {
+        (.Some(n), .Some(d)) => n > 0u64 && d > 0u64,
+        _ => false,
+    }
+}
+
+priv fn validate_param(spec: std.json.Value, value: std.json.Value, name: str) -> Option<str> {
+    let stype: str = text_of(spec.clone(), "type")
+    if stype == "boolean" {
+        return match value {
+            .Bool { .. } => .None,
+            _ => .Some("${name} ${value.encode()} is not bool"),
+        }
+    }
+    if stype == "string" {
+        if !choice_ok(spec, value.clone()) {
+            return .Some("${name} ${value.encode()} not in ${text_of(spec, "unit")}")
+        }
+        return .None
+    }
+    if stype == "number|string" {
+        match value {
+            .Str { value: s } => {
+                if !division_ok(s) { return .Some("bad division ${s}") }
+                return .None
+            },
+            .Number { .. } => {},
+            _ => return .Some("${name} ${value.encode()} out of range"),
+        }
+    }
+    let min: f64 = match member(spec.clone(), "min") {
+        .Some(v) => v.as_f64() ?? 0.0,
+        .None => 0.0,
+    }
+    let max: f64 = match member(spec, "max") {
+        .Some(v) => v.as_f64() ?? 0.0,
+        .None => 0.0,
+    }
+    match value.as_f64() {
+        .Some(x) => {
+            if !std.f64.is_finite(x) || x < min || x > max {
+                return .Some("${name} ${value.encode()} out of range")
+            }
+            .None
+        },
+        .None => .Some("${name} ${value.encode()} is not a number"),
+    }
+}
+
+priv fn validate_stock(home: str, id: str, typ: str, params: std.json.Value) -> Result<(), std.json.Value> needs { std.sys.Fs } {
+    let query = std.json.object()
+    query.push("type", sval(typ))
+    let detail: std.json.Value = match catalog.query("device", query.finish()) {
+        .Ok(v) => v.clone(),
+        .Err(_) => return .Err(err_code(home, "UNKNOWN_TYPE", "device ${id}: unknown type ${typ}")),
+    }
+    match params {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let name: str = keys.get(i).clone()
+                let value: std.json.Value = values.get(i).clone()
+                match find_param_spec(detail, name) {
+                    .None => return .Err(err_code(home, "INVALID_PARAMS", "device ${id}: unknown param ${name}")),
+                    .Some(spec) => match validate_param(spec, value, name) {
+                        .Some(msg) => return .Err(err_code(home, "INVALID_PARAMS", "device ${id}: ${msg}")),
+                        .None => {},
+                    },
+                }
+            }
+        },
+        _ => return .Err(err_code(home, "INVALID_PARAMS", "device ${id}: params must be an object")),
+    }
+    .Ok(())
+}
+
+priv fn validate_dsl(home: str, id: str, device: std.json.Value) -> Result<(), std.json.Value> needs { std.sys.Fs } {
+    match member(device.clone(), "params") {
+        .Some(params) => match params {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let name: str = keys.get(i).clone()
+                    let value: std.json.Value = values.get(i).clone()
+                    match value.as_f64() {
+                        .Some(x) => if !std.f64.is_finite(x) {
+                            return .Err(err_code(home, "INVALID_PARAMS", "device ${id}: ${name} is not a finite number"))
+                        },
+                        .None => return .Err(err_code(home, "INVALID_PARAMS", "device ${id}: ${name} must be a number")),
+                    }
+                }
+            },
+            _ => return .Err(err_code(home, "INVALID_PARAMS", "device ${id}: params must be an object")),
+        },
+        .None => {},
+    }
+    let source: str = text_of(device.clone(), "source")
+    if source.starts_with("patch:") {
+        return .Err(err_code(home, "UNKNOWN_PATCH", "device ${id}: unknown built-in patch ${sval(source).encode()}"))
+    }
+    if source.trim().is_empty() {
+        return .Err(err_code(home, "INVALID_PARAMS", "device ${id}: dsl source missing"))
+    }
+    match dsp.parse(source) {
+        .Ok(_) => .Ok(()),
+        .Err(reason) => .Err(err_code(home, "INVALID_DSL", "device ${id}: dsl compile error: ${reason}")),
+    }
+}
+
+priv fn selector_count(device: std.json.Value) -> u64 {
+    let count: u64 = 0u64
+    let keys: [str] = ["preset", "pack", "sfz", "asset"]
+    for k in keys {
+        if has_member(device, k) { count += 1u64 }
+    }
+    count
+}
+
+priv fn validate_selectors(home: str, id: str, typ: str, device: std.json.Value) -> Result<(), std.json.Value> needs { std.sys.Fs } {
+    if typ == "stock.multisampler" {
+        if selector_count(device.clone()) != 1u64 {
+            return .Err(err_code(home, "INVALID_MIX", "device ${id}: stock.multisampler needs exactly one of preset, pack, sfz or asset"))
+        }
+        if has_member(device.clone(), "preset") {
+            let preset_id: str = text_of(device.clone(), "preset")
+            let query = std.json.object()
+            query.push("type", sval(typ.clone()))
+            let detail: std.json.Value = match catalog.query("device", query.finish()) {
+                .Ok(v) => v.clone(),
+                .Err(_) => return .Err(err_code(home, "UNKNOWN_TYPE", "device ${id}: unknown type ${typ}")),
+            }
+            let known: bool = match member(detail, "presets") {
+                .Some(.List { items }) => {
+                    let found: bool = loop (i: u64 = 0u64) {
+                        if i >= items.len() { break false }
+                        if text_of(items.get(i).clone(), "id") == preset_id { break true }
+                        continue(i + 1u64)
+                    }
+                    found
+                },
+                _ => false,
+            }
+            if !known {
+                return .Err(err_code(home, "UNKNOWN_PRESET", "device ${id}: unknown preset ${sval(preset_id).encode()}"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn extract(home: str, objects: str, device: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    let id: str = text_of(device.clone(), "id")
+    let typ: str = text_of(device.clone(), "type")
+    if typ.is_empty() { return .Err(err_code(home, "INVALID_DEVICE", "device ${id} has no type")) }
+    let source_device: std.json.Value = pinned(device.clone())
+    let params: std.json.Value = match member(source_device.clone(), "params") {
+        .Some(p) => p,
+        .None => std.json.object().finish(),
+    }
+    if !(params is .Object { .. }) {
+        return .Err(err_code(home, "INVALID_PARAMS", "device ${id}: params must be an object"))
+    }
+    let out = std.json.object()
+    out.push("type", sval(typ.clone()))
+    out.push("params", params.clone())
+    let fields: [str] = ["asset", "preset", "pack", "sfz"]
+    for key in fields {
+        match member(source_device, key) {
+            .Some(v) => match v {
+                .Str { .. } => out.push(key, v),
+                _ => return .Err(err_code(home, "INVALID_PRESET", "device ${id}: ${key} must be a string")),
+            },
+            .None => {},
+        }
+    }
+    match member(source_device.clone(), "tables") {
+        .Some(t) => out.push("tables", t),
+        .None => {},
+    }
+    if typ == "dsl" {
+        let source: str = text_of(source_device.clone(), "source")
+        if source.trim().is_empty() {
+            let patch: str = text_of(device.clone(), "patch")
+            if !patch.is_empty() {
+                return .Err(err_code(home, "UNKNOWN_PATCH", "device ${id}: unknown built-in patch ${sval(patch).encode()}"))
+            }
+            return .Err(err_code(home, "INVALID_PARAMS", "device ${id}: dsl source missing"))
+        }
+        out.push("source", sval(source))
+        validate_dsl(home, id, source_device.clone())?
+    } else if typ == "plugin" {
+        plugin_fields(home, objects, source_device.clone(), mut out)?
+    } else {
+        validate_stock(home, id, typ.clone(), params.clone())?
+    }
+    let payload: std.json.Value = out.finish()
+    validate_selectors(home, id, typ, payload.clone())?
+    .Ok(payload)
+}
+
+priv fn valid_record(home: str, v: std.json.Value) -> bool {
+    let _ = home
+    let format_ok: bool = match member(v.clone(), "format") {
+        .Some(x) => x.as_u64() == .Some(1u64),
+        .None => false,
+    }
+    if !format_ok { return false }
+    let name: str = text_of(v.clone(), "name")
+    if !valid_name(name) { return false }
+    let device: std.json.Value = match member(v.clone(), "device") {
+        .Some(d) => d,
+        .None => return false,
+    }
+    if !device.is_object() { return false }
+    if has_member(device.clone(), "binaryDigest") {
+        let pin: str = text_of(device.clone(), "binaryDigest")
+        if !paths.valid_digest(pin) { return false }
+    }
+    let digest: str = text_of(v.clone(), "digest")
+    if text_of(device.clone(), "type") == "plugin" { return true }
+    if !paths.valid_digest(digest) { return false }
+    identity.hash(device) == digest
+}
+
+priv fn record_text(value: std.json.Value) -> str {
+    let compact: str = value.encode()
+    let text: str = try {
+        std.json.format_pretty(compact.clone())?
+    } catch {
+        std.json.Bad { .. } => compact.clone(),
+    }
+    text.push("\n")
+    text
+}
+
+priv fn tool_save(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Env, plugrun.Plugins } {
+    let allowed: [str] = ["session", "device", "name"]
+    check_keys(home, args.clone(), allowed)?
+    let session: str = need_str(home, args.clone(), "session")?
+    let device_id: str = need_str(home, args.clone(), "device")?
+    let name: str = need_str(home, args.clone(), "name")?
+    if session.len() == 0u64 { return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument session")) }
+    if device_id.len() == 0u64 { return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument device")) }
+    let file: str = file_for(home, name.clone())?
+    let head: str = match store.head(home, session.clone()) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    let score: std.json.Value = match store.read(home, session.clone(), head) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    let device: std.json.Value = match device_of(score.clone(), device_id.clone()) {
+        .Some(d) => d,
+        .None => return .Err(err_code(home, "NO_ENTITY", "no device ${device_id}")),
+    }
+    let objects: str = session_objects(home, session)?
+    plugcheck.check(home, score.clone(), mut dspcheck.Memo.new())?
+    let payload: std.json.Value = extract(home, objects, device)?
+    transaction.validate(score.clone())?
+    let digest: str = identity.hash(payload.clone())
+    let record = std.json.object()
+    record.push("format", std.json.Value.from_u64(1))
+    record.push("name", sval(name.clone()))
+    record.push("digest", sval(digest.clone()))
+    record.push("device", payload.clone())
+    let _dir: str = ensure_presets_dir(home)?
+    write_atomic(home, file, record_text(record.finish()), "preset ${name}")?
+    let out = std.json.object()
+    out.push("name", sval(name))
+    out.push("digest", sval(digest))
+    out.push("type", sval(text_of(payload, "type")))
+    out.push("device", sval(device_id))
+    add_warnings(home, score, mut out)
+    .Ok(out.finish())
+}
+
+priv fn tool_list(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    let allowed: [str] = ["query"]
+    check_keys(home, args.clone(), allowed)?
+    let query: str = opt_query(home, args)?
+    let dir: str = presets_dir(home)
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                return .Ok(.List { items: std.buf.new<std.json.Value>() })
+            }
+            return .Err(err_code(home, "IO_ERROR", "could not list presets: ${kind.message()}"))
+        },
+    }
+    let files: Vec<str> = Vec.new<str>()
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let file_name: str = entry.name.clone()
+        if file_name.ends_with(".json") { files.push(file_name) }
+    }
+    files.sort()
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..files.len() {
+        let path: str = std.path.join(dir, files[i])
+        let read: Result<Option<str>, std.json.Value> = read_regular(home, path, MAX_PRESET_BYTES, "preset file")
+        let text: str = match read {
+            .Ok(.Some(t)) => t,
+            _ => continue,
+        }
+        let parsed: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(text)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(value) = parsed else { continue }
+        if !valid_record(home, value.clone()) { continue }
+        if !query.trim().is_empty() {
+            let hay: str = "${text_of(value.clone(), "name")} ${text_of(member(value.clone(), "device") ?? .Null, "type")} ${text_of(member(value.clone(), "device") ?? .Null, "plugin")}"
+            if !contains_ci(hay, query.trim()) { continue }
+        }
+        items.push(value)
+    }
+    .Ok(.List { items: items })
+}
+
+priv fn load_record(home: str, name: str) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    let file: str = file_for(home, name.clone())?
+    let text: str = match read_regular(home, file, MAX_PRESET_BYTES, "preset file")? {
+        .Some(t) => t,
+        .None => return .Err(err_code(home, "UNKNOWN_PRESET", "unknown preset ${sval(name).encode()}")),
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err(err_code(home, "INVALID_PRESET", "invalid preset file for ${sval(name).encode()}")),
+    }
+    let format_ok: bool = match member(parsed.clone(), "format") {
+        .Some(x) => x.as_u64() == .Some(1u64),
+        .None => false,
+    }
+    if !format_ok || text_of(parsed.clone(), "name") != name {
+        return .Err(err_code(home, "INVALID_PRESET", "invalid preset file for ${sval(name).encode()}"))
+    }
+    let device: std.json.Value = match member(parsed.clone(), "device") {
+        .Some(d) => d,
+        .None => return .Err(err_code(home, "INVALID_PRESET", "invalid preset file for ${sval(name).encode()}")),
+    }
+    if !device.is_object() {
+        return .Err(err_code(home, "INVALID_PRESET", "invalid preset file for ${sval(name).encode()}"))
+    }
+    if has_member(device.clone(), "binaryDigest") {
+        let pin: str = text_of(device.clone(), "binaryDigest")
+        if !paths.valid_digest(pin) {
+            return .Err(err_code(home, "ERROR", "invalid preset file for ${sval(name).encode()}: invalid binaryDigest"))
+        }
+    }
+    let digest: str = text_of(parsed.clone(), "digest")
+    if text_of(device.clone(), "type") != "plugin" && (!paths.valid_digest(digest) || identity.hash(device.clone()) != digest) {
+        return .Err(err_code(home, "INVALID_PRESET", "preset ${sval(name).encode()} failed its content digest check"))
+    }
+    .Ok(parsed)
+}
+
+priv fn asset_ok(home: str, session: str, hash: str) -> Result<(), std.json.Value> needs { std.sys.Fs } {
+    if !paths.valid_digest(hash) {
+        return .Err(err_code(home, "INVALID_PRESET", "invalid asset digest ${sval(hash).encode()}"))
+    }
+    let dir: str = match paths.session_dir(std.path.join(home, "sessions"), session) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    let path: str = std.path.join(std.path.join(dir, "assets"), hash.clone())
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path.clone())?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { .None }
+            else { return .Err(err_code(home, "IO_ERROR", "could not inspect asset ${hash}")) }
+        },
+    }
+    let .Some(s) = st else {
+        return .Err(err_code(home, "MISSING_ASSET", "Missing asset ${hash} in the project"))
+    }
+    if s.kind is std.sys.FileKind.Symlink {
+        return .Err(err_code(home, "SYMLINK", "asset ${hash} must not be a symbolic link"))
+    }
+    if !(s.kind is std.sys.FileKind.File) {
+        return .Err(err_code(home, "MISSING_ASSET", "Missing asset ${hash} in the project"))
+    }
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, MAX_ASSET_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(err_code(home, "MISSING_ASSET", "Missing asset ${hash} in the project")),
+    }
+    if identity.digest(bytes.view_of()) != hash {
+        return .Err(err_code(home, "CORRUPT_ASSET", "asset ${hash} content does not match its digest"))
+    }
+    .Ok(())
+}
+
+priv fn table_hash(value: std.json.Value) -> Option<str> {
+    let raw: str = match value {
+        .Str { value } => value.clone(),
+        .Object { .. } => text_of(value, "ref"),
+        _ => "",
+    }
+    if raw.starts_with("asset:") { return .Some(raw[6u64..raw.len()].clone()) }
+    if raw.starts_with("builtin:") { return .None }
+    if paths.valid_digest(raw) { return .Some(raw) }
+    .None
+}
+
+priv fn verify_dependencies(home: str, session: str, score: std.json.Value, device: std.json.Value) -> Result<(), std.json.Value> needs { std.sys.Fs } {
+    if has_member(device.clone(), "asset") {
+        asset_ok(home, session.clone(), text_of(device.clone(), "asset"))?
+    }
+    match member(device.clone(), "tables") {
+        .Some(.Object { keys, values }) => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                match table_hash(values.get(i).clone()) {
+                    .Some(hash) => asset_ok(home, session, hash)?,
+                    .None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    let typ: str = text_of(device.clone(), "type")
+    if typ == "stock.multisampler" && has_member(device.clone(), "pack") {
+        let pack: str = text_of(device.clone(), "pack")
+        let packages: buf<std.json.Value> = match member(score.clone(), "packages") {
+            .Some(.List { items }) => items,
+            _ => std.buf.new<std.json.Value>(),
+        }
+        let found: bool = loop (i: u64 = 0u64) {
+            if i >= packages.len() { break false }
+            if text_of(packages.get(i).clone(), "id") == pack { break true }
+            continue(i + 1u64)
+        }
+        if !found {
+            return .Err(err_code(home, "MISSING_PACKAGE", "pack ${sval(pack).encode()} is not in score.packages (install it, then lock it)"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn replace_device(score: std.json.Value, id: str, merged: std.json.Value) -> std.json.Value {
+    let ks: buf<str> = std.buf.new<str>()
+    let vs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match score {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k == "devices" {
+                    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    match values.get(i).clone() {
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                let d: std.json.Value = items.get(j).clone()
+                                if text_of(d.clone(), "id") == id {
+                                    rows.push(merged.clone())
+                                } else {
+                                    rows.push(d)
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                    ks.push(k)
+                    vs.push(.List { items: rows })
+                } else {
+                    ks.push(k)
+                    vs.push(values.get(i).clone())
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    .Object { keys: move ks, values: move vs }
+}
+
+priv fn merged_device(existing: std.json.Value, payload: std.json.Value, pin: Option<str>) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", sval(text_of(existing.clone(), "id")))
+    out.push("type", sval(text_of(payload.clone(), "type")))
+    out.push("params", member(payload.clone(), "params") ?? std.json.object().finish())
+    let fields: [str] = ["asset", "preset", "pack", "sfz", "source", "tables", "plugin", "version", "state"]
+    for key in fields {
+        match member(payload, key) {
+            .Some(v) => out.push(key, v),
+            .None => {},
+        }
+    }
+    match pin {
+        .Some(v) => out.push("binaryDigest", sval(v)),
+        .None => {},
+    }
+    match member(existing, "key") {
+        .Some(k) => out.push("key", k),
+        .None => {},
+    }
+    out.finish()
+}
+
+priv fn edit_args(session: str, base: str, request_id: str, merged: std.json.Value) -> std.json.Value {
+    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let entity = std.json.object()
+    entity.push("kind", sval("device"))
+    match merged {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                entity.push(keys.get(i).clone(), values.get(i).clone())
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    rows.push(entity.finish())
+    let args = std.json.object()
+    args.push("session", sval(session))
+    args.push("base", sval(base))
+    args.push("requestId", sval(request_id))
+    args.push("replace", .List { items: rows })
+    args.finish()
+}
+
+priv fn tool_apply(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, plugrun.Plugins } {
+    let allowed: [str] = ["session", "base", "requestId", "device", "name"]
+    check_keys(home, args.clone(), allowed)?
+    let session: str = need_str(home, args.clone(), "session")?
+    let base: str = need_str(home, args.clone(), "base")?
+    let request_id: str = need_str(home, args.clone(), "requestId")?
+    let device_id: str = need_str(home, args.clone(), "device")?
+    let name: str = need_str(home, args.clone(), "name")?
+    if !paths.valid_digest(base) {
+        return .Err(err_code(home, "BAD_REVISION", "revision ${base} is not a digest"))
+    }
+    if request_id.trim().is_empty() {
+        return .Err(err_code(home, "BAD_REQUEST_ID", "requestId must be non-empty"))
+    }
+    if device_id.len() == 0u64 { return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument device")) }
+    let record: std.json.Value = load_record(home, name.clone())?
+    let payload: std.json.Value = member(record.clone(), "device") ?? .Null
+    let typ: str = text_of(payload.clone(), "type")
+    let score: std.json.Value = match store.read(home, session.clone(), base.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    let existing: std.json.Value = match device_of(score.clone(), device_id.clone()) {
+        .Some(d) => d,
+        .None => return .Err(err_code(home, "NO_ENTITY", "no device ${device_id}")),
+    }
+    if typ.is_empty() {
+        return .Err(err_code(home, "INVALID_PRESET", "preset ${sval(name).encode()} has no device type"))
+    }
+    let pin: Option<str> = effective_pin(home, existing.clone(), payload.clone())?
+    let shaped: std.json.Value = pinned(payload.clone())
+    if typ == "plugin" {
+    } else if typ == "dsl" {
+        validate_dsl(home, device_id.clone(), shaped.clone())?
+    } else {
+        validate_stock(home, device_id.clone(), typ.clone(), member(shaped.clone(), "params") ?? std.json.object().finish())?
+    }
+    validate_selectors(home, device_id.clone(), typ.clone(), shaped.clone())?
+    let merged: std.json.Value = merged_device(existing, shaped.clone(), pin)
+    let candidate: std.json.Value = replace_device(score.clone(), device_id.clone(), merged.clone())
+    transaction.validate(candidate.clone())?
+    verify_dependencies(home, session.clone(), candidate.clone(), shaped.clone())?
+    let objects: str = session_objects(home, session.clone())?
+    plugcheck.check(home, candidate.clone(), mut dspcheck.Memo.new())?
+    restore_state(home, objects, name.clone(), payload)?
+    let edit: std.json.Value = edit_args(session, base, request_id, merged)
+    let revision: str = match transaction.edit(home, edit) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let out = std.json.object()
+    out.push("revision", sval(revision))
+    out.push("name", sval(name))
+    out.push("digest", sval(text_of(record, "digest")))
+    out.push("device", sval(device_id))
+    add_warnings(home, candidate, mut out)
+    .Ok(out.finish())
+}
+
+pub fn handles(name: str) -> bool {
+    name == "preset.save" || name == "preset.list" || name == "preset.apply"
+}
+
+pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, plugrun.Plugins } {
+    let result: Result<std.json.Value, std.json.Value> = match name {
+        "preset.save" => tool_save(home, args.clone()),
+        "preset.list" => tool_list(home, args.clone()),
+        "preset.apply" => tool_apply(home, args.clone()),
+        _ => .Err(err_code(home, "UNKNOWN_COMMAND", "Unknown command ${name}")),
+    }
+    match result {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(errors.scrub(e, roots(home))),
+    }
+}

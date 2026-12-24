@@ -1,0 +1,305 @@
+namespace filmexport;
+
+priv fn parse_json(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn parse_bytes(bytes: [u8]) -> std.json.Value {
+    std.json.Value.parse_bytes(bytes) ?? .Null
+}
+
+priv fn err_of(r: Result<(Vec<u8>, std.json.Value), str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            assert false
+            "unexpected Ok"
+        }
+    }
+}
+
+priv fn chan3(a: f32, b: f32, c: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(3u64)
+    out.push(a)
+    out.push(b)
+    out.push(c)
+    out
+}
+
+priv fn chan2(a: f32, b: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(2u64)
+    out.push(a)
+    out.push(b)
+    out
+}
+
+priv fn stereo(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> wav.Audio {
+    let channels: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(2u64)
+    channels.push(chan3(a, b, c))
+    channels.push(chan3(d, e, f))
+    wav.Audio { rate: 48_000u64, channels }
+}
+
+priv fn one_stem() -> Vec<wav.Audio> {
+    let out: Vec<wav.Audio> = Vec.with_capacity<wav.Audio>(1u64)
+    out.push(stereo(0.25, -0.5, 1.0, 0.0, 0.125, -0.25))
+    out
+}
+
+priv fn two_stems() -> Vec<wav.Audio> {
+    let out: Vec<wav.Audio> = Vec.with_capacity<wav.Audio>(2u64)
+    out.push(stereo(0.25, -0.5, 1.0, 0.0, 0.125, -0.25))
+    out.push(stereo(0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+    out
+}
+
+priv fn score() -> std.json.Value {
+    parse_json("{\"version\":1,\"bpm\":300,\"sections\":[{\"id\":\"open\",\"name\":\"Open\",\"role\":\"intro\",\"startBar\":1},{\"role\":\"hook\",\"startBar\":2}],\"patterns\":[],\"tracks\":[{\"id\":\"master\",\"name\":\"Master\",\"clips\":[]},{\"id\":\"music\",\"name\":\"Music\",\"clips\":[]},{\"id\":\"dialogue\",\"name\":\"Dialogue\",\"clips\":[]},{\"id\":\"../evil\",\"name\":\"Evil\",\"clips\":[]}]}")
+}
+
+priv fn args(text: str) -> std.json.Value {
+    parse_json(text)
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> str {
+    (v.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn json_i(v: std.json.Value, key: str) -> i64 {
+    (v.get(key) ?? .Null).as_i64() ?? -1i64
+}
+
+priv fn entry_index(entries: Vec<nativezip.Entry>, name: str) -> i64 {
+    for i in 0..entries.len() {
+        if entries[i].name == name {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+priv fn decode_zip(bytes: [u8]) -> Vec<nativezip.Entry> {
+    match nativezip.decode(bytes) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new<nativezip.Entry>()
+        }
+    }
+}
+
+priv fn decode_wav(bytes: [u8]) -> wav.Audio {
+    match wav.decode(bytes) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            stereo(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        }
+    }
+}
+
+test "native-film-export-master-writes-float-wav-and-cues" {
+    let a: std.json.Value = args("{\"revision\":\"rev1\",\"fps\":\"24/1\",\"startTimecode\":\"00:00:05:00\"}")
+    let out: (Vec<u8>, std.json.Value) = match export_zip(score(), a, one_stem()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            (Vec.new<u8>(), .Null)
+        }
+    }
+    let archive: Vec<u8> = out.0
+    let summary: std.json.Value = out.1
+    assert json_str(summary, "revision") == "rev1"
+    assert json_i(summary, "frames") == 3
+    assert json_i(summary, "sampleRate") == 48_000
+    assert json_i(summary, "size") == archive.len().to_i64()
+    assert json_str(summary, "next").contains("cues.json")
+    let entries: Vec<nativezip.Entry> = decode_zip(archive.view_of())
+    assert entries.len() == 2u64
+    let files_list: std.json.Value = summary.get("files") ?? .Null
+    let wav_name: str = (files_list.at(0) ?? .Null).as_str() ?? ""
+    assert wav_name.starts_with("sl-0-") && wav_name.ends_with(".wav") && wav_name.len() == 73u64
+    let wi: i64 = entry_index(entries, wav_name)
+    assert wi >= 0
+    let wav_bytes: Vec<u8> = entries[wi.to_u64()].data.clone()
+    let digest: str = identity.digest(wav_bytes.view_of())
+    assert wav_name == "sl-0-${digest}.wav"
+    let audio: wav.Audio = decode_wav(wav_bytes.view_of())
+    assert audio.rate == 48_000u64
+    assert audio.channels.len() == 2u64
+    assert audio.channels[0].len() == 3u64 && audio.channels[1].len() == 3u64
+    assert audio.channels[0][0] == 0.25f32 && audio.channels[0][1] == -0.5f32 && audio.channels[0][2] == 1.0f32
+    assert audio.channels[1][0] == 0.0f32 && audio.channels[1][1] == 0.125f32 && audio.channels[1][2] == -0.25f32
+    let ci: i64 = entry_index(entries, "cues.json")
+    assert ci >= 0
+    let cue_data: Vec<u8> = entries[ci.to_u64()].data.clone()
+    let cue_len: u64 = cue_data.len()
+    assert cue_data.view_of()[cue_len - 1u64] == '\n'
+    let cues: std.json.Value = parse_bytes(cue_data.view_of())
+    assert json_str(cues, "schema") == "soundloop.film/1"
+    assert json_str(cues, "revision") == "rev1"
+    assert json_str(cues, "fps") == "24/1"
+    assert json_str(cues, "startTimecode") == "00:00:05:00"
+    assert json_str(cues, "endTimecode") == "00:00:05:01"
+    assert json_i(cues, "nominalFps") == 24
+    assert json_i(cues, "frames") == 1
+    assert json_i(cues, "samples") == 3
+    assert json_i(cues, "sampleRate") == 48_000
+    let drop_ok: bool = (cues.get("dropFrame") ?? .Null).as_bool() ?? false
+    assert !drop_ok
+    let rate_arr: std.json.Value = cues.get("rate") ?? .Null
+    assert ((rate_arr.at(0) ?? .Null).as_i64() ?? -1i64) == 24
+    assert ((rate_arr.at(1) ?? .Null).as_i64() ?? -1i64) == 1
+    let stems_arr: std.json.Value = cues.get("stems") ?? .Null
+    assert stems_arr.len() == 1u64
+    let stem_obj: std.json.Value = (stems_arr.at(0) ?? .Null).clone()
+    assert json_str(stem_obj, "id") == "master"
+    assert json_str(stem_obj, "tap") == "master"
+    assert json_str(stem_obj, "role") == "music"
+    assert json_str(stem_obj, "source") == wav_name
+    assert json_str(stem_obj, "filename") == wav_name
+    assert json_str(stem_obj, "sha256") == digest
+    assert json_str(stem_obj, "timecode") == "00:00:05:00"
+    assert json_i(stem_obj, "at") == 240_000
+    assert json_i(stem_obj, "sourceIn") == 0
+    assert json_i(stem_obj, "samples") == 3
+    assert json_i(stem_obj, "pictureFrames") == 1
+    let sum_stems: std.json.Value = summary.get("stems") ?? .Null
+    assert identity.canonical(sum_stems) == identity.canonical(stems_arr)
+    let files: std.json.Value = cues.get("files") ?? .Null
+    assert files.len() == 1u64
+    assert ((files.at(0) ?? .Null).as_str() ?? "") == wav_name
+    let cue_list: std.json.Value = cues.get("cues") ?? .Null
+    let markers: std.json.Value = cues.get("markers") ?? .Null
+    assert identity.canonical(cue_list) == identity.canonical(markers)
+    assert cue_list.len() == 1u64
+    let c0: std.json.Value = (cue_list.at(0) ?? .Null).clone()
+    assert json_str(c0, "id") == "open"
+    assert json_str(c0, "name") == "Open"
+    assert json_str(c0, "role") == "intro"
+    assert json_i(c0, "startBar") == 1
+    assert json_i(c0, "tick") == 0
+    assert json_i(c0, "sample") == 240_000
+    assert json_i(c0, "frame") == 120
+    assert json_str(c0, "timecode") == "00:00:05:00"
+
+}
+
+test "native-film-export-tracks-roles-and-safe-stem-ids" {
+    let a: std.json.Value = args("{\"revision\":\"rev2\",\"tracks\":[\"music\",\"../evil\"],\"roles\":{\"music\":\"score\",\"../evil\":\"voiceover\"},\"fps\":\"24000/1001\",\"startTimecode\":\"00:00:05:00\"}")
+    let out: (Vec<u8>, std.json.Value) = match export_zip(score(), a, two_stems()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            (Vec.new<u8>(), .Null)
+        }
+    }
+    let summary: std.json.Value = out.1
+    let entries: Vec<nativezip.Entry> = decode_zip(out.0.view_of())
+    assert entries.len() == 3u64
+    let ci: i64 = entry_index(entries, "cues.json")
+    assert ci >= 0
+    let cue_data: Vec<u8> = entries[ci.to_u64()].data.clone()
+    let cues: std.json.Value = parse_bytes(cue_data.view_of())
+    assert json_str(cues, "fps") == "24000/1001"
+    assert json_i(cues, "nominalFps") == 24
+    let drop_ok: bool = (cues.get("dropFrame") ?? .Null).as_bool() ?? false
+    assert !drop_ok
+    assert json_i(cues, "samples") == 3
+    let stems: std.json.Value = cues.get("stems") ?? .Null
+    assert stems.len() == 2u64
+    let s0: std.json.Value = (stems.at(0) ?? .Null).clone()
+    let s1: std.json.Value = (stems.at(1) ?? .Null).clone()
+    assert json_str(s0, "id") == "music"
+    assert json_str(s0, "tap") == "music"
+    assert json_str(s0, "role") == "score"
+    assert json_str(s1, "tap") == "../evil"
+    assert json_str(s1, "role") == "voiceover"
+    assert json_str(s1, "id") == "track-${identity.digest("../evil")[0..24]}"
+    assert json_i(s0, "at") == 240_240 && json_i(s1, "at") == 240_240
+    assert json_i(s0, "samples") == 3 && json_i(s1, "samples") == 3
+    let n0: str = json_str(s0, "filename")
+    let n1: str = json_str(s1, "filename")
+    assert n0.starts_with("sl-0-") && n1.starts_with("sl-1-")
+    assert n0 != n1
+    assert json_str(s0, "source") == n0 && json_str(s1, "source") == n1
+    let i0: i64 = entry_index(entries, n0)
+    let i1: i64 = entry_index(entries, n1)
+    assert i0 >= 0 && i1 >= 0
+    let b0: Vec<u8> = entries[i0.to_u64()].data.clone()
+    let b1: Vec<u8> = entries[i1.to_u64()].data.clone()
+    assert json_str(s0, "sha256") == identity.digest(b0.view_of())
+    assert json_str(s1, "sha256") == identity.digest(b1.view_of())
+    let a0: wav.Audio = decode_wav(b0.view_of())
+    let a1: wav.Audio = decode_wav(b1.view_of())
+    assert a0.rate == 48_000u64 && a1.rate == 48_000u64
+    assert a0.channels.len() == 2u64 && a1.channels.len() == 2u64
+    assert a0.channels[0].len() == 3u64 && a1.channels[0].len() == 3u64
+    assert a0.channels[0][2] == 1.0f32
+    assert a1.channels[0][0] == 0.0f32 && a1.channels[1][2] == 0.0f32
+    let ssum: std.json.Value = summary.get("stems") ?? .Null
+    assert identity.canonical(ssum) == identity.canonical(stems)
+}
+
+test "native-film-export-rejects-invalid-args-stems-and-unsafe-formats" {
+    let base: std.json.Value = args("{\"revision\":\"r\"}")
+    assert err_of(export_zip(score(), args("{\"fps\":\"24/1\"}"), one_stem())) == "filmManifest: revision must be a non-empty string"
+    assert err_of(export_zip(score(), args("{\"revision\":\"   \"}"), one_stem())) == "filmManifest: revision must be a non-empty string"
+    assert err_of(export_zip(score(), parse_json("[1]"), one_stem())) == "filmManifest: args must be an object"
+    assert err_of(export_zip(score(), args("{\"revision\":\"r\",\"extra\":1}"), one_stem())) == "filmManifest: unknown argument \"extra\""
+    assert err_of(export_zip(score(), args("{\"revision\":\"r\",\"fps\":24}"), one_stem())) == "args.fps must be a string"
+    assert err_of(export_zip(score(), args("{\"revision\":\"r\",\"startTimecode\":5}"), one_stem())) == "args.startTimecode must be a string"
+    assert err_of(export_zip(score(), args("{\"revision\":\"r\",\"fps\":\"24\"}"), one_stem())).contains("rational string")
+    assert err_of(export_zip(score(), args("{\"revision\":\"r\",\"startTimecode\":\"00:00:00;00\"}"), one_stem())).contains("drop-frame")
+    assert err_of(export_zip(score(), args("{\"revision\":\"r\",\"tracks\":[]}"), one_stem())) == "film requires distinct track IDs, or omit tracks for the master"
+    assert err_of(export_zip(score(), args("{\"revision\":\"r\",\"tracks\":[\"music\",\"music\"]}"), one_stem())) == "film requires distinct track IDs, or omit tracks for the master"
+    assert err_of(export_zip(score(), args("{\"revision\":\"r\",\"tracks\":[\"nope\"]}"), one_stem())) == "film: unknown track ID \"nope\""
+    assert err_of(export_zip(score(), args("{\"revision\":\"r\",\"tracks\":[\"master\",\"music\"]}"), one_stem())).contains("not mixed")
+    assert err_of(export_zip(score(), args("{\"revision\":\"r\",\"tracks\":[\"music\"],\"roles\":{\"dialogue\":\"x\"}}"), one_stem())) == "filmManifest: args.roles has unknown tap ID \"dialogue\""
+    assert err_of(export_zip(score(), args("{\"revision\":\"r\",\"tracks\":[\"music\"],\"roles\":{\"music\":\"   \"}}"), one_stem())) == "filmManifest: role for \"music\" must be a non-empty string"
+    assert err_of(export_zip(score(), args("{\"revision\":\"r\",\"roles\":[]}"), one_stem())) == "filmManifest: args.roles must be an object keyed by tap ID"
+    assert err_of(export_zip(score(), args("{\"revision\":\"r\",\"tracks\":[\"music\",\"dialogue\"]}"), one_stem())) == "film: expected 2 aligned stems, got 1"
+    let empty: Vec<wav.Audio> = Vec.new<wav.Audio>()
+    assert err_of(export_zip(score(), base, empty)) == "film needs nonempty audio up to 256 MiB; select fewer tracks or reduce maxSeconds"
+    let rm = stereo(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    let wrong_rate: Vec<wav.Audio> = Vec.with_capacity<wav.Audio>(1u64)
+    wrong_rate.push(wav.Audio { rate: 44_100u64, channels: rm.channels.clone() })
+    assert err_of(export_zip(score(), base, wrong_rate)) == "film: stems must be 48000 Hz, got 44100"
+    let mono_ch: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(1u64)
+    mono_ch.push(chan3(0.0, 0.0, 0.0))
+    let mono: Vec<wav.Audio> = Vec.with_capacity<wav.Audio>(1u64)
+    mono.push(wav.Audio { rate: 48_000u64, channels: mono_ch })
+    assert err_of(export_zip(score(), base, mono)) == "film: stems must be stereo"
+    let uneven_ch: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(2u64)
+    uneven_ch.push(chan3(0.0, 0.0, 0.0))
+    uneven_ch.push(chan2(0.0, 0.0))
+    let uneven: Vec<wav.Audio> = Vec.with_capacity<wav.Audio>(1u64)
+    uneven.push(wav.Audio { rate: 48_000u64, channels: uneven_ch })
+    assert err_of(export_zip(score(), base, uneven)) == "film: stem channel length mismatch"
+    let zero_ch: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(2u64)
+    zero_ch.push(Vec.new<f32>())
+    zero_ch.push(Vec.new<f32>())
+    let zero: Vec<wav.Audio> = Vec.with_capacity<wav.Audio>(1u64)
+    zero.push(wav.Audio { rate: 48_000u64, channels: zero_ch })
+    assert err_of(export_zip(score(), base, zero)) == "film needs nonempty audio up to 256 MiB; select fewer tracks or reduce maxSeconds"
+    let two_bad: Vec<wav.Audio> = Vec.with_capacity<wav.Audio>(2u64)
+    two_bad.push(stereo(0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+    let two_ch: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(2u64)
+    two_ch.push(chan2(0.0, 0.0))
+    two_ch.push(chan2(0.0, 0.0))
+    two_bad.push(wav.Audio { rate: 48_000u64, channels: two_ch })
+    assert err_of(export_zip(score(), args("{\"revision\":\"r\",\"tracks\":[\"music\",\"dialogue\"]}"), two_bad)) == "film: stem dialogue length differs from the planned window"
+}
+
+test "native-film-export-lists-instrument-pack-credits" {
+    let credits = args("[{\"id\":\"pack\",\"version\":\"1.0.0\",\"kind\":\"instrument-pack\",\"license\":\"CC-BY-4.0\",\"attribution\":\"Someone\"}]")
+    let out: (Vec<u8>, std.json.Value) = match export_zip(score(), args("{\"revision\":\"rev1\"}"), one_stem(), credits) {
+        .Ok(v) => v,
+        .Err(why) => { std.test.fail_msg(why); return },
+    }
+    let entries = decode_zip(out.0.view_of())
+    let at = entry_index(entries, "cues.json")
+    assert at >= 0
+    let cues = parse_bytes(entries[at.to_u64()].data.view_of())
+    assert identity.canonical(cues.get("attributions") ?? .Null) == identity.canonical(credits)
+}

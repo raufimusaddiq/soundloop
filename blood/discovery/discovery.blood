@@ -1,0 +1,788 @@
+namespace discovery
+
+const MODELING_JSON: str = r####"{
+  "excitation": {
+    "contactForce(compression,speed,stiffness,loss)": "Non-adhesive Hertz contact with velocity loss. Positive speed closes the gap. Apply equal and opposite forces to striker and surface.",
+    "frictionMemory(previous,slipSpeed,travel,sr)": "Signed friction state -1..1 with hysteresis. Store result per contact. Travel in slip distance units sets reversal lag. Multiply by normal load and friction coefficient.",
+    "whiteNoise()": "Deterministic centered white noise in [-1,1). Legacy noise() stays in [-1,0) for render compatibility.",
+    "bowForce(relativeSpeed,pressure,grip)": "Nonlinear stick/slip friction. Subtract returning string velocity from bow speed.",
+    "reedFlow(delta,opening,stiffness)": "Signed pressure flow through a closing reed. delta = breath minus bore pressure.",
+    "lipFlow(delta,aperture)": "Signed pressure flow with externally driven lip opening 0..1."
+  },
+  "resonance": {
+    "coupledBody(d.pair,drive,sourceHz,sourceDecayS,bodyHz,bodyDecayS,couplingHz,material)": "Two-way energy exchange. Returns body output; readDelay(d.pair,3) immediately after gives the source. Dedicated line size 5, one call per sample. Decays are T60. Signed coupling in cycles/s, 0 isolates. Material -1..1 softens/hardens with amplitude, 0 linear.",
+    "bridgeVelocity(inA,inB,impedanceA,impedanceB)": "Two-port velocity-wave junction. Positive relative impedances. Outgoing waves are result minus each respective incoming wave. Include delays on both feedback paths.",
+    "resonate(d.mode,input,hz,decayS)": "One rotating mode, unit sine impulse envelope decaying to -60 dB. Not gain normalized: sustained resonant drive accumulates. Probe before summing. Dedicated delay size 3.",
+    "stiffPartial(hz,partial,stiffness)": "Stretch a positive harmonic index with a nonnegative string stiffness coefficient; preserves partial 1. Keep modes below Nyquist.",
+    "disperse(input,previousInput,previousOutput,coefficient)": "First-order allpass for frequency-dependent delay. Store both histories per path. Retune loop length after insertion.",
+    "waveguide(d.line,input,hz,feedback,damping)": "Fractional round-trip delay with signed reflection (-0.99999..0.99999) and high-frequency loss (0..1). Returns the new traveling signal. Allocate at least ceil(sr/minHz)+2."
+  },
+  "expression": {
+    "note.bendCents, note.expression": "Independent {from,to,ticks,at?} ramps relative to each onset. v.freq includes bend, v.pitch stays at the written MIDI pitch after transpose. v.expression scales the returned voice automatically.",
+    "s.bank[i]": "Declare const state={bank:[0,0,0]}; each fixed array contains 1..256 finite numbers. Integer indices only, checked before every access. Per-voice or per-effect history.",
+    "tune(hz,cents)": "Continuous pitch offset. Combine player tuning, vibrato and gesture in cents.",
+    "slew(previous,target,riseS,fallS,sr)": "Asymmetric one-pole smoothing. Assign the result back to a state field.",
+    "dcBlock(input,previousInput,previousOutput,hz,sr)": "High-pass DC rejection. Store current input and output for the next frame, independently per channel.",
+    "v.duration, v.releaseAge": "Scheduled note length and elapsed release in seconds; releaseAge is zero while held. Use v.gate for the transition.",
+    "v.voiceId": "Deterministic integer slot index (0..polyphony-1) of this voice. Use it for per-voice pan, tremolo phase and subtle analog drift.",
+    "expAdsr(v,a,d,sus,r)": "Analog exponential ADSR: normalized exponential rise/decay/release (charge-curve attack), clean tail cutoff. Voice mode; like adsr it also sets the voice release tail to r seconds.",
+    "v.pitch": "Scheduled MIDI note number (C4 = 60) after clip transpose, constant for the note. Not Hz: use v.freq for frequency. Key-tracking: (v.pitch - 60) / 12 octaves from middle C.",
+    "Math.sign(x)": "Returns -1 or 1 for nonzero numbers and preserves signed zero and NaN."
+  },
+  "filters": {
+    "svf(d.line,input,hz,res,mode)": "Zero-delay-feedback state-variable filter (trapezoidal integrators, stable under fast modulation). mode 0=lp 1=hp 2=bp 3=notch; res 0..1 (1 self-oscillates). Dedicated delay of size >= 4.",
+    "ladder(d.line,input,hz,res,drive)": "4-pole 24 dB/oct one-pole ladder with tanh drive and resonant feedback. hz is the per-stage pole; drive ~1 lifts gently, >1 saturates. Dedicated delay of size >= 5.",
+    "pinkNoise()": "Kellet-refined pink noise from the shared noise LCG. Per-voice state in instrument mode, shared in effect mode."
+  },
+  "space": {
+    "reflect(d.line,meters,coefficient)": "Read one path at 343 m/s with 1/max(1,meters) amplitude loss. Read all paths before one writeDelay per frame. Allocate ceil(sr*maxMeters/343)+1.",
+    "panL(position), panR(position)": "Equal-power gains for a mono source or reflection at -1..1."
+  },
+  "memory": "Declare const delays={name:size}. Use separate lines per resonator or guide, called once per sample. State is per voice or effect instance. Delays clamp to available history."
+}"####
+
+priv fn parse_const(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn empty_object() -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.finish()
+}
+
+priv fn has_key(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn default_installed() -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("clap", bval(false))
+    o.push("vst3", bval(false))
+    o.finish()
+}
+
+priv fn optional_arg(args: std.json.Value, key: str) -> Result<Option<str>, str> {
+    if !has_key(args, key) { return .Ok(.None) }
+    match jget(args, key) {
+        .Str { value } => .Ok(.Some(value)),
+        _ => .Err("INVALID_ARGUMENT: Invalid argument ${key}"),
+    }
+}
+
+priv fn validate_args(args: std.json.Value) -> Result<(str, Option<str>, Option<str>), str> {
+    match args {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k: str = keys.get(i).clone()
+                if k != "query" && k != "session" && k != "revision" {
+                    return .Err("UNKNOWN_ARGUMENT: Invalid argument ${k}")
+                }
+            }
+        },
+        _ => return .Err("BAD_ARGUMENTS: Expected a JSON object"),
+    }
+    let query_opt = optional_arg(args, "query")?
+    let session_opt = optional_arg(args, "session")?
+    let revision_opt = optional_arg(args, "revision")?
+    match (session_opt, revision_opt) {
+        (.None, .Some(_)) => return .Err("INVALID_ARGUMENT: revision requires a session"),
+        _ => {}
+    }
+    let raw: str = match query_opt {
+        .Some(s) => s,
+        .None => "",
+    }
+    let q: str = std.text.lower(raw.trim())
+    .Ok((q, session_opt, revision_opt))
+}
+
+priv fn readiness_hosts(inv: std.json.Value) -> Result<std.json.Value, str> {
+    if inv.is_null() {
+        let o: std.json.ObjectBuilder = std.json.object()
+        o.push("inventoryState", sval("unscanned"))
+        o.push("scanned", bval(false))
+        o.push("scannedAt", .Null)
+        o.push("installed", default_installed())
+        o.push("supportedEntries", uval(0))
+        o.push("inventoryEntries", uval(0))
+        return .Ok(o.finish())
+    }
+    if !inv.is_object() {
+        return .Err("INVALID_INPUT: inventory must be an object")
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    let inv_state: std.json.Value = if has_key(inv, "inventoryState") { jget(inv, "inventoryState") } else { sval("unscanned") }
+    let scanned: std.json.Value = if has_key(inv, "scanned") { jget(inv, "scanned") } else { bval(false) }
+    let scanned_at: std.json.Value = if has_key(inv, "scannedAt") { jget(inv, "scannedAt") } else { .Null }
+    let inst: std.json.Value = if has_key(inv, "installed") { jget(inv, "installed") } else { default_installed() }
+    let supported: std.json.Value = if has_key(inv, "supportedEntries") { jget(inv, "supportedEntries") } else { uval(0) }
+    let inv_entries: std.json.Value = if has_key(inv, "inventoryEntries") { jget(inv, "inventoryEntries") } else { uval(0) }
+    o.push("inventoryState", inv_state)
+    o.push("scanned", scanned)
+    o.push("scannedAt", scanned_at)
+    o.push("installed", inst)
+    o.push("supportedEntries", supported)
+    o.push("inventoryEntries", inv_entries)
+    match inv {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                let standard: bool = k == "inventoryState" || k == "scanned" || k == "scannedAt" || k == "installed" ||
+                    k == "supportedEntries" || k == "inventoryEntries" || k == "entries" || k == "blockCache"
+                if !standard {
+                    o.push(k, values.get(i).clone())
+                }
+            }
+        },
+        _ => {}
+    }
+    .Ok(o.finish())
+}
+
+priv fn normalize_mapping(item: std.json.Value) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("id", sval(jstr(item, "id")))
+    o.push("hash", sval(jstr(item, "hash")))
+    let avail: bool = jbool_or(item, "available", false)
+    o.push("available", bval(avail))
+    o.finish()
+}
+
+priv fn asset_role(asset: std.json.Value) -> str {
+    let meta: std.json.Value = jget(asset, "meta")
+    if meta.is_object() { jstr(meta, "role") } else { "" }
+}
+
+priv fn empty_slice(xs: Vec<std.json.Value>, bound: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let n: u64 = std.num.min<u64>(xs.len(), bound)
+    for i in 0..n {
+        out.push(xs.get_cloned(i) ?? .Null)
+    }
+    out
+}
+
+priv fn words_for_percussion(q: str) -> Vec<str> {
+    let bytes: [u8] = q
+    let out: Vec<str> = []
+    let cur: str = ""
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        let low: u8 = std.text.ascii_lower(b)
+        let word: bool = (low >= 'a' && low <= 'z') || (low >= '0' && low <= '9') || low == '_'
+        if word && low < 128u8 {
+            cur.push_byte(low)
+        } else if cur.len() > 0 {
+            out.push(cur.clone())
+            cur = ""
+        }
+    }
+    if cur.len() > 0 { out.push(cur.clone()) }
+    out
+}
+
+priv fn is_percussion(q: str) -> bool {
+    let words = words_for_percussion(q)
+    for i in 0..words.len() {
+        let w: str = words.get_cloned(i) ?? ""
+        if w == "kick" || w == "kicks" || w == "drum" || w == "drums" || w == "percussion" ||
+            w == "snare" || w == "snares" || w == "clap" || w == "claps" ||
+            w == "hat" || w == "hats" || w == "hihat" || w == "hihats" ||
+            w == "cymbal" || w == "cymbals" || w == "808" {
+            return true
+        }
+        if w == "hi" && i + 1 < words.len() {
+            let next: str = words.get_cloned(i + 1) ?? ""
+            if next == "hat" || next == "hats" { return true }
+        }
+    }
+    false
+}
+
+priv fn rank_presets(q: str, presets: Vec<std.json.Value>) -> (Vec<std.json.Value>, Vec<u64>) {
+    let values: Vec<std.json.Value> = []
+    let scores: Vec<u64> = []
+    for i in 0..presets.len() {
+        let p: std.json.Value = presets.get_cloned(i) ?? .Null
+        let id: str = jstr(p, "id")
+        let summary: str = jstr(p, "summary")
+        if q.len() > 0 {
+            let sc: u64 = search_score(q, SearchFields { id: id.clone(), name: "", kind: "", role: summary.clone(), detail: "SFZ stock.multisampler", tags: "" })
+            if sc > 0 {
+                values.push(p.clone())
+                scores.push(sc)
+            }
+        } else {
+            values.push(p.clone())
+            scores.push(0)
+        }
+    }
+    if q.len() > 0 { return sort_scores_desc(values, scores) }
+    (values, scores)
+}
+
+priv fn rank_stock(q: str, stock: Vec<std.json.Value>) -> (Vec<std.json.Value>, Vec<u64>) {
+    let values: Vec<std.json.Value> = []
+    let scores: Vec<u64> = []
+    for i in 0..stock.len() {
+        let d: std.json.Value = stock.get_cloned(i) ?? .Null
+        let ty: str = jstr(d, "type")
+        let kind: str = jstr(d, "kind")
+        let summary: str = jstr(d, "summary")
+        if q.len() > 0 {
+            let sc: u64 = search_score(q, SearchFields { id: ty.clone(), name: "", kind: kind.clone(), role: summary.clone(), detail: "", tags: "" })
+            if sc > 0 {
+                values.push(d.clone())
+                scores.push(sc)
+            }
+        } else {
+            values.push(d.clone())
+            scores.push(0)
+        }
+    }
+    if q.len() > 0 { return sort_scores_desc(values, scores) }
+    (values, scores)
+}
+
+priv fn rank_registry(q: str, entries: Vec<std.json.Value>) -> (Vec<std.json.Value>, Vec<u64>) {
+    let values: Vec<std.json.Value> = []
+    let scores: Vec<u64> = []
+    for i in 0..entries.len() {
+        let e: std.json.Value = entries.get_cloned(i) ?? .Null
+        let id: str = jstr(e, "id")
+        let kind: str = jstr(e, "kind")
+        let summary: str = jstr(e, "summary")
+        if q.len() > 0 {
+            let sc: u64 = search_score(q, SearchFields { id: id.clone(), name: "", kind: kind.clone(), role: summary.clone(), detail: "", tags: "" })
+            if sc > 0 {
+                values.push(e.clone())
+                scores.push(sc)
+            }
+        } else {
+            values.push(e.clone())
+            scores.push(0)
+        }
+    }
+    if q.len() > 0 { return sort_scores_desc(values, scores) }
+    (values, scores)
+}
+
+priv fn rank_plugins(q: str, entries: Vec<std.json.Value>) -> (Vec<std.json.Value>, Vec<u64>) {
+    let values: Vec<std.json.Value> = []
+    let scores: Vec<u64> = []
+    for i in 0..entries.len() {
+        let e: std.json.Value = entries.get_cloned(i) ?? .Null
+        let id: str = jstr(e, "id")
+        let name: str = jstr(e, "name")
+        let kind: str = jstr(e, "kind")
+        let detail: str = "${jstr(e, "format")} ${jstr(e, "vendor")}"
+        if q.len() > 0 {
+            let sc: u64 = search_score(q, SearchFields { id: id.clone(), name: name.clone(), kind: kind.clone(), role: "", detail: detail.clone(), tags: "" })
+            if sc > 0 {
+                values.push(e.clone())
+                scores.push(sc)
+            }
+        } else {
+            values.push(e.clone())
+            scores.push(0)
+        }
+    }
+    if q.len() > 0 { return sort_scores_desc(values, scores) }
+    (values, scores)
+}
+
+pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: std.json.Value, registry: std.json.Value, installed: std.json.Value) -> Result<std.json.Value, str> {
+    let validated = validate_args(args)?
+    let q: str = validated.0
+    let session_arg: Option<str> = validated.1
+    let revision_arg: Option<str> = validated.2
+    let current: bool = match project {
+        .Null => false,
+        .Object { .. } => true,
+        _ => return .Err("INVALID_PROJECT: project must be an object or null"),
+    }
+    let session: str = ""
+    let revision: str = ""
+    if current {
+        session = jstr(project, "session")
+        if session.len() == 0 {
+            match session_arg {
+                .Some(s) => { session = s }
+                .None => return .Err("INVALID_PROJECT: project session is required"),
+            }
+        }
+        revision = jstr(project, "revision")
+        if revision.len() == 0 {
+            match revision_arg {
+                .Some(s) => { revision = s }
+                .None => return .Err("INVALID_PROJECT: project revision is required"),
+            }
+        }
+    } else {
+        match session_arg {
+            .Some(_) => return .Err("MISSING_PROJECT: session requires a project context"),
+            .None => {}
+        }
+    }
+    let device_list: Vec<std.json.Value> = items_of(catalog_ok(catalog.query("device", empty_object()))?)
+    let stock: Vec<std.json.Value> = []
+    for i in 0..device_list.len() {
+        let d: std.json.Value = device_list.get_cloned(i) ?? .Null
+        if jstr(d, "type").starts_with("stock.") {
+            stock.push(d.clone())
+        }
+    }
+    let ms_args_b: std.json.ObjectBuilder = std.json.object()
+    ms_args_b.push("type", sval("stock.multisampler"))
+    let ms_detail: std.json.Value = catalog_ok(catalog.query("device", ms_args_b.finish()))?
+    let multisampler_kind: str = jstr(ms_detail, "kind")
+    let presets: Vec<std.json.Value> = jlist(ms_detail, "presets")
+    let preset_ranked = rank_presets(q, presets)
+    let stock_ranked = rank_stock(q, stock)
+    let patch_items: Vec<std.json.Value> = if q.len() > 0 {
+        items_of(catalog.search_patches(q))
+    } else {
+        items_of(catalog_ok(catalog.query("patches", empty_object()))?)
+    }
+    let patch_values: Vec<std.json.Value> = []
+    let patch_scores: Vec<u64> = []
+    for i in 0..patch_items.len() {
+        let p: std.json.Value = patch_items.get_cloned(i) ?? .Null
+        if q.len() > 0 {
+            let sc: u64 = score_patch(q, p)
+            if sc > 0 {
+                patch_values.push(p.clone())
+                patch_scores.push(sc)
+            }
+        } else {
+            patch_values.push(p.clone())
+            patch_scores.push(0)
+        }
+    }
+    let registry_input: Vec<std.json.Value> = match registry {
+        .Null => [],
+        .List { .. } => items_of(registry),
+        _ => return .Err("INVALID_INPUT: registry must be an array"),
+    }
+    let installed_items: Vec<std.json.Value> = match installed {
+        .Null => [],
+        .List { .. } => items_of(installed),
+        _ => return .Err("INVALID_INPUT: installed must be an array"),
+    }
+    let registry_all: Vec<std.json.Value> = []
+    for i in 0..registry_input.len() {
+        let pkg: std.json.Value = registry_input.get_cloned(i) ?? .Null
+        if has_key(pkg, "versions") {
+            let versions = jlist(pkg, "versions")
+            for vi in 0..versions.len() {
+                let v: std.json.Value = versions.get_cloned(vi) ?? .Null
+                let kind: str = jstr(v, "kind")
+                if kind.len() > 0 && kind != "code" {
+                    let summary: Option<str> = match jget(v, "summary").as_str() {
+                        .Some(s) => .Some(s),
+                        .None => .None,
+                    }
+                    let license: Option<str> = match jget(v, "license").as_str() {
+                        .Some(s) => .Some(s),
+                        .None => .None,
+                    }
+                    let eo: std.json.ObjectBuilder = std.json.object()
+                    eo.push("id", sval(jstr(pkg, "id")))
+                    eo.push("version", sval(jstr(v, "version")))
+                    match jget(v, "integrity").as_str() {
+                        .Some(h) => eo.push("hash", sval(h)),
+                        .None => {}
+                    }
+                    eo.push("kind", sval(kind))
+                    match summary {
+                        .Some(s) => eo.push("summary", sval(s)),
+                        .None => {}
+                    }
+                    match license {
+                        .Some(s) => eo.push("license", sval(s)),
+                        .None => {}
+                    }
+                    registry_all.push(eo.finish())
+                }
+            }
+        } else {
+            let kind: str = jstr(pkg, "kind")
+            if kind.len() > 0 && kind != "code" {
+                let eo: std.json.ObjectBuilder = std.json.object()
+                eo.push("id", sval(jstr(pkg, "id")))
+                eo.push("version", sval(jstr(pkg, "version")))
+                match jget(pkg, "integrity").as_str() {
+                    .Some(h) => eo.push("hash", sval(h)),
+                    .None => {
+                        match jget(pkg, "hash").as_str() {
+                            .Some(h) => eo.push("hash", sval(h)),
+                            .None => {}
+                        }
+                    }
+                }
+                eo.push("kind", sval(kind))
+                match jget(pkg, "summary").as_str() {
+                    .Some(s) => eo.push("summary", sval(s)),
+                    .None => {}
+                }
+                match jget(pkg, "license").as_str() {
+                    .Some(s) => eo.push("license", sval(s)),
+                    .None => {}
+                }
+                registry_all.push(eo.finish())
+            }
+        }
+    }
+    let registry_ranked = rank_registry(q, registry_all)
+    let inventory_hosts: std.json.Value = readiness_hosts(inventory)?
+    let inventory_entries: Vec<std.json.Value> = match inventory {
+        .Object { .. } => jlist(inventory, "entries"),
+        _ => [],
+    }
+    let plugin_ranked = rank_plugins(q, inventory_entries)
+    let mappings: Vec<std.json.Value> = []
+    let locks: Vec<std.json.Value> = []
+    let audio_assets: u64 = 0
+    if current {
+        let score: std.json.Value = match jget(project, "score") {
+            .Object { .. } => jget(project, "score"),
+            _ => project.clone(),
+        }
+        if has_key(project, "mappings") && jget(project, "mappings").is_array() {
+            let raw_maps = items_of(jget(project, "mappings"))
+            for i in 0..raw_maps.len() {
+                mappings.push(normalize_mapping(raw_maps.get_cloned(i) ?? .Null))
+            }
+        } else if has_key(project, "sfzAssets") && jget(project, "sfzAssets").is_array() {
+            let raw_maps = items_of(jget(project, "sfzAssets"))
+            for i in 0..raw_maps.len() {
+                mappings.push(normalize_mapping(raw_maps.get_cloned(i) ?? .Null))
+            }
+        } else if has_key(project, "sfz") && jget(project, "sfz").is_array() {
+            let raw_maps = items_of(jget(project, "sfz"))
+            for i in 0..raw_maps.len() {
+                mappings.push(normalize_mapping(raw_maps.get_cloned(i) ?? .Null))
+            }
+        } else {
+            let assets = jlist(score, "assets")
+            for i in 0..assets.len() {
+                let a: std.json.Value = assets.get_cloned(i) ?? .Null
+                if asset_role(a) == "sfz" {
+                    let mo: std.json.ObjectBuilder = std.json.object()
+                    mo.push("id", sval(jstr(a, "id")))
+                    mo.push("hash", sval(jstr(a, "hash")))
+                    mo.push("available", bval(jbool_or(a, "available", false)))
+                    mappings.push(mo.finish())
+                }
+            }
+        }
+        if has_key(project, "locks") && jget(project, "locks").is_array() {
+            locks = items_of(jget(project, "locks"))
+        } else if jget(score, "packages").is_array() {
+            locks = items_of(jget(score, "packages"))
+        }
+        let mut_audio: u64 = 0
+        let assets = jlist(score, "assets")
+        for i in 0..assets.len() {
+            let a: std.json.Value = assets.get_cloned(i) ?? .Null
+            if asset_role(a) != "sfz" { mut_audio += 1 }
+        }
+        audio_assets = mut_audio
+        if has_key(project, "audioAssets") {
+            match jget(project, "audioAssets").as_u64() {
+                .Some(n) => { audio_assets = n }
+                .None => {}
+            }
+        }
+    }
+    let presets_out: Vec<std.json.Value> = []
+    for i in 0..preset_ranked.0.len() {
+        let p: std.json.Value = preset_ranked.0.get_cloned(i) ?? .Null
+        let po: std.json.ObjectBuilder = std.json.object()
+        po.push("preset", sval(jstr(p, "id")))
+        po.push("summary", sval(jstr(p, "summary")))
+        presets_out.push(po.finish())
+    }
+    let patches_out: Vec<std.json.Value> = []
+    for i in 0..patch_values.len() {
+        let p: std.json.Value = patch_values.get_cloned(i) ?? .Null
+        let po: std.json.ObjectBuilder = std.json.object()
+        po.push("name", sval(jstr(p, "name")))
+        po.push("kind", sval(jstr(p, "kind")))
+        patches_out.push(po.finish())
+    }
+    let stock_out: Vec<std.json.Value> = []
+    for i in 0..stock_ranked.0.len() {
+        let d: std.json.Value = stock_ranked.0.get_cloned(i) ?? .Null
+        stock_out.push(sval(jstr(d, "type")))
+    }
+    let candidates: Vec<std.json.Value> = []
+    let candidate_scores: Vec<u64> = []
+    if q.len() > 0 {
+        for i in 0..patch_values.len() {
+            let p: std.json.Value = patch_values.get_cloned(i) ?? .Null
+            let sc: u64 = patch_scores.get_cloned(i) ?? 0
+            if sc > 0 {
+                let example: std.json.ObjectBuilder = std.json.object()
+                example.push("type", sval("dsl"))
+                example.push("patch", sval(jstr(p, "name")))
+                let co: std.json.ObjectBuilder = std.json.object()
+                co.push("kind", sval(jstr(p, "kind")))
+                co.push("example", example.finish())
+                candidates.push(co.finish())
+                candidate_scores.push(sc)
+            }
+        }
+        for i in 0..stock_ranked.0.len() {
+            let d: std.json.Value = stock_ranked.0.get_cloned(i) ?? .Null
+            let sc: u64 = stock_ranked.1.get_cloned(i) ?? 0
+            let ty: str = jstr(d, "type")
+            if sc > 0 && ty != "stock.sampler" && ty != "stock.multisampler" {
+                let example: std.json.ObjectBuilder = std.json.object()
+                example.push("type", sval(ty))
+                let co: std.json.ObjectBuilder = std.json.object()
+                co.push("kind", sval(jstr(d, "kind")))
+                co.push("example", example.finish())
+                candidates.push(co.finish())
+                candidate_scores.push(sc)
+            }
+        }
+        for i in 0..preset_ranked.0.len() {
+            let p: std.json.Value = preset_ranked.0.get_cloned(i) ?? .Null
+            let sc: u64 = preset_ranked.1.get_cloned(i) ?? 0
+            if sc > 0 {
+                let example: std.json.ObjectBuilder = std.json.object()
+                example.push("type", sval("stock.multisampler"))
+                example.push("preset", sval(jstr(p, "id")))
+                let co: std.json.ObjectBuilder = std.json.object()
+                co.push("kind", sval(multisampler_kind))
+                co.push("example", example.finish())
+                candidates.push(co.finish())
+                candidate_scores.push(sc)
+            }
+        }
+    }
+    let sorted_candidates = if q.len() > 0 { sort_scores_desc(candidates, candidate_scores) } else { (candidates, candidate_scores) }
+    let have_example: bool = sorted_candidates.0.len() > 0
+    let example: std.json.Value = if have_example { jget(sorted_candidates.0.get_cloned(0) ?? .Null, "example") } else { .Null }
+    let example_kind: str = if have_example { jstr(sorted_candidates.0.get_cloned(0) ?? .Null, "kind") } else { "" }
+    let percussion: bool = is_percussion(q)
+    let example_preset: str = jstr(example, "preset")
+    let example_type: str = jstr(example, "type")
+    let use_notes: bool = have_example && example_kind == "instrument" &&
+        (percussion || (has_key(example, "preset") && example_preset == "stock.kit") || example_type == "stock.drum")
+    let mut_pitch: u64 = 36
+    if q.contains("snare") {
+        mut_pitch = 38
+    } else if q.contains("hat") || q.contains("cymbal") {
+        mut_pitch = 42
+    }
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("query", sval(q))
+    let builtins: std.json.ObjectBuilder = std.json.object()
+    builtins.push("patches", list_value(patches_out))
+    builtins.push("presets", list_value(presets_out))
+    builtins.push("stock", list_value(stock_out))
+    out.push("builtins", builtins.finish())
+    if have_example {
+        let probe: std.json.ObjectBuilder = std.json.object()
+        if current {
+            probe.push("session", sval(session))
+            probe.push("revision", sval(revision))
+        }
+        let chain_item: std.json.ObjectBuilder = std.json.object()
+        chain_item.push("id", sval("test"))
+        match example {
+            .Object { keys, values } => {
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    chain_item.push(keys.get(i).clone(), values.get(i).clone())
+                }
+            },
+            _ => {}
+        }
+        chain_item.push("params", empty_object())
+        let chain: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        chain.push(chain_item.finish())
+        probe.push("chain", .List { items: chain })
+        if use_notes {
+            let note: std.json.ObjectBuilder = std.json.object()
+            note.push("id", sval("hit"))
+            note.push("at", uval(0))
+            note.push("duration", uval(240))
+            note.push("pitch", uval(mut_pitch))
+            note.push("velocity", uval(100))
+            let notes: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            notes.push(note.finish())
+            probe.push("notes", .List { items: notes })
+        }
+        probe.push("textOnly", bval(true))
+        out.push("probe", probe.finish())
+    }
+    if !current {
+        out.push("project", .Null)
+    } else {
+        let proj: std.json.ObjectBuilder = std.json.object()
+        proj.push("session", sval(session))
+        proj.push("revision", sval(revision))
+        let sfz_slice: Vec<std.json.Value> = empty_slice(mappings, 32)
+        proj.push("sfz", list_value(sfz_slice))
+        proj.push("sfzCount", uval(mappings.len()))
+        proj.push("audioAssets", uval(audio_assets))
+        proj.push("locks", list_value(locks))
+        out.push("project", proj.finish())
+    }
+    let packs: std.json.ObjectBuilder = std.json.object()
+    let registry_slice: Vec<std.json.Value> = empty_slice(registry_ranked.0, 32)
+    let installed_slice: Vec<std.json.Value> = empty_slice(installed_items, 32)
+    packs.push("registry", list_value(registry_slice))
+    packs.push("matchingVersions", uval(registry_ranked.0.len()))
+    packs.push("installed", list_value(installed_slice))
+    packs.push("installedCount", uval(installed_items.len()))
+    packs.push("check", sval("Registry offers, local cache pointers and project locks are separate. Verify locks with ensure and test the instrument with probe."))
+    out.push("packs", packs.finish())
+    let plugins: std.json.ObjectBuilder = std.json.object()
+    match inventory_hosts {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                plugins.push(keys.get(i).clone(), values.get(i).clone())
+            }
+        },
+        _ => {}
+    }
+    plugins.push("matches", uval(plugin_ranked.0.len()))
+    let plugin_slice: Vec<std.json.Value> = empty_slice(plugin_ranked.0, 32)
+    plugins.push("entries", list_value(plugin_slice))
+    plugins.push("check", sval("Discovery does not execute plugins. Use plugins.list for paging and probe to confirm processing."))
+    out.push("plugins", plugins.finish())
+    let formats: std.json.ObjectBuilder = std.json.object()
+    formats.push("sfz", sval("stock.multisampler: select exactly one top-level preset, sfz, asset or pack. Use local import for a .sfz plus its samples."))
+    formats.push("sf2", sval("Local CLI: soundfont-list then soundfont-import to convert one preset to an SFZ asset."))
+    formats.push("sf3", sval("Same import path; compressed samples require FFmpeg."))
+    out.push("formats", formats.finish())
+    let tools: std.json.ObjectBuilder = std.json.object()
+    let sampling: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    sampling.push(sval("sfz.import"))
+    sampling.push(sval("samples"))
+    sampling.push(sval("generate"))
+    sampling.push(sval("install"))
+    sampling.push(sval("ensure"))
+    tools.push("sampling", .List { items: sampling })
+    let instruments: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    instruments.push(sval("dsl"))
+    instruments.push(sval("lab"))
+    instruments.push(sval("generate"))
+    instruments.push(sval("device"))
+    instruments.push(sval("patches"))
+    instruments.push(sval("packages"))
+    instruments.push(sval("samples"))
+    instruments.push(sval("preset.list"))
+    instruments.push(sval("probe"))
+    tools.push("instruments", .List { items: instruments })
+    let mixing: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    mixing.push(sval("mix"))
+    mixing.push(sval("phase"))
+    mixing.push(sval("masking"))
+    mixing.push(sval("contribution"))
+    mixing.push(sval("translation"))
+    tools.push("mixing", .List { items: mixing })
+    let mastering: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    mastering.push(sval("master"))
+    mastering.push(sval("bounce"))
+    mastering.push(sval("review"))
+    mastering.push(sval("verify"))
+    mastering.push(sval("deliver"))
+    tools.push("mastering", .List { items: mastering })
+    out.push("tools", tools.finish())
+    let next: str = if current {
+        "Author or adapt a brief-specific dsl voice and probe it first; use guide design and guide instruments for starter examples. Use stock FX for mix/master."
+    } else {
+        "Create or select a session and supply its session ID to probe a designed dsl voice. Use guide design and guide instruments for starter examples."
+    }
+    out.push("next", sval(next))
+    .Ok(out.finish())
+}
+
+pub fn lab(availability: std.json.Value) -> std.json.Value {
+    let readiness: std.json.Value = if availability.is_object() && has_key(availability, "plugins") {
+        jget(availability, "plugins")
+    } else {
+        availability
+    }
+    let hosts: std.json.Value = match readiness_hosts(readiness) {
+        .Ok(v) => v,
+        .Err(_) => match readiness_hosts(.Null) {
+            .Ok(v) => v,
+            .Err(_) => .Null,
+        },
+    }
+    let installed: std.json.Value = if has_key(hosts, "installed") { jget(hosts, "installed") } else { default_installed() }
+    let clap: bool = jbool_or(installed, "clap", false)
+    let vst3: bool = jbool_or(installed, "vst3", false)
+    let plugins: std.json.ObjectBuilder = std.json.object()
+    match hosts {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                plugins.push(keys.get(i).clone(), values.get(i).clone())
+            }
+        },
+        _ => {}
+    }
+    plugins.push("host", sval("CLAP+VST3"))
+    let detection: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if !clap { detection.push(sval("CLAP")) }
+    if !vst3 { detection.push(sval("VST3")) }
+    detection.push(sval("LV2"))
+    plugins.push("detectionOnly", .List { items: detection })
+    plugins.push("nativeHostInstalled", bval(clap || vst3))
+    let plugin_tools: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    plugin_tools.push(sval("plugins.scan"))
+    plugin_tools.push(sval("plugins.list"))
+    plugin_tools.push(sval("plugins.describe"))
+    plugin_tools.push(sval("plugins.state"))
+    plugin_tools.push(sval("freeze"))
+    plugin_tools.push(sval("thaw"))
+    plugins.push("tools", .List { items: plugin_tools })
+    let devices_raw: std.json.Value = match catalog.query("device", empty_object()) {
+        .Ok(v) => v,
+        .Err(_) => .Null,
+    }
+    let device_list: Vec<std.json.Value> = items_of(devices_raw)
+    let device_types: Vec<std.json.Value> = []
+    for i in 0..device_list.len() {
+        device_types.push(sval(jstr(device_list.get_cloned(i) ?? .Null, "type")))
+    }
+    let block_cache: std.json.Value = if availability.is_object() && has_key(availability, "blockCache") {
+        jget(availability, "blockCache")
+    } else if readiness.is_object() && has_key(readiness, "blockCache") {
+        jget(readiness, "blockCache")
+    } else {
+        .Null
+    }
+    let next_list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    next_list.push(sval("capabilities"))
+    next_list.push(sval("device"))
+    next_list.push(sval("patches"))
+    next_list.push(sval("packages"))
+    next_list.push(sval("dsl"))
+    next_list.push(sval("probe"))
+    next_list.push(sval("script"))
+    next_list.push(sval("layers"))
+    next_list.push(sval("mix"))
+    next_list.push(sval("contribution"))
+    next_list.push(sval("review"))
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("modeling", parse_const(MODELING_JSON))
+    out.push("music", jget(catalog.describe(), "music"))
+    out.push("devices", list_value(device_types))
+    out.push("plugins", plugins.finish())
+    out.push("blockCache", block_cache)
+    out.push("next", .List { items: next_list })
+    out.finish()
+}

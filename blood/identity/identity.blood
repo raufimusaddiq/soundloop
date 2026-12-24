@@ -1,0 +1,763 @@
+namespace identity;
+
+pub fn canonical(value: std.json.Value) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_canonical(value, mut out)
+    out.to_str() ?? ""
+}
+
+pub fn digest(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+pub fn hash(value: std.json.Value) -> str {
+    let text: str = canonical(value)
+    digest(text)
+}
+
+pub fn revision(parent: Option<str>, object_id: str) -> str {
+    let keys: buf<str> = std.buf.new<str>()
+    keys.push("parent")
+    keys.push("score")
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match parent {
+        .Some(p) => values.push(.Str { value: p.clone() }),
+        .None => values.push(.Null),
+    }
+    values.push(.Str { value: object_id.clone() })
+    let text: str = canonical(.Object { keys: move keys, values: move values })
+    digest(text)
+}
+
+priv fn write_canonical(v: std.json.Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => write_number(value.text, mut out),
+        .Str { value } => write_string(value, mut out),
+        .List { items } => {
+            out.push_byte('[')
+            let n: u64 = items.len()
+            for i in 0..n {
+                if i > 0 { out.push_byte(',') }
+                write_canonical(items.get(i), mut out)
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            out.push_byte('{')
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let sorted = for i in 1..n {
+                if !key_less(keys.get(i - 1), keys.get(i)) { break false }
+            } else {
+                true
+            }
+            if sorted {
+                for i in 0..n {
+                    if i > 0 { out.push_byte(',') }
+                    write_string(keys.get(i), mut out)
+                    out.push_byte(':')
+                    write_canonical(values.get(i), mut out)
+                }
+                out.push_byte('}')
+                return
+            }
+            let last: Map<str, u64> = Map.new<str, u64>()
+            for i in 0..n {
+                last.insert(keys.get(i).clone(), i)
+            }
+            let order: Vec<u64> = Vec.with_capacity<u64>(n)
+            for i in 0..n {
+                if (last.lookup(keys.get(i)) ?? n) == i { order.push(i) }
+            }
+            let m: u64 = order.len()
+            let ord: [u64] = order.slice_mut(0, m)
+            for i in 1..m {
+                let cur: u64 = ord[i]
+                let k: str = keys.get(cur)
+                let j: u64 = i
+                while j > 0 && key_less(k, keys.get(ord[j - 1])) {
+                    ord[j] = ord[j - 1]
+                    j -= 1
+                }
+                ord[j] = cur
+            }
+            for i in 0..m {
+                if i > 0 { out.push_byte(',') }
+                let idx: u64 = order[i]
+                write_string(keys.get(idx), mut out)
+                out.push_byte(':')
+                write_canonical(values.get(idx), mut out)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn write_string(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    for i in 0..s.len {
+        let c: u8 = s.byte(i)
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == 0x08u8 {
+            out.push_str("\\b")
+        } else if c == 0x09u8 {
+            out.push_str("\\t")
+        } else if c == 0x0au8 {
+            out.push_str("\\n")
+        } else if c == 0x0cu8 {
+            out.push_str("\\f")
+        } else if c == 0x0du8 {
+            out.push_str("\\r")
+        } else if c < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(std.enc.hex_digit_lower(c.to_u64() >> 4))
+            out.push_byte(std.enc.hex_digit_lower(c.to_u64() & 15))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn format_number(text: str) -> str {
+    let x: f64 = std.num.parse_f64(text) ?? (0.0f64 / 0.0f64)
+    if !std.f64.is_finite(x) { return "null" }
+    if (x.to_bits() & 0x7fff_ffff_ffff_ffffu64) == 0 { return "0" }
+    let buf: [u8; 64] = [0u8; 64]
+    let at: u64 = 0
+    std.json.put_f64(mut buf, mut at, x)
+    let s: str = std.text.from_utf8_slice(buf[0..at]) ?? "null"
+    layout_shortest(s)
+}
+
+priv fn layout_shortest(s: str) -> str {
+    let n: u64 = s.len
+    let raw: [u8; 64] = [0u8; 64]
+    let digits: u64 = 0
+    let frac: u64 = 0
+    let dot: bool = false
+    let negative: bool = false
+    let i: u64 = 0
+    if i < n && s.byte(i) == '-' {
+        negative = true
+        i += 1
+    }
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c == 'e' || c == 'E' { i += 1; break }
+        if c == '.' { dot = true; i += 1; continue }
+        raw[digits] = c
+        digits += 1
+        if dot { frac += 1 }
+        i += 1
+    }
+    let exp: i64 = 0
+    if i < n {
+        let esign: i64 = 1
+        if s.byte(i) == '-' { esign = -1i64; i += 1 }
+        else if s.byte(i) == '+' { i += 1 }
+        let ev: i64 = 0
+        while i < n {
+            ev = ev * 10i64 + (s.byte(i) - '0').to_i64()
+            i += 1
+        }
+        exp = esign * ev
+    }
+    let point: i64 = digits.to_i64() - frac.to_i64() + exp
+    let lead: u64 = 0
+    while lead < digits && raw[lead] == '0' { lead += 1 }
+    if lead == digits { return "0" }
+    point -= lead.to_i64()
+    let mut_end: u64 = digits
+    while mut_end > lead + 1 && raw[mut_end - 1] == '0' { mut_end -= 1 }
+    let k: u64 = mut_end - lead
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if negative { out.push_byte('-') }
+    if k.to_i64() <= point && point <= 21i64 {
+        for j in 0..k { out.push_byte(raw[lead + j]) }
+        for _ in 0..(point - k.to_i64()).to_u64() { out.push_byte('0') }
+    } else if 0i64 < point && point <= 21i64 {
+        let p: u64 = point.to_u64()
+        for j in 0..p { out.push_byte(raw[lead + j]) }
+        out.push_byte('.')
+        for j in p..k { out.push_byte(raw[lead + j]) }
+    } else if -6i64 < point && point <= 0i64 {
+        out.push_str("0.")
+        for _ in 0..(-point).to_u64() { out.push_byte('0') }
+        for j in 0..k { out.push_byte(raw[lead + j]) }
+    } else {
+        out.push_byte(raw[lead])
+        if k > 1 {
+            out.push_byte('.')
+            for j in 1..k { out.push_byte(raw[lead + j]) }
+        }
+        let e: i64 = point - 1i64
+        out.push_byte('e')
+        if e >= 0i64 {
+            out.push_byte('+')
+            out.push_u64(e.to_u64())
+        } else {
+            out.push_byte('-')
+            out.push_u64((-e).to_u64())
+        }
+    }
+    out.to_str() ?? "null"
+}
+
+priv fn plain_bytes(s: str) -> bool {
+    for i in 0..s.len {
+        if s.byte(i) >= 0xeeu8 { return false }
+    }
+    true
+}
+
+priv fn short_integer(text: str) -> bool {
+    let n: u64 = text.len
+    if n == 0 || n > 16 { return false }
+    let start: u64 = if text.byte(0) == '-' { 1 } else { 0 }
+    let digits: u64 = n - start
+    if digits == 0 || digits > 15 { return false }
+    if text.byte(start) == '0' && (digits > 1 || start == 1) { return false }
+    for i in start..n {
+        let b: u8 = text.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn write_number(text: str, mut out: std.bytes.Bytes) {
+    if short_integer(text) {
+        out.push_str(text)
+    } else {
+        out.push_str(format_number(text))
+    }
+}
+
+priv fn key_less(a: str, b: str) -> bool {
+    let ia: Option<u64> = raw_array_index_key(a)
+    let ib: Option<u64> = raw_array_index_key(b)
+    match ia {
+        .Some(x) => match ib {
+            .Some(y) => return x < y,
+            .None => return true,
+        },
+        .None => if ib is .Some(_) { return false },
+    }
+    if plain_bytes(a) && plain_bytes(b) { return a < b }
+    let ua: Vec<u16> = utf16_units(a)
+    let ub: Vec<u16> = utf16_units(b)
+    let n: u64 = std.num.min<u64>(ua.len(), ub.len())
+    for i in 0..n {
+        let x: u16 = ua[i]
+        let y: u16 = ub[i]
+        if x < y { return true }
+        if x > y { return false }
+    }
+    ua.len() < ub.len()
+}
+
+priv fn utf16_units(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new<u16>()
+    let n: u64 = s.len
+    let i: u64 = 0
+    while i < n {
+        let c0: u8 = s.byte(i)
+        let cp: u32 = 0
+        let step: u64 = 1
+        if c0 < 0x80u8 {
+            cp = c0.to_u32()
+        } else if c0 < 0xe0u8 {
+            cp = ((c0 & 0x1fu8).to_u32() << 6) | (s.byte(i + 1) & 0x3fu8).to_u32()
+            step = 2
+        } else if c0 < 0xf0u8 {
+            cp = ((c0 & 0x0fu8).to_u32() << 12) | ((s.byte(i + 1) & 0x3fu8).to_u32() << 6) | (s.byte(i + 2) & 0x3fu8).to_u32()
+            step = 3
+        } else {
+            cp = ((c0 & 0x07u8).to_u32() << 18) | ((s.byte(i + 1) & 0x3fu8).to_u32() << 12) | ((s.byte(i + 2) & 0x3fu8).to_u32() << 6) | (s.byte(i + 3) & 0x3fu8).to_u32()
+            step = 4
+        }
+        if cp <= 0xffffu32 {
+            out.push(cp.to_u16())
+        } else {
+            let v: u32 = cp - 0x10000u32
+            out.push((0xd800u32 + (v >> 10)).to_u16())
+            out.push((0xdc00u32 + (v & 0x3ffu32)).to_u16())
+        }
+        i += step
+    }
+    out
+}
+
+priv const RAW_MAX_DEPTH: u64 = 256u64
+
+priv struct RawCursor {
+    src: str,
+    at: u64,
+    depth: u64,
+}
+
+priv struct RawEntry {
+    key: str,
+    val: str,
+    ord: str,
+}
+
+pub fn canonical_text(text: str) -> Result<str, str> {
+    let c: RawCursor = RawCursor { src: text.clone(), at: 0, depth: 0 }
+    raw_skip_ws(mut c)
+    if c.at >= c.src.len { return .Err("invalid JSON: empty input") }
+    let out: str = raw_parse_value(mut c)?
+    raw_skip_ws(mut c)
+    if c.at != c.src.len { return .Err("invalid JSON: trailing data") }
+    .Ok(out)
+}
+
+priv fn raw_skip_ws(mut c: RawCursor) {
+    while c.at < c.src.len {
+        let b: u8 = c.src.byte(c.at)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            c.at += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn raw_finish(move out: std.bytes.Bytes) -> Result<str, str> {
+    let text: str = try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid JSON: invalid string"),
+    }
+    .Ok(text)
+}
+
+priv fn raw_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn raw_parse_value(mut c: RawCursor) -> Result<str, str> {
+    raw_skip_ws(mut c)
+    if c.at >= c.src.len { return .Err("invalid JSON: unexpected end") }
+    let b: u8 = c.src.byte(c.at)
+    if b == '{' || b == '[' {
+        if c.depth >= RAW_MAX_DEPTH { return .Err("invalid JSON: nesting too deep") }
+        c.depth += 1
+        let r: Result<str, str> = if b == '{' { raw_parse_object(mut c) } else { raw_parse_array(mut c) }
+        c.depth -= 1
+        return r
+    }
+    if b == '"' { return raw_parse_string(mut c) }
+    if b == '-' || raw_is_digit(b) { return raw_parse_number(mut c) }
+    if b == 't' {
+        if c.at + 4 <= c.src.len && std.text.matches_at(c.src, c.at, "true") {
+            c.at += 4
+            return .Ok("true")
+        }
+        return .Err("invalid JSON: bad literal")
+    }
+    if b == 'f' {
+        if c.at + 5 <= c.src.len && std.text.matches_at(c.src, c.at, "false") {
+            c.at += 5
+            return .Ok("false")
+        }
+        return .Err("invalid JSON: bad literal")
+    }
+    if b == 'n' {
+        if c.at + 4 <= c.src.len && std.text.matches_at(c.src, c.at, "null") {
+            c.at += 4
+            return .Ok("null")
+        }
+        return .Err("invalid JSON: bad literal")
+    }
+    .Err("invalid JSON: unexpected character")
+}
+
+priv fn raw_parse_array(mut c: RawCursor) -> Result<str, str> {
+    c.at += 1
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('[')
+    raw_skip_ws(mut c)
+    if c.at < c.src.len && c.src.byte(c.at) == ']' {
+        c.at += 1
+        out.push_byte(']')
+        return raw_finish(move out)
+    }
+    loop {
+        let item: str = raw_parse_value(mut c)?
+        out.push_str(item)
+        raw_skip_ws(mut c)
+        if c.at >= c.src.len { return .Err("invalid JSON: unclosed array") }
+        let b: u8 = c.src.byte(c.at)
+        if b == ',' {
+            c.at += 1
+            raw_skip_ws(mut c)
+            continue
+        }
+        if b == ']' {
+            c.at += 1
+            out.push_byte(']')
+            break
+        }
+        return .Err("invalid JSON: expected ',' or ']'")
+    }
+    raw_finish(move out)
+}
+
+priv fn raw_parse_object(mut c: RawCursor) -> Result<str, str> {
+    c.at += 1
+    let map: Map<str, str> = Map.new<str, str>()
+    raw_skip_ws(mut c)
+    if c.at >= c.src.len { return .Err("invalid JSON: unclosed object") }
+    if c.src.byte(c.at) == '}' {
+        c.at += 1
+        return .Ok("{}")
+    }
+    loop {
+        if c.at >= c.src.len || c.src.byte(c.at) != '"' {
+            return .Err("invalid JSON: expected object key")
+        }
+        let key: str = raw_parse_string(mut c)?
+        raw_skip_ws(mut c)
+        if c.at >= c.src.len || c.src.byte(c.at) != ':' {
+            return .Err("invalid JSON: expected ':'")
+        }
+        c.at += 1
+        let val: str = raw_parse_value(mut c)?
+        map.insert(key, val)
+        raw_skip_ws(mut c)
+        if c.at >= c.src.len { return .Err("invalid JSON: unclosed object") }
+        let b: u8 = c.src.byte(c.at)
+        if b == ',' {
+            c.at += 1
+            raw_skip_ws(mut c)
+            continue
+        }
+        if b == '}' {
+            c.at += 1
+            break
+        }
+        return .Err("invalid JSON: expected ',' or '}'")
+    }
+    let pairs: Vec<(str, str)> = map.into_entries()
+    let items: Vec<RawEntry> = Vec.with_capacity<RawEntry>(pairs.len())
+    for pair in move pairs {
+        let (key, val): (str, str) = pair
+        let ord: str = raw_key_ord(key)
+        items.push(RawEntry { key: key, val: val, ord: ord })
+    }
+    items.sort_by(|a: RawEntry, b: RawEntry| -> std.Ordering {
+        std.Ord.cmp(a.ord, b.ord)
+    })
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(items[i].key)
+        out.push_byte(':')
+        out.push_str(items[i].val)
+    }
+    out.push_byte('}')
+    raw_finish(move out)
+}
+
+priv fn raw_parse_string(mut c: RawCursor) -> Result<str, str> {
+    let s: str = c.src
+    let n: u64 = s.len
+    c.at += 1
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('"')
+    loop {
+        if c.at >= n { return .Err("invalid JSON: unclosed string") }
+        let b: u8 = s.byte(c.at)
+        if b == '"' {
+            c.at += 1
+            out.push_byte('"')
+            break
+        }
+        if b == '\\' {
+            c.at += 1
+            if c.at >= n { return .Err("invalid JSON: incomplete escape") }
+            let e: u8 = s.byte(c.at)
+            c.at += 1
+            if e == '"' { out.push_str("\\\"") }
+            else if e == '\\' { out.push_str("\\\\") }
+            else if e == '/' { out.push_byte('/') }
+            else if e == 'b' { out.push_str("\\b") }
+            else if e == 'f' { out.push_str("\\f") }
+            else if e == 'n' { out.push_str("\\n") }
+            else if e == 'r' { out.push_str("\\r") }
+            else if e == 't' { out.push_str("\\t") }
+            else if e == 'u' {
+                let hi: u32 = raw_hex4(s, c.at)?
+                c.at += 4
+                if hi >= 0xd800u32 && hi <= 0xdbffu32 {
+                    if c.at + 6 <= n && s.byte(c.at) == '\\' && s.byte(c.at + 1) == 'u' {
+                        let lo: u32 = raw_hex4(s, c.at + 2)?
+                        if lo >= 0xdc00u32 && lo <= 0xdfffu32 {
+                            let cp: u32 = 0x10000u32 + ((hi - 0xd800u32) << 10) + (lo - 0xdc00u32)
+                            out.push_scalar(cp)
+                            c.at += 6
+                            continue
+                        }
+                    }
+                    raw_push_u16_escape(mut out, hi.to_u16())
+                } else if hi >= 0xdc00u32 && hi <= 0xdfffu32 {
+                    raw_push_u16_escape(mut out, hi.to_u16())
+                } else {
+                    raw_push_json_cp(mut out, hi)
+                }
+            } else {
+                return .Err("invalid JSON: bad escape")
+            }
+            continue
+        }
+        if b < 0x20u8 { return .Err("invalid JSON: control character in string") }
+        if b < 0x80u8 {
+            out.push_byte(b)
+            c.at += 1
+            continue
+        }
+        let step: u64 = 0
+        let cp: u32 = 0
+        if (b & 0xe0u8) == 0xc0u8 {
+            step = 2
+            if c.at + 2 > n { return .Err("invalid JSON: truncated UTF-8") }
+            let b1: u8 = s.byte(c.at + 1)
+            if (b1 & 0xc0u8) != 0x80u8 { return .Err("invalid JSON: invalid UTF-8") }
+            cp = ((b & 0x1fu8).to_u32() << 6) | (b1 & 0x3fu8).to_u32()
+            if cp < 0x80u32 { return .Err("invalid JSON: invalid UTF-8") }
+        } else if (b & 0xf0u8) == 0xe0u8 {
+            step = 3
+            if c.at + 3 > n { return .Err("invalid JSON: truncated UTF-8") }
+            let b1: u8 = s.byte(c.at + 1)
+            let b2: u8 = s.byte(c.at + 2)
+            if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 {
+                return .Err("invalid JSON: invalid UTF-8")
+            }
+            cp = ((b & 0x0fu8).to_u32() << 12) | ((b1 & 0x3fu8).to_u32() << 6) | (b2 & 0x3fu8).to_u32()
+            if cp < 0x800u32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) {
+                return .Err("invalid JSON: invalid UTF-8")
+            }
+        } else if (b & 0xf8u8) == 0xf0u8 {
+            step = 4
+            if c.at + 4 > n { return .Err("invalid JSON: truncated UTF-8") }
+            let b1: u8 = s.byte(c.at + 1)
+            let b2: u8 = s.byte(c.at + 2)
+            let b3: u8 = s.byte(c.at + 3)
+            if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 || (b3 & 0xc0u8) != 0x80u8 {
+                return .Err("invalid JSON: invalid UTF-8")
+            }
+            cp = ((b & 0x07u8).to_u32() << 18) | ((b1 & 0x3fu8).to_u32() << 12) | ((b2 & 0x3fu8).to_u32() << 6) | (b3 & 0x3fu8).to_u32()
+            if cp < 0x10000u32 || cp > 0x10ffffu32 { return .Err("invalid JSON: invalid UTF-8") }
+        } else {
+            return .Err("invalid JSON: invalid UTF-8")
+        }
+        out.push_scalar(cp)
+        c.at += step
+    }
+    raw_finish(move out)
+}
+
+priv fn raw_hex_nibble(b: u8) -> Result<u32, str> {
+    if b >= '0' && b <= '9' { return .Ok((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Ok((b - 'a' + 10u8).to_u32()) }
+    if b >= 'A' && b <= 'F' { return .Ok((b - 'A' + 10u8).to_u32()) }
+    .Err("invalid JSON: bad unicode escape")
+}
+
+priv fn raw_hex4(s: str, at: u64) -> Result<u32, str> {
+    if at > s.len || s.len - at < 4 { return .Err("invalid JSON: truncated unicode escape") }
+    let v: u32 = 0
+    for i in 0..4 {
+        let d: u32 = raw_hex_nibble(s.byte(at + i))?
+        v = (v << 4) | d
+    }
+    .Ok(v)
+}
+
+priv fn raw_push_u16_escape(mut out: std.bytes.Bytes, u: u16) {
+    out.push_str("\\u")
+    let v: u32 = u.to_u32()
+    out.push_byte(std.enc.hex_digit_lower((v >> 12).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower((v >> 8).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower((v >> 4).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower(v.to_u64()))
+}
+
+priv fn raw_push_json_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp >= 0xd800u32 && cp <= 0xdfffu32 {
+        raw_push_u16_escape(mut out, cp.to_u16())
+    } else if cp == 0x22u32 { out.push_str("\\\"") }
+    else if cp == 0x5cu32 { out.push_str("\\\\") }
+    else if cp == 0x08u32 { out.push_str("\\b") }
+    else if cp == 0x09u32 { out.push_str("\\t") }
+    else if cp == 0x0au32 { out.push_str("\\n") }
+    else if cp == 0x0cu32 { out.push_str("\\f") }
+    else if cp == 0x0du32 { out.push_str("\\r") }
+    else if cp < 0x20u32 {
+        out.push_str("\\u00")
+        out.push_byte(std.enc.hex_digit_lower((cp >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower(cp.to_u64()))
+    } else {
+        let _ = out.push_scalar(cp)
+    }
+}
+
+priv fn raw_parse_number(mut c: RawCursor) -> Result<str, str> {
+    let s: str = c.src
+    let n: u64 = s.len
+    let start: u64 = c.at
+    let i: u64 = start
+    if i < n && s.byte(i) == '-' { i += 1 }
+    if i >= n || !raw_is_digit(s.byte(i)) { return .Err("invalid JSON: bad number") }
+    if s.byte(i) == '0' {
+        i += 1
+    } else {
+        while i < n && raw_is_digit(s.byte(i)) { i += 1 }
+    }
+    if i < n && s.byte(i) == '.' {
+        i += 1
+        let f: u64 = i
+        while i < n && raw_is_digit(s.byte(i)) { i += 1 }
+        if i == f { return .Err("invalid JSON: bad number") }
+    }
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < n && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        let e: u64 = i
+        while i < n && raw_is_digit(s.byte(i)) { i += 1 }
+        if i == e { return .Err("invalid JSON: bad number") }
+    }
+    c.at = i
+    .Ok(format_number(s[start..i]))
+}
+
+priv fn raw_array_index_key(k: str) -> Option<u64> {
+    let n: u64 = k.len
+    if n == 0 || n > 10 { return .None }
+    if n > 1 && k.byte(0) == '0' { return .None }
+    let v: u64 = 0
+    for i in 0..n {
+        let b: u8 = k.byte(i)
+        if b < '0' || b > '9' { return .None }
+        v = v * 10 + (b - '0').to_u64()
+    }
+    if v > 4294967294u64 { return .None }
+    .Some(v)
+}
+
+priv fn raw_array_index_encoded(k: str) -> Option<u64> {
+    let n: u64 = k.len
+    if n < 3 || n > 12 { return .None }
+    if k.byte(0) != '"' || k.byte(n - 1) != '"' { return .None }
+    let digits: u64 = n - 2
+    if digits > 1 && k.byte(1) == '0' { return .None }
+    let v: u64 = 0
+    for i in 0..digits {
+        let b: u8 = k.byte(i + 1)
+        if b < '0' || b > '9' { return .None }
+        v = v * 10 + (b - '0').to_u64()
+    }
+    if v > 4294967294u64 { return .None }
+    .Some(v)
+}
+
+priv fn raw_key_ord(key: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    match raw_array_index_encoded(key) {
+        .Some(v) => {
+            out.push_byte('0')
+            let div: u64 = 1_000_000_000u64
+            while div > 0 {
+                out.push_byte((48u64 + (v / div) % 10u64).to_u8())
+                div /= 10
+            }
+        },
+        .None => {
+            out.push_byte('1')
+            raw_append_utf16_hex(key, mut out)
+        },
+    }
+    out.into_str() ?? ""
+}
+
+priv fn raw_hex4_canonical(s: str, at: u64) -> u32 {
+    let v: u32 = 0
+    for i in 0..4 {
+        let b: u8 = s.byte(at + i)
+        let d: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() }
+            else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_u32() }
+            else { 0u32 }
+        v = (v << 4) | d
+    }
+    v
+}
+
+priv fn raw_push_hex4(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(std.enc.hex_digit_lower((v >> 12).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower((v >> 8).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower((v >> 4).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower(v.to_u64()))
+}
+
+priv fn raw_append_utf16_hex(key: str, mut out: std.bytes.Bytes) {
+    let i: u64 = 1
+    let end: u64 = key.len - 1
+    while i < end {
+        let b: u8 = key.byte(i)
+        if b == '\\' {
+            let e: u8 = key.byte(i + 1)
+            if e == 'u' {
+                let v: u32 = raw_hex4_canonical(key, i + 2)
+                raw_push_hex4(mut out, v)
+                i += 6
+            } else {
+                let v: u32 = if e == 'b' { 8u32 }
+                    else if e == 'f' { 12u32 }
+                    else if e == 'n' { 10u32 }
+                    else if e == 'r' { 13u32 }
+                    else if e == 't' { 9u32 }
+                    else if e == '"' { 34u32 }
+                    else if e == '\\' { 92u32 }
+                    else if e == '/' { 47u32 }
+                    else { 0u32 }
+                raw_push_hex4(mut out, v)
+                i += 2
+            }
+        } else if b < 0x80u8 {
+            raw_push_hex4(mut out, b.to_u32())
+            i += 1
+        } else {
+            let step: u64 = 0
+            let cp: u32 = 0
+            if (b & 0xe0u8) == 0xc0u8 {
+                step = 2
+                let b1: u8 = key.byte(i + 1)
+                cp = ((b & 0x1fu8).to_u32() << 6) | (b1 & 0x3fu8).to_u32()
+            } else if (b & 0xf0u8) == 0xe0u8 {
+                step = 3
+                let b1: u8 = key.byte(i + 1)
+                let b2: u8 = key.byte(i + 2)
+                cp = ((b & 0x0fu8).to_u32() << 12) | ((b1 & 0x3fu8).to_u32() << 6) | (b2 & 0x3fu8).to_u32()
+            } else {
+                step = 4
+                let b1: u8 = key.byte(i + 1)
+                let b2: u8 = key.byte(i + 2)
+                let b3: u8 = key.byte(i + 3)
+                cp = ((b & 0x07u8).to_u32() << 18) | ((b1 & 0x3fu8).to_u32() << 12) | ((b2 & 0x3fu8).to_u32() << 6) | (b3 & 0x3fu8).to_u32()
+            }
+            if cp <= 0xffffu32 {
+                raw_push_hex4(mut out, cp)
+            } else {
+                let q: u32 = cp - 0x10000u32
+                raw_push_hex4(mut out, 0xd800u32 + (q >> 10))
+                raw_push_hex4(mut out, 0xdc00u32 + (q & 0x3ffu32))
+            }
+            i += step
+        }
+    }
+}

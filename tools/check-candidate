@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tools/build-blood
+export SOUNDLOOP_BIN="$PWD/artifacts/soundloop-blood"
+[[ -x "$SOUNDLOOP_BIN" && ! -L "$SOUNDLOOP_BIN" ]]
+export BLOOD_NO_VERDICT_CACHE=1
+digest=$(sha256sum "$SOUNDLOOP_BIN")
+echo "$digest"
+[[ $(PATH= "$SOUNDLOOP_BIN" --build-info) == "{\"engine\":\"blood\",\"toolchain\":\"$(tools/release-versions blood)\"}" ]]
+[[ $(PATH= "$SOUNDLOOP_BIN" --version) == "soundloop $(tools/release-versions app)" ]]
+for host in clap-host vst3-host; do
+  [[ -x "$(dirname "$SOUNDLOOP_BIN")/$host" && ! -L "$(dirname "$SOUNDLOOP_BIN")/$host" ]]
+done
+empty_home=$(mktemp -d "$PWD/artifacts/candidate-home.XXXXXXXX")
+empty_roots=$(mktemp -d "$PWD/artifacts/candidate-roots.XXXXXXXX")
+trap 'rm -rf -- "$empty_home" "$empty_roots"' EXIT
+[[ $(SOUNDLOOP_HOME="$empty_home" SOUNDLOOP_PLUGIN_PATH="$empty_roots" PATH= "$SOUNDLOOP_BIN" plugins.scan '{}' | grep -c '"total":0') == 1 ]]
+rm -rf -- "$empty_home" "$empty_roots"
+trap - EXIT
+(cd tools/acceptance && blood test --engine native && blood check && blood lint)
+if [[ -n ${SOUNDLOOP_PEER:-} ]]; then
+  export SOUNDLOOP_PEER
+  SOUNDLOOP_PEER=$(realpath "$SOUNDLOOP_PEER")
+  [[ -x "$SOUNDLOOP_PEER" && "$SOUNDLOOP_PEER" != "$SOUNDLOOP_BIN" ]]
+  sha256sum "$SOUNDLOOP_PEER"
+  (cd tools/rollback && blood test --engine native)
+fi
+printf '%s\n' "$digest" | sha256sum -c -

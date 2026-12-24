@@ -1,0 +1,1877 @@
+namespace vocal
+
+priv const NAMES: [str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+priv const WIN: u64 = 2048
+priv const HOP: u64 = 1024
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn r1(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    if x == 0.0 { return 0.0 }
+    if abs_f64(x) >= 1e21 { return x }
+    let y = std.num.parse_f64(std.text.fmt_f64_fixed(x, 1u64)) ?? x
+    if y == 0.0 { 0.0 } else { y }
+}
+
+priv fn r2(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    if x == 0.0 { return 0.0 }
+    if abs_f64(x) >= 1e21 { return x }
+    let y = std.num.parse_f64(std.text.fmt_f64_fixed(x, 2u64)) ?? x
+    if y == 0.0 { 0.0 } else { y }
+}
+
+priv fn r4(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    if x == 0.0 { return 0.0 }
+    if abs_f64(x) >= 1e21 { return x }
+    let y = std.num.parse_f64(std.text.fmt_f64_fixed(x, 4u64)) ?? x
+    if y == 0.0 { 0.0 } else { y }
+}
+
+priv fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+priv fn js_rem(a: f64, b: f64) -> f64 {
+    a - std.f64.trunc(a / b) * b
+}
+
+priv fn db_floor(p: f64, floor: f64) -> f64 {
+    if p > 0.0 { std.f64.max(floor, 10.0 * std.f64.log10(p)) } else { floor }
+}
+
+priv fn db_opt(p: f64) -> Option<f64> {
+    if p > 0.0 { .Some(r2(10.0 * std.f64.log10(p))) } else { .None }
+}
+
+priv fn share4(value: f64, total: f64) -> Option<f64> {
+    if total > 0.0 { .Some(r4(value / total)) } else { .None }
+}
+
+priv fn ms2(frame: f64, sr: f64) -> f64 {
+    r2(frame * 1000.0 / sr)
+}
+
+priv fn nval(x: f64) -> std.json.Value {
+    std.json.Value.from_f64(x)
+}
+
+priv fn uval(x: u64) -> std.json.Value {
+    std.json.Value.from_u64(x)
+}
+
+priv fn sval(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn oval(x: Option<f64>) -> std.json.Value {
+    match x {
+        .Some(v) => nval(v),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn median(v: [f64]) -> Option<f64> {
+    let n = v.len()
+    if n == 0 { return .None }
+    let s: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { s.push(v[i]) }
+    s.sort_by(|a: f64, b: f64| -> std.Ordering {
+        if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    .Some(s[n >> 1])
+}
+
+priv fn copy_f32(xs: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn copy_f64(xs: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn strict_finite_audio(audio: wav.Audio) -> Result<u64, str> {
+    if audio.rate == 0 { return .Err("sampleRate must be a positive integer") }
+    let nch = audio.channels.len()
+    if nch == 0 { return .Err("audio has no channels") }
+    let n = audio.channels[0].len()
+    for c in 0..nch {
+        let ch = audio.channels[c]
+        if ch.len() != n { return .Err("channels must have equal length") }
+        for i in 0..ch.len() {
+            if !std.f32.is_finite(ch[i]) {
+                return .Err("channels[$c][$i] must be finite")
+            }
+        }
+    }
+    .Ok(n)
+}
+
+priv fn mono_of(audio: wav.Audio) -> Result<Vec<f32>, str> {
+    if audio.channels.len() == 0 || audio.channels[0].len() == 0 {
+        return .Err("Expected nonempty vocal audio")
+    }
+    let nch = audio.channels.len()
+    let n = audio.channels[0].len()
+    for c in 1..nch {
+        if audio.channels[c].len() < n { n = audio.channels[c].len() }
+    }
+    for c in 0..nch {
+        let ch = audio.channels[c]
+        for i in 0..ch.len() {
+            if !std.f32.is_finite(ch[i]) {
+                return .Err("audio samples must be finite")
+            }
+        }
+    }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let nf = nch.to_f64()
+    for i in 0..n {
+        let acc: f32 = 0.0
+        for c in 0..nch {
+            acc = (acc.to_f64() + audio.channels[c][i].to_f64() / nf).to_f32()
+        }
+        out.push(acc)
+    }
+    .Ok(out)
+}
+
+priv fn mono_bed(audio: wav.Audio) -> Result<Option<Vec<f32>>, str> {
+    if audio.channels.len() == 0 || audio.channels[0].len() == 0 {
+        return .Ok(.None)
+    }
+    let m = mono_of(audio)?
+    .Ok(.Some(m))
+}
+
+priv fn parse_args_object(args: std.json.Value) -> Result<std.json.Value, str> {
+    match args {
+        .Null => .Ok(std.json.Value.Null),
+        .Object { .. } => .Ok(args.clone()),
+        .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => .Err("args must be a JSON object"),
+    }
+}
+
+priv fn arg_number(args: std.json.Value, key: str) -> Result<Option<f64>, str> {
+    let v = args.get(key) ?? .Null
+    match v {
+        .Null => .Ok(.None),
+        .Number { .. } => match v.as_f64() {
+            .Some(x) => if std.f64.is_finite(x) { .Ok(.Some(x)) } else { .Err("$key must be a finite number") },
+            .None => .Err("$key must be a finite number"),
+        },
+        .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => .Err("$key must be a finite number"),
+    }
+}
+
+priv fn smooth(v: [f64], len: u64) -> Vec<f64> {
+    let n = v.len()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let half = len >> 1
+    for i in 0..n {
+        let lo = if i > half { i - half } else { 0 }
+        let hidx = i + half + 1
+        let hi = if hidx < n { hidx } else { n }
+        let s = 0.0
+        for k in lo..hi { s += v[k] }
+        out.push(s / (hi - lo).to_f64())
+    }
+    out
+}
+
+priv fn yin_tau(x: [f32], at: u64, win: u64, tau_min: u64, tau_max: u64) -> Option<f64> {
+    let d: Vec<f64> = Vec.filled(tau_max + 2, 0.0)
+    for tau in 1..=tau_max + 1 {
+        let s = 0.0
+        for j in 0..win {
+            let e = x[at + j].to_f64() - x[at + j + tau].to_f64()
+            s += e * e
+        }
+        d[tau] = s
+    }
+    let c: Vec<f64> = Vec.filled(tau_max + 2, 0.0)
+    c[0] = 1.0
+    let run = 0.0
+    for tau in 1..=tau_max + 1 {
+        run += d[tau]
+        c[tau] = if run > 0.0 { d[tau] * tau.to_f64() / run } else { 1.0 }
+    }
+    let chosen: i64 = -1
+    for t0 in tau_min..=tau_max {
+        if c[t0] < 0.15 {
+            let tt = t0
+            while tt + 1 <= tau_max && c[tt + 1] < c[tt] { tt += 1 }
+            chosen = tt.to_i64()
+            break
+        }
+    }
+    let tau: u64 = if chosen < 0 {
+        let best = tau_min
+        for t in tau_min..=tau_max {
+            if c[t] < c[best] { best = t }
+        }
+        if c[best] > 0.2 { return .None }
+        best
+    } else {
+        chosen.to_u64()
+    }
+    if tau == 0 { return .None }
+    let a = c[tau - 1]
+    let b = c[tau]
+    let e = c[tau + 1]
+    let shift = 0.0
+    if tau > 1 {
+        let denom_f = a - 2.0 * b + e
+        if denom_f != 0.0 {
+            let sh = (a - e) / (2.0 * denom_f)
+            if std.f64.is_finite(sh) { shift = sh }
+        }
+    }
+    .Some(tau.to_f64() + shift)
+}
+
+@derive(Copy)
+priv struct PitchFrame {
+    f0: Option<f64>,
+    active: bool,
+}
+
+priv struct PitchScan {
+    frames: Vec<PitchFrame>,
+    hop_ms: f64,
+}
+
+priv fn pitch_scan(sig: [f32], sr: u64) -> PitchScan {
+    let n_sig = sig.len()
+    let f: u64 = if sr / 16000 > 1 { sr / 16000 } else { 1 }
+    let n = n_sig / f
+    let rate = sr.to_f64() / f.to_f64()
+    let x: Vec<f32> = Vec.with_capacity(n)
+    let ff = f.to_f64()
+    for i in 0..n {
+        let s = 0.0
+        let base = i * f
+        for k in 0..f { s += sig[base + k].to_f64() }
+        x.push((s / ff).to_f32())
+    }
+    let tau_min = std.f64.floor(rate / 1100.0).to_u64()
+    if tau_min < 1 { tau_min = 1 }
+    let tau_max = std.f64.ceil(rate / 75.0).to_u64()
+    let win_f = js_round(rate * 0.04)
+    let hop = js_round(rate * 0.01).to_u64()
+    let extra_f = std.f64.ceil((n.to_f64() - win_f - tau_max.to_f64()) / 4000.0)
+    if extra_f > 0.0 {
+        let extra = extra_f.to_u64()
+        if extra > hop { hop = extra }
+    }
+    if hop < 1 { hop = 1 }
+    let frames: Vec<PitchFrame> = Vec.new()
+    let hop_ms = if rate > 0.0 { hop.to_f64() * 1000.0 / rate } else { 0.0 }
+    if win_f < 1.0 || tau_max < 1 || n == 0 {
+        return PitchScan { frames, hop_ms }
+    }
+    let win = win_f.to_u64()
+    let at: u64 = 0
+    while at + win + tau_max + 1 < n {
+        let e = 0.0
+        for j in 0..win {
+            let v = x[at + j].to_f64()
+            e += v * v
+        }
+        let active = std.f64.sqrt(e / win.to_f64()) > 0.0018
+        let f0: Option<f64> = .None
+        if active {
+            match yin_tau(x, at, win, tau_min, tau_max) {
+                .Some(tau) => f0 = .Some(rate / tau),
+                .None => {}
+            }
+        }
+        frames.push(PitchFrame { f0, active })
+        at += hop
+    }
+    PitchScan { frames, hop_ms }
+}
+
+@derive(Copy)
+priv struct VibCue {
+    rate: f64,
+    depth: f64,
+}
+
+priv struct RunCue {
+    stability: Option<f64>,
+    drift: Option<f64>,
+    vib: Option<VibCue>,
+    offs: Vec<f64>,
+}
+
+priv fn cents_of(hz: f64) -> f64 {
+    1200.0 * std.f64.log2(hz / 440.0)
+}
+
+priv fn corr_at(core: [f64], lag: u64, energy: f64) -> f64 {
+    let core_len = core.len()
+    let a = 0.0
+    let i: u64 = 0
+    while i + lag < core_len {
+        a += core[i] * core[i + lag]
+        i += 1
+    }
+    a / energy
+}
+
+priv fn run_cue(run: [f64], per_sec: f64) -> RunCue {
+    let win_s = js_round(0.5 * per_sec).to_u64() | 1u64
+    if win_s < 1 { win_s = 1 }
+    let base = smooth(run, win_s)
+    let n = base.len()
+    let sum = 0.0
+    for i in 0..n { sum += base[i] }
+    let mean = sum / n.to_f64()
+    let var_sum = 0.0
+    for i in 0..n {
+        let d = base[i] - mean
+        var_sum += d * d
+    }
+    let stability = std.f64.sqrt(var_sum / n.to_f64())
+    let mt = (n - 1).to_f64() / (2.0 * per_sec)
+    let stt = 0.0
+    let cov = 0.0
+    for i in 0..n {
+        let t = i.to_f64() / per_sec - mt
+        stt += t * t
+        cov += t * (base[i] - mean)
+    }
+    let slope = if stt != 0.0 { cov / stt } else { 0.0 }
+    let drift = abs_f64(slope)
+    let offs: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let c = base[i]
+        let rem = js_rem(js_rem(js_rem(c, 100.0) + 100.0, 100.0) + 50.0, 100.0) - 50.0
+        offs.push(abs_f64(rem))
+    }
+    let trim = js_round(0.1 * per_sec).to_u64()
+    let vib: Option<VibCue> = .None
+    if n > 2 * trim {
+        let core_len = n - 2 * trim
+        if core_len.to_f64() < 0.5 * per_sec {
+            return RunCue { stability: .Some(stability), drift: .Some(drift), vib, offs }
+        }
+        let core: Vec<f64> = Vec.with_capacity(core_len)
+        for i in 0..core_len {
+            core.push(run[trim + i] - base[trim + i])
+        }
+        let energy = 0.0
+        for i in 0..core_len {
+            energy += core[i] * core[i]
+        }
+        if energy > 0.0 && core_len >= 4 {
+            let lo = std.f64.max(2.0, std.f64.floor(per_sec / 9.0)).to_u64()
+            let hi_f = std.f64.ceil(per_sec / 3.0)
+            let hi_cap = core_len - 2
+            let hi: u64 = if hi_f < hi_cap.to_f64() { hi_f.to_u64() } else { hi_cap }
+            let best = lo
+            let k = lo
+            while k <= hi {
+                if corr_at(core, k, energy) > corr_at(core, best, energy) { best = k }
+                k += 1
+            }
+            let rb = corr_at(core, best, energy)
+            let a = corr_at(core, best - 1, energy)
+            let c = corr_at(core, best + 1, energy)
+            let shift = 0.0
+            if best > lo && best < hi {
+                let denom_f = a - 2.0 * rb + c
+                if denom_f != 0.0 {
+                    let sh = (a - c) / (2.0 * denom_f)
+                    if std.f64.is_finite(sh) { shift = sh }
+                }
+            }
+            let depth = std.f64.sqrt(2.0) * std.f64.sqrt(energy / core_len.to_f64())
+            if rb >= 0.5 && depth >= 15.0 {
+                let period = best.to_f64() + shift
+                if period > 0.0 { vib = .Some(VibCue { rate: per_sec / period, depth }) }
+            }
+        }
+    }
+    RunCue { stability: .Some(stability), drift: .Some(drift), vib, offs }
+}
+
+priv struct MedianNote {
+    midi: i64,
+    name: str,
+    cents_from_grid: i64,
+}
+
+priv struct PitchReport {
+    voiced_ratio: Option<f64>,
+    active_frames: u64,
+    voiced_frames: u64,
+    frame_ms: f64,
+    median_f0_hz: Option<f64>,
+    median_note: Option<MedianNote>,
+    range_hz: Option<(f64, f64)>,
+    stability_cents: Option<f64>,
+    drift_cents_per_second: Option<f64>,
+    intonation_offset_cents: Option<f64>,
+    vibrato_detected: bool,
+    vibrato_runs: u64,
+    vibrato_rate_hz: Option<f64>,
+    vibrato_depth_cents: Option<f64>,
+}
+
+priv fn pitch_report(sig: [f32], sr: u64) -> PitchReport {
+    let scan = pitch_scan(sig, sr)
+    let frames = scan.frames
+    let hop_ms = scan.hop_ms
+    let active: u64 = 0
+    let hz: Vec<f64> = Vec.new()
+    for i in 0..frames.len() {
+        let f = frames[i]
+        if f.active { active += 1 }
+        if f.f0 is .Some(v) { hz.push(v) }
+    }
+    let voiced = hz.len()
+    let voicing_ratio: Option<f64> = if active > 0 { .Some(r2(voiced.to_f64() / active.to_f64())) } else { .None }
+    let per_sec = if hop_ms > 0.0 { 1000.0 / hop_ms } else { 0.0 }
+    let stability: Vec<f64> = Vec.new()
+    let drift: Vec<f64> = Vec.new()
+    let vib_rate: Vec<f64> = Vec.new()
+    let vib_depth: Vec<f64> = Vec.new()
+    let offs: Vec<f64> = Vec.new()
+    let cur: Vec<f64> = Vec.new()
+    let gap: u64 = 0
+    let min_run = 0.3 * per_sec
+    for i in 0..frames.len() {
+        let f = frames[i]
+        match f.f0 {
+            .Some(f0) => {
+                cur.push(cents_of(f0))
+                gap = 0
+            }
+            .None => {
+                if cur.len() > 0 {
+                    gap += 1
+                    if gap > 1 {
+                        if cur.len().to_f64() >= min_run {
+                            let cue = run_cue(cur, per_sec)
+                            if cue.stability is .Some(s) { stability.push(s) }
+                            if cue.drift is .Some(d) { drift.push(d) }
+                            if cue.vib is .Some(v) {
+                                vib_rate.push(v.rate)
+                                vib_depth.push(v.depth)
+                            }
+                            for k in 0..cue.offs.len() { offs.push(cue.offs[k]) }
+                        }
+                        cur = Vec.new()
+                        gap = 0
+                    }
+                }
+            }
+        }
+    }
+    if cur.len().to_f64() >= min_run {
+        let cue = run_cue(cur, per_sec)
+        if cue.stability is .Some(s) { stability.push(s) }
+        if cue.drift is .Some(d) { drift.push(d) }
+        if cue.vib is .Some(v) {
+            vib_rate.push(v.rate)
+            vib_depth.push(v.depth)
+        }
+        for k in 0..cue.offs.len() { offs.push(cue.offs[k]) }
+    }
+    let med_f0: Option<f64> = .None
+    let med_note: Option<MedianNote> = .None
+    let range_hz: Option<(f64, f64)> = .None
+    if hz.len() > 0 {
+        let med = median(hz) ?? 0.0
+        med_f0 = .Some(r2(med))
+        let midi = 69.0 + 12.0 * std.f64.log2(med / 440.0)
+        let rounded_f = js_round(midi)
+        let rounded = rounded_f.to_i64()
+        let idx = ((rounded % 12) + 12) % 12
+        let octave = std.f64.floor(rounded_f / 12.0).to_i64() - 1
+        let name = NAMES[idx.to_u64()].clone()
+        std.text.push_i64(mut name, octave)
+        let cfg = js_round((midi - rounded_f) * 100.0).to_i64()
+        med_note = .Some(MedianNote { midi: rounded, name, cents_from_grid: cfg })
+        let lows: Vec<f64> = Vec.new()
+        let highs: Vec<f64> = Vec.new()
+        for i in 0..hz.len() {
+            if hz[i] <= med { lows.push(hz[i]) }
+            if hz[i] >= med { highs.push(hz[i]) }
+        }
+        let lo_m = median(lows) ?? med
+        let hi_m = median(highs) ?? med
+        range_hz = .Some((r1(lo_m), r1(hi_m)))
+    }
+    let stability_c: Option<f64> = match median(stability) { .Some(v) => .Some(r1(v)), .None => .None }
+    let drift_c: Option<f64> = match median(drift) { .Some(v) => .Some(r1(v)), .None => .None }
+    let intonation: Option<f64> = if offs.len() > 0 {
+        let s = 0.0
+        for i in 0..offs.len() { s += offs[i] }
+        .Some(r1(s / offs.len().to_f64()))
+    } else { .None }
+    let vib_rate_hz: Option<f64> = match median(vib_rate) { .Some(v) => .Some(r2(v)), .None => .None }
+    let vib_depth_c: Option<f64> = match median(vib_depth) { .Some(v) => .Some(r1(v)), .None => .None }
+    PitchReport {
+        voiced_ratio: voicing_ratio,
+        active_frames: active,
+        voiced_frames: voiced,
+        frame_ms: r1(hop_ms),
+        median_f0_hz: med_f0,
+        median_note: med_note,
+        range_hz,
+        stability_cents: stability_c,
+        drift_cents_per_second: drift_c,
+        intonation_offset_cents: intonation,
+        vibrato_detected: vib_rate.len() > 0,
+        vibrato_runs: vib_rate.len(),
+        vibrato_rate_hz: vib_rate_hz,
+        vibrato_depth_cents: vib_depth_c,
+    }
+}
+
+priv fn pitch_json(r: PitchReport) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("voicedRatio", oval(r.voiced_ratio))
+    o.push("activeFrames", uval(r.active_frames))
+    o.push("voicedFrames", uval(r.voiced_frames))
+    o.push("frameMs", nval(r.frame_ms))
+    o.push("medianF0Hz", oval(r.median_f0_hz))
+    match r.median_note {
+        .Some(n) => {
+            let no: std.json.ObjectBuilder = std.json.object()
+            no.push("midi", std.json.Value.from_i64(n.midi))
+            no.push("name", sval(n.name))
+            no.push("centsFromGrid", std.json.Value.from_i64(n.cents_from_grid))
+            o.push("medianNote", no.finish())
+        }
+        .None => o.push("medianNote", std.json.Value.Null),
+    }
+    match r.range_hz {
+        .Some(rg) => {
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            items.push(nval(rg.0))
+            items.push(nval(rg.1))
+            o.push("rangeHz", std.json.Value.List { items })
+        }
+        .None => o.push("rangeHz", std.json.Value.Null),
+    }
+    o.push("stabilityCents", oval(r.stability_cents))
+    o.push("driftCentsPerSecond", oval(r.drift_cents_per_second))
+    o.push("intonationOffsetCents", oval(r.intonation_offset_cents))
+    let vo: std.json.ObjectBuilder = std.json.object()
+    vo.push("detected", std.json.Value.Bool { value: r.vibrato_detected })
+    vo.push("runs", uval(r.vibrato_runs))
+    vo.push("rateHz", oval(r.vibrato_rate_hz))
+    vo.push("depthCents", oval(r.vibrato_depth_cents))
+    o.push("vibrato", vo.finish())
+    o.finish()
+}
+
+@derive(Copy)
+priv struct SibRow {
+    at_ms: f64,
+    body: f64,
+    sib: f64,
+    centroid: f64,
+    peak_hz: f64,
+    sib_dbfs: f64,
+}
+
+@derive(Copy)
+priv struct SibEvent {
+    at_ms: f64,
+    duration_ms: f64,
+    index_db: f64,
+    peak_hz: f64,
+    band_dbfs: f64,
+    centroid_hz: f64,
+}
+
+@derive(Copy)
+priv struct SibSuggestion {
+    freq_hz: f64,
+    threshold_db: f64,
+    max_reduction_db: f64,
+}
+
+priv struct SibReport {
+    threshold_db: f64,
+    peak_index_db: Option<f64>,
+    p95_index_db: Option<f64>,
+    events: Vec<SibEvent>,
+    event_count: u64,
+    suggestion: Option<SibSuggestion>,
+}
+
+priv fn band_bins(lo: f64, hi: f64, sr_f: f64, bin: f64) -> (u64, u64) {
+    let start_f = std.f64.max(1.0, std.f64.ceil(lo / bin))
+    let lim = std.f64.min(hi, sr_f / 2.0)
+    let end_f = std.f64.min((WIN / 2).to_f64(), std.f64.floor(lim / bin))
+    let start = start_f.to_u64()
+    let end = if end_f < 0.0 { 0 } else { end_f.to_u64() }
+    (start, end)
+}
+
+priv fn sibilance_report(sig: [f32], sr: u64, threshold_db: f64) -> Result<SibReport, str> {
+    let sr_f = sr.to_f64()
+    let bin = sr_f / WIN.to_f64()
+    let (b0, b1) = band_bins(200.0, 2000.0, sr_f, bin)
+    let (s0, s1) = band_bins(4000.0, 10000.0, sr_f, bin)
+    let block = signal.Block { left: copy_f32(sig), right: Vec.filled(sig.len(), 0.0f32) }
+    let rows: Vec<SibRow> = Vec.new()
+    let start: u64 = 0
+    while start + WIN <= sig.len() {
+        let m: Vec<f64> = match spectral.magnitudes(block, start, WIN) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let rms = 0.0
+        for i in 0..WIN {
+            let v = sig[start + i].to_f64()
+            rms += v * v
+        }
+        if std.f64.sqrt(rms / WIN.to_f64()) < 0.001 {
+            start += 512
+            continue
+        }
+        let body = 0.0
+        if b0 <= b1 {
+            for k in b0..=b1 { body += m[k] * m[k] }
+        }
+        let sib = 0.0
+        let wf = 0.0
+        let peak = s0
+        if s0 <= s1 {
+            for k in s0..=s1 {
+                let p = m[k] * m[k]
+                sib += p
+                wf += p * k.to_f64()
+                if m[k] > m[peak] { peak = k }
+            }
+        }
+        let centroid = if sib > 0.0 { wf / sib * bin } else { 0.0 }
+        let sib_dbfs = db_floor(2.0 * sib / (0.375 * WIN.to_f64() * WIN.to_f64()), -120.0)
+        let at_ms = js_round((start + WIN / 2).to_f64() * 1000.0 / sr_f)
+        rows.push(SibRow { at_ms, body, sib, centroid, peak_hz: peak.to_f64() * bin, sib_dbfs })
+        start += 512
+    }
+    let bodies: Vec<f64> = Vec.new()
+    for i in 0..rows.len() {
+        if rows[i].body > 0.0 { bodies.push(rows[i].body) }
+    }
+    let ref_body: Option<f64> = if bodies.len() == 0 {
+        .None
+    } else {
+        let med0 = median(bodies) ?? 0.0
+        let kept: Vec<f64> = Vec.new()
+        for i in 0..bodies.len() {
+            if bodies[i] >= med0 * 0.1 { kept.push(bodies[i]) }
+        }
+        median(kept)
+    }
+    let index: Vec<f64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let idx = match ref_body {
+            .Some(rb) => if rb > 0.0 && r.sib > 0.0 { r2(db_floor(r.sib / rb, -120.0)) } else { -100.0 },
+            .None => -100.0,
+        }
+        index.push(idx)
+    }
+    let events: Vec<SibEvent> = Vec.new()
+    let open: Option<u64> = .None
+    let hop_step = js_round(512.0 * 1000.0 / sr_f)
+    let gap_limit = 2.0 * 512.0 * 1000.0 / sr_f
+    for i in 0..rows.len() {
+        if index[i] <= threshold_db { continue }
+        let r = rows[i]
+        let extended = false
+        match open {
+            .Some(oi) => {
+                let o = events[oi]
+                if r.at_ms - o.at_ms - o.duration_ms <= gap_limit {
+                    events[oi].duration_ms = r.at_ms - events[oi].at_ms + hop_step
+                    if index[i] > events[oi].index_db {
+                        events[oi].index_db = index[i]
+                        events[oi].peak_hz = js_round(r.peak_hz)
+                        events[oi].band_dbfs = r1(r.sib_dbfs)
+                        events[oi].centroid_hz = js_round(r.centroid)
+                    }
+                    extended = true
+                }
+            }
+            .None => {}
+        }
+        if !extended {
+            events.push(SibEvent {
+                at_ms: r.at_ms,
+                duration_ms: hop_step,
+                index_db: index[i],
+                peak_hz: js_round(r.peak_hz),
+                band_dbfs: r1(r.sib_dbfs),
+                centroid_hz: js_round(r.centroid),
+            })
+            open = .Some(events.len() - 1)
+        }
+    }
+    events.sort_by(|a: SibEvent, b: SibEvent| -> std.Ordering {
+        if a.index_db > b.index_db { std.Ordering.Less }
+        else if a.index_db < b.index_db { std.Ordering.Greater }
+        else if a.at_ms < b.at_ms { std.Ordering.Less }
+        else if a.at_ms > b.at_ms { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let peak_index: Option<f64> = .None
+    if index.len() > 0 {
+        let mx = index[0]
+        for i in 1..index.len() {
+            if index[i] > mx { mx = index[i] }
+        }
+        peak_index = .Some(mx)
+    }
+    let p95: Option<f64> = .None
+    if index.len() > 0 {
+        let sorted = copy_f64(index)
+        sorted.sort_by(|a: f64, b: f64| -> std.Ordering {
+            if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+        })
+        let pos = std.f64.floor(index.len().to_f64() * 0.95).to_u64()
+        if pos >= sorted.len() { pos = sorted.len() - 1 }
+        p95 = .Some(sorted[pos])
+    }
+    let event_count = events.len()
+    let suggestion: Option<SibSuggestion> = .None
+    if events.len() > 0 {
+        let pk = events[0]
+        let freq = std.f64.max(3000.0, std.f64.min(12000.0, js_round(pk.centroid_hz / 100.0) * 100.0))
+        let th = js_round(pk.band_dbfs - 6.0)
+        let max_red = std.f64.max(3.0, std.f64.min(18.0, js_round(pk.index_db + 8.0)))
+        suggestion = .Some(SibSuggestion { freq_hz: freq, threshold_db: th, max_reduction_db: max_red })
+    }
+    if events.len() > 8 { events.truncate(8) }
+    .Ok(SibReport {
+        threshold_db,
+        peak_index_db: peak_index,
+        p95_index_db: p95,
+        event_count,
+        events,
+        suggestion,
+    })
+}
+
+priv fn event_json(e: SibEvent) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("atMs", nval(e.at_ms))
+    o.push("durationMs", nval(e.duration_ms))
+    o.push("indexDb", nval(e.index_db))
+    o.push("peakHz", nval(e.peak_hz))
+    o.push("bandDbfs", nval(e.band_dbfs))
+    o.push("centroidHz", nval(e.centroid_hz))
+    o.finish()
+}
+
+priv fn suggestion_json(s: SibSuggestion) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("device", sval("stock.deesser"))
+    let p: std.json.ObjectBuilder = std.json.object()
+    p.push("mode", sval("split"))
+    p.push("freqHz", nval(s.freq_hz))
+    p.push("bandwidthQ", nval(2.0))
+    p.push("thresholdDb", nval(s.threshold_db))
+    p.push("ratio", nval(4.0))
+    p.push("maxReductionDb", nval(s.max_reduction_db))
+    o.push("params", p.finish())
+    o.push("note", sval("Starting point: the harshest event's 4-10 kHz level minus 6 dB; reduction brings its index to about -8 dB. Check with listen mode."))
+    o.finish()
+}
+
+priv fn sibilance_json(s: SibReport) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("thresholdDb", nval(s.threshold_db))
+    o.push("peakIndexDb", oval(s.peak_index_db))
+    o.push("p95IndexDb", oval(s.p95_index_db))
+    o.push("eventCount", uval(s.event_count))
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let lim = if s.events.len() < 8 { s.events.len() } else { 8 }
+    for i in 0..lim { items.push(event_json(s.events[i])) }
+    o.push("events", std.json.Value.List { items })
+    match s.suggestion {
+        .Some(sg) => o.push("suggestion", suggestion_json(sg)),
+        .None => o.push("suggestion", std.json.Value.Null),
+    }
+    o.push("method", sval("Per-frame 4-10 kHz power over the median power of voiced 200-2000 Hz body frames (Hann 2048, hop 512). Events: consecutive frames above the threshold."))
+    o.finish()
+}
+
+priv struct EarBank {
+    centers: Vec<f64>,
+    bin_index: Vec<i64>,
+    bin_fraction: Vec<f64>,
+}
+
+priv fn erb_rate(hz: f64) -> f64 {
+    21.4 * std.f64.log10(1.0 + 0.00437 * hz)
+}
+
+priv fn hz_of_rate(rate: f64) -> f64 {
+    (std.f64.pow(10.0, rate / 21.4) - 1.0) / 0.00437
+}
+
+priv fn ear_bank_new(sr: f64, win: u64) -> EarBank {
+    let max_hz = std.f64.min(20000.0, sr / 2.0)
+    let count = std.f64.ceil(erb_rate(max_hz)).to_u64() + 1
+    let centers: Vec<f64> = Vec.with_capacity(count)
+    for i in 0..count {
+        centers.push(std.f64.min(max_hz, hz_of_rate(i.to_f64())))
+    }
+    let nbins = win / 2 + 1
+    let bin_index: Vec<i64> = Vec.with_capacity(nbins)
+    let bin_fraction: Vec<f64> = Vec.with_capacity(nbins)
+    for i in 0..nbins {
+        let f = i.to_f64() * sr / win.to_f64()
+        let x = erb_rate(f)
+        if f < 20.0 || f > max_hz {
+            bin_index.push(-1)
+            bin_fraction.push(0.0)
+        } else {
+            let fl = std.f64.floor(x)
+            bin_index.push(fl.to_i64())
+            bin_fraction.push(x - fl)
+        }
+    }
+    EarBank { centers, bin_index, bin_fraction }
+}
+
+priv fn ear_excitation(bank: EarBank, power: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(bank.centers.len(), 0.0)
+    let lim = std.num.min(power.len(), bank.bin_index.len())
+    for k in 0..lim {
+        let index = bank.bin_index[k]
+        if index < 0 { continue }
+        let idx = index.to_u64()
+        let p = power[k]
+        let high = p * bank.bin_fraction[k]
+        out[idx] += p - high
+        if high != 0.0 && idx + 1 < out.len() {
+            out[idx + 1] += high
+        }
+    }
+    out
+}
+
+priv struct MaskerState {
+    previous: Vec<f64>,
+    release: f64,
+}
+
+priv struct MaskedFrame {
+    target: Option<Vec<f64>>,
+    threshold: Vec<f64>,
+    simultaneous: Vec<f64>,
+}
+
+priv fn masker_new(bank: EarBank, hop_ms: f64) -> MaskerState {
+    MaskerState {
+        previous: Vec.filled(bank.centers.len(), 0.0),
+        release: std.f64.pow(10.0, -12.0 * hop_ms / 500.0),
+    }
+}
+
+priv fn masker_advance(mut m: MaskerState, bank: EarBank, power: Option<Vec<f64>>) -> MaskedFrame {
+    let len = m.previous.len()
+    let target: Option<Vec<f64>> = match power {
+        .Some(p) => .Some(ear_excitation(bank, p)),
+        .None => .None,
+    }
+    let threshold: Vec<f64> = match target {
+        .Some(t) => copy_f64(t),
+        .None => Vec.filled(len, 0.0),
+    }
+    for i in 1..len {
+        threshold[i] = std.f64.max(threshold[i], 0.1 * threshold[i - 1])
+    }
+    if len >= 2 {
+        let i: i64 = len.to_i64() - 2
+        while i >= 0 {
+            let iu = i.to_u64()
+            threshold[iu] = std.f64.max(threshold[iu], 0.01 * threshold[iu + 1])
+            i -= 1
+        }
+    }
+    let sim_factor = std.f64.pow(10.0, -0.6)
+    let simultaneous: Vec<f64> = Vec.with_capacity(len)
+    for i in 0..len {
+        simultaneous.push(threshold[i] * sim_factor)
+    }
+    for i in 0..len {
+        threshold[i] = std.f64.max(simultaneous[i], m.previous[i] * m.release)
+        m.previous[i] = threshold[i]
+    }
+    MaskedFrame { target, threshold, simultaneous }
+}
+
+priv struct EvidenceState {
+    total: f64,
+    simultaneous: f64,
+    forward: f64,
+    strongest: f64,
+    has_peak: bool,
+    peak_at_ms: f64,
+    peak_near_hz: f64,
+    peak_margin: Option<f64>,
+}
+
+priv fn evidence_new() -> EvidenceState {
+    EvidenceState {
+        total: 0.0, simultaneous: 0.0, forward: 0.0, strongest: 0.0,
+        has_peak: false, peak_at_ms: 0.0, peak_near_hz: 0.0, peak_margin: .None,
+    }
+}
+
+priv fn ratio_db4(a: f64, b: f64) -> Option<f64> {
+    if a > 0.0 && b > 0.0 { .Some(r4(10.0 * std.f64.log10(a / b))) } else { .None }
+}
+
+priv fn evidence_add(mut e: EvidenceState, target: [f64], frame: MaskedFrame, bank: EarBank, at_ms: f64) {
+    for i in 0..target.len() {
+        let power = target[i]
+        e.total += power
+        if power == 0.0 || power > frame.threshold[i] { continue }
+        if power <= frame.simultaneous[i] { e.simultaneous += power } else { e.forward += power }
+        if power > e.strongest {
+            e.strongest = power
+            e.has_peak = true
+            e.peak_at_ms = r4(at_ms)
+            e.peak_near_hz = r4(bank.centers[i])
+            e.peak_margin = ratio_db4(power, frame.threshold[i])
+        }
+    }
+}
+
+priv struct RuleDef {
+    id: str,
+    metric: str,
+    unit: str,
+    comparison: str,
+    threshold: f64,
+    reason: str,
+    check: str,
+}
+
+priv fn rule_def(id: str) -> RuleDef {
+    if id == "vocal.sibilance" {
+        RuleDef { id: id.clone(), metric: "sibilance.peakIndexDb", unit: "dB", comparison: ">", threshold: -6.0,
+            reason: "A 4-10 kHz frame exceeds the voiced-body reference by more than the threshold (overridable with sibilanceThresholdDb).",
+            check: "Try stock.deesser with the suggested settings in listen mode, or automate the sibilant syllables." }
+    } else if id == "vocal.sibilanceStrong" {
+        RuleDef { id: id.clone(), metric: "sibilance.peakIndexDb", unit: "dB", comparison: ">=", threshold: 6.0,
+            reason: "The strongest sibilant burst is well above the voiced body; the finding is raised to repair.",
+            check: "Audition the listed events; check that de-essing does not lisp the consonants." }
+    } else if id == "vocal.maskedBand" {
+        RuleDef { id: id.clone(), metric: "intelligibility.band.maskedShare", unit: "share", comparison: ">=", threshold: 0.5,
+            reason: "Within 1-5 kHz, at least half of a band's vocal energy (bands with >= 3% of vocal energy) sits below the bed's masking threshold.",
+            check: "Carve the bed at the listed frequencies (dynamic EQ keyed by the vocal) or move the competing part." }
+    } else if id == "vocal.maskedShare" {
+        RuleDef { id: id.clone(), metric: "intelligibility.maskedShare", unit: "share", comparison: ">=", threshold: 0.5,
+            reason: "At least half of all 1-5 kHz vocal energy is masked; the finding is raised to investigate.",
+            check: "Confirm with contribution and masking on the vocal track." }
+    } else if id == "vocal.unvoiced" {
+        RuleDef { id: id.clone(), metric: "pitch.voicedRatio", unit: "share", comparison: "<", threshold: 0.2,
+            reason: "Few active frames are pitched; pitch metrics are unreliable.",
+            check: "The stem may be spoken, whispered, heavily effected or not a lead vocal." }
+    } else if id == "vocal.pitchDrift" {
+        RuleDef { id: id.clone(), metric: "pitch.driftCentsPerSecond", unit: "cents/s", comparison: ">=", threshold: 15.0,
+            reason: "The median slope of sustained voiced runs is high.", check: "Compare against the intended melody; scoops and slides also read as drift." }
+    } else if id == "vocal.pitchSpread" {
+        RuleDef { id: id.clone(), metric: "pitch.stabilityCents", unit: "cents", comparison: ">=", threshold: 30.0,
+            reason: "The median spread of sustained voiced runs is wide.", check: "Compare against the intended melody; vibrato and ornaments widen the spread." }
+    } else if id == "audibility.masked" {
+        RuleDef { id: id.clone(), metric: "atRiskShare", unit: "share", comparison: ">=", threshold: 0.75,
+            reason: "Most of the target energy is below the estimated masking threshold.",
+            check: "Compare the most and least masked windows. Check timing, overlapping registers and downstream gain." }
+    } else if id == "audibility.quiet" {
+        RuleDef { id: id.clone(), metric: "relativeToRestDb", unit: "dB", comparison: "<", threshold: -24.0,
+            reason: "The target is quiet relative to the remaining signal.",
+            check: "Check send and track level during an active phrase. A quiet part in an open register can still be audible." }
+    } else {
+        RuleDef { id: id.clone(), metric: "", unit: "", comparison: ">", threshold: 0.0, reason: "", check: "" }
+    }
+}
+
+priv fn rule_triggers(r: RuleDef, value: f64) -> bool {
+    if r.comparison == "<" { value < r.threshold }
+    else if r.comparison == "<=" { value <= r.threshold }
+    else if r.comparison == ">" { value > r.threshold }
+    else if r.comparison == ">=" { value >= r.threshold }
+    else if r.comparison == "|x|<" { abs_f64(value) < r.threshold }
+    else { abs_f64(value) >= r.threshold }
+}
+
+priv struct RuleEvidence {
+    rule: str,
+    metric: str,
+    value: Option<f64>,
+    comparison: str,
+    threshold: Option<f64>,
+    unit: str,
+    status: str,
+    reason: str,
+    check: str,
+    has_note: bool,
+    note: str,
+}
+
+priv fn judge_rule(id: str, value: Option<f64>, null_triggers: bool, custom: Option<f64>) -> RuleEvidence {
+    let base = rule_def(id)
+    let threshold = base.threshold
+    let is_custom = false
+    match custom {
+        .Some(t) => {
+            if std.f64.is_finite(t) && t != base.threshold {
+                threshold = t
+                is_custom = true
+            }
+        }
+        .None => {}
+    }
+    let raw: Option<f64> = .None
+    match value {
+        .Some(x) => if std.f64.is_finite(x) { raw = .Some(x) } else { raw = .None },
+        .None => {}
+    }
+    let v: Option<f64> = match raw {
+        .Some(x) => .Some(js_round(x * 1000.0) / 1000.0),
+        .None => .None,
+    }
+    let status: str = match raw {
+        .None => if null_triggers { "warn" } else { "unknown" },
+        .Some(x) => {
+            let r = base
+            r.threshold = threshold
+            if rule_triggers(r, x) { "warn" } else { "pass" }
+        }
+    }
+    let has_note = is_custom
+    let note = if is_custom {
+        "caller threshold ${rules.js_number_text(threshold)} replaces default ${rules.js_number_text(base.threshold)}"
+    } else { "" }
+    RuleEvidence {
+        rule: base.id, metric: base.metric, value: v, comparison: base.comparison,
+        threshold: .Some(threshold), unit: base.unit, status, reason: base.reason, check: base.check,
+        has_note, note,
+    }
+}
+
+priv fn rule_evidence_json(e: RuleEvidence) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("rule", sval(e.rule))
+    o.push("metric", sval(e.metric))
+    o.push("value", oval(e.value))
+    o.push("comparison", sval(e.comparison))
+    match e.threshold {
+        .Some(t) => o.push("threshold", nval(t)),
+        .None => {
+            o.push("threshold", std.json.Value.Null)
+            o.push("condition", sval("no measurable signal"))
+        }
+    }
+    o.push("unit", sval(e.unit))
+    o.push("status", sval(e.status))
+    o.push("reason", sval(e.reason))
+    o.push("check", sval(e.check))
+    if e.has_note { o.push("note", sval(e.note)) }
+    o.finish()
+}
+
+priv fn str_list(items: [str]) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { b.push(sval(items[i])) }
+    std.json.Value.List { items: b }
+}
+
+priv fn rule_disclosure(id: str) -> std.json.Value {
+    let r = rule_def(id)
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("id", sval(r.id))
+    o.push("tools", str_list(["vocal", "review"]))
+    o.push("metric", sval(r.metric))
+    o.push("unit", sval(r.unit))
+    o.push("comparison", sval(r.comparison))
+    o.push("threshold", nval(r.threshold))
+    o.push("reason", sval(r.reason))
+    o.push("check", sval(r.check))
+    o.finish()
+}
+
+priv fn rules_disclosure() -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    b.push(rule_disclosure("vocal.sibilance"))
+    b.push(rule_disclosure("vocal.sibilanceStrong"))
+    b.push(rule_disclosure("vocal.maskedBand"))
+    b.push(rule_disclosure("vocal.maskedShare"))
+    b.push(rule_disclosure("vocal.unvoiced"))
+    b.push(rule_disclosure("vocal.pitchDrift"))
+    b.push(rule_disclosure("vocal.pitchSpread"))
+    std.json.Value.List { items: b }
+}
+
+@derive(Copy)
+priv struct Cluster {
+    from_hz: f64,
+    to_hz: f64,
+    center_hz: f64,
+    masked_share: f64,
+    bed_minus_vocal_db: f64,
+    suggested_bed_cut_db: f64,
+}
+
+priv struct Intelligibility {
+    vocal_to_bed_db: Option<f64>,
+    masked_share: Option<f64>,
+    masked_bands: Vec<Cluster>,
+}
+
+priv fn zeros_block(xs: [f32], pad: u64, tail: u64, min_data: u64) -> signal.Block {
+    let total = pad + std.num.max(xs.len(), min_data) + tail
+    let left: Vec<f32> = Vec.filled(total, 0.0f32)
+    let lim = std.num.min(xs.len(), total - pad)
+    for i in 0..lim { left[pad + i] = xs[i] }
+    let right: Vec<f32> = Vec.filled(total, 0.0f32)
+    signal.Block { left, right }
+}
+
+priv fn frame_power(block: signal.Block, start: u64, win: u64, min_total: Option<f64>) -> Result<Option<Vec<f64>>, str> {
+    let mags: Vec<f64> = match spectral.magnitudes(block, start, win) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let out: Vec<f64> = Vec.with_capacity(mags.len())
+    let total = 0.0
+    for k in 0..mags.len() {
+        let p = mags[k] * mags[k]
+        total += p
+        out.push(p)
+    }
+    match min_total {
+        .Some(m) => if total > m { .Ok(.Some(out)) } else { .Ok(.None) },
+        .None => .Ok(.Some(out)),
+    }
+}
+
+priv fn intelligibility_of(vocal: [f32], bed: [f32], sr: u64) -> Result<Intelligibility, str> {
+    let win = WIN
+    let hop = HOP
+    let n = std.num.min(vocal.len(), bed.len())
+    let sr_f = sr.to_f64()
+    let bank = ear_bank_new(sr_f, win)
+    let masker = masker_new(bank, hop.to_f64() * 1000.0 / sr_f)
+    let zones: Vec<u64> = Vec.new()
+    for i in 0..bank.centers.len() {
+        let c = bank.centers[i]
+        if c >= 1000.0 && c <= 5000.0 { zones.push(i) }
+    }
+    let acc_vocal: Vec<f64> = Vec.filled(zones.len(), 0.0)
+    let acc_bed: Vec<f64> = Vec.filled(zones.len(), 0.0)
+    let acc_masked: Vec<f64> = Vec.filled(zones.len(), 0.0)
+    let pad = hop
+    let tail = win
+    let vblock = zeros_block(vocal, pad, tail, 0)
+    let bblock = zeros_block(bed, pad, tail, 0)
+    let min_total = 1e-6 * win.to_f64() * win.to_f64() * 0.375 / 4.0
+    let step: i64 = -(hop.to_i64())
+    let n_i = n.to_i64()
+    while step < n_i {
+        let padded_start = (step + hop.to_i64()).to_u64()
+        let b_frame = match frame_power(bblock, padded_start, win, .Some(min_total)) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let v_frame = match frame_power(vblock, padded_start, win, .Some(min_total)) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let heard = masker_advance(mut masker, bank, b_frame)
+        match v_frame {
+            .Some(vp) => {
+                let target = ear_excitation(bank, vp)
+                for z in 0..zones.len() {
+                    let band = zones[z]
+                    let tv = if band < target.len() { target[band] } else { 0.0 }
+                    acc_vocal[z] += tv
+                    if heard.target is .Some(be) {
+                        if band < be.len() { acc_bed[z] += be[band] }
+                    }
+                    if band < heard.threshold.len() && tv <= heard.threshold[band] {
+                        acc_masked[z] += tv
+                    }
+                }
+            }
+            .None => {}
+        }
+        step += hop.to_i64()
+    }
+    let vocal_total = 0.0
+    let bed_total = 0.0
+    let masked_total = 0.0
+    for z in 0..zones.len() {
+        vocal_total += acc_vocal[z]
+        bed_total += acc_bed[z]
+        masked_total += acc_masked[z]
+    }
+    let clusters: Vec<Cluster> = Vec.new()
+    let last_band: i64 = -9
+    let last_idx: Option<u64> = .None
+    for z in 0..zones.len() {
+        let share = if acc_vocal[z] > 0.0 { acc_masked[z] / acc_vocal[z] } else { 0.0 }
+        let band = zones[z]
+        if !(share >= 0.5 && acc_vocal[z] >= vocal_total * 0.03) { continue }
+        let hz = bank.centers[band]
+        let adjacent = band.to_i64() - last_band <= 1
+        last_band = band.to_i64()
+        let bed_minus = r1(db_floor(acc_bed[z] / acc_vocal[z], -120.0))
+        match last_idx {
+            .Some(li) => {
+                if adjacent {
+                    clusters[li].to_hz = js_round(hz)
+                    if share > clusters[li].masked_share { clusters[li].masked_share = r2(share) }
+                    if bed_minus > clusters[li].bed_minus_vocal_db { clusters[li].bed_minus_vocal_db = bed_minus }
+                } else {
+                    clusters.push(Cluster {
+                        from_hz: js_round(hz), to_hz: js_round(hz), center_hz: 0.0,
+                        masked_share: r2(share), bed_minus_vocal_db: bed_minus, suggested_bed_cut_db: 0.0,
+                    })
+                    last_idx = .Some(clusters.len() - 1)
+                }
+            }
+            .None => {
+                clusters.push(Cluster {
+                    from_hz: js_round(hz), to_hz: js_round(hz), center_hz: 0.0,
+                    masked_share: r2(share), bed_minus_vocal_db: bed_minus, suggested_bed_cut_db: 0.0,
+                })
+                last_idx = .Some(clusters.len() - 1)
+            }
+        }
+    }
+    for c in mut clusters {
+        c.center_hz = js_round(std.f64.sqrt(c.from_hz * c.to_hz))
+        c.suggested_bed_cut_db = -std.f64.max(2.0, std.f64.min(8.0, js_round((c.bed_minus_vocal_db + 3.0) * 2.0) / 2.0))
+    }
+    clusters.sort_by(|a: Cluster, b: Cluster| -> std.Ordering {
+        if a.masked_share > b.masked_share { std.Ordering.Less }
+        else if a.masked_share < b.masked_share { std.Ordering.Greater }
+        else if a.from_hz < b.from_hz { std.Ordering.Less }
+        else if a.from_hz > b.from_hz { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let vtb: Option<f64> = if vocal_total > 0.0 && bed_total > 0.0 { .Some(r1(db_floor(vocal_total / bed_total, -120.0))) } else { .None }
+    let ms: Option<f64> = if vocal_total > 0.0 { .Some(r2(masked_total / vocal_total)) } else { .None }
+    .Ok(Intelligibility { vocal_to_bed_db: vtb, masked_share: ms, masked_bands: clusters })
+}
+
+priv fn cluster_json(c: Cluster) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("fromHz", nval(c.from_hz))
+    o.push("toHz", nval(c.to_hz))
+    o.push("centerHz", nval(c.center_hz))
+    o.push("maskedShare", nval(c.masked_share))
+    o.push("bedMinusVocalDb", nval(c.bed_minus_vocal_db))
+    o.push("suggestedBedCutDb", nval(c.suggested_bed_cut_db))
+    o.finish()
+}
+
+priv fn intelligibility_json(i: Intelligibility) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    let zb: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    zb.push(nval(1000.0))
+    zb.push(nval(5000.0))
+    o.push("zoneHz", std.json.Value.List { items: zb })
+    o.push("vocalToBedDb", oval(i.vocal_to_bed_db))
+    o.push("maskedShare", oval(i.masked_share))
+    let bands: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let carve: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for k in 0..i.masked_bands.len() {
+        let c = i.masked_bands[k]
+        bands.push(cluster_json(c))
+        let co: std.json.ObjectBuilder = std.json.object()
+        co.push("target", sval("bed"))
+        co.push("type", sval("dynamic-eq bell"))
+        co.push("centerHz", nval(c.center_hz))
+        co.push("fromHz", nval(c.from_hz))
+        co.push("toHz", nval(c.to_hz))
+        co.push("gainDb", nval(c.suggested_bed_cut_db))
+        co.push("keyedBy", sval("vocal"))
+        carve.push(co.finish())
+    }
+    o.push("maskedBands", std.json.Value.List { items: bands })
+    o.push("carve", std.json.Value.List { items: carve })
+    o.push("method", sval("Vocal power below the ERB-band masking threshold of the bed (-6 dB at the masker, -10 dB/ERB upward, -20 downward, 12 dB/50 ms trace) inside 1-5 kHz. Same model as masking; relative estimate, not measured intelligibility."))
+    o.finish()
+}
+
+priv fn fmt_opt_num(x: Option<f64>) -> str {
+    match x {
+        .Some(v) => std.json.encode(v),
+        .None => "n/a",
+    }
+}
+
+priv fn finding_json(id: str, priority: str, observation: str, evidence: std.json.Value, investigate: str, next_tools: [str], rules: buf<std.json.Value>) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("id", sval(id))
+    o.push("priority", sval(priority))
+    o.push("observation", sval(observation))
+    o.push("evidence", evidence)
+    o.push("investigate", sval(investigate))
+    o.push("nextTools", str_list(next_tools))
+    o.push("rules", std.json.Value.List { items: rules.clone() })
+    o.finish()
+}
+
+priv fn findings_json(p: PitchReport, s: SibReport, intel: Option<Intelligibility>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let sib = judge_rule("vocal.sibilance", s.peak_index_db, false, .Some(s.threshold_db))
+    if s.event_count > 0 && s.peak_index_db is .Some(pk) && s.suggestion is .Some(sg) && sib.status == "warn" {
+        let strong = judge_rule("vocal.sibilanceStrong", s.peak_index_db, false, .None)
+        let priority = if strong.status == "warn" { "repair" } else { "investigate" }
+        let first = s.events[0]
+        let obs = "${s.event_count} sibilant event(s); the strongest 4-10 kHz burst is ${rules.js_number_text(pk)} dB relative to voiced body, near ${rules.js_number_text(first.peak_hz)} Hz at ${rules.js_number_text(first.at_ms)} ms."
+        let ev: std.json.ObjectBuilder = std.json.object()
+        ev.push("threshold", nval(s.threshold_db))
+        let ei: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 0..s.events.len() { ei.push(event_json(s.events[i])) }
+        ev.push("events", std.json.Value.List { items: ei })
+        ev.push("deesser", suggestion_json(sg))
+        let rules: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        rules.push(rule_evidence_json(sib))
+        rules.push(rule_evidence_json(strong))
+        out.push(finding_json("vocal-sibilance", priority, obs, ev.finish(),
+            "Try stock.deesser with the suggested frequency and threshold in listen mode, or automate the sibilant syllables. Check the sound, not only the number.",
+            ["audition", "device", "contribution"], rules))
+    }
+    match intel {
+        .Some(i) => {
+            if i.masked_bands.len() > 0 {
+                let share = judge_rule("vocal.maskedShare", i.masked_share, false, .None)
+                let priority = if share.status == "warn" { "investigate" } else { "context" }
+                let ms_val = match i.masked_share { .Some(v) => v, .None => 0.0 }
+                let worst = i.masked_bands[0]
+                let obs = "${rules.js_number_text(js_round(ms_val * 100.0))}% of 1-5 kHz vocal energy sits below the bed's masking threshold, worst near ${rules.js_number_text(worst.center_hz)} Hz."
+                let ev: std.json.ObjectBuilder = std.json.object()
+                ev.push("vocalToBedDb", oval(i.vocal_to_bed_db))
+                let mb: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                let cv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for k in 0..i.masked_bands.len() {
+                    let c = i.masked_bands[k]
+                    mb.push(cluster_json(c))
+                    let co: std.json.ObjectBuilder = std.json.object()
+                    co.push("target", sval("bed"))
+                    co.push("type", sval("dynamic-eq bell"))
+                    co.push("centerHz", nval(c.center_hz))
+                    co.push("fromHz", nval(c.from_hz))
+                    co.push("toHz", nval(c.to_hz))
+                    co.push("gainDb", nval(c.suggested_bed_cut_db))
+                    co.push("keyedBy", sval("vocal"))
+                    cv.push(co.finish())
+                }
+                ev.push("maskedBands", std.json.Value.List { items: mb })
+                ev.push("carve", std.json.Value.List { items: cv })
+                let rules: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                rules.push(rule_evidence_json(judge_rule("vocal.maskedBand", .Some(worst.masked_share), false, .None)))
+                rules.push(rule_evidence_json(share))
+                out.push(finding_json("vocal-masking", priority, obs, ev.finish(),
+                    "Carve the bed (dynamic EQ keyed by the vocal) at the listed frequencies, or move the competing part. Confirm with contribution.",
+                    ["masking", "contribution", "mix"], rules))
+            }
+        }
+        .None => {}
+    }
+    let unvoiced = judge_rule("vocal.unvoiced", p.voiced_ratio, false, .None)
+    let drift = judge_rule("vocal.pitchDrift", p.drift_cents_per_second, false, .None)
+    let spread = judge_rule("vocal.pitchSpread", p.stability_cents, false, .None)
+    if unvoiced.status == "warn" && p.voiced_ratio is .Some(vr) {
+        let obs = "Only ${rules.js_number_text(js_round(vr * 100.0))}% of active frames are pitched."
+        let ev: std.json.ObjectBuilder = std.json.object()
+        ev.push("voicedRatio", nval(vr))
+        ev.push("activeFrames", uval(p.active_frames))
+        let rules: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        rules.push(rule_evidence_json(unvoiced))
+        out.push(finding_json("vocal-unvoiced", "context", obs, ev.finish(),
+            "The stem may be spoken, whispered, heavily effected or not a lead vocal; pitch metrics are unreliable here.",
+            ["inspect"], rules))
+    } else if drift.status == "warn" || spread.status == "warn" {
+        let obs = "Sustained pitch wanders (drift ${fmt_opt_num(p.drift_cents_per_second)} cents/s, spread ${fmt_opt_num(p.stability_cents)} cents)."
+        let ev: std.json.ObjectBuilder = std.json.object()
+        ev.push("drift", oval(p.drift_cents_per_second))
+        ev.push("stabilityCents", oval(p.stability_cents))
+        let vo: std.json.ObjectBuilder = std.json.object()
+        vo.push("detected", std.json.Value.Bool { value: p.vibrato_detected })
+        vo.push("runs", uval(p.vibrato_runs))
+        vo.push("rateHz", oval(p.vibrato_rate_hz))
+        vo.push("depthCents", oval(p.vibrato_depth_cents))
+        ev.push("vibrato", vo.finish())
+        let rules: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        rules.push(rule_evidence_json(drift))
+        rules.push(rule_evidence_json(spread))
+        out.push(finding_json("vocal-pitch-drift", "context", obs, ev.finish(),
+            "Compare against the intended melody; deliberate scoops and slides also read as drift.",
+            ["audition", "probe"], rules))
+    }
+    std.json.Value.List { items: out }
+}
+
+pub fn analyze(audio: wav.Audio, bed: Option<wav.Audio>, args: std.json.Value) -> Result<std.json.Value, str> {
+    let parsed_args = match parse_args_object(args) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let thresh_opt = match arg_number(parsed_args, "sibilanceThresholdDb") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let threshold = match thresh_opt {
+        .Some(v) => v,
+        .None => -6.0,
+    }
+    match bed {
+        .Some(b) => if b.rate != audio.rate { return .Err("Vocal and bed require matching sample rates") },
+        .None => (),
+    }
+    if audio.channels.len() == 0 || audio.channels[0].len() == 0 {
+        return .Err("Expected nonempty vocal audio")
+    }
+    if audio.rate == 0 { return .Err("Expected nonempty vocal audio") }
+    let v = match mono_of(audio) {
+        .Ok(x) => x,
+        .Err(e) => return .Err(e),
+    }
+    let pitch_r = pitch_report(v, audio.rate)
+    let sib_r = match sibilance_report(v, audio.rate, threshold) {
+        .Ok(x) => x,
+        .Err(e) => return .Err(e),
+    }
+    let bed_opt: Option<Vec<f32>> = match bed {
+        .Some(b) => {
+            if b.channels.len() == 0 || b.channels[0].len() == 0 {
+                .None
+            } else {
+                let mb = match mono_bed(b) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e),
+                }
+                mb
+            }
+        }
+        .None => .None,
+    }
+    let intel: Option<Intelligibility> = match bed_opt {
+        .Some(bv) => match intelligibility_of(v, bv, audio.rate) {
+            .Ok(x) => .Some(x),
+            .Err(e) => return .Err(e),
+        },
+        .None => .None,
+    }
+    let sr_f = audio.rate.to_f64()
+    let duration_ms = js_round(v.len().to_f64() * 1000.0 / sr_f)
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("kind", sval("estimate"))
+    o.push("sampleRate", uval(audio.rate))
+    o.push("durationMs", nval(duration_ms))
+    o.push("pitch", pitch_json(pitch_r))
+    o.push("sibilance", sibilance_json(sib_r))
+    match intel {
+        .Some(i) => o.push("intelligibility", intelligibility_json(i)),
+        .None => o.push("intelligibility", std.json.Value.Null),
+    }
+    o.push("findings", findings_json(pitch_r, sib_r, intel))
+    o.push("rules", rules_disclosure())
+    .Ok(o.finish())
+}
+
+@derive(Copy)
+priv struct SpaceWindow {
+    from_ms: f64,
+    until_ms: f64,
+    center_dbfs: Option<f64>,
+    center_share_of_band: Option<f64>,
+    center_band_share_of_mix: Option<f64>,
+}
+
+priv fn space_window_json(w: SpaceWindow) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("fromMs", nval(w.from_ms))
+    o.push("untilMs", nval(w.until_ms))
+    o.push("centerDbfs", oval(w.center_dbfs))
+    o.push("centerShareOfBand", oval(w.center_share_of_band))
+    o.push("centerBandShareOfMix", oval(w.center_band_share_of_mix))
+    o.finish()
+}
+
+priv fn mid_side(channels: Vec<Vec<f32>>) -> (Vec<f32>, Vec<f32>) {
+    let first = channels[0]
+    let n = first.len()
+    if channels.len() == 1 {
+        return (copy_f32(first), Vec.filled(n, 0.0f32))
+    }
+    let second = channels[1]
+    let mid: Vec<f32> = Vec.with_capacity(n)
+    let side: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let l = first[i].to_f64()
+        let r = second[i].to_f64()
+        mid.push(((l + r) / 2.0).to_f32())
+        side.push(((l - r) / 2.0).to_f32())
+    }
+    (mid, side)
+}
+
+@derive(Copy)
+priv struct Moment {
+    at_ms: f64,
+    exposed_share: f64,
+}
+
+priv struct Exposure {
+    observation: str,
+    rms_dbfs: Option<f64>,
+    relative_to_rest_db: Option<f64>,
+    at_risk_share: Option<f64>,
+    simultaneous_share: Option<f64>,
+    forward_only_share: Option<f64>,
+    strongest: Option<(f64, f64, Option<f64>)>,
+    active_windows: u64,
+    exposed_window_share: Option<f64>,
+    most_masked: Option<Moment>,
+    most_exposed: Option<Moment>,
+    masked: RuleEvidence,
+    quiet: RuleEvidence,
+}
+
+priv fn exposure_mono(target: [f32], rest: [f32], sr: u64) -> Result<Exposure, str> {
+    let sr_f = sr.to_f64()
+    let bank = ear_bank_new(sr_f, WIN)
+    let masker = masker_new(bank, HOP.to_f64() * 1000.0 / sr_f)
+    let evidence = evidence_new()
+    let n = target.len()
+    let tblock = zeros_block(target, HOP, WIN, 0)
+    let rblock = zeros_block(rest, HOP, WIN, n)
+    let energy = 0.0
+    let bed = 0.0
+    let active: u64 = 0
+    let exposed: u64 = 0
+    let win_sum: Vec<f64> = Vec.new()
+    let win_above: Vec<f64> = Vec.new()
+    let win_at_ms: Vec<f64> = Vec.new()
+    let i: u64 = 0
+    while i < n {
+        let tp = match frame_power(tblock, i, WIN, .None) {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => Vec.filled(WIN / 2 + 1, 0.0),
+            .Err(e) => return .Err(e),
+        }
+        let rp = match frame_power(rblock, i, WIN, .None) {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => Vec.filled(WIN / 2 + 1, 0.0),
+            .Err(e) => return .Err(e),
+        }
+        let part = ear_excitation(bank, tp)
+        let heard = masker_advance(mut masker, bank, .Some(rp))
+        let at_ms = ms2(i.to_f64(), sr_f)
+        evidence_add(mut evidence, part, heard, bank, at_ms)
+        let sum = 0.0
+        let above = 0.0
+        for j in 0..part.len() {
+            sum += part[j]
+            if part[j] > heard.threshold[j] { above += part[j] }
+        }
+        win_sum.push(sum)
+        win_above.push(above)
+        win_at_ms.push(at_ms)
+        i += HOP
+    }
+    let rlim = std.num.min(rest.len(), n)
+    for k in 0..n {
+        let v = target[k].to_f64()
+        energy += v * v
+        if k < rlim {
+            let b = rest[k].to_f64()
+            bed += b * b
+        }
+    }
+    let peak = 0.0
+    for k in 0..win_sum.len() {
+        if win_sum[k] > peak { peak = win_sum[k] }
+    }
+    let floor = std.f64.max(peak * 1e-4, 0.1875 * WIN.to_f64() * WIN.to_f64() * 1e-8)
+    let moments: Vec<Moment> = Vec.new()
+    for k in 0..win_sum.len() {
+        if win_sum[k] >= floor {
+            active += 1
+            if win_above[k] >= win_sum[k] / 2.0 { exposed += 1 }
+            let sh = share4(win_above[k], win_sum[k]) ?? 0.0
+            moments.push(Moment { at_ms: win_at_ms[k], exposed_share: sh })
+        }
+    }
+    let at_risk = share4(evidence.simultaneous + evidence.forward, evidence.total)
+    let sim_share = share4(evidence.simultaneous, evidence.total)
+    let forward_share = share4(evidence.forward, evidence.total)
+    let strongest: Option<(f64, f64, Option<f64>)> = match at_risk {
+        .Some(v) => if v != 0.0 && evidence.has_peak {
+            .Some((evidence.peak_at_ms, evidence.peak_near_hz, evidence.peak_margin))
+        } else { .None },
+        .None => .None,
+    }
+    let level: Option<f64> = if n > 0 {
+        db_opt(energy / n.to_f64())
+    } else { .None }
+    let relative: Option<f64> = if bed > 0.0 { db_opt(energy / bed) } else { .None }
+    let masked = judge_rule("audibility.masked", if active > 0 { at_risk } else { .None }, false, .None)
+    let quiet = judge_rule("audibility.quiet", relative, false, .None)
+    let observation = if energy == 0.0 {
+        "no change"
+    } else if active == 0 {
+        "below analysis floor"
+    } else if masked.status == "warn" {
+        "likely masked"
+    } else if quiet.status == "warn" {
+        "low relative level"
+    } else {
+        "measurable contribution"
+    }
+    let order: Vec<u64> = Vec.with_capacity(moments.len())
+    for k in 0..moments.len() { order.push(k) }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let va = moments[a].exposed_share
+        let vb = moments[b].exposed_share
+        if va < vb { std.Ordering.Less } else if va > vb { std.Ordering.Greater } else if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    let most_masked: Option<Moment> = if order.len() > 0 { .Some(moments[order[0]]) } else { .None }
+    let most_exposed: Option<Moment> = if order.len() > 0 { .Some(moments[order[order.len() - 1]]) } else { .None }
+    .Ok(Exposure {
+        observation,
+        rms_dbfs: level,
+        relative_to_rest_db: relative,
+        at_risk_share: at_risk,
+        simultaneous_share: sim_share,
+        forward_only_share: forward_share,
+        strongest,
+        active_windows: active,
+        exposed_window_share: share4(exposed.to_f64(), active.to_f64()),
+        most_masked,
+        most_exposed,
+        masked,
+        quiet,
+    })
+}
+
+priv fn moment_json(m: Moment) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("atMs", nval(m.at_ms))
+    o.push("exposedShare", nval(m.exposed_share))
+    o.finish()
+}
+
+priv fn exposure_json(e: Exposure) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("observation", sval(e.observation))
+    o.push("rmsDbfs", oval(e.rms_dbfs))
+    o.push("relativeToRestDb", oval(e.relative_to_rest_db))
+    o.push("atRiskShare", oval(e.at_risk_share))
+    o.push("simultaneousShare", oval(e.simultaneous_share))
+    o.push("forwardOnlyShare", oval(e.forward_only_share))
+    match e.strongest {
+        .Some(s) => {
+            let so: std.json.ObjectBuilder = std.json.object()
+            so.push("atMs", nval(s.0))
+            so.push("nearHz", nval(s.1))
+            so.push("marginDb", oval(s.2))
+            o.push("strongest", so.finish())
+        }
+        .None => o.push("strongest", std.json.Value.Null),
+    }
+    o.push("activeWindows", uval(e.active_windows))
+    o.push("exposedWindowShare", oval(e.exposed_window_share))
+    match e.most_masked {
+        .Some(m) => o.push("mostMasked", moment_json(m)),
+        .None => o.push("mostMasked", std.json.Value.Null),
+    }
+    match e.most_exposed {
+        .Some(m) => o.push("mostExposed", moment_json(m)),
+        .None => o.push("mostExposed", std.json.Value.Null),
+    }
+    let ev: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    ev.push(rule_evidence_json(e.masked))
+    ev.push(rule_evidence_json(e.quiet))
+    o.push("evidence", std.json.Value.List { items: ev })
+    o.push("method", sval("Per-channel ERB masking vs remaining signal. Times relative to selection. Active above -80 dBFS and within 40 dB of peak window; exposed if >=50% energy clears threshold. Not proof of audibility."))
+    o.finish()
+}
+
+pub fn space(audio: wav.Audio, vocal: Option<wav.Audio>, args: std.json.Value) -> Result<std.json.Value, str> {
+    let parsed_args = match parse_args_object(args) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match vocal {
+        .Some(v) => if v.rate != audio.rate { return .Err("Vocal and instrumental WAV sample rates must match") },
+        .None => (),
+    }
+    let low_opt = match arg_number(parsed_args, "lowHz") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let high_opt = match arg_number(parsed_args, "highHz") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let low_hz = match low_opt { .Some(v) => v, .None => 250.0 }
+    let high_hz = match high_opt { .Some(v) => v, .None => 4000.0 }
+    match strict_finite_audio(audio) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let sr = audio.rate
+    let sr_f = sr.to_f64()
+    if !(low_hz >= 20.0 && high_hz <= sr_f / 2.0 && high_hz - low_hz >= sr_f / WIN.to_f64()) {
+        return .Err("Choose a vocal band from 20 Hz to Nyquist at least one FFT bin wide")
+    }
+    let vch: Option<wav.Audio> = match vocal {
+        .Some(v) => {
+            match strict_finite_audio(v) {
+                .Ok(_) => .Some(v.clone()),
+                .Err(e) => return .Err(e),
+            }
+        }
+        .None => .None,
+    }
+    let (mid, side) = mid_side(audio.channels)
+    let first_f = std.f64.ceil(low_hz * WIN.to_f64() / sr_f)
+    let last_f = std.f64.min((WIN / 2).to_f64(), std.f64.ceil(high_hz * WIN.to_f64() / sr_f))
+    let first = if first_f < 0.0 { 0 } else { first_f.to_u64() }
+    let last = if last_f < 0.0 { 0 } else { last_f.to_u64() }
+    let n = mid.len()
+    let mblock = zeros_block(mid, HOP, WIN, 0)
+    let sblock = zeros_block(side, HOP, WIN, 0)
+    let step_f = js_round(sr_f / 4.0)
+    if step_f < 1.0 { step_f = 1.0 }
+    let step = step_f.to_u64()
+    let windows: Vec<SpaceWindow> = Vec.new()
+    let total = 0.0
+    let center = 0.0
+    let lateral = 0.0
+    let start: u64 = 0
+    while start < n {
+        let end = if start + step < n { start + step } else { n }
+        let sum = 0.0
+        let m = 0.0
+        let s = 0.0
+        let count: u64 = 0
+        let i = start
+        while i < end {
+            let am = match frame_power(mblock, i, WIN, .None) {
+                .Ok(.Some(v)) => v,
+                .Ok(.None) => Vec.filled(WIN / 2 + 1, 0.0),
+                .Err(e) => return .Err(e),
+            }
+            let bs = match frame_power(sblock, i, WIN, .None) {
+                .Ok(.Some(v)) => v,
+                .Ok(.None) => Vec.filled(WIN / 2 + 1, 0.0),
+                .Err(e) => return .Err(e),
+            }
+            count += 1
+            for k in 1..am.len() {
+                sum += am[k] + bs[k]
+                if k >= first && k < last {
+                    m += am[k]
+                    s += bs[k]
+                }
+            }
+            i += HOP
+        }
+        let scale = 1.0 / (0.1875 * WIN.to_f64() * (WIN - 1).to_f64() * count.to_f64())
+        let weight = (end - start).to_f64() * scale
+        center += m * weight
+        lateral += s * weight
+        total += sum * weight
+        windows.push(SpaceWindow {
+            from_ms: ms2(start.to_f64(), sr_f),
+            until_ms: ms2(end.to_f64(), sr_f),
+            center_dbfs: db_opt(m * scale),
+            center_share_of_band: share4(m, m + s),
+            center_band_share_of_mix: share4(m, sum),
+        })
+        start += step
+    }
+    let order: Vec<u64> = Vec.with_capacity(windows.len())
+    for k in 0..windows.len() { order.push(k) }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let da = windows[a].center_dbfs
+        let dbv = windows[b].center_dbfs
+        if da is .Some(va) {
+            if dbv is .Some(vb) {
+                if va > vb { std.Ordering.Less } else if va < vb { std.Ordering.Greater } else if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+            } else { std.Ordering.Less }
+        } else {
+            if dbv is .Some(_) { std.Ordering.Greater } else if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+        }
+    })
+    let busiest: Option<SpaceWindow> = .None
+    for k in 0..order.len() {
+        let w = windows[order[k]]
+        if w.center_dbfs is .Some(_) {
+            busiest = .Some(w)
+            break
+        }
+    }
+    let quietest: Option<SpaceWindow> = if order.len() > 0 { .Some(windows[order[order.len() - 1]]) } else { .None }
+    let center_dbfs: Option<f64> = if n > 0 { db_opt(center / n.to_f64()) } else { .None }
+    let side_dbfs: Option<f64> = if n > 0 { db_opt(lateral / n.to_f64()) } else { .None }
+    let vocal_cmp: Option<Exposure> = match vch {
+        .Some(v) => {
+            if v.channels.len() == 0 {
+                return .Err("vocal audio has no channels")
+            }
+            let (vmid, _) = mid_side(v.channels)
+            match exposure_mono(vmid, mid, sr) {
+                .Ok(x) => .Some(x),
+                .Err(e) => return .Err(e),
+            }
+        }
+        .None => .None,
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("lowHz", nval(low_hz))
+    o.push("highHz", nval(high_hz))
+    o.push("centerDbfs", oval(center_dbfs))
+    o.push("sideDbfs", oval(side_dbfs))
+    o.push("centerShareOfBand", oval(share4(center, center + lateral)))
+    o.push("centerBandShareOfMix", oval(share4(center, total)))
+    match busiest {
+        .Some(w) => o.push("busiest", space_window_json(w)),
+        .None => o.push("busiest", std.json.Value.Null),
+    }
+    match quietest {
+        .Some(w) => o.push("quietest", space_window_json(w)),
+        .None => o.push("quietest", std.json.Value.Null),
+    }
+    let wi: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for k in 0..windows.len() { wi.push(space_window_json(windows[k])) }
+    o.push("windows", std.json.Value.List { items: wi })
+    match vocal_cmp {
+        .Some(e) => o.push("vocalAgainstBed", exposure_json(e)),
+        .None => o.push("vocalAgainstBed", std.json.Value.Null),
+    }
+    o.push("method", sval("Instrumental mid=(L+R)/2, side=(L-R)/2. 250 ms windows, selection-relative. Optional vocal comparison uses full-band center signals at supplied levels, not just the selected band. Without a vocal, occupancy alone cannot predict intelligibility."))
+    o.push("investigate", sval("Compare verse and hook at the same gain. Use mix and contribution on crowded windows before changing arrangement or EQ."))
+    .Ok(o.finish())
+}

@@ -1,0 +1,149 @@
+namespace vsthost
+
+priv fn dispatch(mut host: Host, req: std.json.Value, mut reader: Reader) -> (bool, bool) needs { VstCall, VstSys, std.Unsafe, std.sys.Stdio, std.sys.Fs } {
+    let opv: std.json.Value = req.get("op") ?? .Null
+    let op: Option<str> = opv.as_str()
+    match op {
+        .Some("ping") => {
+            emit("{\"ok\":true,\"pong\":true}")
+            (true, false)
+        },
+        .Some("list") => {
+            emit(op_list(mut host, req))
+            (true, false)
+        },
+        .Some("init") => {
+            emit(op_init(mut host, req))
+            (true, false)
+        },
+        .Some("activate") => {
+            emit(op_activate(mut host, req))
+            (true, false)
+        },
+        .Some("deactivate") => {
+            emit(op_deactivate(mut host))
+            (true, false)
+        },
+        .Some("reset") => {
+            emit(op_reset(mut host))
+            (true, false)
+        },
+        .Some("params") => {
+            emit(op_params(mut host))
+            (true, false)
+        },
+        .Some("get_param") => {
+            emit(op_get_param(mut host, req))
+            (true, false)
+        },
+        .Some("set_param") => {
+            emit(op_set_param(mut host, req))
+            (true, false)
+        },
+        .Some("save_state") => {
+            emit(op_save_state(mut host, req))
+            (true, false)
+        },
+        .Some("load_state") => {
+            emit(op_load_state(mut host, req))
+            (true, false)
+        },
+        .Some("list_presets") => {
+            emit(op_list_presets())
+            (true, false)
+        },
+        .Some("load_preset") => {
+            emit(op_load_preset())
+            (true, false)
+        },
+        .Some("process") => {
+            let cont: bool = op_process(mut host, req, mut reader)
+            (cont, false)
+        },
+        .Some("process_shm") => {
+            let cont: bool = op_process_shm(mut host, req)
+            (cont, false)
+        },
+        .Some("shm_attach") => {
+            emit(op_shm_attach(mut host, req))
+            (true, false)
+        },
+        .Some("quit") => {
+            close_binary(mut host)
+            if host.com != 0u64 {
+                let c: u64 = host.com
+                let buf: u64 = ld_u64(c + OFF_STREAM_OBJ + 8u64)
+                if buf != 0u64 { VstSys.free(buf) }
+                VstSys.free(c)
+                host.com = 0u64
+            }
+            emit("{\"ok\":true}")
+            (false, true)
+        },
+        .Some(_) => {
+            emit(err_line("UNKNOWN_OP", "unknown op"))
+            (true, false)
+        },
+        .None => {
+            emit(err_line("BAD_REQUEST", "missing op"))
+            (true, false)
+        },
+    }
+}
+
+const RLIMIT_CORE: i32 = 4i32
+
+priv fn skip_crash_reports() needs { VstSys, std.Unsafe } {
+    let limits: u64 = VstSys.malloc(16u64)
+    if limits == 0u64 { return }
+    st_u64(limits, 1u64)
+    st_u64(limits + 8u64, 1u64)
+    let _ = VstSys.setrlimit(RLIMIT_CORE, limits)
+    VstSys.free(limits)
+}
+
+priv fn serve() -> u8 needs { VstCall, VstSys, std.Unsafe, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    skip_crash_reports()
+    let host: Host = Host.new()
+    host.state_dir = std.sys.Env.var("SOUNDLOOP_STATE_DIR")
+    let reader: Reader = Reader.new()
+    let running: bool = true
+    while running {
+        match reader.read_line() {
+            ReadLine.Eof => break,
+            ReadLine.TooLong => emit(err_line("BAD_REQUEST", "line too long")),
+            ReadLine.Line { bytes } => {
+                let line: [u8] = bytes.view_of()
+                if line.len == 0u64 { continue }
+                match parse_json_line(line) {
+                    .None => emit(err_line("BAD_REQUEST", "invalid JSON")),
+                    .Some(req) => {
+                        let (cont, quit): (bool, bool) = dispatch(mut host, req, mut reader)
+                        if quit || !cont { running = false }
+                    },
+                }
+            },
+        }
+    }
+    close_binary(mut host)
+    if host.com != 0u64 {
+        let c: u64 = host.com
+        let buf: u64 = ld_u64(c + OFF_STREAM_OBJ + 8u64)
+        if buf != 0u64 { VstSys.free(buf) }
+        VstSys.free(c)
+        host.com = 0u64
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { VstSys } {
+                provide { VstCall } {
+                    serve()
+                }
+            }
+        }
+    }
+}

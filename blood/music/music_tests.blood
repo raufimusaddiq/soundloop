@@ -1,0 +1,483 @@
+namespace music
+
+priv fn jparse(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => assert false }
+}
+
+priv fn okval(r: Result<std.json.Value, str>) -> std.json.Value {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => assert false,
+    }
+}
+
+priv fn errmsg(r: Result<std.json.Value, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => assert false,
+    }
+}
+
+priv fn jidx(v: std.json.Value, i: u64) -> std.json.Value {
+    match v.at_view(i) {
+        .Some(x) => x.to_owned(),
+        .None => assert false,
+    }
+}
+
+priv fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => assert false,
+    }
+}
+
+priv fn inum(v: std.json.Value) -> i64 {
+    match v.as_i64() {
+        .Some(x) => x,
+        .None => assert false,
+    }
+}
+
+priv fn fnum(v: std.json.Value) -> f64 {
+    match v.as_f64() {
+        .Some(x) => x,
+        .None => assert false,
+    }
+}
+
+priv fn tstr(v: std.json.Value) -> str {
+    match v.as_str() {
+        .Some(x) => x,
+        .None => assert false,
+    }
+}
+
+priv fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => return b.is_null(),
+        .Bool { value } => match b {
+            .Bool { value: bv } => return value == bv,
+            .Null | .Number { .. } | .Str { .. } | .List { .. } | .Object { .. } => return false,
+        },
+        .Number { .. } => match b {
+            .Number { .. } => return a.as_f64() == b.as_f64(),
+            .Null | .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => return false,
+        },
+        .Str { value } => match b {
+            .Str { value: bv } => return value == bv,
+            .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => return false,
+        },
+        .List { .. } => {
+            if !b.is_array() || a.len() != b.len() { return false }
+            for i in 0..a.len() {
+                if !json_eq(jidx(a, i), jidx(b, i)) { return false }
+            }
+            return true
+        },
+        .Object { keys, .. } => {
+            if !b.is_object() || a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let k: str = keys.get(i).clone()
+                let bv: Option<view std.json.Value> = b.get_view(k)
+                match bv {
+                    .Some(x) => {
+                        if !json_eq(jget(a, k), x.to_owned()) { return false }
+                    },
+                    .None => return false,
+                }
+            }
+            return true
+        },
+    }
+    false
+}
+
+priv fn note_nums(v: std.json.Value, key: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..v.len() {
+        out.push(inum(jget(jidx(v, i), key)))
+    }
+    out
+}
+
+priv fn note_strs(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        out.push(tstr(jget(jidx(v, i), key)))
+    }
+    out
+}
+
+priv fn same_i64(a: Vec<i64>, b: Vec<i64>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn same_str(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+test "native-note-chord-scale-and-bar-match-music-rules" {
+    let n = okval(call("note", jparse("[\"C4\"]")))
+    assert json_eq(n, jparse("{\"id\":\"n0\",\"at\":0,\"duration\":960,\"pitch\":60,\"velocity\":100}"))
+    let n2 = okval(call("note", jparse("[\" F#3 \",{\"duration\":480,\"velocity\":80,\"bendCents\":12,\"expression\":0.5}]")))
+    assert json_eq(n2, jparse("{\"id\":\"n0\",\"at\":0,\"duration\":480,\"pitch\":54,\"velocity\":80,\"bendCents\":12,\"expression\":0.5}"))
+    assert inum(jget(okval(call("note", jparse("[\"C-1\"]"))), "pitch")) == 0
+    assert inum(jget(okval(call("note", jparse("[\"B8\"]"))), "pitch")) == 119
+    assert errmsg(call("note", jparse("[\"H4\"]"))) == "Invalid note name: H4; expected e.g. C4, F#3 or Bb2"
+    assert errmsg(call("note", jparse("[\"C4x\"]"))) == "Invalid note name: C4x; expected e.g. C4, F#3 or Bb2"
+    assert errmsg(call("note", jparse("[\"C999\"]"))) == "Note name out of MIDI range 0..127: C999"
+    assert errmsg(call("note", jparse("[\"C4\",{\"duration\":0}]"))) == "duration must be an integer in 1..268435455"
+    assert errmsg(call("note", jparse("[\"C4\",{\"duration\":\"480\"}]"))) == "duration must be an integer in 1..268435455"
+    assert errmsg(call("note", jparse("[\"C4\",{\"velocity\":128}]"))) == "velocity must be an integer in 1..127"
+    assert errmsg(call("note", jparse("[]"))) == "Invalid note name: undefined; expected e.g. C4, F#3 or Bb2"
+    let c = okval(call("chord", jparse("[\"C\"]")))
+    assert json_eq(c, jparse("[{\"id\":\"c0\",\"at\":0,\"duration\":960,\"pitch\":60,\"velocity\":100},{\"id\":\"c1\",\"at\":0,\"duration\":960,\"pitch\":64,\"velocity\":100},{\"id\":\"c2\",\"at\":0,\"duration\":960,\"pitch\":67,\"velocity\":100}]"))
+    assert same_i64(note_nums(okval(call("chord", jparse("[\"Fm7\"]"))), "pitch"), [65, 68, 72, 75])
+    assert same_i64(note_nums(okval(call("chord", jparse("[\"Dbmaj7\"]"))), "pitch"), [61, 65, 68, 72])
+    assert same_i64(note_nums(okval(call("chord", jparse("[\"Ab\"]"))), "pitch"), [68, 72, 75])
+    assert same_i64(note_nums(okval(call("chord", jparse("[\"Eb\"]"))), "pitch"), [63, 67, 70])
+    assert same_i64(note_nums(okval(call("chord", jparse("[\"C\",{\"voicing\":\"open\"}]"))), "pitch"), [60, 76, 67])
+    assert same_i64(note_nums(okval(call("chord", jparse("[\"C\",{\"voicing\":\"spread\"}]"))), "pitch"), [48, 64, 79])
+    assert same_i64(note_nums(okval(call("chord", jparse("[\"C\",{\"voicing\":\"drop2\"}]"))), "pitch"), [52, 60, 67])
+    assert same_i64(note_nums(okval(call("chord", jparse("[\"C\",{\"inversion\":1}]"))), "pitch"), [64, 67, 72])
+    assert same_i64(note_nums(okval(call("chord", jparse("[\"C\",{\"octave\":5}]"))), "pitch"), [72, 76, 79])
+    assert same_i64(note_nums(okval(call("chord", jparse("[\"C\",{\"voicing\":null,\"duration\":480}]"))), "pitch"), [60, 64, 67])
+    assert errmsg(call("chord", jparse("[\"H\"]"))) == "Invalid chord: H"
+    assert errmsg(call("chord", jparse("[\"Cfoo\"]"))) == "Unknown chord quality: Cfoo"
+    assert errmsg(call("chord", jparse("[\"C\",{\"voicing\":\"weird\"}]"))) == "Unknown voicing: weird"
+    assert errmsg(call("chord", jparse("[\"C\",{\"inversion\":3}]"))) == "inversion must be an integer in 0..2"
+    assert errmsg(call("chord", jparse("[\"C\",{\"voicing\":\"drop2\",\"octave\":-1}]"))) == "Chord C voicing out of MIDI range 0..127 (pitch -8)"
+    let sc = okval(call("scale", jparse("[\"C\",\"major\"]")))
+    assert sc.len() == 15
+    assert json_eq(jidx(sc, 0), jparse("{\"id\":\"s0\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}"))
+    assert inum(jget(jidx(sc, 7), "pitch")) == 72 && inum(jget(jidx(sc, 7), "at")) == 3360
+    assert inum(jget(jidx(sc, 14), "pitch")) == 84 && inum(jget(jidx(sc, 14), "at")) == 6720
+    assert json_eq(okval(call("scale", jparse("[53,\"minor\"]"))), okval(call("scale", jparse("[\"F3\",\"minor\"]"))))
+    assert inum(jget(jidx(okval(call("scale", jparse("[\"F#\",\"minor\"]"))), 0), "pitch")) == 66
+    assert errmsg(call("scale", jparse("[\"C\",\"foo\"]"))) == "Unknown scale: foo"
+    assert errmsg(call("scale", jparse("[\"H\",\"major\"]"))) == "Invalid tonic: H"
+    assert errmsg(call("scale", jparse("[null,\"major\"]"))) == "Invalid tonic: null"
+    assert errmsg(call("scale", jparse("[128,\"major\"]"))) == "tonic must be an integer in 0..127"
+    assert errmsg(call("scale", jparse("[\"G9\",\"major\"]"))) == "Scale starting at pitch 127 exceeds MIDI range 0..127"
+    assert inum(okval(call("bar", jparse("[1]")))) == 0
+    assert inum(okval(call("bar", jparse("[9]")))) == 30720
+    assert inum(okval(call("bar", jparse("[\"3\"]")))) == 7680
+    assert inum(okval(call("bar", jparse("[true]")))) == 0
+    assert errmsg(call("bar", jparse("[0]"))) == "bar must be an integer in 1..268435455"
+    assert errmsg(call("bar", jparse("[1.5]"))) == "bar must be an integer in 1..268435455"
+    assert errmsg(call("bar", jparse("[]"))) == "bar must be an integer in 1..268435455"
+    assert errmsg(call("bar", jparse("[\"abc\"]"))) == "bar must be an integer in 1..268435455"
+}
+
+test "native-swing-groove-humanize-match-deterministic-pocket" {
+    let input = "[{\"id\":\"a\",\"at\":0,\"pitch\":60,\"duration\":480,\"velocity\":100},{\"id\":\"b\",\"at\":480,\"pitch\":60,\"duration\":480,\"velocity\":100},{\"id\":\"c\",\"at\":960,\"pitch\":60,\"duration\":480,\"velocity\":100},{\"id\":\"d\",\"at\":1440,\"pitch\":60,\"duration\":480,\"velocity\":100}]"
+    let sw = okval(call("swing", jparse("[${input}]")))
+    assert same_str(note_strs(sw, "id"), ["a", "b", "c", "d"])
+    assert same_i64(note_nums(sw, "at"), [0, 640, 960, 1600])
+    assert same_i64(note_nums(sw, "duration"), [480, 480, 480, 480])
+    let swc = okval(call("swing", jparse("[${input},0.5,1000]")))
+    assert same_str(note_strs(swc, "id"), ["a", "b", "c"])
+    assert same_i64(note_nums(swc, "at"), [0, 720, 960])
+    assert same_i64(note_nums(swc, "duration"), [480, 280, 40])
+    let swo = okval(call("swing", jparse("[${input},0.3333333333333333,{\"clampToLength\":650}]")))
+    assert same_str(note_strs(swo, "id"), ["a", "b"])
+    assert same_i64(note_nums(swo, "at"), [0, 640])
+    assert same_i64(note_nums(swo, "duration"), [480, 10])
+    assert errmsg(call("swing", jparse("[${input},0.6]"))) == "swing ratio must be within 0..0.5"
+    assert errmsg(call("swing", jparse("[${input},\"abc\"]"))) == "swing ratio must be within 0..0.5"
+    assert errmsg(call("swing", jparse("[${input},0.3,0]"))) == "swing clampToLength must be a positive integer tick boundary"
+    assert errmsg(call("swing", jparse("[${input},0.3,{\"clampToLength\":1.5}]"))) == "swing clampToLength must be a positive integer tick boundary"
+    assert errmsg(call("swing", jparse("[{}]"))) == "notes must be an array"
+    let gin = "[{\"id\":\"a\",\"at\":0,\"pitch\":60,\"duration\":100,\"velocity\":100},{\"id\":\"b\",\"at\":240,\"pitch\":62,\"duration\":100,\"velocity\":100},{\"id\":\"c\",\"at\":480,\"pitch\":64,\"duration\":100,\"velocity\":100}]"
+    let gro = okval(call("groove", jparse("[${gin},\"mpc16\"]")))
+    assert same_i64(note_nums(gro, "at"), [0, 298, 480])
+    assert same_i64(note_nums(gro, "velocity"), [108, 92, 100])
+    let groh = okval(call("groove", jparse("[${gin},\"mpc16\",0.5]")))
+    assert same_i64(note_nums(groh, "at"), [0, 269, 480])
+    assert same_i64(note_nums(groh, "velocity"), [104, 96, 100])
+    let gro0 = okval(call("groove", jparse("[${gin},\"mpc16\",0]")))
+    assert same_i64(note_nums(gro0, "at"), [0, 240, 480])
+    let ov = "[{\"id\":\"a\",\"at\":0,\"pitch\":60,\"duration\":1000,\"velocity\":100},{\"id\":\"b\",\"at\":240,\"pitch\":60,\"duration\":100,\"velocity\":100}]"
+    let gfix = okval(call("groove", jparse("[${ov},\"tightPush\"]")))
+    assert same_i64(note_nums(gfix, "at"), [0, 226])
+    assert same_i64(note_nums(gfix, "duration"), [226, 100])
+    assert same_i64(note_nums(gfix, "velocity"), [110, 94])
+    let gclamp = okval(call("groove", jparse("[${ov},\"tightPush\",1,200]")))
+    assert gclamp.len() == 1
+    assert same_i64(note_nums(gclamp, "at"), [0])
+    assert same_i64(note_nums(gclamp, "duration"), [200])
+    assert errmsg(call("groove", jparse("[${gin},\"swing\"]"))) == "Unknown groove template: swing; one of mpc16, dilla, shuffle, bossa, neoSoul, tightPush, laidBack"
+    assert errmsg(call("groove", jparse("[${gin},\"mpc16\",2.1]"))) == "groove amount must be within 0..2"
+    assert errmsg(call("groove", jparse("[${gin},\"mpc16\",-0.1]"))) == "groove amount must be within 0..2"
+    assert errmsg(call("groove", jparse("[${gin},\"mpc16\",1,0]"))) == "groove clampToLength must be a positive integer tick boundary"
+    assert errmsg(call("groove", jparse("[null,\"mpc16\"]"))) == "notes must be an array"
+    let hin = "[{\"id\":\"a\",\"at\":100,\"pitch\":60,\"duration\":50,\"velocity\":100,\"tag\":\"x\"},{\"id\":\"b\",\"at\":480,\"pitch\":62,\"duration\":50,\"velocity\":60}]"
+    let h1 = okval(call("humanize", jparse("[${hin},123,{\"atTicks\":12,\"velocity\":6}]")))
+    let h2 = okval(call("humanize", jparse("[${hin},123,{\"atTicks\":12,\"velocity\":6}]")))
+    assert json_eq(h1, h2)
+    let h3 = okval(call("humanize", jparse("[${hin},124,{\"atTicks\":12,\"velocity\":6}]")))
+    assert !json_eq(h1, h3)
+    let h0 = okval(call("humanize", jparse("[${hin},123,{}]")))
+    assert json_eq(h0, h1)
+    assert json_eq(h0, okval(call("humanize", jparse("[${hin},123]"))))
+    assert tstr(jget(jidx(h0, 0), "tag")) == "x"
+    assert same_str(note_strs(h0, "id"), ["a", "b"])
+    assert same_i64(note_nums(h0, "pitch"), [60, 62])
+    let h0ats = note_nums(h0, "at")
+    let h0vels = note_nums(h0, "velocity")
+    assert h0ats[0] >= 88 && h0ats[0] <= 112
+    assert h0ats[1] >= 468 && h0ats[1] <= 492
+    assert h0vels[0] >= 94 && h0vels[0] <= 106
+    assert h0vels[1] >= 54 && h0vels[1] <= 66
+    let hneg = okval(call("humanize", jparse("[[{\"id\":\"a\",\"at\":-5,\"pitch\":60,\"duration\":10,\"velocity\":100},{\"id\":\"b\",\"at\":100,\"pitch\":62,\"duration\":10,\"velocity\":100}],0,{\"atTicks\":0,\"velocity\":0}]")))
+    assert same_i64(note_nums(hneg, "at"), [0, 100])
+    assert same_i64(note_nums(hneg, "velocity"), [100, 100])
+    assert errmsg(call("humanize", jparse("[${hin},-1]"))) == "seed must be an integer in 0..4294967295"
+    assert errmsg(call("humanize", jparse("[${hin},4294967296]"))) == "seed must be an integer in 0..4294967295"
+    assert errmsg(call("humanize", jparse("[${hin},1.5]"))) == "seed must be an integer in 0..4294967295"
+    assert errmsg(call("humanize", jparse("[${hin},1,{\"atTicks\":961}]"))) == "atTicks must be an integer in 0..960"
+    assert errmsg(call("humanize", jparse("[${hin},1,{\"atTicks\":-1}]"))) == "atTicks must be an integer in 0..960"
+    assert errmsg(call("humanize", jparse("[${hin},1,{\"velocity\":127}]"))) == "velocity must be an integer in 0..126"
+    assert errmsg(call("humanize", jparse("[{}]"))) == "notes must be an array"
+}
+
+test "native-players-strum-modulate-shape-and-reject" {
+    let part = "{\"id\":\"p\",\"length\":1000,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":100,\"pitch\":60,\"velocity\":100,\"bendCents\":5},{\"id\":\"b\",\"at\":200,\"duration\":100,\"pitch\":62,\"velocity\":90}]}"
+    let p1 = okval(call("players", jparse("[${part},5,{\"count\":1}]")))
+    assert json_eq(p1, jparse("[{\"pattern\":{\"id\":\"p-1\",\"length\":1000,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":100,\"pitch\":60,\"velocity\":100,\"bendCents\":5},{\"id\":\"b\",\"at\":200,\"duration\":100,\"pitch\":62,\"velocity\":90}]},\"pan\":0,\"cents\":0}]"))
+    let p2 = okval(call("players", jparse("[${part},5,{\"count\":2,\"width\":0.5}]")))
+    assert p2.len() == 2
+    assert fnum(jget(jidx(p2, 0), "pan")) == -0.5 && fnum(jget(jidx(p2, 1), "pan")) == 0.5
+    assert tstr(jget(jget(jidx(p2, 0), "pattern"), "id")) == "p-1"
+    assert tstr(jget(jget(jidx(p2, 1), "pattern"), "id")) == "p-2"
+    assert fnum(jget(jidx(p2, 0), "cents")) == 0.0
+    let pvar = okval(call("players", jparse("[${part},42,{\"count\":1,\"atTicks\":100,\"durationTicks\":50,\"velocity\":10,\"cents\":20}]")))
+    assert pvar.len() == 1
+    let pvpat = jget(jidx(pvar, 0), "pattern")
+    assert tstr(jget(pvpat, "id")) == "p-1" && inum(jget(pvpat, "length")) == 1000
+    let pvn = jget(pvpat, "notes")
+    assert pvn.len() == 2
+    assert same_str(note_strs(pvn, "id"), ["a", "b"])
+    assert same_i64(note_nums(pvn, "pitch"), [60, 62])
+    let pa = note_nums(pvn, "at")
+    let pd = note_nums(pvn, "duration")
+    let pvel = note_nums(pvn, "velocity")
+    assert pa[0] <= pa[1]
+    for i in 0..2 {
+        assert pa[i] >= 0 && pa[i] < 1000
+        assert pd[i] >= 1 && pa[i] + pd[i] <= 1000
+        assert pvel[i] >= 1 && pvel[i] <= 127
+    }
+    let pc = fnum(jget(jidx(pvar, 0), "cents"))
+    assert pc >= -20.0 && pc <= 20.0
+    assert json_eq(pvar, okval(call("players", jparse("[${part},42,{\"count\":1,\"atTicks\":100,\"durationTicks\":50,\"velocity\":10,\"cents\":20}]"))))
+    assert !json_eq(pvar, okval(call("players", jparse("[${part},43,{\"count\":1,\"atTicks\":100,\"durationTicks\":50,\"velocity\":10,\"cents\":20}]"))))
+    let po = "{\"id\":\"o\",\"length\":1000,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":100,\"pitch\":60,\"velocity\":100},{\"id\":\"b\",\"at\":50,\"duration\":100,\"pitch\":60,\"velocity\":100}]}"
+    assert errmsg(call("players", jparse("[${part},5,{\"count\":0}]"))) == "count must be an integer in 1..32"
+    assert errmsg(call("players", jparse("[${part},5,{}]"))) == "count must be an integer in 1..32"
+    assert errmsg(call("players", jparse("[{\"length\":1000,\"notes\":[]},5,{\"count\":1}]"))) == "players requires a named pattern and at most 8192 output notes"
+    assert errmsg(call("players", jparse("[{\"id\":\"x\",\"length\":0,\"notes\":[]},5,{\"count\":1}]"))) == "pattern length must be an integer in 1..268435455"
+    assert errmsg(call("players", jparse("[${part},5,{\"count\":1,\"cents\":101}]"))) == "players requires cents in 0..100 and width in 0..1"
+    assert errmsg(call("players", jparse("[${part},5,{\"count\":1,\"width\":2}]"))) == "players requires cents in 0..100 and width in 0..1"
+    assert errmsg(call("players", jparse("[${part},-1,{\"count\":1}]"))) == "seed must be an integer in 0..4294967295"
+    assert errmsg(call("players", jparse("[${po},5,{\"count\":1}]"))) == "non-overlapping note start must be an integer in 100..999"
+    let pdupid = "{\"id\":\"d\",\"length\":1000,\"notes\":[{\"id\":\"x\",\"at\":0,\"duration\":100,\"pitch\":60,\"velocity\":100},{\"id\":\"x\",\"at\":200,\"duration\":100,\"pitch\":62,\"velocity\":100}]}"
+    assert errmsg(call("players", jparse("[${pdupid},5,{\"count\":1}]"))) == "players needs unique note IDs"
+    let pbadpitch = "{\"id\":\"d\",\"length\":1000,\"notes\":[{\"id\":\"x\",\"at\":0,\"duration\":100,\"pitch\":128,\"velocity\":100}]}"
+    assert errmsg(call("players", jparse("[${pbadpitch},5,{\"count\":1}]"))) == "pitch must be an integer in 0..127"
+    let pbadvel = "{\"id\":\"d\",\"length\":1000,\"notes\":[{\"id\":\"x\",\"at\":0,\"duration\":100,\"pitch\":60,\"velocity\":0}]}"
+    assert errmsg(call("players", jparse("[${pbadvel},5,{\"count\":1}]"))) == "velocity must be an integer in 1..127"
+    let pbaddur = "{\"id\":\"d\",\"length\":1000,\"notes\":[{\"id\":\"x\",\"at\":0,\"duration\":0,\"pitch\":60,\"velocity\":100}]}"
+    assert errmsg(call("players", jparse("[${pbaddur},5,{\"count\":1}]"))) == "duration must be an integer in 1..1000"
+    let chord = "[{\"id\":\"c0\",\"at\":0,\"pitch\":60,\"duration\":480,\"velocity\":100},{\"id\":\"c1\",\"at\":0,\"pitch\":64,\"duration\":480,\"velocity\":100},{\"id\":\"c2\",\"at\":0,\"pitch\":67,\"duration\":480,\"velocity\":100}]"
+    let sd = okval(call("strum", jparse("[${chord}]")))
+    assert same_str(note_strs(sd, "id"), ["c0", "c1", "c2"])
+    assert same_i64(note_nums(sd, "at"), [0, 30, 60])
+    assert same_i64(note_nums(sd, "duration"), [480, 450, 420])
+    assert same_i64(note_nums(sd, "pitch"), [60, 64, 67])
+    let su = okval(call("strum", jparse("[${chord},{\"direction\":\"up\"}]")))
+    assert same_str(note_strs(su, "id"), ["c2", "c1", "c0"])
+    assert same_i64(note_nums(su, "pitch"), [67, 64, 60])
+    assert same_i64(note_nums(su, "at"), [0, 30, 60])
+    let altin = "[{\"id\":\"a0\",\"at\":0,\"pitch\":60,\"duration\":480,\"velocity\":100},{\"id\":\"a1\",\"at\":0,\"pitch\":64,\"duration\":480,\"velocity\":100},{\"id\":\"a2\",\"at\":0,\"pitch\":67,\"duration\":480,\"velocity\":100},{\"id\":\"b0\",\"at\":480,\"pitch\":60,\"duration\":480,\"velocity\":100},{\"id\":\"b1\",\"at\":480,\"pitch\":64,\"duration\":480,\"velocity\":100},{\"id\":\"b2\",\"at\":480,\"pitch\":67,\"duration\":480,\"velocity\":100}]"
+    let salt = okval(call("strum", jparse("[${altin},{\"direction\":\"alternate\"}]")))
+    assert same_str(note_strs(salt, "id"), ["a0", "a1", "a2", "b2", "b1", "b0"])
+    assert same_i64(note_nums(salt, "at"), [0, 30, 60, 480, 510, 540])
+    let sms = okval(call("strum", jparse("[${chord},{\"spreadMs\":30,\"bpm\":120}]")))
+    assert same_i64(note_nums(sms, "at"), [0, 29, 58])
+    let sfrac = okval(call("strum", jparse("[${chord},{\"spreadTicks\":60.4}]")))
+    assert same_i64(note_nums(sfrac, "at"), [0, 30, 60])
+    let sfrac2 = okval(call("strum", jparse("[${chord},{\"spreadTicks\":60.5}]")))
+    assert same_i64(note_nums(sfrac2, "at"), [0, 31, 61])
+    let sstr = okval(call("strum", jparse("[${chord},{\"spreadTicks\":\"60\"}]")))
+    assert same_i64(note_nums(sstr, "at"), [0, 30, 60])
+    let snull = okval(call("strum", jparse("[${chord},{\"spreadMs\":null}]")))
+    assert same_i64(note_nums(snull, "at"), [0, 0, 0])
+    let stil = okval(call("strum", jparse("[${chord},{\"velTilt\":1}]")))
+    assert same_i64(note_nums(stil, "velocity"), [50, 100, 127])
+    let scur = okval(call("strum", jparse("[${chord},{\"spreadTicks\":120,\"curve\":2}]")))
+    assert same_i64(note_nums(scur, "at"), [0, 30, 120])
+    assert same_i64(note_nums(scur, "duration"), [480, 450, 360])
+    assert errmsg(call("strum", jparse("[${chord},{\"direction\":\"sideways\"}]"))) == "Unknown strum direction: sideways"
+    assert errmsg(call("strum", jparse("[${chord},{\"bpm\":20}]"))) == "bpm must be an integer in 30..300"
+    assert errmsg(call("strum", jparse("[${chord},{\"spreadMs\":-1}]"))) == "spreadMs must be within 0..2000"
+    assert errmsg(call("strum", jparse("[${chord},{\"spreadMs\":2001}]"))) == "spreadMs must be within 0..2000"
+    assert errmsg(call("strum", jparse("[${chord},{\"spreadTicks\":-1}]"))) == "spreadTicks must be an integer within 0..1920"
+    assert errmsg(call("strum", jparse("[${chord},{\"spreadTicks\":1921}]"))) == "spreadTicks must be an integer within 0..1920"
+    assert errmsg(call("strum", jparse("[${chord},{\"spreadTicks\":\"abc\"}]"))) == "spreadTicks must be an integer within 0..1920"
+    assert errmsg(call("strum", jparse("[${chord},{\"spreadTicks\":1920.6}]"))) == "spreadTicks must be an integer within 0..1920"
+    assert errmsg(call("strum", jparse("[${chord},{\"velTilt\":1.1}]"))) == "velTilt must be within -1..1"
+    assert errmsg(call("strum", jparse("[${chord},{\"curve\":0}]"))) == "curve must be within (0, 8]"
+    assert errmsg(call("strum", jparse("[${chord},{\"curve\":8.1}]"))) == "curve must be within (0, 8]"
+    assert errmsg(call("strum", jparse("[]"))) == "notes must be an array"
+    assert errmsg(call("strum", jparse("[{}]"))) == "notes must be an array"
+    let m1 = okval(call("modulate", jparse("[100,[{\"depth\":2,\"points\":[{\"tick\":0,\"value\":10},{\"tick\":100,\"value\":20}]}]]")))
+    assert json_eq(m1, jparse("[{\"tick\":0,\"value\":120},{\"tick\":100,\"value\":140}]"))
+    let m2 = okval(call("modulate", jparse("[100,[{\"depth\":2,\"points\":[{\"tick\":0,\"value\":10},{\"tick\":100,\"value\":20}]},{\"depth\":-1,\"points\":[{\"tick\":50,\"value\":5}]}]]")))
+    assert json_eq(m2, jparse("[{\"tick\":0,\"value\":115},{\"tick\":50,\"value\":125},{\"tick\":100,\"value\":135}]"))
+    let m3 = okval(call("modulate", jparse("[100,[{\"depth\":2,\"points\":[{\"tick\":0,\"value\":10},{\"tick\":100,\"value\":20}]},{\"depth\":-1,\"points\":[{\"tick\":200,\"value\":5}]}]]")))
+    assert json_eq(m3, jparse("[{\"tick\":0,\"value\":115},{\"tick\":100,\"value\":135},{\"tick\":200,\"value\":135}]"))
+    assert errmsg(call("modulate", jparse("[100,[]]"))) == "modulate requires a finite base and 1..32 routes"
+    assert errmsg(call("modulate", jparse("[\"abc\",[]]"))) == "modulate requires a finite base and 1..32 routes"
+    assert errmsg(call("modulate", jparse("[100,{}]"))) == "modulate requires a finite base and 1..32 routes"
+    assert errmsg(call("modulate", jparse("[100,[{}]]"))) == "Each route needs a finite depth and 1..4096 points"
+    assert errmsg(call("modulate", jparse("[100,[{\"depth\":\"2\",\"points\":[{\"tick\":0,\"value\":1}]}]]"))) == "Each route needs a finite depth and 1..4096 points"
+    assert errmsg(call("modulate", jparse("[100,[{\"depth\":1,\"points\":[]}]]"))) == "Each route needs a finite depth and 1..4096 points"
+    assert errmsg(call("modulate", jparse("[100,[{\"depth\":1,\"points\":[{\"tick\":-1,\"value\":1}]}]]"))) == "increasing tick must be an integer in 0..268435455"
+    assert errmsg(call("modulate", jparse("[100,[{\"depth\":1,\"points\":[{\"tick\":5,\"value\":1},{\"tick\":5,\"value\":2}]}]]"))) == "increasing tick must be an integer in 6..268435455"
+    assert errmsg(call("modulate", jparse("[100,[{\"depth\":1,\"points\":[{\"tick\":0}]}]]"))) == "Expected finite modulation value"
+    assert errmsg(call("modulate", jparse("[1e308,[{\"depth\":1e308,\"points\":[{\"tick\":0,\"value\":1e308}]}]]"))) == "Modulation overflow at tick 0"
+}
+
+test "native-voice-lead-phrase-and-dispatch-behavior" {
+    let vl = okval(call("voiceLead", jparse("[[\"C\"]]")))
+    let vln = jidx(vl, 0)
+    assert same_i64(note_nums(vln, "pitch"), [60, 64, 67])
+    assert same_str(note_strs(vln, "id"), ["c0", "c1", "c2"])
+    assert same_i64(note_nums(vln, "at"), [0, 0, 0])
+    assert same_i64(note_nums(vln, "duration"), [960, 960, 960])
+    assert same_i64(note_nums(vln, "velocity"), [100, 100, 100])
+    assert same_i64(note_nums(jidx(okval(call("voiceLead", jparse("[[\"C\"],{\"range\":[60,72]}]"))), 0), "pitch"), [64, 67, 72])
+    assert same_i64(note_nums(jidx(okval(call("voiceLead", jparse("[[\"C\"],{\"style\":\"drop2\"}]"))), 0), "pitch"), [55, 64, 72])
+    let vspec = okval(call("voiceLead", jparse("[[{\"symbol\":\"C\",\"at\":480,\"duration\":240,\"velocity\":80}],{\"range\":[48,76],\"style\":\"open\"}]")))
+    let vsn = jidx(vspec, 0)
+    assert same_i64(note_nums(vsn, "at"), [480, 480, 480])
+    assert same_i64(note_nums(vsn, "duration"), [240, 240, 240])
+    assert same_i64(note_nums(vsn, "velocity"), [80, 80, 80])
+    let vprog = okval(call("voiceLead", jparse("[[\"C\",\"F\",\"G\"]]")))
+    assert vprog.len() == 3
+    for i in 0..3 {
+        let chord_notes = jidx(vprog, i)
+        assert chord_notes.len() == 3
+        let p = note_nums(chord_notes, "pitch")
+        assert p[0] < p[1] && p[1] < p[2]
+        assert p[0] >= 48 && p[2] <= 76
+    }
+    assert inum(okval(call("voiceMovement", jparse("[[64,60],[65,62]]")))) == 3
+    assert inum(okval(call("voiceMovement", jparse("[[60,70],[61]]")))) == 11
+    assert errmsg(call("voiceLead", jparse("[[]]"))) == "voiceLead needs 1..256 chords"
+    assert errmsg(call("voiceLead", jparse("[[\"C\"],{\"style\":\"weird\"}]"))) == "Unknown voicing style: weird"
+    assert errmsg(call("voiceLead", jparse("[[\"C\"],{\"range\":[80,91],\"style\":\"open\"}]"))) == "voiceLead: C does not fit range 80..91 in open style"
+    assert errmsg(call("voiceLead", jparse("[[\"C\"],{\"range\":[100,105]}]"))) == "range high must be an integer in 111..127"
+    assert errmsg(call("voiceLead", jparse("[[\"H\"]]"))) == "Invalid chord: H"
+    assert errmsg(call("voiceLead", jparse("[[\"Cfoo\"]]"))) == "Invalid chord: Cfoo"
+    assert errmsg(call("voiceLead", jparse("[[{}]]"))) == "Invalid chord: undefined"
+    assert errmsg(call("voiceLead", jparse("[[{\"symbol\":5}]]"))) == "Invalid chord: 5"
+    let one = "{\"id\":\"n0\",\"at\":0,\"pitch\":60,\"duration\":480,\"velocity\":100}"
+    assert json_eq(okval(call("phrase", jparse("[[${one}]]"))), jparse("[{\"id\":\"n0\",\"at\":0,\"pitch\":60,\"duration\":480,\"velocity\":96}]"))
+    assert inum(jget(jidx(okval(call("phrase", jparse("[[${one}],{\"accentBeats\":[]}]"))), 0), "velocity")) == 88
+    assert inum(jget(jidx(okval(call("phrase", jparse("[[${one}],{\"arc\":\"crescendo\",\"accentBeats\":[]}]"))), 0), "velocity")) == 82
+    assert inum(jget(jidx(okval(call("phrase", jparse("[[${one}],{\"arc\":\"decrescendo\"}]"))), 0), "velocity")) == 126
+    assert inum(jget(jidx(okval(call("phrase", jparse("[[${one}],{\"arc\":\"swell\",\"accentBeats\":[]}]"))), 0), "velocity")) == 88
+    let at480 = "{\"id\":\"n0\",\"at\":480,\"pitch\":60,\"duration\":480,\"velocity\":100}"
+    assert inum(jget(jidx(okval(call("phrase", jparse("[[${at480}]]"))), 0), "velocity")) == 88
+    let at960 = "{\"id\":\"n0\",\"at\":960,\"pitch\":60,\"duration\":480,\"velocity\":100}"
+    assert inum(jget(jidx(okval(call("phrase", jparse("[[${at960}],{\"accentBeats\":[1.5]}]"))), 0), "velocity")) == 88
+    assert inum(jget(jidx(okval(call("phrase", jparse("[[${at960}],{\"accentBeats\":[2]}]"))), 0), "velocity")) == 96
+    assert inum(jget(jidx(okval(call("phrase", jparse("[[${one}],{\"breatheTicks\":100}]"))), 0), "duration")) == 380
+    assert inum(jget(jidx(okval(call("phrase", jparse("[[${one}],{\"breatheTicks\":1000}]"))), 0), "duration")) == 1
+    let rev = "[{\"id\":\"b\",\"at\":960,\"pitch\":62,\"duration\":480,\"velocity\":100},{\"id\":\"a\",\"at\":0,\"pitch\":60,\"duration\":480,\"velocity\":100}]"
+    let prev = okval(call("phrase", jparse("[${rev},{\"accentBeats\":[],\"breatheTicks\":100}]")))
+    assert same_str(note_strs(prev, "id"), ["b", "a"])
+    assert same_i64(note_nums(prev, "duration"), [380, 480])
+    let ovn = "[{\"id\":\"a\",\"at\":0,\"pitch\":60,\"duration\":960,\"velocity\":100},{\"id\":\"b\",\"at\":480,\"pitch\":60,\"duration\":960,\"velocity\":100}]"
+    let po = okval(call("phrase", jparse("[${ovn},{\"accentBeats\":[]}]")))
+    assert same_i64(note_nums(po, "at"), [0, 480])
+    assert same_i64(note_nums(po, "duration"), [480, 960])
+    let ptwo = "[{\"id\":\"a\",\"at\":0,\"pitch\":60,\"duration\":240,\"velocity\":100},{\"id\":\"b\",\"at\":480,\"pitch\":62,\"duration\":240,\"velocity\":100}]"
+    let ps1 = okval(call("phrase", jparse("[${ptwo},{\"seed\":7,\"accentBeats\":[]}]")))
+    let ps2 = okval(call("phrase", jparse("[${ptwo},{\"seed\":7,\"accentBeats\":[]}]")))
+    assert json_eq(ps1, ps2)
+    assert !json_eq(ps1, okval(call("phrase", jparse("[${ptwo},{\"seed\":8,\"accentBeats\":[]}]"))))
+    let share = note_nums(ps1, "at")
+    let svel = note_nums(ps1, "velocity")
+    assert share[0] >= 0 && share[0] <= 10
+    assert share[1] >= 470 && share[1] <= 490
+    assert svel[0] >= 1 && svel[0] <= 127 && svel[1] >= 1 && svel[1] <= 127
+    assert okval(call("phrase", jparse("[[]]"))).len() == 0
+    assert okval(call("phrase", jparse("[[],{\"seed\":-1}]"))).len() == 0
+    assert errmsg(call("phrase", jparse("[[${one}],{\"arc\":\"bogus\"}]"))) == "Unknown phrase arc: bogus"
+    assert errmsg(call("phrase", jparse("[[${one}],{\"breatheTicks\":-1}]"))) == "breatheTicks must be an integer in 0..268435455"
+    assert errmsg(call("phrase", jparse("[[${one}],{\"seed\":-1}]"))) == "seed must be an integer in 0..4294967295"
+    assert errmsg(call("phrase", jparse("[{}]"))) == "notes must be an array"
+    assert errmsg(call("nope", jparse("[]"))) == "Unknown music helper: nope"
+    assert errmsg(call("chord", jparse("{}"))) == "arguments must be a JSON array"
+}
+
+priv fn is_nontiming(fn_name: str) -> bool {
+    fn_name == "humanize" || fn_name == "swing" || fn_name == "modulate" || fn_name == "phrase" || fn_name == "groove" || fn_name == "voiceLead" || fn_name == "players" || fn_name == "strum" || fn_name == "note" || fn_name == "chord" || fn_name == "scale" || fn_name == "bar"
+}
+
+test "native-music-fixture-replay-nontiming-helpers" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("../fixtures/blood/music.json")?
+        let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { assert false; return } }
+        let cases = match field(root, "cases") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let replayed: u64 = 0
+        for i in 0..cases.len() {
+            let c = jidx(cases, i)
+            let fn_name = tstr(jget(c, "fn"))
+            if is_nontiming(fn_name) {
+                let args = jget(c, "args")
+                let expected = jget(c, "result")
+                let got = okval(call(fn_name, args))
+                assert json_eq(got, expected)
+                replayed += 1
+            }
+        }
+        assert replayed == 17
+    }
+}
+
+test "native-music-preserve-fractional-note-fields" {
+    let frac = "[{\"id\":\"b\",\"at\":480.5,\"duration\":240,\"pitch\":64,\"velocity\":99.6}]"
+    let s = okval(call("swing", jparse("[${frac}]")))
+    let sm = jget(jidx(s, 0), "at")
+    let sd = jget(jidx(s, 0), "duration")
+    let sp = jget(jidx(s, 0), "pitch")
+    let sv = jget(jidx(s, 0), "velocity")
+    assert fnum(sm) == 480.5 && fnum(sd) == 240.0 && fnum(sp) == 64.0 && fnum(sv) == 99.6
+    assert json_eq(s, jparse(frac))
+    let clamped = okval(call("swing", jparse("[${frac},0.3,{\"clampToLength\":120}]")))
+    assert clamped.len() == 0
+    let h = okval(call("humanize", jparse("[[{\"id\":\"x\",\"at\":0.5,\"duration\":100.25,\"pitch\":60.5,\"velocity\":99.6}],0,{\"atTicks\":0,\"velocity\":0}]")))
+    let hn = jidx(h, 0)
+    assert fnum(jget(hn, "at")) == 0.5 && fnum(jget(hn, "duration")) == 100.25 && fnum(jget(hn, "pitch")) == 60.5 && fnum(jget(hn, "velocity")) == 99.6
+    let vl = okval(call("voiceLead", jparse("[[{\"symbol\":\"C\",\"at\":1.5,\"duration\":240.25,\"velocity\":80.5}]]")))
+    let vn = jidx(jidx(vl, 0), 0)
+    assert fnum(jget(vn, "at")) == 1.5 && fnum(jget(vn, "duration")) == 240.25 && fnum(jget(vn, "velocity")) == 80.5
+    let p = okval(call("phrase", jparse("[[{\"id\":\"x\",\"at\":0.5,\"duration\":100.25,\"pitch\":60,\"velocity\":100}],{\"breatheTicks\":0}]")))
+    assert fnum(jget(jidx(p, 0), "at")) == 0.5 && fnum(jget(jidx(p, 0), "duration")) == 100.25
+}

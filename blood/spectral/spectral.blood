@@ -1,0 +1,949 @@
+namespace spectral
+
+pub const MAX_FFT: u64 = 262_144
+pub const MAX_RATE: u64 = 4_000_000
+pub const MAX_FRAMES: u64 = 268_435_456
+
+pub struct FftPlan {
+    n: u64
+    rev: Vec<u32>
+    cos: Vec<f64>
+    sin: Vec<f64>
+}
+
+pub struct Peak {
+    pub hz: f64
+    pub relative_db: Option<f64>
+}
+
+priv struct EnvFrame {
+    t_ms: f64
+    db: f64
+    rms: f64
+}
+
+priv fn r3(x: f64) -> f64 {
+    if x == 0.0 { return 0.0 }
+    if !std.f64.is_finite(x) { return x }
+    std.f64.round(x * 1000.0) / 1000.0
+}
+
+priv fn r2(x: f64) -> f64 {
+    if x == 0.0 { return 0.0 }
+    if !std.f64.is_finite(x) { return x }
+    std.f64.round(x * 100.0) / 100.0
+}
+
+priv fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+priv fn valid_rate(rate: u64) -> Result<f64, str> {
+    if rate < 1 || rate > MAX_RATE {
+        return .Err("sampleRate must be in 1..=4000000")
+    }
+    .Ok(rate.to_f64())
+}
+
+priv fn all_finite(x: [f32]) -> bool {
+    let n = x.len()
+    let zero = std.simd.f32x8.splat(0.0)
+    let i = 0u64
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(x, i)
+        if std.simd.boolx8.bitmask((v - v) == zero) != 255 { return false }
+        i += 8
+    }
+    while i < n {
+        if !std.f32.is_finite(x[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn check_block(block: signal.Block) -> Result<u64, str> {
+    let n = block.left.len()
+    if block.right.len() != n {
+        return .Err("channels must have equal length")
+    }
+    if n > MAX_FRAMES {
+        return .Err("block exceeds maximum frame count")
+    }
+    if !all_finite(block.left.view_of()) || !all_finite(block.right.view_of()) {
+        return .Err("audio samples must be finite")
+    }
+    .Ok(n)
+}
+
+pub fn fft_plan(n: u64) -> Result<FftPlan, str> {
+    if n < 1 || n > MAX_FFT || (n & (n - 1)) != 0 {
+        return .Err("FFT length must be a power of two in 1..=262144")
+    }
+    .Ok(fft_plan_pow2(n))
+}
+
+pub fn fft_plan_pow2(n: u64) -> FftPlan requires n >= 1 && n <= MAX_FFT && (n & (n - 1)) == 0 {
+    let bits: u64 = 0
+    let t: u64 = n
+    while t > 1 {
+        t >>= 1
+        bits += 1
+    }
+    let rev: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let r: u64 = 0
+        for b in 0..bits {
+            r = (r << 1) | ((i >> b) & 1)
+        }
+        rev.push(r.to_u32())
+    }
+    let half = n >> 1
+    let cos: Vec<f64> = Vec.with_capacity(half)
+    let sin: Vec<f64> = Vec.with_capacity(half)
+    for k in 0..half {
+        let ang = (-2.0 * std.f64.PI * k.to_f64()) / n.to_f64()
+        cos.push(std.f64.cos(ang))
+        sin.push(std.f64.sin(ang))
+    }
+    FftPlan { n, rev, cos, sin }
+}
+
+pub fn fft_exec(mut re: Vec<f64>, mut im: Vec<f64>, plan: FftPlan, inverse: bool) {
+    let n = plan.n
+    for i in 0..n {
+        let j = plan.rev[i].to_u64()
+        if i < j {
+            let tr = re[i]
+            let ti = im[i]
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = tr
+            im[j] = ti
+        }
+    }
+    let size: u64 = 2
+    while size <= n {
+        let half = size >> 1
+        let angle = (-2.0 * std.f64.PI) / size.to_f64()
+        let w_re = std.f64.cos(angle)
+        let w_im0 = std.f64.sin(angle)
+        let w_im = if inverse { -w_im0 } else { w_im0 }
+        let istart: u64 = 0
+        while istart < n {
+            let cur_re: f64 = 1.0
+            let cur_im: f64 = 0.0
+            for k in 0..half {
+                let a = istart + k
+                let b = a + half
+                let br = re[b]
+                let bi = im[b]
+                let xr = br * cur_re - bi * cur_im
+                let xi = br * cur_im + bi * cur_re
+                let ur = re[a]
+                let ui = im[a]
+                re[a] = ur + xr
+                im[a] = ui + xi
+                re[b] = ur - xr
+                im[b] = ui - xi
+                let next_re = cur_re * w_re - cur_im * w_im
+                cur_im = cur_re * w_im + cur_im * w_re
+                cur_re = next_re
+            }
+            istart += size
+        }
+        size <<= 1
+    }
+    if inverse {
+        let inv = 1.0 / n.to_f64()
+        for i in 0..n {
+            re[i] = re[i] * inv
+            im[i] = im[i] * inv
+        }
+    }
+}
+
+pub fn fft(mut re: Vec<f64>, mut im: Vec<f64>, inverse: bool) -> Result<(), str> {
+    let n = re.len()
+    if im.len() != n {
+        return .Err("real and imaginary parts must have the same length")
+    }
+    let plan: FftPlan = match fft_plan(n) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    for i in 0..n {
+        if !std.f64.is_finite(re[i]) || !std.f64.is_finite(im[i]) {
+            return .Err("FFT inputs must be finite")
+        }
+    }
+    fft_exec(mut re, mut im, plan, inverse)
+    .Ok(())
+}
+
+pub fn hann(win: u64) -> Result<Vec<f64>, str> {
+    if win < 2 || win > MAX_FFT {
+        return .Err("window must be in 2..=262144")
+    }
+    let w: Vec<f64> = Vec.with_capacity(win)
+    let den = (win - 1).to_f64()
+    for i in 0..win {
+        let ang = (2.0 * std.f64.PI * i.to_f64()) / den
+        w.push(0.5 - 0.5 * std.f64.cos(ang))
+    }
+    .Ok(w)
+}
+
+priv fn accumulate_channel(samples: [f32], start: u64, win: u64, w: [f64], plan_m: FftPlan, plan_n: FftPlan, mut re: Vec<f64>, mut im: Vec<f64>, mut out: Vec<f64>) {
+    let n = samples.len()
+    let m = win >> 1
+    let full = start + win <= n
+    if full {
+        for j in 0..m {
+            let i = start + 2 * j
+            re[j] = samples[i].to_f64() * w[2 * j]
+            im[j] = samples[i + 1].to_f64() * w[2 * j + 1]
+        }
+    } else {
+        for j in 0..m {
+            let i0 = start + 2 * j
+            let i1 = i0 + 1
+            let a = if i0 < n { samples[i0].to_f64() } else { 0.0 }
+            let b = if i1 < n { samples[i1].to_f64() } else { 0.0 }
+            re[j] = a * w[2 * j]
+            im[j] = b * w[2 * j + 1]
+        }
+    }
+    fft_exec(mut re, mut im, plan_m, false)
+    let dc = re[0] + im[0]
+    let nyq = re[0] - im[0]
+    out[0] = out[0] + dc * dc
+    out[m] = out[m] + nyq * nyq
+    for k in 1..m {
+        let k2 = m - k
+        let ar = re[k]
+        let ai = im[k]
+        let br = re[k2]
+        let bi = im[k2]
+        let er = 0.5 * (ar + br)
+        let ei = 0.5 * (ai - bi)
+        let orr = 0.5 * (ai + bi)
+        let oi = -0.5 * (ar - br)
+        let wr = plan_n.cos[k]
+        let wi = plan_n.sin[k]
+        let xr = er + (orr * wr - oi * wi)
+        let xi = ei + (orr * wi + oi * wr)
+        out[k] = out[k] + xr * xr + xi * xi
+    }
+}
+
+priv fn magnitudes_with(block: signal.Block, start: u64, win: u64, w: [f64], plan_m: FftPlan, plan_n: FftPlan) -> Vec<f64> {
+    let m = win >> 1
+    let out: Vec<f64> = Vec.filled(m + 1, 0.0)
+    let re: Vec<f64> = Vec.filled(m, 0.0)
+    let im: Vec<f64> = Vec.filled(m, 0.0)
+    accumulate_channel(block.left, start, win, w, plan_m, plan_n, mut re, mut im, mut out)
+    accumulate_channel(block.right, start, win, w, plan_m, plan_n, mut re, mut im, mut out)
+    for k in 0..=m {
+        out[k] = out[k].sqrt()
+    }
+    out
+}
+
+pub fn magnitudes(block: signal.Block, start: u64, win: u64) -> Result<Vec<f64>, str> {
+    let n: u64 = match check_block(block) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if win < 2 || win > MAX_FFT || (win & (win - 1)) != 0 {
+        return .Err("window must be a power of two in 2..=262144")
+    }
+    if start > n {
+        return .Err("start exceeds channel length")
+    }
+    let w: Vec<f64> = match hann(win) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let m = win >> 1
+    let plan_m: FftPlan = match fft_plan(m) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let plan_n: FftPlan = match fft_plan(win) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(magnitudes_with(block, start, win, w, plan_m, plan_n))
+}
+
+pub struct Stft {
+    priv win: u64
+    priv w: Vec<f64>
+    priv plan_m: FftPlan
+    priv plan_n: FftPlan
+}
+
+pub fn Stft.new(win: u64) -> Result<Stft, str> {
+    if win < 2 || win > MAX_FFT || (win & (win - 1)) != 0 {
+        return .Err("window must be a power of two in 2..=262144")
+    }
+    let w: Vec<f64> = hann(win)?
+    let plan_m: FftPlan = fft_plan(win >> 1)?
+    let plan_n: FftPlan = fft_plan(win)?
+    .Ok(Stft { win, w, plan_m, plan_n })
+}
+
+pub fn Stft.magnitudes(s: Stft, block: signal.Block, start: u64) -> Result<Vec<f64>, str> {
+    let n: u64 = check_block(block)?
+    if start > n {
+        return .Err("start exceeds channel length")
+    }
+    .Ok(magnitudes_with(block, start, s.win, s.w, s.plan_m, s.plan_n))
+}
+
+pub fn check(block: signal.Block) -> Result<(), str> {
+    let _ = check_block(block)?
+    .Ok(())
+}
+
+pub fn Stft.frame(s: Stft, block: signal.Block, start: u64) -> Vec<f64> requires start <= block.left.len() && block.right.len() == block.left.len() {
+    magnitudes_with(block, start, s.win, s.w, s.plan_m, s.plan_n)
+}
+
+priv fn power_db(p: f64) -> Option<f64> {
+    if p > 0.0 { .Some(r2(10.0 * std.f64.log10(p))) } else { .None }
+}
+
+priv fn ratio_db(x: f64, reference: f64) -> Option<f64> {
+    if reference > 0.0 { power_db(x / reference) } else { .None }
+}
+
+priv fn spectral_peaks_raw(power: [f64], sr: f64, limit: u64) -> Vec<Peak> {
+    let len = power.len()
+    let out: Vec<Peak> = Vec.with_capacity(limit)
+    if len < 3 || limit == 0 {
+        return out
+    }
+    let bin_hz = sr / ((len - 1).to_f64() * 2.0)
+    let candidates: Vec<u64> = Vec.with_capacity(len / 2)
+    for k in 1..(len - 1) {
+        if power[k] > power[k - 1] && power[k] >= power[k + 1] {
+            candidates.push(k)
+        }
+    }
+    if candidates.len() == 0 {
+        return out
+    }
+    candidates.sort_by(|a: u64, b: u64| -> Ordering {
+        if power[a] > power[b] { Ordering.Less }
+        else if power[a] < power[b] { Ordering.Greater }
+        else if a < b { Ordering.Less }
+        else if a > b { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    let ref_power = power[candidates[0]]
+    let threshold = ref_power * 1e-6
+    let chosen: Vec<u64> = Vec.with_capacity(limit)
+    for ci in 0..candidates.len() {
+        let k = candidates[ci]
+        if power[k] < threshold {
+            break
+        }
+        let seen: bool = false
+        for pi in 0..chosen.len() {
+            let p = chosen[pi]
+            let diff = if k > p { k - p } else { p - k }
+            if diff <= 2 {
+                seen = true
+            }
+        }
+        if !seen {
+            chosen.push(k)
+        }
+        if chosen.len() >= limit {
+            break
+        }
+    }
+    for i in 0..chosen.len() {
+        let k = chosen[i]
+        let a = std.f64.ln(power[k - 1] + 1e-40)
+        let b = std.f64.ln(power[k] + 1e-40)
+        let c = std.f64.ln(power[k + 1] + 1e-40)
+        let den = 2.0 * (a - 2.0 * b + c)
+        let raw = if den == 0.0 { 0.0 } else { (a - c) / den }
+        let offset = if std.f64.is_finite(raw) { raw } else { 0.0 }
+        let hz = r2((k.to_f64() + offset) * bin_hz)
+        let relative = ratio_db(power[k], ref_power)
+        out.push(Peak { hz, relative_db: relative })
+    }
+    out
+}
+
+pub fn spectral_peaks(power: [f64], rate: u64, limit: u64) -> Result<Vec<Peak>, str> {
+    let sr: f64 = match valid_rate(rate) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if power.len() > (MAX_FFT >> 1) + 1 {
+        return .Err("power spectrum exceeds maximum length")
+    }
+    for k in 0..power.len() {
+        if !std.f64.is_finite(power[k]) {
+            return .Err("power spectrum values must be finite")
+        }
+    }
+    if limit > 64 {
+        return .Err("peak limit must be in 0..=64")
+    }
+    .Ok(spectral_peaks_raw(power, sr, limit))
+}
+
+priv fn harmonicity_of(mono: [f32], starts: [u64], win: u64, sr: f64, n: u64) -> f64 {
+    let min_raw = std.f64.floor(sr / 1000.0).to_u64()
+    let min_lag = if min_raw < 1 { 1 } else { min_raw }
+    let max_lag = std.num.min(win >> 1, std.f64.floor(sr / 55.0).to_u64())
+    if n <= max_lag + 8 {
+        return 0.0
+    }
+    let prefix: Vec<f64> = Vec.with_capacity(n + 1)
+    prefix.push(0.0)
+    let acc: f64 = 0.0
+    for i in 0..n {
+        let v = mono[i].to_f64()
+        acc = acc + v * v
+        prefix.push(acc)
+    }
+    let reps: Vec<u64> = Vec.with_capacity(6)
+    if starts.len() <= 6 {
+        for i in 0..starts.len() {
+            reps.push(starts[i])
+        }
+    } else {
+        for i in 0..6u64 {
+            let idx = (i * (starts.len() - 1)) / 5
+            reps.push(starts[idx])
+        }
+    }
+    let harm_sum: f64 = 0.0
+    let harm_count: u64 = 0
+    for r in 0..reps.len() {
+        let start = reps[r]
+        let len = if win < n - start { win } else { n - start }
+        if len <= max_lag + 8 {
+            continue
+        }
+        let span_raw = len - max_lag
+        let span = if span_raw < 1024 { span_raw } else { 1024 }
+        let e0 = prefix[start + span] - prefix[start]
+        let best_r: f64 = 0.0
+        for lag in min_lag..=max_lag {
+            let dot: f64 = 0.0
+            for i in 0..span {
+                dot = dot + mono[start + i].to_f64() * mono[start + i + lag].to_f64()
+            }
+            let e1 = prefix[start + span + lag] - prefix[start + lag]
+            let rv = if e0 > 0.0 && e1 > 0.0 { dot / (e0 * e1).sqrt() } else { 0.0 }
+            if rv > best_r {
+                best_r = rv
+            }
+        }
+        let clamped = std.f64.max(0.0, std.f64.min(1.0, best_r))
+        harm_sum = harm_sum + clamped
+        harm_count += 1
+    }
+    if harm_count > 0 { harm_sum / harm_count.to_f64() } else { 0.0 }
+}
+
+priv fn dct_matrix() -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(13 * 26)
+    let root: f64 = (2.0f64 / 26.0).sqrt()
+    let inv_root2: f64 = 0.7071067811865476
+    for k in 0..13u64 {
+        for m in 0..26u64 {
+            let ang = (std.f64.PI * (m.to_f64() + 0.5) * k.to_f64()) / 26.0
+            let factor: f64 = if k == 0u64 { inv_root2 } else { 1.0 }
+            let val: f64 = std.f64.cos(ang) * root * factor
+            out.push(val)
+        }
+    }
+    out
+}
+
+priv fn mfcc13(flat: [f64], base: u64, bins: u64, f0: f64, sr: f64, win: u64, dct: [f64]) -> Vec<f64> {
+    let count: u64 = 26
+    let bin_hz = sr / win.to_f64()
+    let half_width = std.f64.max(0.3 * f0, 2.5 * bin_hz)
+    let half_bins = bins - 1
+    let energies: Vec<f64> = Vec.with_capacity(count)
+    let max_e: f64 = 0.0
+    for h in 1..=count {
+        let center = h.to_f64() * f0
+        let lo_raw = std.f64.floor((center - half_width) / bin_hz)
+        let lo: u64 = if lo_raw < 1.0 { 1 } else { lo_raw.to_u64() }
+        let hi_raw = std.f64.ceil((center + half_width) / bin_hz)
+        let hi: u64 = if hi_raw > half_bins.to_f64() { half_bins } else { hi_raw.to_u64() }
+        let e: f64 = 0.0
+        let k = lo
+        while k <= hi {
+            e = e + flat[base + k]
+            k += 1
+        }
+        energies.push(e)
+        if e > max_e {
+            max_e = e
+        }
+    }
+    let floor_val = std.f64.max(max_e * 1e-6, 1e-12)
+    let log_e: Vec<f64> = Vec.with_capacity(count)
+    for h in 0..count {
+        log_e.push(std.f64.ln(std.f64.max(energies[h], floor_val)))
+    }
+    let out: Vec<f64> = Vec.with_capacity(13)
+    for k in 0..13u64 {
+        let s: f64 = 0.0
+        let row = k * 26
+        for m in 0..26u64 {
+            s = s + log_e[m] * dct[row + m]
+        }
+        out.push(s)
+    }
+    out
+}
+
+priv fn envelope_ms(left: [f32], right: [f32], sr: f64) -> Vec<EnvFrame> {
+    let n = left.len()
+    let hop_raw = js_round((5.0 * sr) / 1000.0).to_u64()
+    let hop = if hop_raw < 1 { 1 } else { hop_raw }
+    let win_raw = js_round((10.0 * sr) / 1000.0).to_u64()
+    let win = if win_raw < 1 { 1 } else { win_raw }
+    let prefix_l: Vec<f64> = Vec.with_capacity(n + 1)
+    let prefix_r: Vec<f64> = Vec.with_capacity(n + 1)
+    prefix_l.push(0.0)
+    prefix_r.push(0.0)
+    let al: f64 = 0.0
+    let ar: f64 = 0.0
+    for i in 0..n {
+        let v = left[i].to_f64()
+        al = al + v * v
+        prefix_l.push(al)
+        let u = right[i].to_f64()
+        ar = ar + u * u
+        prefix_r.push(ar)
+    }
+    let frames: Vec<EnvFrame> = Vec.with_capacity((n / hop) + 2)
+    let s: u64 = 0
+    while s < n {
+        let e = if s + win < n { s + win } else { n }
+        if e <= s {
+            break
+        }
+        let span = (e - s).to_f64()
+        let acc = ((prefix_l[e] - prefix_l[s]) / span + (prefix_r[e] - prefix_r[s]) / span) / 2.0
+        let rms = acc.sqrt()
+        let db = if rms > 0.0 { 20.0 * std.f64.log10(rms) } else { -120.0 }
+        let t_ms = ((s.to_f64() + span / 2.0) / sr) * 1000.0
+        frames.push(EnvFrame { t_ms, db, rms })
+        s += hop
+    }
+    frames
+}
+
+priv fn spectral_envelope(avg: [f64], sr: f64, win: u64) -> Vec<f64> {
+    let half_bins = win >> 1
+    let bands: u64 = 48
+    let f_hi = std.f64.min(16000.0, sr / 2.0)
+    let f_lo = std.f64.min(40.0, f_hi * 0.5)
+    let log_lo = std.f64.log2(std.f64.max(1.0, f_lo))
+    let log_hi = std.f64.log2(std.f64.max(f_lo * 1.01, f_hi))
+    let band_e: Vec<f64> = Vec.filled(bands, 0.0)
+    let denom = log_hi - log_lo
+    for k in 1..=half_bins {
+        let fr = (k.to_f64() * sr) / win.to_f64()
+        if fr < f_lo || fr > f_hi {
+            continue
+        }
+        let pos = ((std.f64.log2(fr) - log_lo) / denom) * (bands - 1).to_f64()
+        let i0_f = std.f64.floor(pos)
+        if !std.f64.is_finite(i0_f) {
+            continue
+        }
+        let i0 = i0_f.to_i64()
+        let i1_raw = i0 + 1
+        let i1 = if i1_raw > 47 { 47 } else { i1_raw }
+        let frac = pos - i0_f
+        let v = avg[k]
+        if i0 >= 0 && i0 < 48 {
+            let idx = i0.to_u64()
+            band_e[idx] = band_e[idx] + v * (1.0 - frac)
+        }
+        if i1 >= 0 && i1 < 48 {
+            let idx = i1.to_u64()
+            band_e[idx] = band_e[idx] + v * frac
+        }
+    }
+    let max_e: f64 = 0.0
+    for i in 0..bands {
+        if band_e[i] > max_e {
+            max_e = band_e[i]
+        }
+    }
+    let zero: Vec<f64> = Vec.filled(12, 0.0)
+    if max_e <= 0.0 {
+        return zero
+    }
+    let sm: Vec<f64> = Vec.with_capacity(bands)
+    for i in 0..bands {
+        let sum: f64 = 0.0
+        let count: u64 = 0
+        for d in 0..5i64 {
+            let j = i.to_i64() + d - 2i64
+            if j >= 0 && j < 48 {
+                sum = sum + band_e[j.to_u64()]
+                count += 1
+            }
+        }
+        sm.push(sum / count.to_f64())
+    }
+    let log_e: Vec<f64> = Vec.with_capacity(bands)
+    let floor = max_e * 1e-5
+    for i in 0..bands {
+        log_e.push(std.f64.ln(std.f64.max(sm[i], floor)))
+    }
+    let mean_e: f64 = 0.0
+    for i in 0..bands {
+        mean_e = mean_e + log_e[i]
+    }
+    mean_e = mean_e / 48.0
+    for i in 0..bands {
+        log_e[i] = log_e[i] - mean_e
+    }
+    let out: Vec<f64> = Vec.with_capacity(12)
+    for k in 1..=12u64 {
+        let re: f64 = 0.0
+        let im: f64 = 0.0
+        for i in 0..bands {
+            let ang = (2.0 * std.f64.PI * k.to_f64() * i.to_f64()) / 48.0
+            let v = log_e[i]
+            re = re + v * std.f64.cos(ang)
+            im = im + v * std.f64.sin(ang)
+        }
+        out.push(r3(std.f64.hypot(re, im) / 48.0))
+    }
+    out
+}
+
+priv fn value_list(xs: [f64]) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..xs.len() {
+        items.push(std.json.Value.from_f64(xs[i]))
+    }
+    .List { items }
+}
+
+priv fn peaks_value(peaks: [Peak]) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..peaks.len() {
+        let o = std.json.object()
+        o.push("hz", std.json.Value.from_f64(peaks[i].hz))
+        let rel: std.json.Value = match peaks[i].relative_db {
+            .Some(v) => std.json.Value.from_f64(v),
+            .None => .Null,
+        }
+        o.push("relativeDb", rel)
+        items.push(o.finish())
+    }
+    .List { items }
+}
+
+priv fn empty_fingerprint() -> std.json.Value {
+    let zero13: Vec<f64> = Vec.filled(13, 0.0)
+    let zero12: Vec<f64> = Vec.filled(12, 0.0)
+    let empty_peaks: Vec<Peak> = Vec.with_capacity(0)
+    let mo = std.json.object()
+    mo.push("mean", value_list(zero13))
+    mo.push("std", value_list(zero13))
+    let o = std.json.object()
+    o.push("peaks", peaks_value(empty_peaks))
+    o.push("mfcc", mo.finish())
+    o.push("fundamentalHz", std.json.Value.from_f64(0.0))
+    o.push("centroidHz", std.json.Value.from_f64(0.0))
+    o.push("rolloffHz", std.json.Value.from_f64(0.0))
+    o.push("flatness", std.json.Value.from_f64(0.0))
+    o.push("attackMs", std.json.Value.from_f64(0.0))
+    o.push("decayMs", std.json.Value.from_f64(0.0))
+    o.push("harmonicity", std.json.Value.from_f64(0.0))
+    o.push("brightness", std.json.Value.from_f64(0.0))
+    o.push("modulationDepth", std.json.Value.from_f64(0.0))
+    o.push("spectralEnvelope", value_list(zero12))
+    o.finish()
+}
+
+pub fn fingerprint(block: signal.Block, rate: u64) -> Result<std.json.Value, str> {
+    let sr: f64 = match valid_rate(rate) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let n: u64 = match check_block(block) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if n == 0 {
+        return .Ok(empty_fingerprint())
+    }
+    let win: u64 = 2048
+    let hop: u64 = 512
+    let w: Vec<f64> = match hann(win) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let m = win >> 1
+    let plan_m: FftPlan = match fft_plan(m) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let plan_n: FftPlan = match fft_plan(win) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let starts: Vec<u64> = Vec.with_capacity((n / hop) + 2)
+    if n >= win {
+        let s: u64 = 0
+        while s + win <= n {
+            starts.push(s)
+            s += hop
+        }
+    } else {
+        starts.push(0)
+    }
+    let frame_ps: Vec<f64> = Vec.with_capacity(starts.len())
+    let max_frame_power: f64 = 0.0
+    for i in 0..starts.len() {
+        let mags = magnitudes_with(block, starts[i], win, w, plan_m, plan_n)
+        let ps: f64 = 0.0
+        for k in 0..mags.len() {
+            ps = ps + mags[k] * mags[k]
+        }
+        if ps > max_frame_power {
+            max_frame_power = ps
+        }
+        frame_ps.push(ps)
+    }
+    let active_starts: Vec<u64> = Vec.with_capacity(starts.len())
+    for i in 0..starts.len() {
+        let ps = frame_ps[i]
+        if ps > 0.0 && ps >= max_frame_power * 1e-4 {
+            active_starts.push(starts[i])
+        }
+    }
+    let active_n = active_starts.len()
+    if active_n == 0 {
+        return .Ok(empty_fingerprint())
+    }
+    let bins = m + 1
+    let flat: Vec<f64> = Vec.with_capacity(active_n * bins)
+    for i in 0..active_n {
+        let mags = magnitudes_with(block, active_starts[i], win, w, plan_m, plan_n)
+        for k in 0..bins {
+            flat.push(mags[k] * mags[k])
+        }
+    }
+    let mono: Vec<f32> = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        let l = (mono[i].to_f64() + block.left[i].to_f64() / 2.0).to_f32()
+        mono[i] = l
+        let r = (mono[i].to_f64() + block.right[i].to_f64() / 2.0).to_f32()
+        mono[i] = r
+    }
+    let harmonicity = harmonicity_of(mono, active_starts, win, sr, n)
+    let avg: Vec<f64> = Vec.filled(bins, 0.0)
+    for f in 0..active_n {
+        let base = f * bins
+        for k in 0..bins {
+            avg[k] = avg[k] + flat[base + k]
+        }
+    }
+    let half_bins = win >> 1
+    let f0: f64 = if harmonicity >= 0.15 {
+        let pk: i64 = -1
+        let pp: f64 = 0.0
+        let fmax = std.f64.min(sr / 2.0, 4000.0)
+        for k in 1..half_bins {
+            let fr = (k.to_f64() * sr) / win.to_f64()
+            if fr < 30.0 || fr > fmax {
+                continue
+            }
+            if avg[k] > pp {
+                pp = avg[k]
+                pk = k.to_i64()
+            }
+        }
+        if pk > 1 && pk < half_bins.to_i64() {
+            let pku = pk.to_u64()
+            let a = std.f64.ln(std.f64.max(avg[pku - 1], 1e-30))
+            let b = std.f64.ln(pp)
+            let c = std.f64.ln(std.f64.max(avg[pku + 1], 1e-30))
+            let den = a - 2.0 * b + c
+            let delta_raw = if den != 0.0 { (0.5 * (a - c)) / den } else { 0.0 }
+            let delta = if !std.f64.is_finite(delta_raw) || std.f64.abs(delta_raw) > 0.5 { 0.0 } else { delta_raw }
+            ((pku.to_f64() + delta) * sr) / win.to_f64()
+        } else {
+            200.0
+        }
+    } else {
+        200.0
+    }
+    let dct = dct_matrix()
+    let sums: Vec<f64> = Vec.filled(13, 0.0)
+    let sums2: Vec<f64> = Vec.filled(13, 0.0)
+    for f in 0..active_n {
+        let c = mfcc13(flat, f * bins, bins, f0, sr, win, dct)
+        for k in 0..13 {
+            sums[k] = sums[k] + c[k]
+            sums2[k] = sums2[k] + c[k] * c[k]
+        }
+    }
+    let mean: Vec<f64> = Vec.with_capacity(13)
+    let stdv: Vec<f64> = Vec.with_capacity(13)
+    let count_f = active_n.to_f64()
+    for k in 0..13 {
+        let mk = sums[k] / count_f
+        mean.push(r3(mk))
+        let variance = sums2[k] / count_f - mk * mk
+        stdv.push(r3(std.f64.sqrt(std.f64.max(0.0, variance))))
+    }
+    let envelope = spectral_envelope(avg, sr, win)
+    let half = win >> 1
+    let centroid_sum: f64 = 0.0
+    let rolloff_sum: f64 = 0.0
+    let flat_sum: f64 = 0.0
+    let bright_sum: f64 = 0.0
+    let bright_hz = 4.0 * f0
+    for f in 0..active_n {
+        let base = f * bins
+        let total: f64 = 0.0
+        let cnum: f64 = 0.0
+        for k in 1..=half {
+            let v = flat[base + k]
+            if v <= 0.0 {
+                continue
+            }
+            let fr = (k.to_f64() * sr) / win.to_f64()
+            total = total + v
+            cnum = cnum + fr * v
+        }
+        if total <= 0.0 {
+            continue
+        }
+        centroid_sum = centroid_sum + cnum / total
+        let cum: f64 = 0.0
+        let roll = sr / 2.0
+        for k in 1..=half {
+            cum = cum + flat[base + k]
+            if cum >= 0.85 * total {
+                roll = (k.to_f64() * sr) / win.to_f64()
+                break
+            }
+        }
+        rolloff_sum = rolloff_sum + roll
+        let log_sum: f64 = 0.0
+        let arith: f64 = 0.0
+        let eps = total * 1e-12
+        for k in 1..=half {
+            let v = flat[base + k] + eps
+            log_sum = log_sum + std.f64.ln(v)
+            arith = arith + v
+        }
+        let geo = std.f64.exp(log_sum / half.to_f64())
+        let flat_f = if arith > 0.0 {
+            let q = geo / (arith / half.to_f64())
+            std.f64.max(0.0, std.f64.min(1.0, q))
+        } else {
+            0.0
+        }
+        flat_sum = flat_sum + flat_f
+        let high: f64 = 0.0
+        for k in 1..=half {
+            if (k.to_f64() * sr) / win.to_f64() >= bright_hz {
+                high = high + flat[base + k]
+            }
+        }
+        bright_sum = bright_sum + high / total
+    }
+    let frame_count = active_n.to_f64()
+    let centroid_hz = centroid_sum / frame_count
+    let rolloff_hz = rolloff_sum / frame_count
+    let flatness = flat_sum / frame_count
+    let brightness = bright_sum / frame_count
+    let env = envelope_ms(block.left, block.right, sr)
+    let peak_idx: u64 = 0
+    let max_rms: f64 = 0.0
+    for i in 0..env.len() {
+        if env[i].rms > max_rms {
+            max_rms = env[i].rms
+            peak_idx = i
+        }
+    }
+    let attack_ms: f64 = 0.0
+    let decay_ms: f64 = 0.0
+    let modulation_depth: f64 = 0.0
+    if max_rms > 0.0 {
+        let first10: i64 = loop (i: u64 = 0) {
+            if i >= env.len() { break -1i64 }
+            if env[i].rms >= 0.1 * max_rms { break i.to_i64() }
+            continue(i + 1)
+        }
+        let first90: i64 = loop (i: u64 = 0) {
+            if i >= env.len() { break -1i64 }
+            if env[i].rms >= 0.9 * max_rms { break i.to_i64() }
+            continue(i + 1)
+        }
+        if first10 >= 0 && first90 >= first10 {
+            attack_ms = env[first90.to_u64()].t_ms - env[first10.to_u64()].t_ms
+        }
+        let start_peak: u64 = if first90 >= 0 { first90.to_u64() } else { peak_idx }
+        let decay_idx: i64 = loop (i: u64 = start_peak + 1) {
+            if i >= env.len() { break -1i64 }
+            if env[i].rms < 0.1 * max_rms { break i.to_i64() }
+            continue(i + 1)
+        }
+        if decay_idx >= 0 {
+            decay_ms = env[decay_idx.to_u64()].t_ms - env[start_peak].t_ms
+        }
+        let active_db: Vec<f64> = Vec.with_capacity(env.len())
+        for i in 0..env.len() {
+            if env[i].rms >= 0.05 * max_rms {
+                active_db.push(env[i].db)
+            }
+        }
+        if active_db.len() >= 2 {
+            active_db.sort_by(|a: f64, b: f64| -> Ordering {
+                if a < b { Ordering.Less }
+                else if a > b { Ordering.Greater }
+                else { Ordering.Equal }
+            })
+            let len = active_db.len()
+            let i05 = std.f64.floor(0.05 * (len - 1).to_f64()).to_u64()
+            let i95 = std.f64.floor(0.95 * (len - 1).to_f64()).to_u64()
+            let diff = active_db[i95] - active_db[i05]
+            modulation_depth = std.f64.max(0.0, diff)
+        }
+    }
+    let peaks = spectral_peaks_raw(avg, sr, 5)
+    let mo = std.json.object()
+    mo.push("mean", value_list(mean))
+    mo.push("std", value_list(stdv))
+    let o = std.json.object()
+    o.push("peaks", peaks_value(peaks))
+    o.push("mfcc", mo.finish())
+    o.push("fundamentalHz", std.json.Value.from_f64(r3(f0)))
+    o.push("centroidHz", std.json.Value.from_f64(r3(centroid_hz)))
+    o.push("rolloffHz", std.json.Value.from_f64(r3(rolloff_hz)))
+    o.push("flatness", std.json.Value.from_f64(r3(flatness)))
+    o.push("attackMs", std.json.Value.from_f64(r3(attack_ms)))
+    o.push("decayMs", std.json.Value.from_f64(r3(decay_ms)))
+    o.push("harmonicity", std.json.Value.from_f64(r3(harmonicity)))
+    o.push("brightness", std.json.Value.from_f64(r3(brightness)))
+    o.push("modulationDepth", std.json.Value.from_f64(r3(modulation_depth)))
+    o.push("spectralEnvelope", value_list(envelope))
+    .Ok(o.finish())
+}

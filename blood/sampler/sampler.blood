@@ -1,0 +1,2702 @@
+namespace sampler
+
+priv const KIND_SAMPLER: u8 = 0
+priv const KIND_MULTISAMPLER: u8 = 1
+
+priv const LOOP_NO_LOOP: u8 = 0
+priv const LOOP_ONE_SHOT: u8 = 1
+priv const LOOP_CONTINUOUS: u8 = 2
+priv const LOOP_SUSTAIN: u8 = 3
+
+priv const SINC_PHASES: u64 = 512
+priv const SINC_TAPS: u64 = 16
+priv const SINC_HALF: u64 = 8
+priv const SINC_ROW: u64 = 8208
+
+priv const SRC_PHASES: u64 = 2048
+priv const SRC_TAPS: u64 = 32
+priv const SRC_HALF: u64 = 16
+
+priv const FIL_LP: u8 = 0
+priv const FIL_HP: u8 = 1
+priv const FIL_BP: u8 = 2
+priv const FIL_NOTCH: u8 = 3
+
+@derive(Copy)
+priv struct Ramp {
+    active: bool,
+    is_ramp: bool,
+    constant: f64,
+    from: f64,
+    to: f64,
+    start: f64,
+    frames: f64,
+}
+
+@derive(Copy)
+priv struct SVoice {
+    alive: bool,
+    born: u64,
+    order: u64,
+    age: u64,
+    life: f64,
+    pos: f64,
+    speed: f64,
+    amp: f64,
+    a_f: f64,
+    dur: u64,
+    r_f: f64,
+    dir: i32,
+    looped: bool,
+    loop_start: u64,
+    loop_end: u64,
+    start_frame: u64,
+    end_frame: u64,
+    gain: f64,
+    entered_loop: bool,
+    releasing: bool,
+    level: f64,
+    last_l: f64,
+    last_r: f64,
+    expr: Ramp,
+    bend: Ramp,
+    detune: f64,
+    pan_l: f64,
+    pan_r: f64,
+}
+
+@derive(Copy)
+priv struct SeqCounter {
+    release_trigger: bool,
+    pitch: u8,
+    lokey: u8,
+    hikey: u8,
+    lovel: u8,
+    hivel: u8,
+    seq_length: u64,
+    has_sw_last: bool,
+    sw_last: u8,
+    count: u64,
+    touched: bool,
+}
+
+@derive(Copy)
+priv struct Reg {
+    lokey: u8,
+    hikey: u8,
+    lovel: u8,
+    hivel: u8,
+    keycenter: u8,
+    keytrack: f64,
+    tune: f64,
+    transpose: f64,
+    volume_db: f64,
+    pan: f64,
+    amp_veltrack: f64,
+    has_xfin_lokey: bool,
+    xfin_lokey: u8,
+    has_xfin_hikey: bool,
+    xfin_hikey: u8,
+    has_xfout_lokey: bool,
+    xfout_lokey: u8,
+    has_xfout_hikey: bool,
+    xfout_hikey: u8,
+    has_xfin_lovel: bool,
+    xfin_lovel: f64,
+    has_xfin_hivel: bool,
+    xfin_hivel: f64,
+    has_xfout_lovel: bool,
+    xfout_lovel: f64,
+    has_xfout_hivel: bool,
+    xfout_hivel: f64,
+    xf_gain: bool,
+    seq_length: u64,
+    seq_position: u64,
+    release_trigger: bool,
+    group: u64,
+    off_by: u64,
+    off_time: f64,
+    has_sw_lokey: bool,
+    sw_lokey: u8,
+    has_sw_hikey: bool,
+    sw_hikey: u8,
+    has_sw_last: bool,
+    sw_last: u8,
+    has_sw_default: bool,
+    sw_default: u8,
+    has_label: bool,
+    base: u64,
+    offset: u64,
+    has_end: bool,
+    end: u64,
+    loop_mode: u8,
+    has_loop_start: bool,
+    loop_start: u64,
+    has_loop_end: bool,
+    loop_end: u64,
+    delay: f64,
+    attack: f64,
+    hold: f64,
+    decay: f64,
+    sustain: f64,
+    release: f64,
+    rt_decay: f64,
+    has_cutoff: bool,
+    cutoff: f64,
+    resonance_db: f64,
+    fil_type: u8,
+}
+
+@derive(Copy)
+priv struct SampleMeta {
+    rate: u64,
+    stereo: bool,
+    frames: u64,
+    scale: f64,
+}
+
+@derive(Copy)
+priv struct Biq {
+    x1: f64 = 0.0,
+    x2: f64 = 0.0,
+    y1: f64 = 0.0,
+    y2: f64 = 0.0,
+    b0: f64 = 1.0,
+    b1: f64 = 0.0,
+    b2: f64 = 0.0,
+    a1: f64 = 0.0,
+    a2: f64 = 0.0,
+}
+
+priv fn Biq.set_kind(mut b: Biq, kind: u8, hz: f64, q: f64, sr: u64) {
+    let sf = sr.to_f64()
+    let nyq = sf * 0.49
+    let h = if nyq <= 10.0 { nyq } else { clamp(hz, 10.0, nyq) }
+    let w = (2.0 * std.f64.PI * h) / sf
+    let c = std.f64.cos(w)
+    let al = std.f64.sin(w) / (2.0 * (if q > 0.05 { q } else { 0.05 }))
+    let b0 = 1.0
+    let b1 = 0.0
+    let b2 = 0.0
+    if kind == FIL_HP {
+        b0 = (1.0 + c) * 0.5
+        b1 = -(1.0 + c)
+        b2 = b0
+    } else if kind == FIL_LP {
+        b0 = (1.0 - c) * 0.5
+        b1 = 1.0 - c
+        b2 = b0
+    } else if kind == FIL_BP {
+        b0 = al
+        b1 = 0.0
+        b2 = -al
+    } else {
+        b0 = 1.0
+        b1 = -2.0 * c
+        b2 = 1.0
+    }
+    let a0 = 1.0 + al
+    b.b0 = b0 / a0
+    b.b1 = b1 / a0
+    b.b2 = b2 / a0
+    b.a1 = (-2.0 * c) / a0
+    b.a2 = (1.0 - al) / a0
+    b.x1 = 0.0
+    b.x2 = 0.0
+    b.y1 = 0.0
+    b.y2 = 0.0
+}
+
+priv fn Biq.tick(mut b: Biq, x: f64) -> f64 {
+    let y = b.b0 * x + b.b1 * b.x1 + b.b2 * b.x2 - b.a1 * b.y1 - b.a2 * b.y2
+    b.x2 = b.x1
+    b.x1 = x
+    b.y2 = b.y1
+    b.y1 = y
+    y
+}
+
+@derive(Copy)
+priv struct MVoice {
+    alive: bool,
+    reg_idx: u64,
+    sample_idx: u64,
+    note: u64,
+    pitch: u8,
+    start: u64,
+    born: u64,
+    order: u64,
+    pos: f64,
+    speed: f64,
+    base_speed: f64,
+    gain: f64,
+    gl: f64,
+    gr: f64,
+    tune: f64,
+    pan_l: f64,
+    pan_r: f64,
+    delay: u64,
+    stage: u8,
+    env: f64,
+    hold: u64,
+    a_c: f64,
+    d_c: f64,
+    rel_mul: f64,
+    one_shot: bool,
+    looping: bool,
+    released: bool,
+    releasing: bool,
+    choke: f64,
+    choke_step: f64,
+    fc_idx: u64,
+    base_f: u64,
+    offset_f: u64,
+    end_f: u64,
+    loop_start_f: u64,
+    loop_end_f: u64,
+    level: f64,
+    last_l: f64,
+    last_r: f64,
+    expr: Ramp,
+    bend: Ramp,
+    detune: f64,
+    has_filter: bool,
+    filter_l: Biq,
+    filter_r: Biq,
+}
+
+@derive(Copy)
+priv struct PendingOff {
+    at: u64,
+    start: u64,
+    pitch: u8,
+    vel: u8,
+    note: u64,
+    dur: u64,
+    expr: Ramp,
+    bend: Ramp,
+    detune: f64,
+    pan: f64,
+}
+
+@derive(Copy)
+priv struct ChokeMark {
+    frame: u64,
+    group: u64,
+}
+
+pub struct Device {
+    kind: u8,
+    rate: u64,
+    frame: u64,
+    max_voices: u64,
+    tuning_st: f64,
+    root_pitch: f64,
+    attack_frames: f64,
+    release_frames: f64,
+    choke_group: u64,
+    start_ms: f64,
+    end_ms: f64,
+    loop_on: bool,
+    loop_start_ms: f64,
+    reverse: bool,
+    gain: f64,
+    vel_curve: f64,
+    sample_l: Vec<f32>,
+    sample_r: Vec<f32>,
+    has_sample: bool,
+    stereo: bool,
+    s_voices: Vec<SVoice>,
+    quality_sinc: bool,
+    width: f64,
+    room_mic_gain: f64,
+    out_gain: f64,
+    ms_vel_curve: f64,
+    release_vol_db: f64,
+    regions: Vec<Reg>,
+    region_sample_names: Vec<str>,
+    region_labels: Vec<str>,
+    sample_names: Vec<str>,
+    sample_metas: Vec<SampleMeta>,
+    samples_l: Vec<Vec<f32>>,
+    samples_r: Vec<Vec<f32>>,
+    counters: Vec<SeqCounter>,
+    has_sw_last: bool,
+    sw_last: u8,
+    expr_v: f64,
+    bend_semi: f64,
+    pedal: bool,
+    held: Vec<PendingOff>,
+    m_voices: Vec<MVoice>,
+    pending: Vec<PendingOff>,
+    scheduled_chokes: Vec<ChokeMark>,
+    choke_cursor: u64,
+    declick_active: bool,
+    declick_l: f64,
+    declick_r: f64,
+    declick_from: u64,
+    declick_decay: f64,
+    voice_steals: u64,
+    order: u64,
+    next_seq: u64,
+    room_buf: Vec<f64>,
+    room_pos: u64,
+    room_lp_l: f64,
+    room_lp_r: f64,
+    sinc_table: Vec<f32>,
+    sinc_built: u64,
+}
+
+@derive(Copy)
+pub struct Ampeg {
+    pub delay: f64,
+    pub attack: f64,
+    pub hold: f64,
+    pub decay: f64,
+    pub sustain: f64,
+    pub release: f64,
+}
+
+pub struct Region {
+    pub sample: str,
+    pub lokey: u8,
+    pub hikey: u8,
+    pub lovel: u8,
+    pub hivel: u8,
+    pub keycenter: u8,
+    pub keytrack: f64,
+    pub tune: f64,
+    pub transpose: f64,
+    pub volume_db: f64,
+    pub pan: f64,
+    pub amp_veltrack: f64,
+    pub xfin_lokey: Option<u8>,
+    pub xfin_hikey: Option<u8>,
+    pub xfout_lokey: Option<u8>,
+    pub xfout_hikey: Option<u8>,
+    pub xfin_lovel: Option<u8>,
+    pub xfin_hivel: Option<u8>,
+    pub xfout_lovel: Option<u8>,
+    pub xfout_hivel: Option<u8>,
+    pub xf_gain: bool,
+    pub seq_length: u64,
+    pub seq_position: u64,
+    pub release_trigger: bool,
+    pub group: u64,
+    pub off_by: u64,
+    pub off_time: f64,
+    pub sw_lokey: Option<u8>,
+    pub sw_hikey: Option<u8>,
+    pub sw_last: Option<u8>,
+    pub sw_default: Option<u8>,
+    pub sw_label: str,
+    pub base: u64,
+    pub offset: u64,
+    pub end: Option<u64>,
+    pub loop_mode: u8,
+    pub loop_start: Option<u64>,
+    pub loop_end: Option<u64>,
+    pub ampeg: Ampeg,
+    pub rt_decay: f64,
+    pub cutoff: Option<f64>,
+    pub resonance_db: f64,
+    pub fil_type: str,
+}
+
+pub fn make_region(sample: str, lokey: u8, hikey: u8) -> Region {
+    Region {
+        sample: sample.clone(),
+        lokey: lokey,
+        hikey: hikey,
+        lovel: 0,
+        hivel: 127,
+        keycenter: 60,
+        keytrack: 100.0,
+        tune: 0.0,
+        transpose: 0.0,
+        volume_db: 0.0,
+        pan: 0.0,
+        amp_veltrack: 1.0,
+        xfin_lokey: .None,
+        xfin_hikey: .None,
+        xfout_lokey: .None,
+        xfout_hikey: .None,
+        xfin_lovel: .None,
+        xfin_hivel: .None,
+        xfout_lovel: .None,
+        xfout_hivel: .None,
+        xf_gain: false,
+        seq_length: 1,
+        seq_position: 1,
+        release_trigger: false,
+        group: 0,
+        off_by: 0,
+        off_time: 0.006,
+        sw_lokey: .None,
+        sw_hikey: .None,
+        sw_last: .None,
+        sw_default: .None,
+        sw_label: "",
+        base: 0,
+        offset: 0,
+        end: .None,
+        loop_mode: 0,
+        loop_start: .None,
+        loop_end: .None,
+        ampeg: Ampeg { delay: 0.0, attack: 0.0, hold: 0.0, decay: 0.0, sustain: 1.0, release: 0.0 },
+        rt_decay: 0.0,
+        cutoff: .None,
+        resonance_db: 0.0,
+        fil_type: "lpf_2p",
+    }
+}
+
+priv fn v_num_opt(v: view std.json.Value, key: str) -> Result<Option<f64>, str> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => {
+                if !std.f64.is_finite(n) {
+                    return .Err("sampler.regions: ${key} must be finite")
+                }
+                .Ok(.Some(n))
+            },
+            .None => .Err("sampler.regions: ${key} must be a number"),
+        },
+        .None => .Ok(.None),
+    }
+}
+
+priv fn v_int_opt(v: view std.json.Value, key: str, lo: u64, hi: u64) -> Result<Option<u64>, str> {
+    match v_num_opt(v, key)? {
+        .Some(n) => {
+            if n != std.f64.floor(n) || n < lo.to_f64() || n > hi.to_f64() {
+                return .Err("sampler.regions: ${key} out of range")
+            }
+            .Ok(.Some(n.to_u64()))
+        },
+        .None => .Ok(.None),
+    }
+}
+
+priv fn v_key_opt(v: view std.json.Value, key: str) -> Result<Option<u8>, str> {
+    match v_int_opt(v, key, 0, 127)? {
+        .Some(n) => .Ok(.Some(n.to_u8())),
+        .None => .Ok(.None),
+    }
+}
+
+priv fn v_u8_opt(v: view std.json.Value, key: str, lo: u64, hi: u64) -> Result<Option<u8>, str> {
+    match v_int_opt(v, key, lo, hi)? {
+        .Some(n) => .Ok(.Some(n.to_u8())),
+        .None => .Ok(.None),
+    }
+}
+
+priv fn v_str_opt(v: view std.json.Value, key: str) -> Result<Option<str>, str> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => .Ok(.Some(s)),
+            .None => .Err("sampler.regions: ${key} must be a string"),
+        },
+        .None => .Ok(.None),
+    }
+}
+
+priv fn v_bool_opt(v: view std.json.Value, key: str) -> Result<Option<bool>, str> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_bool() {
+            .Some(b) => .Ok(.Some(b)),
+            .None => match x.as_f64() {
+                .Some(n) => .Ok(.Some(n != 0.0)),
+                .None => .Err("sampler.regions: ${key} must be a boolean"),
+            },
+        },
+        .None => .Ok(.None),
+    }
+}
+
+priv fn fil_type_code(name: str) -> Option<u8> {
+    if name == "lpf_1p" { return .Some(FIL_LP) }
+    if name == "lpf_2p" { return .Some(FIL_LP) }
+    if name == "hpf_1p" { return .Some(FIL_HP) }
+    if name == "hpf_2p" { return .Some(FIL_HP) }
+    if name == "bpf_2p" { return .Some(FIL_BP) }
+    if name == "brf_2p" { return .Some(FIL_NOTCH) }
+    .None
+}
+
+priv fn parse_ampeg(v: view std.json.Value) -> Result<Ampeg, str> {
+    match v.get_view("ampeg") {
+        .Some(a) => {
+            if !(a is .Object { .. }) { return .Err("sampler.regions: ampeg must be an object") }
+            let delay = v_num_opt(a, "delay")? ?? 0.0
+            let attack = v_num_opt(a, "attack")? ?? 0.0
+            let hold = v_num_opt(a, "hold")? ?? 0.0
+            let decay = v_num_opt(a, "decay")? ?? 0.0
+            let sustain = v_num_opt(a, "sustain")? ?? 1.0
+            let release = v_num_opt(a, "release")? ?? 0.0
+            if delay < 0.0 || attack < 0.0 || hold < 0.0 || decay < 0.0 || release < 0.0 || sustain < 0.0 || sustain > 1.0 {
+                return .Err("sampler.regions: ampeg out of range")
+            }
+            .Ok(Ampeg { delay: delay, attack: attack, hold: hold, decay: decay, sustain: sustain, release: release })
+        },
+        .None => .Ok(Ampeg { delay: 0.0, attack: 0.0, hold: 0.0, decay: 0.0, sustain: 1.0, release: 0.0 }),
+    }
+}
+
+priv fn parse_region(v: view std.json.Value) -> Result<Region, str> {
+    if !(v is .Object { .. }) { return .Err("sampler.regions: region must be an object") }
+    let sample = match v_str_opt(v, "sample")? {
+        .Some(s) => s,
+        .None => return .Err("sampler.regions: region requires sample"),
+    }
+    if sample.len() == 0 { return .Err("sampler.regions: region sample must not be empty") }
+    let lokey = v_key_opt(v, "lokey")? ?? 0
+    let hikey = v_key_opt(v, "hikey")? ?? 127
+    if lokey > hikey { return .Err("sampler.regions: lokey > hikey") }
+    let lovel_raw = v_int_opt(v, "lovel", 0, 127)?
+    let lovel: u8 = match lovel_raw { .Some(x) => x.to_u8(), .None => 0 }
+    let hivel_raw = v_int_opt(v, "hivel", 0, 127)?
+    let hivel: u8 = match hivel_raw { .Some(x) => x.to_u8(), .None => 127 }
+    if lovel > hivel { return .Err("sampler.regions: lovel > hivel") }
+    let keycenter = v_key_opt(v, "keycenter")? ?? 60
+    let keytrack = v_num_opt(v, "keytrack")? ?? 100.0
+    let tune = v_num_opt(v, "tune")? ?? 0.0
+    let transpose = v_num_opt(v, "transpose")? ?? 0.0
+    let volume_db = v_num_opt(v, "volumeDb")? ?? 0.0
+    let pan_raw = v_num_opt(v, "pan")? ?? 0.0
+    let pan = clamp(pan_raw, -100.0, 100.0)
+    let av_raw = v_num_opt(v, "ampVeltrack")? ?? 1.0
+    let amp_veltrack = clamp(av_raw, 0.0, 1.0)
+    let xfin_lokey = v_key_opt(v, "xfinLokey")?
+    let xfin_hikey = v_key_opt(v, "xfinHikey")?
+    let xfout_lokey = v_key_opt(v, "xfoutLokey")?
+    let xfout_hikey = v_key_opt(v, "xfoutHikey")?
+    let xfin_lovel = v_u8_opt(v, "xfinLovel", 0, 127)?
+    let xfin_hivel = v_u8_opt(v, "xfinHivel", 0, 127)?
+    let xfout_lovel = v_u8_opt(v, "xfoutLovel", 0, 127)?
+    let xfout_hivel = v_u8_opt(v, "xfoutHivel", 0, 127)?
+    let xf_gain = match v_str_opt(v, "xfCurve")? {
+        .Some(c) => if c == "gain" { true } else if c == "power" { false } else { return .Err("sampler.regions: xfCurve must be power or gain") },
+        .None => false,
+    }
+    let seq_length = v_int_opt(v, "seqLength", 1, 128)? ?? 1
+    let seq_position = v_int_opt(v, "seqPosition", 1, 128)? ?? 1
+    if seq_position > seq_length { return .Err("sampler.regions: seqPosition > seqLength") }
+    let release_trigger = match v_str_opt(v, "trigger")? {
+        .Some(t) => if t == "release" { true } else if t == "attack" { false } else { return .Err("sampler.regions: trigger must be attack or release") },
+        .None => false,
+    }
+    let group = v_int_opt(v, "group", 0, 2147483647)? ?? 0
+    let off_by = v_int_opt(v, "offBy", 0, 2147483647)? ?? 0
+    let off_time_raw = v_num_opt(v, "offTime")? ?? 0.006
+    let off_time = std.num.max<f64>(0.001, off_time_raw)
+    let sw_lokey = v_key_opt(v, "swLokey")?
+    let sw_hikey = v_key_opt(v, "swHikey")?
+    let sw_last = v_key_opt(v, "swLast")?
+    let sw_default = v_key_opt(v, "swDefault")?
+    let sw_label = v_str_opt(v, "swLabel")? ?? ""
+    let offset = v_int_opt(v, "offset", 0, 2147483648)? ?? 0
+    let end = v_int_opt(v, "end", 0, 2147483648)?
+    let loop_mode = match v_str_opt(v, "loopMode")? {
+        .Some(m) => {
+            if m == "no_loop" { LOOP_NO_LOOP }
+            else if m == "one_shot" { LOOP_ONE_SHOT }
+            else if m == "loop_continuous" { LOOP_CONTINUOUS }
+            else if m == "loop_sustain" { LOOP_SUSTAIN }
+            else { return .Err("sampler.regions: unsupported loopMode") }
+        },
+        .None => LOOP_NO_LOOP,
+    }
+    let loop_start = v_int_opt(v, "loopStart", 0, 2147483648)?
+    let loop_end = v_int_opt(v, "loopEnd", 0, 2147483648)?
+    let ampeg = parse_ampeg(v)?
+    let rt_raw = v_num_opt(v, "rtDecay")? ?? 0.0
+    let rt_decay = std.num.max<f64>(0.0, rt_raw)
+    let cutoff: Option<f64> = match v_num_opt(v, "cutoff")? {
+        .Some(c) => .Some(std.num.max<f64>(10.0, c)),
+        .None => .None,
+    }
+    let resonance_db = v_num_opt(v, "resonanceDb")? ?? 0.0
+    let fil_type_s = v_str_opt(v, "filType")? ?? "lpf_2p"
+    if fil_type_code(fil_type_s).is_none() { return .Err("sampler.regions: unsupported filType") }
+    .Ok(Region {
+        sample: sample,
+        lokey: lokey,
+        hikey: hikey,
+        lovel: lovel,
+        hivel: hivel,
+        keycenter: keycenter,
+        keytrack: keytrack,
+        tune: tune,
+        transpose: transpose,
+        volume_db: volume_db,
+        pan: pan,
+        amp_veltrack: amp_veltrack,
+        xfin_lokey: xfin_lokey,
+        xfin_hikey: xfin_hikey,
+        xfout_lokey: xfout_lokey,
+        xfout_hikey: xfout_hikey,
+        xfin_lovel: xfin_lovel,
+        xfin_hivel: xfin_hivel,
+        xfout_lovel: xfout_lovel,
+        xfout_hivel: xfout_hivel,
+        xf_gain: xf_gain,
+        seq_length: seq_length,
+        seq_position: seq_position,
+        release_trigger: release_trigger,
+        group: group,
+        off_by: off_by,
+        off_time: off_time,
+        sw_lokey: sw_lokey,
+        sw_hikey: sw_hikey,
+        sw_last: sw_last,
+        sw_default: sw_default,
+        sw_label: sw_label,
+        base: v_int_opt(v, "base", 0, 2147483648)? ?? 0,
+        offset: offset,
+        end: end,
+        loop_mode: loop_mode,
+        loop_start: loop_start,
+        loop_end: loop_end,
+        ampeg: ampeg,
+        rt_decay: rt_decay,
+        cutoff: cutoff,
+        resonance_db: resonance_db,
+        fil_type: fil_type_s.clone(),
+    })
+}
+
+priv fn load_regions_view(mut d: Device, value: view std.json.Value) -> Result<(), str> {
+    match value {
+        .List { items } => {
+            let out: Vec<Region> = Vec.with_capacity<Region>(items.len())
+            for i in 0..items.len() {
+                let rv = items.get(i)
+                out.push(parse_region(rv)?)
+            }
+            set_regions(mut d, move out)
+        },
+        _ => .Err("sampler.regions: expected a region array or object with regions"),
+    }
+}
+
+pub fn set_regions_json(mut d: Device, value: std.json.Value) -> Result<(), str> {
+    if d.kind != KIND_MULTISAMPLER {
+        return .Err("sampler.set_regions_json: device is not stock.multisampler")
+    }
+    match value.get_view("regions") {
+        .Some(rv) => load_regions_view(mut d, rv),
+        .None => load_regions_view(mut d, value),
+    }
+}
+
+pub fn set_regions(mut d: Device, move regions: Vec<Region>) -> Result<(), str> {
+    if d.kind != KIND_MULTISAMPLER {
+        return .Err("sampler.set_regions: device is not stock.multisampler")
+    }
+    if regions.len() == 0 {
+        return .Err("sampler.set_regions: no regions")
+    }
+    let new_regs: Vec<Reg> = Vec.with_capacity<Reg>(regions.len())
+    let names: Vec<str> = Vec.with_capacity<str>(regions.len())
+    let labels: Vec<str> = Vec.with_capacity<str>(regions.len())
+    for i in 0..regions.len() {
+        let r = regions.get_view(i)
+        let .Some(rv) = r else { continue }
+        if rv.lokey > rv.hikey || rv.lovel > rv.hivel {
+            return .Err("sampler.set_regions: invalid key or velocity range")
+        }
+        if rv.seq_length == 0 || rv.seq_position == 0 || rv.seq_position > rv.seq_length {
+            return .Err("sampler.set_regions: invalid round-robin sequence")
+        }
+        if rv.loop_mode > LOOP_SUSTAIN {
+            return .Err("sampler.set_regions: invalid loop mode")
+        }
+        if !std.f64.is_finite(rv.keytrack) || !std.f64.is_finite(rv.tune) || !std.f64.is_finite(rv.transpose) || !std.f64.is_finite(rv.volume_db) || !std.f64.is_finite(rv.pan) || !std.f64.is_finite(rv.off_time) || !std.f64.is_finite(rv.rt_decay) {
+            return .Err("sampler.set_regions: region parameter must be finite")
+        }
+        if rv.off_time <= 0.0 || rv.rt_decay < 0.0 || rv.pan < -100.0 || rv.pan > 100.0 || rv.amp_veltrack < 0.0 || rv.amp_veltrack > 1.0 {
+            return .Err("sampler.set_regions: region parameter out of range")
+        }
+        let eg = rv.ampeg
+        if !std.f64.is_finite(eg.delay) || !std.f64.is_finite(eg.attack) || !std.f64.is_finite(eg.hold) || !std.f64.is_finite(eg.decay) || !std.f64.is_finite(eg.sustain) || !std.f64.is_finite(eg.release) || eg.delay < 0.0 || eg.attack < 0.0 || eg.hold < 0.0 || eg.decay < 0.0 || eg.sustain < 0.0 || eg.sustain > 1.0 || eg.release < 0.0 {
+            return .Err("sampler.set_regions: invalid ampeg")
+        }
+        if rv.sample.len() == 0 {
+            return .Err("sampler.set_regions: region sample must not be empty")
+        }
+        if rv.cutoff is .Some(c) {
+            if !std.f64.is_finite(c) || c < 10.0 {
+                return .Err("sampler.set_regions: cutoff out of range")
+            }
+        }
+        if !std.f64.is_finite(rv.resonance_db) {
+            return .Err("sampler.set_regions: resonance must be finite")
+        }
+        let .Some(fil_code) = fil_type_code(rv.fil_type) else {
+            return .Err("sampler.set_regions: unsupported filType")
+        }
+        let reg = Reg {
+            lokey: rv.lokey,
+            hikey: rv.hikey,
+            lovel: rv.lovel,
+            hivel: rv.hivel,
+            keycenter: rv.keycenter,
+            keytrack: rv.keytrack,
+            tune: rv.tune,
+            transpose: rv.transpose,
+            volume_db: rv.volume_db,
+            pan: rv.pan,
+            amp_veltrack: rv.amp_veltrack,
+            has_xfin_lokey: rv.xfin_lokey.is_some(),
+            xfin_lokey: rv.xfin_lokey ?? 0,
+            has_xfin_hikey: rv.xfin_hikey.is_some(),
+            xfin_hikey: rv.xfin_hikey ?? 0,
+            has_xfout_lokey: rv.xfout_lokey.is_some(),
+            xfout_lokey: rv.xfout_lokey ?? 0,
+            has_xfout_hikey: rv.xfout_hikey.is_some(),
+            xfout_hikey: rv.xfout_hikey ?? 0,
+            has_xfin_lovel: rv.xfin_lovel.is_some(),
+            xfin_lovel: (rv.xfin_lovel ?? 0).to_f64(),
+            has_xfin_hivel: rv.xfin_hivel.is_some(),
+            xfin_hivel: (rv.xfin_hivel ?? 0).to_f64(),
+            has_xfout_lovel: rv.xfout_lovel.is_some(),
+            xfout_lovel: (rv.xfout_lovel ?? 0).to_f64(),
+            has_xfout_hivel: rv.xfout_hivel.is_some(),
+            xfout_hivel: (rv.xfout_hivel ?? 0).to_f64(),
+            xf_gain: rv.xf_gain,
+            seq_length: rv.seq_length,
+            seq_position: rv.seq_position,
+            release_trigger: rv.release_trigger,
+            group: rv.group,
+            off_by: rv.off_by,
+            off_time: rv.off_time,
+            has_sw_lokey: rv.sw_lokey.is_some(),
+            sw_lokey: rv.sw_lokey ?? 0,
+            has_sw_hikey: rv.sw_hikey.is_some(),
+            sw_hikey: rv.sw_hikey ?? 0,
+            has_sw_last: rv.sw_last.is_some(),
+            sw_last: rv.sw_last ?? 0,
+            has_sw_default: rv.sw_default.is_some(),
+            sw_default: rv.sw_default ?? 0,
+            has_label: rv.sw_label.len() > 0,
+            base: rv.base,
+            offset: rv.offset,
+            has_end: rv.end.is_some(),
+            end: rv.end ?? 0,
+            loop_mode: rv.loop_mode,
+            has_loop_start: rv.loop_start.is_some(),
+            loop_start: rv.loop_start ?? 0,
+            has_loop_end: rv.loop_end.is_some(),
+            loop_end: rv.loop_end ?? 0,
+            delay: eg.delay,
+            attack: eg.attack,
+            hold: eg.hold,
+            decay: eg.decay,
+            sustain: eg.sustain,
+            release: eg.release,
+            rt_decay: rv.rt_decay,
+            has_cutoff: rv.cutoff.is_some(),
+            cutoff: rv.cutoff ?? 0.0,
+            resonance_db: rv.resonance_db,
+            fil_type: fil_code,
+        }
+        new_regs.push(reg)
+        names.push(rv.sample.clone())
+        labels.push(rv.sw_label.clone())
+    }
+    d.regions = new_regs
+    d.region_sample_names = names
+    d.region_labels = labels
+    d.counters = Vec.with_capacity<SeqCounter>(d.regions.len() * 128)
+    d.m_voices.clear()
+    d.pending.clear()
+    d.held.clear()
+    d.has_sw_last = false
+    d.sw_last = 0
+    for i in 0..d.regions.len() {
+        let r = d.regions.items[i]
+        if r.has_sw_default {
+            d.has_sw_last = true
+            d.sw_last = r.sw_default
+            break
+        }
+    }
+    .Ok(())
+}
+
+priv fn resample_kernel(d: f64, fc: f64) -> f64 {
+    let a = std.f64.PI * fc * d
+    let s = if std.f64.abs(d) < 1e-12 { 1.0 } else { std.f64.sin(a) / a }
+    s * fc * blackman_harris(d / 16.0)
+}
+
+priv fn resample_table(from: u64, to: u64) -> Vec<f32> {
+    let fc = if to < from { to.to_f64() / from.to_f64() } else { 1.0 } * 0.95
+    let table: Vec<f32> = Vec.with_capacity<f32>((SRC_PHASES + 1u64) * SRC_TAPS)
+    for p in 0..(SRC_PHASES + 1u64) {
+        let frac = p.to_f64() / SRC_PHASES.to_f64()
+        let sum: f64 = 0.0
+        for k in 0..SRC_TAPS {
+            sum += resample_kernel(k.to_f64() + 1.0 - SRC_HALF.to_f64() - frac, fc)
+        }
+        for k in 0..SRC_TAPS {
+            let w = resample_kernel(k.to_f64() + 1.0 - SRC_HALF.to_f64() - frac, fc)
+            table.push((w / sum).to_f32())
+        }
+    }
+    table
+}
+
+priv fn resample_channel(src: [f32], table: [f32], from: u64, to: u64, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let src_n = src.len().to_i64()
+    for j in 0..frames {
+        let t = j.to_f64() * from.to_f64() / to.to_f64()
+        let i0 = std.f64.floor(t).to_i64()
+        let base = js_round((t - i0.to_f64()) * SRC_PHASES.to_f64()).to_u64() * SRC_TAPS
+        let acc: f64 = 0.0
+        for k in 0..SRC_TAPS {
+            let idx = i0 + k.to_i64() + 1i64 - SRC_HALF.to_i64()
+            if idx >= 0 && idx < src_n {
+                acc += src[idx.to_u64()].to_f64() * table[base + k].to_f64()
+            }
+        }
+        out.push(acc.to_f32())
+    }
+    out
+}
+
+priv fn same_bits(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].to_bits() != b[i].to_bits() { return false }
+    }
+    true
+}
+
+pub fn add_sample(mut d: Device, name: str, move left: Vec<f32>, move right: Vec<f32>, rate: u64) -> Result<(), str> {
+    if d.kind != KIND_MULTISAMPLER {
+        return .Err("sampler.add_sample: device is not stock.multisampler")
+    }
+    if name.len() == 0 {
+        return .Err("sampler.add_sample: sample name is empty")
+    }
+    if rate < 1 || rate > 384000 {
+        return .Err("sampler.add_sample: sample rate must be 1..384000")
+    }
+    if left.len() == 0 {
+        return .Err("sampler.add_sample: sample is empty")
+    }
+    if right.len() != 0 && right.len() != left.len() {
+        return .Err("sampler.add_sample: stereo channels differ in length")
+    }
+    for i in 0..left.len() {
+        if !std.f32.is_finite(left.items[i]) {
+            return .Err("sampler.add_sample: sample contains a non-finite value")
+        }
+        if right.len() != 0 && !std.f32.is_finite(right.items[i]) {
+            return .Err("sampler.add_sample: sample contains a non-finite value")
+        }
+    }
+    let stereo = right.len() != 0 && !same_bits(left.view_of(), right.view_of())
+    let frames = if rate == d.rate { left.len() } else {
+        let scaled = left.len().to_f64() * d.rate.to_f64() / rate.to_f64()
+        if !std.f64.is_finite(scaled) || scaled < 1.0 || scaled > 9007199254740991.0 {
+            return .Err("sampler.add_sample: converted sample duration out of range")
+        }
+        std.f64.floor(scaled).to_u64()
+    }
+    let scale = d.rate.to_f64() / rate.to_f64()
+    let table: Vec<f32> = if rate == d.rate { [] } else { resample_table(rate, d.rate) }
+    let new_left: Vec<f32> = if rate == d.rate {
+        left
+    } else {
+        resample_channel(left.view_of(), table.view_of(), rate, d.rate, frames)
+    }
+    let new_right: Vec<f32> = if !stereo {
+        []
+    } else if rate == d.rate {
+        right
+    } else {
+        resample_channel(right.view_of(), table.view_of(), rate, d.rate, frames)
+    }
+    let meta = SampleMeta { rate: d.rate, stereo: stereo, frames: frames, scale: scale }
+    for i in 0..d.sample_names.len() {
+        if d.sample_names.items[i] == name {
+            d.sample_metas.items.set(i, meta)
+            d.samples_l.items.set(i, new_left)
+            d.samples_r.items.set(i, new_right)
+            return .Ok(())
+        }
+    }
+    d.sample_names.push(name.clone())
+    d.sample_metas.push(meta)
+    d.samples_l.push(new_left)
+    d.samples_r.push(new_right)
+    .Ok(())
+}
+
+pub fn schedule_choke(mut d: Device, frame: u64, group: u64) -> Result<(), str> {
+    if d.kind != KIND_MULTISAMPLER {
+        return .Err("sampler.schedule_choke: device is not stock.multisampler")
+    }
+    if group == 0 {
+        return .Err("sampler.schedule_choke: group must be positive")
+    }
+    if frame < d.frame {
+        return .Err("sampler.schedule_choke: frame is in the past")
+    }
+    d.scheduled_chokes.push(ChokeMark { frame: frame, group: group })
+    let idx = d.scheduled_chokes.len() - 1
+    while idx > 0 && d.scheduled_chokes.items[idx - 1].frame > frame {
+        let prev = d.scheduled_chokes.items[idx - 1]
+        d.scheduled_chokes.items.set(idx - 1, ChokeMark { frame: frame, group: group })
+        d.scheduled_chokes.items.set(idx, prev)
+        idx -= 1
+    }
+    .Ok(())
+}
+
+priv fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn js_round(v: f64) -> f64 {
+    std.f64.floor(v + 0.5)
+}
+
+priv fn js_mod(v: f64, m: f64) -> f64 {
+    v - std.f64.floor(v / m) * m
+}
+
+priv fn param_object(params: view std.json.Value) -> Result<(), str> {
+    match params {
+        .Object { .. } | .Null => .Ok(()),
+        _ => .Err("sampler.open: params must be an object"),
+    }
+}
+
+priv fn rd_num(params: view std.json.Value, key: str, def: f64, lo: f64, hi: f64) -> Result<f64, str> {
+    match params.get_view(key) {
+        .Some(v) => match v.as_f64() {
+            .Some(n) => {
+                if !std.f64.is_finite(n) {
+                    return .Err("sampler.open: parameter ${key} must be finite")
+                }
+                if n < lo || n > hi {
+                    return .Err("sampler.open: parameter ${key} out of range")
+                }
+                .Ok(n)
+            },
+            .None => .Err("sampler.open: parameter ${key} must be a number"),
+        },
+        .None => .Ok(def),
+    }
+}
+
+priv fn rd_int(params: view std.json.Value, key: str, def: u64, lo: u64, hi: u64) -> Result<u64, str> {
+    let n = rd_num(params, key, def.to_f64(), lo.to_f64(), hi.to_f64())?
+    if n != std.f64.floor(n) {
+        return .Err("sampler.open: parameter ${key} must be an integer")
+    }
+    .Ok(n.to_u64())
+}
+
+priv fn rd_bool(params: view std.json.Value, key: str, def: bool) -> Result<bool, str> {
+    match params.get_view(key) {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => .Ok(b),
+            .None => match v.as_f64() {
+                .Some(n) => .Ok(n != 0.0),
+                .None => .Err("sampler.open: parameter ${key} must be a boolean"),
+            },
+        },
+        .None => .Ok(def),
+    }
+}
+
+priv fn rd_quality(params: view std.json.Value) -> Result<bool, str> {
+    match params.get_view("quality") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                if s == "sinc" { .Ok(true) }
+                else if s == "hermite" { .Ok(false) }
+                else { .Err("sampler.open: quality must be hermite or sinc") }
+            },
+            .None => .Err("sampler.open: quality must be a string"),
+        },
+        .None => .Ok(false),
+    }
+}
+
+priv fn inactive_ramp(default_val: f64) -> Ramp {
+    Ramp { active: false, is_ramp: false, constant: default_val, from: default_val, to: default_val, start: 0.0, frames: 1.0 }
+}
+
+priv fn view_f64(v: Option<view std.json.Value>, def: f64) -> f64 {
+    match v {
+        .Some(x) => x.as_f64() ?? def,
+        .None => def,
+    }
+}
+
+priv fn parse_ramp(v: view std.json.Value, default_val: f64, lo: f64, hi: f64, label: str) -> Result<Ramp, str> {
+    if v is .Null { return .Ok(inactive_ramp(default_val)) }
+    if v.as_f64() is .Some(n) {
+        if !std.f64.is_finite(n) || n < lo || n > hi {
+            return .Err("sampler.process: ${label} out of range")
+        }
+        return .Ok(Ramp { active: true, is_ramp: false, constant: n, from: n, to: n, start: 0.0, frames: 1.0 })
+    }
+    if v is .Object { .. } {
+        if v.get_view("ticks") is .Some(_) || v.get_view("at") is .Some(_) {
+            return .Err("sampler.process: ${label} ramp requires from, to, start, frames")
+        }
+        let from = view_f64(v.get_view("from"), 0.0)
+        let to = view_f64(v.get_view("to"), from)
+        let start = view_f64(v.get_view("start"), 0.0)
+        let frames = view_f64(v.get_view("frames"), 1.0)
+        if !std.f64.is_finite(from) || !std.f64.is_finite(to) || !std.f64.is_finite(start) || !std.f64.is_finite(frames) {
+            return .Err("sampler.process: ${label} ramp must be finite")
+        }
+        if from < lo || from > hi || to < lo || to > hi {
+            return .Err("sampler.process: ${label} out of range")
+        }
+        if frames <= 0.0 || start < 0.0 {
+            return .Err("sampler.process: ${label} ramp start and frames must be valid")
+        }
+        return .Ok(Ramp { active: true, is_ramp: true, constant: from, from: from, to: to, start: start, frames: frames })
+    }
+    .Err("sampler.process: ${label} must be a number or ramp")
+}
+
+priv fn ramp_at(r: Ramp, age: f64) -> f64 {
+    if !r.active { r.constant } else if !r.is_ramp { r.constant } else {
+        let t = clamp((age - r.start) / r.frames, 0.0, 1.0)
+        r.from + t * (r.to - r.from)
+    }
+}
+
+priv fn validate_notes(ctx: signal.Context) -> Result<(), str> {
+    for i in 0..ctx.notes.len() {
+        let nopt = ctx.notes.get_view(i)
+        let .Some(n) = nopt else { continue }
+        if !std.f64.is_finite(n.detune) || n.detune < -4800.0 || n.detune > 4800.0 {
+            return .Err("sampler.process: note detune out of range")
+        }
+        if !std.f64.is_finite(n.pan) || n.pan < -1.0 || n.pan > 1.0 {
+            return .Err("sampler.process: note pan out of range")
+        }
+        parse_ramp(n.expression, 1.0, 0.0, 1.0, "expression")?
+        parse_ramp(n.bend, 0.0, -4800.0, 4800.0, "bend")?
+    }
+    .Ok(())
+}
+
+priv fn controller_event(name: str) -> bool {
+    name == "pitchBend" || name == "expression" || name == "cc11" || name == "cc64" || name == "sustain" ||
+        name == "cc1" || name == "modWheel" || name == "choke"
+}
+
+priv fn sampler_event(name: str) -> bool {
+    name == "tuningSt" || name == "rootPitch" || name == "attackMs" || name == "releaseMs" ||
+        name == "chokeGroup" || name == "startMs" || name == "endMs" || name == "loop" ||
+        name == "loopStartMs" || name == "reverse" || name == "gainDb" || name == "velocityCurve" ||
+        name == "maxVoices"
+}
+
+priv fn ms_event(name: str) -> bool {
+    name == "velCurve" || name == "releaseVolDb" || name == "roomMicDb" || name == "width" ||
+        name == "outputGainDb" || name == "quality" || name == "maxVoices"
+}
+
+priv fn event_supported(kind: u8, name: str) -> bool {
+    if controller_event(name) { return true }
+    if kind == KIND_SAMPLER { return sampler_event(name) }
+    ms_event(name)
+}
+
+priv fn validate_events(kind: u8, ctx: signal.Context) -> Result<(), str> {
+    for i in 0..ctx.events.len() {
+        let eopt = ctx.events.get_view(i)
+        let .Some(e) = eopt else { continue }
+        if !std.f64.is_finite(e.value) {
+            return .Err("sampler.process: automation value must be finite")
+        }
+        if !event_supported(kind, e.parameter) {
+            return .Err("sampler.process: unsupported automation parameter ${e.parameter}")
+        }
+    }
+    .Ok(())
+}
+
+pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str> {
+    if rate < 1 || rate > 384000 {
+        return .Err("sampler.open: rate must be 1..384000")
+    }
+    if kind != "stock.sampler" && kind != "stock.multisampler" {
+        return .Err("sampler.open: unsupported device kind ${kind}")
+    }
+    let is_ms = kind == "stock.multisampler"
+    param_object(params)?
+    let def_voices = if is_ms { 128u64 } else { 64u64 }
+    let max_voices = rd_int(params, "maxVoices", def_voices, 1, 256)?
+    let d = Device {
+        kind: if is_ms { KIND_MULTISAMPLER } else { KIND_SAMPLER },
+        rate: rate,
+        frame: 0,
+        max_voices: max_voices,
+        tuning_st: 0.0,
+        root_pitch: 60.0,
+        attack_frames: 0.0,
+        release_frames: 0.0,
+        choke_group: 0,
+        start_ms: 0.0,
+        end_ms: 0.0,
+        loop_on: false,
+        loop_start_ms: 0.0,
+        reverse: false,
+        gain: 1.0,
+        vel_curve: 1.0,
+        sample_l: [],
+        sample_r: [],
+        has_sample: false,
+        stereo: false,
+        s_voices: Vec.with_capacity<SVoice>(max_voices),
+        quality_sinc: false,
+        width: 1.0,
+        room_mic_gain: 0.0,
+        out_gain: 1.0,
+        ms_vel_curve: 1.0,
+        release_vol_db: 0.0,
+        regions: [],
+        region_sample_names: [],
+        region_labels: [],
+        sample_names: [],
+        sample_metas: [],
+        samples_l: [],
+        samples_r: [],
+        counters: [],
+        has_sw_last: false,
+        sw_last: 0,
+        expr_v: 1.0,
+        bend_semi: 0.0,
+        pedal: false,
+        held: Vec.with_capacity<PendingOff>(if is_ms { max_voices } else { 0 }),
+        m_voices: Vec.with_capacity<MVoice>(max_voices),
+        pending: Vec.with_capacity<PendingOff>(if is_ms { max_voices } else { 0 }),
+        scheduled_chokes: [],
+        choke_cursor: 0,
+        declick_active: false,
+        declick_l: 0.0,
+        declick_r: 0.0,
+        declick_from: 0,
+        declick_decay: std.f64.exp(-1.0 / std.num.max<f64>(1.0, js_round((4.0 / 1000.0) * rate.to_f64()))),
+        voice_steals: 0,
+        order: 0,
+        next_seq: 0,
+        room_buf: [],
+        room_pos: 0,
+        room_lp_l: 0.0,
+        room_lp_r: 0.0,
+        sinc_table: [],
+        sinc_built: 0,
+    }
+    if !is_ms {
+        let tuning_st = rd_num(params, "tuningSt", 0.0, -24.0, 24.0)?
+        let root_pitch = rd_num(params, "rootPitch", 60.0, 0.0, 127.0)?
+        let attack_ms = rd_num(params, "attackMs", 0.0, 0.0, 1000.0)?
+        let release_ms = rd_num(params, "releaseMs", 200.0, 0.0, 10000.0)?
+        let choke_group = rd_int(params, "chokeGroup", 0, 0, 127)?
+        let start_ms = rd_num(params, "startMs", 0.0, 0.0, 600000.0)?
+        let end_ms = rd_num(params, "endMs", 0.0, 0.0, 600000.0)?
+        let loop_on = rd_bool(params, "loop", false)?
+        let loop_start_ms = rd_num(params, "loopStartMs", 0.0, 0.0, 600000.0)?
+        let reverse = rd_bool(params, "reverse", false)?
+        let gain_db = rd_num(params, "gainDb", 0.0, -24.0, 24.0)?
+        let velocity_curve = rd_num(params, "velocityCurve", 1.0, 0.1, 4.0)?
+        d.tuning_st = tuning_st
+        d.root_pitch = clamp(root_pitch, 0.0, 127.0)
+        d.attack_frames = std.num.max<f64>(0.0, (attack_ms * rate.to_f64()) / 1000.0)
+        d.release_frames = std.num.max<f64>(0.0, (release_ms * rate.to_f64()) / 1000.0)
+        d.choke_group = choke_group
+        d.start_ms = std.num.max<f64>(0.0, start_ms)
+        d.end_ms = std.num.max<f64>(0.0, end_ms)
+        d.loop_on = loop_on
+        d.loop_start_ms = std.num.max<f64>(0.0, loop_start_ms)
+        d.reverse = reverse
+        d.gain = signal.db(gain_db)
+        d.vel_curve = clamp(velocity_curve, 0.01, 8.0)
+        return .Ok(d)
+    }
+    let vel_curve = rd_num(params, "velCurve", 1.0, 0.1, 4.0)?
+    let release_vol_db = rd_num(params, "releaseVolDb", 0.0, -48.0, 12.0)?
+    let room_mic_db = rd_num(params, "roomMicDb", -60.0, -60.0, 0.0)?
+    let width = rd_num(params, "width", 1.0, 0.0, 2.0)?
+    let output_gain_db = rd_num(params, "outputGainDb", 0.0, -24.0, 24.0)?
+    d.ms_vel_curve = clamp(vel_curve, 0.1, 4.0)
+    d.release_vol_db = release_vol_db
+    d.room_mic_gain = if room_mic_db <= -59.9 { 0.0 } else { signal.db(room_mic_db) }
+    d.width = clamp(width, 0.0, 2.0)
+    d.out_gain = signal.db(output_gain_db)
+    d.quality_sinc = rd_quality(params)?
+    let room_len = std.f64.ceil(0.06 * rate.to_f64()).to_u64() + 2
+    d.room_buf = [0.0f64 for _ in 0..room_len]
+    if d.quality_sinc {
+        d.sinc_table = [0.0f32 for _ in 0..(SINC_ROW * 33u64)]
+    }
+    .Ok(d)
+}
+
+pub fn latency(d: Device) -> u64 {
+    let _ = d
+    0
+}
+
+pub fn telemetry(d: Device) -> std.json.Value {
+    let n = if d.kind == KIND_SAMPLER { d.s_voices.len() } else { d.m_voices.len() }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("voices", std.json.Value.from_u64(n))
+    o.push("voiceSteals", std.json.Value.from_u64(d.voice_steals))
+    o.finish()
+}
+
+pub fn reset(mut d: Device) {
+    d.frame = 0
+    d.s_voices.clear()
+    d.m_voices.clear()
+    d.pending.clear()
+    d.scheduled_chokes.clear()
+    d.choke_cursor = 0
+    d.counters.clear()
+    d.has_sw_last = false
+    d.sw_last = 0
+    for i in 0..d.regions.len() {
+        let r = d.regions.items[i]
+        if r.has_sw_default {
+            d.has_sw_last = true
+            d.sw_last = r.sw_default
+            break
+        }
+    }
+    d.expr_v = 1.0
+    d.bend_semi = 0.0
+    d.pedal = false
+    d.held.clear()
+    d.declick_active = false
+    d.declick_l = 0.0
+    d.declick_r = 0.0
+    d.declick_from = 0
+    d.voice_steals = 0
+    d.order = 0
+    d.next_seq = 0
+    d.room_pos = 0
+    d.room_lp_l = 0.0
+    d.room_lp_r = 0.0
+    for i in 0..d.room_buf.len() {
+        d.room_buf.items.set(i, 0.0)
+    }
+}
+
+pub fn set_sample(mut d: Device, move left: Vec<f32>, move right: Vec<f32>) -> Result<(), str> {
+    if d.kind != KIND_SAMPLER {
+        return .Err("sampler.set_sample: device is not stock.sampler")
+    }
+    if left.len() == 0 {
+        return .Err("sampler.set_sample: sample is empty")
+    }
+    if right.len() != 0 && right.len() != left.len() {
+        return .Err("sampler.set_sample: stereo channels differ in length")
+    }
+    for i in 0..left.len() {
+        if !std.f32.is_finite(left.items[i]) {
+            return .Err("sampler.set_sample: sample contains a non-finite value")
+        }
+        if right.len() != 0 && !std.f32.is_finite(right.items[i]) {
+            return .Err("sampler.set_sample: sample contains a non-finite value")
+        }
+    }
+    d.stereo = right.len() != 0 && !same_bits(left.view_of(), right.view_of())
+    d.sample_l = left
+    d.sample_r = if d.stereo { right } else { [] }
+    d.has_sample = true
+    .Ok(())
+}
+
+priv fn better_voice(rel_a: bool, lvl_a: f64, ord_a: u64, rel_b: bool, lvl_b: f64, ord_b: u64) -> bool {
+    if rel_a != rel_b { return rel_a }
+    if lvl_a != lvl_b { return lvl_a < lvl_b }
+    ord_a < ord_b
+}
+
+priv fn choose_s_victim(d: Device, at_frame: u64) -> i64 {
+    let all_same: bool = true
+    for i in 0..d.s_voices.len() {
+        if d.s_voices.items[i].born != at_frame { all_same = false }
+    }
+    let best: i64 = -1
+    for i in 0..d.s_voices.len() {
+        let v = d.s_voices.items[i]
+        if !all_same && v.born == at_frame { continue }
+        if best < 0 {
+            best = i.to_i64()
+        } else {
+            let b = d.s_voices.items[best.to_u64()]
+            if better_voice(v.releasing, v.level, v.order, b.releasing, b.level, b.order) { best = i.to_i64() }
+        }
+    }
+    if best >= 0 { return best }
+    for i in 0..d.s_voices.len() {
+        let v = d.s_voices.items[i]
+        if best < 0 {
+            best = i.to_i64()
+        } else {
+            let b = d.s_voices.items[best.to_u64()]
+            if better_voice(v.releasing, v.level, v.order, b.releasing, b.level, b.order) { best = i.to_i64() }
+        }
+    }
+    best
+}
+
+priv fn remove_s_voice(mut d: Device, idx: u64) {
+    let n = d.s_voices.len()
+    if idx >= n { return }
+    let j = idx
+    while j + 1 < n {
+        let x = d.s_voices.items[j + 1]
+        d.s_voices.items.set(j, x)
+        j += 1
+    }
+    d.s_voices.truncate(n - 1)
+}
+
+priv fn fold_declick(mut d: Device, l: f64, r: f64, frame: u64) {
+    d.declick_l += l
+    d.declick_r += r
+    if !d.declick_active {
+        d.declick_active = true
+        d.declick_from = frame
+    } else if frame > d.declick_from {
+        d.declick_from = frame
+    }
+}
+
+priv fn spawn_sampler(mut d: Device, at: u64, pitch: u8, velocity: u8, dur_raw: u64, expr: Ramp, bend: Ramp, detune: f64, pan: f64) {
+    let n = d.sample_l.len()
+    if n == 0 { return }
+    if d.choke_group > 0 {
+        for i in 0..d.s_voices.len() {
+            let v = d.s_voices.items[i]
+            let agef = v.age.to_f64()
+            if v.life > agef {
+                let w = v
+                w.life = agef
+                d.s_voices.items.set(i, w)
+            }
+        }
+    }
+    let sr = d.rate.to_f64()
+    let start_frame: u64 = 0
+    let end_frame: u64 = n
+    start_frame = clamp(js_round((d.start_ms * sr) / 1000.0), 0.0, (n - 1).to_f64()).to_u64()
+    if d.end_ms > 0.0 {
+        end_frame = clamp(js_round((d.end_ms * sr) / 1000.0), (start_frame + 1).to_f64(), n.to_f64()).to_u64()
+    }
+    let loop_end = end_frame
+    let loop_start = clamp(js_round((d.loop_start_ms * sr) / 1000.0), start_frame.to_f64(), std.num.max<f64>(start_frame.to_f64(), (loop_end - 1).to_f64())).to_u64()
+    let loop_len = if loop_end > loop_start { (loop_end - loop_start).to_f64() } else { 0.0 }
+    let p = clamp(pitch.to_f64(), 0.0, 127.0)
+    let speed = std.f64.pow(2.0, (p - d.root_pitch + d.tuning_st) / 12.0)
+    let vel = clamp(velocity.to_f64(), 1.0, 127.0) / 127.0
+    let amp = if d.vel_curve == 1.0 { vel } else { std.f64.pow(vel, d.vel_curve) }
+    let dir: i32 = if d.reverse { -1 } else { 1 }
+    let initial = if dir < 0 { (end_frame - 1).to_f64() } else { start_frame.to_f64() }
+    let pos = initial
+    let entered = false
+    let loop_ok = d.loop_on && loop_len > 1.0
+    if loop_ok {
+        if dir > 0 {
+            if pos >= loop_end.to_f64() {
+                pos = loop_start.to_f64() + js_mod(pos - loop_end.to_f64(), loop_len)
+                entered = true
+            }
+        } else if pos < start_frame.to_f64() {
+            let wrapped = loop_end.to_f64() + (pos - start_frame.to_f64())
+            pos = loop_start.to_f64() + js_mod(wrapped - loop_start.to_f64(), loop_len)
+            entered = true
+        }
+    }
+    let dur_f = dur_raw.to_f64()
+    let bound_speed = std.num.max<f64>(speed, 1e-6)
+    let life = 1.0
+    if n > 1 && (loop_ok || bend.active) {
+        life = std.num.max<f64>(1.0, dur_f + d.release_frames)
+    } else if n > 1 {
+        let bound = if dir < 0 {
+            std.f64.floor(std.num.max<f64>(0.0, initial - start_frame.to_f64()) / bound_speed) + 1.0
+        } else {
+            (end_frame - start_frame).to_f64() / bound_speed
+        }
+        life = std.num.min<f64>(std.num.max<f64>(1.0, dur_f + d.release_frames), std.num.max<f64>(1.0, bound))
+    }
+    let nv = SVoice {
+        alive: true,
+        born: d.frame + at,
+        order: d.order,
+        age: 0,
+        life: life,
+        pos: pos,
+        speed: speed,
+        amp: amp,
+        a_f: d.attack_frames,
+        dur: dur_raw,
+        r_f: d.release_frames,
+        dir: dir,
+        looped: d.loop_on,
+        loop_start: loop_start,
+        loop_end: loop_end,
+        start_frame: start_frame,
+        end_frame: end_frame,
+        gain: d.gain,
+        entered_loop: entered,
+        releasing: false,
+        level: 0.0,
+        last_l: 0.0,
+        last_r: 0.0,
+        expr: expr,
+        bend: bend,
+        detune: 0.0,
+        pan_l: 1.0,
+        pan_r: 1.0,
+    }
+    d.order += 1
+    if d.s_voices.len() >= d.max_voices {
+        let vi = choose_s_victim(d, nv.born)
+        if vi >= 0 {
+            let idx = vi.to_u64()
+            let victim = d.s_voices.items[idx]
+            fold_declick(mut d, victim.last_l, victim.last_r, nv.born)
+            remove_s_voice(mut d, idx)
+            d.voice_steals += 1
+        }
+    }
+    d.s_voices.push(nv)
+}
+
+priv fn run_voice(mut v: SVoice, sample_l: [f32], sample_r: [f32], stereo: bool, mut out_l: [f32], mut out_r: [f32]) {
+    let n = out_l.len()
+    let buf_len = sample_l.len()
+    let lenf = v.loop_end.to_f64() - v.loop_start.to_f64()
+    let active_loop = v.looped && lenf > 1.0
+    let loop_start = v.loop_start.to_f64()
+    let loop_end = v.loop_end.to_f64()
+    let start_frame = v.start_frame.to_f64()
+    let start_i = v.start_frame.to_i64()
+    let end_i = v.end_frame.to_i64()
+    let dur = v.dur
+    let durf = dur.to_f64()
+    let life = v.life
+    let pos = v.pos
+    let age = v.age
+    let entered = v.entered_loop
+    let alive = true
+    let last_g = 0.0
+    let last_l = v.last_l
+    let last_r = v.last_r
+    let rendered: u64 = 0
+    let bend_moves = v.bend.active && v.bend.is_ramp
+    let fixed_tuning = std.f64.pow(2.0, v.bend.constant / 1200.0)
+    let expr_moves = v.expr.active && v.expr.is_ramp
+    let step = v.dir.to_f64() * v.speed
+    while rendered < n {
+        let agef = age.to_f64()
+        if agef >= life {
+            alive = false
+            break
+        }
+        if active_loop {
+            if v.dir > 0 {
+                if pos >= loop_end {
+                    pos = loop_start + js_mod(pos - loop_end, lenf)
+                    entered = true
+                }
+            } else if !entered {
+                if pos < start_frame {
+                    let wrapped = loop_end + (pos - start_frame)
+                    pos = loop_start + js_mod(wrapped - loop_start, lenf)
+                    entered = true
+                }
+            } else if pos < loop_start {
+                pos = loop_start + js_mod(pos - loop_start, lenf)
+            }
+        }
+        let idx: i64 = std.f64.floor(pos).to_i64()
+        if !v.looped {
+            if (v.dir > 0 && idx >= end_i) || (v.dir <= 0 && idx < start_i) {
+                life = agef
+                alive = false
+                break
+            }
+        } else if idx < 0 || idx >= (buf_len - 1).to_i64() {
+            if buf_len <= 1 {
+                alive = false
+                break
+            }
+            idx = clamp(idx.to_f64(), 0.0, (buf_len - 2).to_f64()).to_i64()
+        }
+        if idx < 0 || idx > (buf_len - 1).to_i64() {
+            alive = false
+            break
+        }
+        let ui = idx.to_u64()
+        let next = if ui + 1 < buf_len { ui + 1 } else { buf_len - 1 }
+        let frac = pos - idx.to_f64()
+        let attack = if v.a_f > 0.0 {
+            let ramp = (if agef < durf { agef } else { durf }) / v.a_f
+            if ramp < 1.0 { ramp } else { 1.0 }
+        } else { 1.0 }
+        let release = if agef < durf { 1.0 } else if v.r_f > 0.0 { 1.0 - (agef - durf) / v.r_f } else { 0.0 }
+        let expr_g = if expr_moves { ramp_at(v.expr, agef) } else { v.expr.constant }
+        let g = v.amp * attack * release * v.gain * expr_g
+        let sl = sample_l[ui].to_f64() * (1.0 - frac) + sample_l[next].to_f64() * frac
+        let sr = if stereo {
+            sample_r[ui].to_f64() * (1.0 - frac) + sample_r[next].to_f64() * frac
+        } else { sl }
+        let ol = sl * g
+        let or = sr * g
+        last_g = g
+        last_l = ol
+        last_r = or
+        out_l[rendered] = (out_l[rendered].to_f64() + ol).to_f32()
+        out_r[rendered] = (out_r[rendered].to_f64() + or).to_f32()
+        let tuning = if bend_moves { std.f64.pow(2.0, ramp_at(v.bend, agef) / 1200.0) } else { fixed_tuning }
+        pos += step * tuning
+        age += 1
+        rendered += 1
+    }
+    if rendered > 0 {
+        v.releasing = (age - 1).to_f64() >= durf
+        v.level = std.f64.abs(last_g)
+        v.last_l = last_l
+        v.last_r = last_r
+    }
+    v.pos = pos
+    v.age = age
+    v.entered_loop = entered
+    v.life = life
+    v.alive = alive
+}
+
+priv fn render_sampler_run(mut d: Device, mut block: signal.Block, from: u64, to: u64) {
+    let out_l = block.left.items.slice_mut(from, to)
+    let out_r = block.right.items.slice_mut(from, to)
+    let sample_l: [f32] = d.sample_l.view_of()
+    let sample_r: [f32] = d.sample_r.view_of()
+    let w: u64 = 0
+    for r in 0..d.s_voices.len() {
+        let v = d.s_voices.items[r]
+        if !v.alive { continue }
+        run_voice(mut v, sample_l, sample_r, d.stereo, mut out_l, mut out_r)
+        if v.alive && v.age.to_f64() < v.life {
+            d.s_voices.items.set(w, v)
+            w += 1
+        }
+    }
+    d.s_voices.truncate(w)
+    if d.declick_active {
+        let first = d.frame + from
+        for j in 0..(to - from) {
+            if first + j >= d.declick_from {
+                d.declick_l *= d.declick_decay
+                d.declick_r *= d.declick_decay
+                out_l[j] = (out_l[j].to_f64() + d.declick_l).to_f32()
+                out_r[j] = (out_r[j].to_f64() + d.declick_r).to_f32()
+                if std.f64.abs(d.declick_l) < 1e-7 && std.f64.abs(d.declick_r) < 1e-7 {
+                    d.declick_l = 0.0
+                    d.declick_r = 0.0
+                    d.declick_active = false
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn next_change(ctx: signal.Context, i: u64, n: u64) -> u64 {
+    let next = n
+    for k in 0..ctx.notes.len() {
+        let .Some(nt) = ctx.notes.get_view(k) else { continue }
+        if nt.offset > i && nt.offset < next { next = nt.offset }
+    }
+    for k in 0..ctx.events.len() {
+        let .Some(e) = ctx.events.get_view(k) else { continue }
+        let off = if e.offset >= n { n - 1 } else { e.offset }
+        if off > i && off < next { next = off }
+    }
+    next
+}
+
+priv fn choke_by(mut d: Device, group: u64, at_frame: u64) {
+    for vi in 0..d.m_voices.len() {
+        let v = d.m_voices.items[vi]
+        if v.reg_idx >= d.regions.len() { continue }
+        let r = d.regions.items[v.reg_idx]
+        if r.off_by != group || v.start >= at_frame || v.choke_step != 0.0 { continue }
+        v.choke_step = 1.0 / std.num.max<f64>(1.0, r.off_time * d.rate.to_f64())
+        if at_frame < d.frame {
+            v.choke = std.num.max<f64>(0.0, v.choke - v.choke_step * (d.frame - at_frame).to_f64())
+        }
+        d.m_voices.items.set(vi, v)
+    }
+}
+
+priv fn note_number(raw: str) -> Option<u8> {
+    let t = std.text.trim_view(raw)
+    let n = t.len()
+    if n == 0 { return .None }
+    let all_digits = for i in 0..n {
+        let c = t.byte(i)
+        if c < 48u8 || c > 57u8 { break false }
+    } else { true }
+    if all_digits {
+        let v: u64 = 0
+        for i in 0..n {
+            v = v * 10 + (t.byte(i) - 48u8).to_u64()
+            if v > 127 { return .None }
+        }
+        return .Some(v.to_u8())
+    }
+    let c0 = t.byte(0)
+    let lc = if c0 >= 65u8 && c0 <= 90u8 { c0 + 32u8 } else { c0 }
+    let semi: i64 = if lc == 99 { 0 } else if lc == 100 { 2 } else if lc == 101 { 4 } else if lc == 102 { 5 } else if lc == 103 { 7 } else if lc == 97 { 9 } else if lc == 98 { 11 } else { return .None }
+    let idx: u64 = 1
+    let semi2 = semi
+    if idx < n {
+        let acc = t.byte(idx)
+        if acc == 35 { semi2 += 1; idx += 1 }
+        else if acc == 98 || acc == 66 { semi2 -= 1; idx += 1 }
+    }
+    if idx >= n { return .None }
+    let sign: i64 = 1
+    if t.byte(idx) == 45 {
+        sign = -1
+        idx += 1
+        if idx >= n { return .None }
+    }
+    let oct: i64 = 0
+    let any = false
+    while idx < n {
+        let c = t.byte(idx)
+        if c < 48u8 || c > 57u8 { return .None }
+        oct = oct * 10 + (c - 48u8).to_i64()
+        if oct > 1000 { return .None }
+        any = true
+        idx += 1
+    }
+    if !any { return .None }
+    oct = sign * oct
+    let v = (oct + 1) * 12 + semi2
+    if v < 0 || v > 127 { return .None }
+    .Some(v.to_u8())
+}
+
+priv fn eq_ci_view(a: str, b: view str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn articulate(mut d: Device, name: str) {
+    let t = std.text.trim_view(name)
+    if t.len() == 0 { return }
+    let key: i64 = -1
+    for i in 0..d.regions.len() {
+        let r = d.regions.items[i]
+        if r.has_label && r.has_sw_last {
+            let lbl = d.region_labels.items[i]
+            if eq_ci_view(lbl, t) {
+                key = r.sw_last.to_i64()
+                break
+            }
+        }
+    }
+    if key < 0 {
+        match note_number(name) {
+            .Some(n) => key = n.to_i64(),
+            .None => return,
+        }
+    }
+    let k = key.to_u64()
+    for i in 0..d.regions.len() {
+        let r = d.regions.items[i]
+        if r.has_sw_lokey && r.has_sw_hikey && k >= r.sw_lokey.to_u64() && k <= r.sw_hikey.to_u64() {
+            d.has_sw_last = true
+            d.sw_last = k.to_u8()
+            return
+        }
+    }
+}
+
+priv fn xf_at(x: f64, has_a: bool, a: f64, has_b: bool, b: f64, is_in: bool, gain_curve: bool) -> f64 {
+    if !has_a || !has_b || a == b { return 1.0 }
+    let t = clamp((x - a) / (b - a), 0.0, 1.0)
+    let u = if is_in { t } else { 1.0 - t }
+    if gain_curve { u } else { std.f64.sqrt(u) }
+}
+
+priv fn find_sample(d: Device, name: str) -> i64 {
+    for i in 0..d.sample_names.len() {
+        if d.sample_names.items[i] == name { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn touch_counter(mut d: Device, r: Reg, release_trigger: bool, pitch: u8) -> u64 {
+    for ci in 0..d.counters.len() {
+        let c = d.counters.items[ci]
+        if c.release_trigger == release_trigger && c.pitch == pitch && c.lokey == r.lokey && c.hikey == r.hikey && c.lovel == r.lovel && c.hivel == r.hivel && c.seq_length == r.seq_length && c.has_sw_last == r.has_sw_last && c.sw_last == r.sw_last {
+            if !c.touched {
+                let c2 = c
+                c2.touched = true
+                d.counters.items.set(ci, c2)
+            }
+            return c.count
+        }
+    }
+    let nc = SeqCounter { release_trigger: release_trigger, pitch: pitch, lokey: r.lokey, hikey: r.hikey, lovel: r.lovel, hivel: r.hivel, seq_length: r.seq_length, has_sw_last: r.has_sw_last, sw_last: r.sw_last, count: 0, touched: true }
+    d.counters.push(nc)
+    0
+}
+
+priv fn choose_m_victim(d: Device, at_frame: u64) -> i64 {
+    let all_same = d.m_voices.len() > 0
+    for i in 0..d.m_voices.len() {
+        if d.m_voices.items[i].born != at_frame { all_same = false; break }
+    }
+    let pass: u64 = 0
+    while pass < 3 {
+        let best: i64 = -1
+        for i in 0..d.m_voices.len() {
+            let v = d.m_voices.items[i]
+            let eligible = v.choke_step == 0.0 && v.choke > 0.0 && v.pos < v.end_f.to_f64() && !(v.stage == 4 && v.env < 1e-4)
+            if pass == 0 {
+                if !eligible || (!all_same && v.born == at_frame) { continue }
+            } else if pass == 1 {
+                if !eligible { continue }
+            }
+            if best < 0 {
+                best = i.to_i64()
+            } else {
+                let b = d.m_voices.items[best.to_u64()]
+                if better_voice(v.releasing, v.level, v.order, b.releasing, b.level, b.order) { best = i.to_i64() }
+            }
+        }
+        if best >= 0 { return best }
+        pass += 1
+    }
+    -1
+}
+
+priv fn remove_m_voice(mut d: Device, idx: u64) {
+    let n = d.m_voices.len()
+    if idx >= n { return }
+    let j = idx
+    while j + 1 < n {
+        let x = d.m_voices.items[j + 1]
+        d.m_voices.items.set(j, x)
+        j += 1
+    }
+    d.m_voices.truncate(n - 1)
+}
+
+priv fn start_mvoice(mut d: Device, reg_idx: u64, note_id: u64, pitch: u8, vel: u8, gain: f64, at_frame: u64, release_trigger: bool, expr: Ramp, bend: Ramp, detune: f64, pan: f64) {
+    let r = d.regions.items[reg_idx]
+    let name = d.region_sample_names.items[reg_idx]
+    let si_i = find_sample(d, name)
+    if si_i < 0 { return }
+    let si = si_i.to_u64()
+    let meta = d.sample_metas.items[si]
+    let scale = meta.scale
+    let base_f = std.num.min<u64>(js_round(r.base.to_f64() * scale).to_u64(), meta.frames)
+    let len = meta.frames - base_f
+    if len == 0 { return }
+    let off_s = js_round(r.offset.to_f64() * scale).to_u64()
+    let end_s = js_round(r.end.to_f64() * scale).to_u64()
+    let ls_s = js_round(r.loop_start.to_f64() * scale).to_u64()
+    let le_s = js_round(r.loop_end.to_f64() * scale).to_u64()
+    let offset_f = std.num.min<u64>(off_s, len - 1)
+    let end_f = if r.has_end {
+        if end_s >= len { len } else { std.num.max<u64>(offset_f + 1, std.u64.saturating_add(end_s, 1u64)) }
+    } else { len }
+    let loop_start_f = if r.has_loop_start {
+        std.num.max<u64>(offset_f, std.num.min<u64>(end_f - 1, ls_s))
+    } else { offset_f }
+    let loop_end_f = if r.has_loop_end {
+        std.num.max<u64>(loop_start_f + 1, std.num.min<u64>(end_f, std.u64.saturating_add(le_s, 1u64)))
+    } else { end_f }
+    let sr = d.rate.to_f64()
+    let cents = (pitch.to_f64() - r.keycenter.to_f64()) * r.keytrack + r.tune + r.transpose * 100.0
+    let base_speed = std.f64.pow(2.0, cents / 1200.0)
+    let tune0 = detune / 100.0
+    let speed = base_speed * std.f64.pow(2.0, (tune0 + d.bend_semi) / 12.0)
+    let vel_norm = vel.to_f64() / 127.0
+    let vel_curve_gain = if d.ms_vel_curve == 1.0 { vel_norm } else { std.f64.pow(vel_norm, d.ms_vel_curve) }
+    let vel_gain = (1.0 - r.amp_veltrack) + r.amp_veltrack * vel_curve_gain
+    let pan01 = (r.pan + 100.0) / 200.0
+    let gl = std.num.min<f64>(1.0, 2.0 * (1.0 - pan01))
+    let gr = std.num.min<f64>(1.0, 2.0 * pan01)
+    let panb = clamp(pan, -1.0, 1.0)
+    let pa = (panb + 1.0) * (std.f64.PI / 4.0)
+    let pan_l = 1.4142135623730951 * std.f64.cos(pa)
+    let pan_r = 1.4142135623730951 * std.f64.sin(pa)
+    let fl = Biq {}
+    let fr = Biq {}
+    let has_filter = r.has_cutoff
+    if has_filter {
+        let q = 0.707 * std.f64.pow(10.0, r.resonance_db / 20.0)
+        fl.set_kind(r.fil_type, r.cutoff, q, d.rate)
+        fr.set_kind(r.fil_type, r.cutoff, q, d.rate)
+    }
+    let vol = r.volume_db + if release_trigger { d.release_vol_db } else { 0.0 }
+    let total_gain = gain * vel_gain * signal.db(vol)
+    let sustain = r.sustain
+    let a_n = r.attack * sr
+    let d_n = r.decay * sr
+    let one_shot = r.loop_mode == LOOP_ONE_SHOT || release_trigger
+    let looping = r.loop_mode == LOOP_CONTINUOUS || r.loop_mode == LOOP_SUSTAIN
+    let delay = js_round(r.delay * sr).to_u64()
+    let hold = js_round(r.hold * sr).to_u64()
+    let stage: u8 = if a_n > 0.0 { 0 } else if hold > 0 { 1 } else if d_n > 0.0 && sustain < 1.0 { 2 } else { 3 }
+    let env: f64 = if a_n > 0.0 { 0.0 } else { 1.0 }
+    let a_c = if a_n > 0.0 { 1.0 - std.f64.exp(-5.0 / a_n) } else { 1.0 }
+    let d_c = if d_n > 0.0 { 1.0 - std.f64.exp(-5.0 / d_n) } else { 1.0 }
+    let rel_mul = std.f64.exp(-9.21 / std.num.max<f64>(r.release, 0.002) / sr)
+    if stage == 3 && sustain < 1.0 && d_n <= 0.0 { env = sustain }
+    let fc_idx = clamp(std.f64.floor(32.0 / std.num.max<f64>(1.0, base_speed)), 1.0, 32.0).to_u64()
+    let nv = MVoice {
+        alive: true,
+        reg_idx: reg_idx,
+        sample_idx: si,
+        note: note_id,
+        pitch: pitch,
+        start: at_frame,
+        born: at_frame,
+        order: d.order,
+        pos: offset_f.to_f64(),
+        speed: speed,
+        base_speed: base_speed,
+        gain: total_gain,
+        gl: gl,
+        gr: gr,
+        tune: tune0,
+        pan_l: pan_l,
+        pan_r: pan_r,
+        delay: delay,
+        stage: stage,
+        env: env,
+        hold: hold,
+        a_c: a_c,
+        d_c: d_c,
+        rel_mul: rel_mul,
+        one_shot: one_shot,
+        looping: looping,
+        released: false,
+        releasing: false,
+        choke: 1.0,
+        choke_step: 0.0,
+        fc_idx: fc_idx,
+        base_f: base_f,
+        offset_f: offset_f,
+        end_f: end_f,
+        loop_start_f: loop_start_f,
+        loop_end_f: loop_end_f,
+        level: 0.0,
+        last_l: 0.0,
+        last_r: 0.0,
+        expr: expr,
+        bend: bend,
+        detune: 0.0,
+        has_filter: has_filter,
+        filter_l: fl,
+        filter_r: fr,
+    }
+    d.order += 1
+    if d.m_voices.len() >= d.max_voices {
+        let vi = choose_m_victim(d, at_frame)
+        if vi >= 0 {
+            let idx = vi.to_u64()
+            let victim = d.m_voices.items[idx]
+            fold_declick(mut d, victim.last_l, victim.last_r, at_frame)
+            remove_m_voice(mut d, idx)
+            d.voice_steals += 1
+        }
+    }
+    d.m_voices.push(nv)
+}
+
+@derive(Copy)
+priv struct SelectedRegion {
+    reg_idx: u64,
+    gain: f64,
+}
+
+priv fn select_regions(mut d: Device, release_trigger: bool, pitch: u8, vel: u8) -> Vec<SelectedRegion> {
+    let hits: Vec<SelectedRegion> = Vec.new<SelectedRegion>()
+    let nreg = d.regions.len()
+    let pf = pitch.to_f64()
+    let vf = vel.to_f64()
+    for ri in 0..nreg {
+        let r = d.regions.items[ri]
+        if r.release_trigger != release_trigger { continue }
+        if pitch < r.lokey || pitch > r.hikey || vel < r.lovel || vel > r.hivel { continue }
+        if r.has_sw_last {
+            if !d.has_sw_last || r.sw_last != d.sw_last { continue }
+        }
+        if r.seq_length > 1 {
+            let cnt = touch_counter(mut d, r, release_trigger, pitch)
+            if (cnt % r.seq_length) + 1 != r.seq_position { continue }
+        }
+        let gain: f64 = 1.0
+        gain *= xf_at(vf, r.has_xfin_lovel, r.xfin_lovel, r.has_xfin_hivel, r.xfin_hivel, true, r.xf_gain)
+        gain *= xf_at(vf, r.has_xfout_lovel, r.xfout_lovel, r.has_xfout_hivel, r.xfout_hivel, false, r.xf_gain)
+        gain *= xf_at(pf, r.has_xfin_lokey, r.xfin_lokey.to_f64(), r.has_xfin_hikey, r.xfin_hikey.to_f64(), true, r.xf_gain)
+        gain *= xf_at(pf, r.has_xfout_lokey, r.xfout_lokey.to_f64(), r.has_xfout_hikey, r.xfout_hikey.to_f64(), false, r.xf_gain)
+        if gain <= 0.0 { continue }
+        hits.push(SelectedRegion { reg_idx: ri, gain: gain })
+    }
+    for ci in 0..d.counters.len() {
+        let c = d.counters.items[ci]
+        if c.touched {
+            let c2 = c
+            c2.count += 1
+            c2.touched = false
+            d.counters.items.set(ci, c2)
+        }
+    }
+    hits
+}
+
+priv fn trigger_spawn(mut d: Device, release_trigger: bool, pitch: u8, vel: u8, note_id: u64, at_frame: u64, held_sec: f64, expr: Ramp, bend: Ramp, detune: f64, pan: f64) {
+    let hits = select_regions(mut d, release_trigger, pitch, vel)
+    for hi in 0..hits.len() {
+        let h = hits[hi]
+        let r = d.regions.items[h.reg_idx]
+        let gain = if release_trigger && r.rt_decay != 0.0 {
+            h.gain * std.f64.pow(10.0, (-r.rt_decay * std.num.max<f64>(0.0, held_sec)) / 20.0)
+        } else {
+            h.gain
+        }
+        if r.group > 0 {
+            choke_by(mut d, r.group, at_frame)
+        }
+        start_mvoice(mut d, h.reg_idx, note_id, pitch, vel, gain, at_frame, release_trigger, expr, bend, detune, pan)
+    }
+}
+
+priv fn apply_keyswitch(mut d: Device, pitch: u8) {
+    for ri in 0..d.regions.len() {
+        let r = d.regions.items[ri]
+        if r.has_sw_lokey && r.has_sw_hikey && pitch >= r.sw_lokey && pitch <= r.sw_hikey {
+            d.has_sw_last = true
+            d.sw_last = pitch
+        }
+    }
+}
+
+pub struct PlanNote {
+    pub start: u64,
+    pub end: u64,
+    pub pitch: u8,
+    pub velocity: u8,
+    pub articulation: str,
+}
+
+@derive(Copy)
+pub struct GroupTrigger {
+    pub frame: u64,
+    pub group: u64,
+}
+
+@derive(Copy)
+priv struct PlanEvent {
+    frame: u64,
+    on: bool,
+    index: u64,
+}
+
+priv fn reset_selector(mut d: Device) {
+    d.counters.clear()
+    d.has_sw_last = false
+    d.sw_last = 0
+    for i in 0..d.regions.len() {
+        let r = d.regions.items[i]
+        if r.has_sw_default {
+            d.has_sw_last = true
+            d.sw_last = r.sw_default
+            break
+        }
+    }
+}
+
+pub fn plan_triggers(mut d: Device, notes: Vec<PlanNote>) -> Result<Vec<GroupTrigger>, str> {
+    if d.kind != KIND_MULTISAMPLER {
+        return .Err("sampler.plan_triggers: device is not stock.multisampler")
+    }
+    reset_selector(mut d)
+    let events: Vec<PlanEvent> = Vec.with_capacity<PlanEvent>(notes.len() * 2)
+    for i in 0..notes.len() {
+        let n = notes.get_view(i)
+        let .Some(nv) = n else { continue }
+        events.push(PlanEvent { frame: nv.start, on: true, index: i })
+        events.push(PlanEvent { frame: nv.end, on: false, index: i })
+    }
+    events.sort_by({ (a: PlanEvent, b: PlanEvent) -> std.Ordering =>
+        if a.frame < b.frame { .Less }
+        else if a.frame > b.frame { .Greater }
+        else if a.on != b.on { if a.on { .Greater } else { .Less } }
+        else if a.index < b.index { .Less }
+        else if a.index > b.index { .Greater }
+        else { .Equal }
+    })
+    let out: Vec<GroupTrigger> = Vec.new<GroupTrigger>()
+    for ei in 0..events.len() {
+        let e = events[ei]
+        let n_opt = notes.get_view(e.index)
+        let .Some(n) = n_opt else { continue }
+        if e.on {
+            if n.articulation.len() > 0 {
+                articulate(mut d, n.articulation)
+            }
+            apply_keyswitch(mut d, n.pitch)
+            let hits = select_regions(mut d, false, n.pitch, n.velocity)
+            for hi in 0..hits.len() {
+                let r = d.regions.items[hits[hi].reg_idx]
+                if r.group > 0 { out.push(GroupTrigger { frame: e.frame, group: r.group }) }
+            }
+        } else {
+            let hits = select_regions(mut d, true, n.pitch, n.velocity)
+            for hi in 0..hits.len() {
+                let r = d.regions.items[hits[hi].reg_idx]
+                if r.group > 0 { out.push(GroupTrigger { frame: e.frame, group: r.group }) }
+            }
+        }
+    }
+    reset_selector(mut d)
+    .Ok(out)
+}
+
+priv fn release_note(mut d: Device, note_id: u64, pitch: u8, vel: u8, start_abs: u64, at_abs: u64, expr: Ramp, bend: Ramp) {
+    for vi in 0..d.m_voices.len() {
+        let v = d.m_voices.items[vi]
+        if v.note == note_id && !v.released && !v.one_shot && v.choke_step == 0.0 {
+            v.released = true
+            v.releasing = true
+            v.looping = false
+            v.stage = 4
+            d.m_voices.items.set(vi, v)
+        }
+    }
+    let held_sec = if at_abs >= start_abs { (at_abs - start_abs).to_f64() / d.rate.to_f64() } else { 0.0 }
+    trigger_spawn(mut d, true, pitch, vel, note_id, at_abs, held_sec, expr, bend, 0.0, 0.0)
+}
+
+
+priv fn ev_bool(v: f64) -> bool {
+    v != 0.0
+}
+
+priv fn voice_cap(v: f64) -> u64 {
+    clamp(js_round(v), 1.0, 256.0).to_u64()
+}
+
+priv fn apply_event(mut d: Device, name: str, value: f64) {
+    if name == "gainDb" {
+        if d.kind == KIND_SAMPLER {
+            d.gain = signal.db(clamp(value, -24.0, 24.0))
+        } else {
+            d.out_gain = signal.db(clamp(value, -24.0, 24.0))
+        }
+        return
+    }
+    if d.kind == KIND_SAMPLER {
+        if name == "tuningSt" {
+            d.tuning_st = clamp(value, -24.0, 24.0)
+        } else if name == "rootPitch" {
+            d.root_pitch = clamp(value, 0.0, 127.0)
+        } else if name == "attackMs" {
+            d.attack_frames = (clamp(value, 0.0, 1000.0) * d.rate.to_f64()) / 1000.0
+        } else if name == "releaseMs" {
+            d.release_frames = (clamp(value, 0.0, 10000.0) * d.rate.to_f64()) / 1000.0
+        } else if name == "chokeGroup" {
+            d.choke_group = clamp(js_round(value), 0.0, 127.0).to_u64()
+        } else if name == "startMs" {
+            d.start_ms = clamp(value, 0.0, 600000.0)
+        } else if name == "endMs" {
+            d.end_ms = clamp(value, 0.0, 600000.0)
+        } else if name == "loopStartMs" {
+            d.loop_start_ms = clamp(value, 0.0, 600000.0)
+        } else if name == "loop" {
+            d.loop_on = ev_bool(value)
+        } else if name == "reverse" {
+            d.reverse = ev_bool(value)
+        } else if name == "velocityCurve" {
+            d.vel_curve = clamp(value, 0.1, 4.0)
+        } else if name == "maxVoices" {
+            d.max_voices = voice_cap(value)
+        }
+        return
+    }
+    if name == "velCurve" {
+        d.ms_vel_curve = clamp(value, 0.1, 4.0)
+    } else if name == "releaseVolDb" {
+        d.release_vol_db = clamp(value, -48.0, 12.0)
+    } else if name == "roomMicDb" {
+        let db = clamp(value, -60.0, 0.0)
+        d.room_mic_gain = if db <= -59.9 { 0.0 } else { signal.db(db) }
+    } else if name == "width" {
+        d.width = clamp(value, 0.0, 2.0)
+    } else if name == "outputGainDb" {
+        d.out_gain = signal.db(clamp(value, -24.0, 24.0))
+    } else if name == "maxVoices" {
+        d.max_voices = voice_cap(value)
+    } else if name == "quality" {
+        d.quality_sinc = js_round(value) >= 1.0
+        if d.quality_sinc && d.sinc_table.len() == 0 {
+            d.sinc_table = [0.0f32 for _ in 0..(SINC_ROW * 33u64)]
+        }
+    }
+}
+
+priv fn is_param_event(kind: u8, name: str) -> bool {
+    if controller_event(name) { return false }
+    event_supported(kind, name)
+}
+
+priv fn apply_param_events_at(mut d: Device, ctx: signal.Context, i: u64, n: u64) {
+    for k in 0..ctx.events.len() {
+        let eopt = ctx.events.get_view(k)
+        let .Some(e) = eopt else { continue }
+        let off = if e.offset >= n { n - 1 } else { e.offset }
+        if off != i { continue }
+        if is_param_event(d.kind, e.parameter) {
+            apply_event(mut d, e.parameter, e.value)
+        }
+    }
+}
+
+priv fn apply_events_at(mut d: Device, ctx: signal.Context, i: u64, n: u64) {
+    for k in 0..ctx.events.len() {
+        let eopt = ctx.events.get_view(k)
+        let .Some(e) = eopt else { continue }
+        let off = if e.offset >= n { n - 1 } else { e.offset }
+        if off != i { continue }
+        if is_param_event(d.kind, e.parameter) { continue }
+        if e.parameter == "pitchBend" {
+            if d.kind == KIND_MULTISAMPLER {
+                d.bend_semi = clamp(e.value, -12.0, 12.0)
+                for vi in 0..d.m_voices.len() {
+                    let v = d.m_voices.items[vi]
+                    v.speed = v.base_speed * std.f64.pow(2.0, (v.tune + d.bend_semi) / 12.0)
+                    d.m_voices.items.set(vi, v)
+                }
+            }
+        } else if e.parameter == "expression" {
+            if d.kind == KIND_MULTISAMPLER {
+                d.expr_v = clamp(e.value, 0.0, 1.0)
+            }
+        } else if e.parameter == "cc11" {
+            if d.kind == KIND_MULTISAMPLER {
+                d.expr_v = clamp(e.value, 0.0, 127.0) / 127.0
+            }
+        } else if e.parameter == "cc64" || e.parameter == "sustain" {
+            if d.kind == KIND_MULTISAMPLER {
+                let down = e.value >= 64.0
+                if d.pedal && !down {
+                    for hi in 0..d.held.len() {
+                        let h = d.held.items[hi]
+                        release_note(mut d, h.note, h.pitch, h.vel, h.start, d.frame + i, h.expr, h.bend)
+                    }
+                    d.held.clear()
+                }
+                d.pedal = down
+            }
+        } else if e.parameter == "choke" || e.parameter == "chokeGroup" {
+            if d.kind == KIND_MULTISAMPLER {
+                let g = clamp(js_round(e.value), 0.0, 4294967295.0).to_u64()
+                if g > 0 {
+                    choke_by(mut d, g, d.frame + i)
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_controls(ctx: signal.Context) -> Result<(), str> {
+    for k in 0..ctx.controls.len() {
+        let copt = ctx.controls.get_view(k)
+        let .Some(c) = copt else { continue }
+        if !std.f64.is_finite(c.value) {
+            return .Err("sampler.process: note control value must be finite")
+        }
+        if c.kind != "tuning" && c.kind != "pan" && c.kind != "pressure" && c.kind != "brightness" {
+            return .Err("sampler.process: unsupported note control ${c.kind}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn apply_controls_at(mut d: Device, ctx: signal.Context, i: u64, n: u64) {
+    if d.kind != KIND_MULTISAMPLER { return }
+    for k in 0..ctx.controls.len() {
+        let copt = ctx.controls.get_view(k)
+        let .Some(c) = copt else { continue }
+        let off = if c.offset >= n { n - 1 } else { c.offset }
+        if off != i { continue }
+        if c.kind != "tuning" && c.kind != "pan" { continue }
+        let target_id: i64 = -1
+        for vi in 0..d.m_voices.len() {
+            let v = d.m_voices.items[vi]
+            if !v.alive || v.choke <= 0.0 { continue }
+            if v.pitch != c.pitch { continue }
+            let nid = v.note.to_i64()
+            if nid > target_id { target_id = nid }
+        }
+        if target_id < 0 { continue }
+        for vi in 0..d.m_voices.len() {
+            let v = d.m_voices.items[vi]
+            if !v.alive || v.choke <= 0.0 || v.note.to_i64() != target_id { continue }
+            if c.kind == "tuning" {
+                v.tune = c.value
+                v.speed = v.base_speed * std.f64.pow(2.0, (v.tune + d.bend_semi) / 12.0)
+            } else {
+                let pa = (clamp(c.value, -1.0, 1.0) + 1.0) * (std.f64.PI / 4.0)
+                v.pan_l = 1.4142135623730951 * std.f64.cos(pa)
+                v.pan_r = 1.4142135623730951 * std.f64.sin(pa)
+            }
+            d.m_voices.items.set(vi, v)
+        }
+    }
+}
+
+priv fn process_sampler(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    if !d.has_sample || d.sample_l.len() == 0 {
+        return .Err("stock.sampler: sample not loaded")
+    }
+    let n = block.left.len()
+    if n == 0 { return .Ok(()) }
+    let i: u64 = 0
+    while i < n {
+        apply_param_events_at(mut d, ctx, i, n)
+        for k in 0..ctx.notes.len() {
+            let nopt = ctx.notes.get_view(k)
+            let .Some(nt) = nopt else { continue }
+            if nt.offset != i { continue }
+            let expr = parse_ramp(nt.expression, 1.0, 0.0, 1.0, "expression")?
+            let bend = parse_ramp(nt.bend, 0.0, -4800.0, 4800.0, "bend")?
+            spawn_sampler(mut d, i, nt.pitch, nt.velocity, nt.duration, expr, bend, nt.detune, nt.pan)
+        }
+        apply_events_at(mut d, ctx, i, n)
+        let end = next_change(ctx, i, n)
+        render_sampler_run(mut d, mut block, i, end)
+        i = end
+    }
+    d.frame += n
+    .Ok(())
+}
+
+priv fn blackman_harris(x: f64) -> f64 {
+    let t = std.f64.PI * (x + 1.0)
+    0.35875 - 0.48829 * std.f64.cos(t) + 0.14128 * std.f64.cos(2.0 * t) - 0.01168 * std.f64.cos(3.0 * t)
+}
+
+priv fn fill_sinc_row(mut d: Device, fc_idx: u64) {
+    let block = fc_idx * SINC_ROW
+    let fc = (fc_idx.to_f64() / 32.0) * 0.97
+    for p in 0..(SINC_PHASES + 1u64) {
+        let frac = p.to_f64() / SINC_PHASES.to_f64()
+        let sum: f64 = 0.0
+        for k in 0..SINC_TAPS {
+            let dd = k.to_f64() + 1.0 - SINC_HALF.to_f64() - frac
+            let aa = std.f64.PI * fc * dd
+            let s = if std.f64.abs(dd) < 1e-12 { 1.0 } else { std.f64.sin(aa) / aa }
+            sum += s * fc * blackman_harris(dd / SINC_HALF.to_f64())
+        }
+        for k in 0..SINC_TAPS {
+            let dd = k.to_f64() + 1.0 - SINC_HALF.to_f64() - frac
+            let aa = std.f64.PI * fc * dd
+            let s = if std.f64.abs(dd) < 1e-12 { 1.0 } else { std.f64.sin(aa) / aa }
+            let w = s * fc * blackman_harris(dd / SINC_HALF.to_f64())
+            d.sinc_table.items.set(block + p * SINC_TAPS + k, (w / sum).to_f32())
+        }
+    }
+    d.sinc_built = d.sinc_built | (1u64 << fc_idx)
+}
+
+priv fn tap_channel(buf: [f32], end_f: u64, wrap: bool, ls: u64, le: u64, k: i64) -> f64 {
+    let kk = k
+    let len = if le > ls { le - ls } else { 0u64 }
+    if kk >= end_f.to_i64() || (wrap && kk >= le.to_i64()) {
+        if wrap && len > 1u64 {
+            let ls_i = ls.to_i64()
+            let li = len.to_i64()
+            let off = kk - ls_i
+            let rem = ((off % li) + li) % li
+            kk = ls_i + rem
+        } else {
+            return 0.0
+        }
+    }
+    if kk < 0 { return 0.0 }
+    let u = kk.to_u64()
+    if u >= buf.len { return 0.0 }
+    buf[u].to_f64()
+}
+
+priv fn hermite_channel(buf: [f32], end_f: u64, wrap: bool, ls: u64, le: u64, idx: i64, x: f64) -> f64 {
+    let top = std.num.min<u64>(if wrap { std.num.min<u64>(end_f, le) } else { end_f }, buf.len)
+    let ym: f64 = 0.0
+    let y0: f64 = 0.0
+    let y1: f64 = 0.0
+    let y2: f64 = 0.0
+    if idx >= 1 && idx.to_u64() + 2 < top {
+        let w = buf[idx.to_u64() - 1..idx.to_u64() + 3]
+        ym = w[0].to_f64()
+        y0 = w[1].to_f64()
+        y1 = w[2].to_f64()
+        y2 = w[3].to_f64()
+    } else {
+        ym = tap_channel(buf, end_f, wrap, ls, le, idx - 1)
+        y0 = tap_channel(buf, end_f, wrap, ls, le, idx)
+        y1 = tap_channel(buf, end_f, wrap, ls, le, idx + 1)
+        y2 = tap_channel(buf, end_f, wrap, ls, le, idx + 2)
+    }
+    let c1 = 0.5 * (y1 - ym)
+    let c2 = ym - 2.5 * y0 + 2.0 * y1 - 0.5 * y2
+    let c3 = 0.5 * (y2 - ym) + 1.5 * (y0 - y1)
+    ((c3 * x + c2) * x + c1) * x + y0
+}
+
+priv fn sinc_channel(buf: [f32], table: [f32], row_base: u64, end_f: u64, wrap: bool, ls: u64, le: u64, idx: i64, x: f64) -> f64 {
+    let base = row_base + js_round(x * SINC_PHASES.to_f64()).to_u64() * SINC_TAPS
+    let acc: f64 = 0.0
+    for k in 0..SINC_TAPS {
+        let w = table[base + k].to_f64()
+        let j = idx + k.to_i64() + 1 - SINC_HALF.to_i64()
+        acc += tap_channel(buf, end_f, wrap, ls, le, j) * w
+    }
+    acc
+}
+
+priv fn sample_mvoice(mut d: Device, v: MVoice, bank: Bank) -> (f64, f64) {
+    let si = v.sample_idx
+    if si >= bank.left.len() { return (0.0, 0.0) }
+    if d.quality_sinc {
+        let bit = 1u64 << v.fc_idx
+        if (d.sinc_built & bit) == 0u64 {
+            fill_sinc_row(mut d, v.fc_idx)
+        }
+    }
+    let stereo = d.sample_metas.items[si].stereo
+    let .Some(lv) = bank.left.get_view(si) else { return (0.0, 0.0) }
+    let left: [f32] = lv.view_of()[v.base_f..]
+    let idx = std.f64.floor(v.pos).to_i64()
+    let x = v.pos - idx.to_f64()
+    let len = if v.loop_end_f > v.loop_start_f { v.loop_end_f - v.loop_start_f } else { 0u64 }
+    let wrap = v.looping && len > 1u64
+    let sl: f64 = 0.0
+    let sr: f64 = 0.0
+    if d.quality_sinc {
+        let tab = d.sinc_table.view_of()
+        let row = v.fc_idx * SINC_ROW
+        sl = sinc_channel(left, tab, row, v.end_f, wrap, v.loop_start_f, v.loop_end_f, idx, x)
+        if stereo {
+            let .Some(rvv) = bank.right.get_view(si) else { return (sl, sl) }
+            let right: [f32] = rvv.view_of()[v.base_f..]
+            sr = sinc_channel(right, tab, row, v.end_f, wrap, v.loop_start_f, v.loop_end_f, idx, x)
+        } else {
+            sr = sl
+        }
+    } else {
+        sl = hermite_channel(left, v.end_f, wrap, v.loop_start_f, v.loop_end_f, idx, x)
+        if stereo {
+            let .Some(rvv) = bank.right.get_view(si) else { return (sl, sl) }
+            let right: [f32] = rvv.view_of()[v.base_f..]
+            sr = hermite_channel(right, v.end_f, wrap, v.loop_start_f, v.loop_end_f, idx, x)
+        } else {
+            sr = sl
+        }
+    }
+    (sl, sr)
+}
+
+priv fn step_voice(mut d: Device, mut v: MVoice, abs: u64, bank: Bank) -> (f64, f64) {
+    if !v.alive { return (0.0, 0.0) }
+    if v.delay > 0 {
+        v.delay -= 1
+        return (0.0, 0.0)
+    }
+    let reg = v.reg_idx
+    if v.stage == 0 {
+        v.env += (1.0067 - v.env) * v.a_c
+        if v.env >= 1.0 {
+            v.env = 1.0
+            v.stage = if d.regions.items[reg].hold > 0.0 { 1 } else if d.regions.items[reg].decay > 0.0 && d.regions.items[reg].sustain < 1.0 { 2 } else { 3 }
+            if v.stage == 3 { v.env = d.regions.items[reg].sustain }
+        }
+    } else if v.stage == 1 {
+        if v.hold > 0 { v.hold -= 1 }
+        if v.hold == 0 {
+            v.stage = if d.regions.items[reg].decay > 0.0 && d.regions.items[reg].sustain < 1.0 { 2 } else { 3 }
+            if v.stage == 3 { v.env = d.regions.items[reg].sustain }
+        }
+    } else if v.stage == 2 {
+        v.env += (d.regions.items[reg].sustain - v.env) * v.d_c
+        if v.env - d.regions.items[reg].sustain < 1e-4 {
+            v.env = d.regions.items[reg].sustain
+            v.stage = 3
+        }
+    } else if v.stage == 4 {
+        v.env *= v.rel_mul
+        if v.env < 1e-4 {
+            v.choke = 0.0
+            v.alive = false
+        }
+    }
+    if !v.alive { return (0.0, 0.0) }
+    if v.choke_step > 0.0 {
+        v.choke -= v.choke_step
+        if v.choke <= 0.0 {
+            v.choke = 0.0
+            v.alive = false
+        }
+    }
+    if !v.alive { return (0.0, 0.0) }
+    let lenf = v.loop_end_f.to_f64() - v.loop_start_f.to_f64()
+    if v.looping && lenf > 1.0 && v.pos >= v.loop_end_f.to_f64() {
+        let rounds = std.f64.ceil((v.pos - v.loop_end_f.to_f64() + 1.0) / lenf)
+        v.pos -= lenf * rounds
+    }
+    if v.pos >= v.end_f.to_f64() {
+        v.choke = 0.0
+        v.alive = false
+        return (0.0, 0.0)
+    }
+    let sampled = sample_mvoice(mut d, v, bank)
+    let gv = if v.has_filter { v.filter_l.tick(sampled.0) } else { sampled.0 }
+    let gr = if v.has_filter { v.filter_r.tick(sampled.1) } else { sampled.1 }
+    let age_frames = if abs >= v.start { (abs - v.start).to_f64() } else { 0.0 }
+    let expr_gain = ramp_at(v.expr, age_frames)
+    let gbase = v.gain * v.env * v.choke * d.expr_v
+    let gg = gbase * expr_gain
+    if !v.looping {
+        let rem = v.end_f.to_f64() - v.pos
+        if rem < 64.0 { gg *= rem / 64.0 }
+    }
+    let out_l = gv * gg * v.gl * v.pan_l
+    let out_r = gr * gg * v.gr * v.pan_r
+    v.releasing = v.released || v.stage == 4
+    v.level = std.f64.abs(gbase)
+    v.last_l = out_l
+    v.last_r = out_r
+    if v.bend.active {
+        v.pos += v.speed * std.f64.pow(2.0, ramp_at(v.bend, age_frames) / 1200.0)
+    } else {
+        v.pos += v.speed
+    }
+    (out_l, out_r)
+}
+
+priv fn render_ms_frame(mut d: Device, mut block: signal.Block, i: u64, bank: Bank) {
+    let abs = d.frame + i
+    let sr = d.rate.to_f64()
+    let ml: f64 = 0.0
+    let mr: f64 = 0.0
+    let voices = std.mem.take(mut d.m_voices)
+    for vi in 0..voices.len() {
+        let (vl, vr) = step_voice(mut d, mut voices.items[vi], abs, bank)
+        ml += vl
+        mr += vr
+    }
+    d.m_voices = voices
+    if d.declick_active {
+        if abs >= d.declick_from {
+            d.declick_l *= d.declick_decay
+            d.declick_r *= d.declick_decay
+            ml += d.declick_l
+            mr += d.declick_r
+            if std.f64.abs(d.declick_l) < 1e-7 && std.f64.abs(d.declick_r) < 1e-7 {
+                d.declick_l = 0.0
+                d.declick_r = 0.0
+                d.declick_active = false
+            }
+        }
+    }
+    let m = (ml + mr) / 2.0
+    let side = ((ml - mr) / 2.0) * d.width
+    let ol = m + side
+    let orr = m - side
+    let rlen = d.room_buf.len()
+    if rlen > 0 {
+        d.room_buf.items.set(d.room_pos, m)
+        let d0 = js_round(0.0071 * sr).to_u64() % rlen
+        let d1 = js_round(0.0113 * sr).to_u64() % rlen
+        let d2 = js_round(0.0191 * sr).to_u64() % rlen
+        let d3 = js_round(0.0263 * sr).to_u64() % rlen
+        let d4 = js_round(0.0389 * sr).to_u64() % rlen
+        let d5 = js_round(0.0523 * sr).to_u64() % rlen
+        let rp = d.room_pos
+        let rl_in = d.room_buf.items[(rp + rlen - d0) % rlen] * 0.5 + d.room_buf.items[(rp + rlen - d2) % rlen] * 0.35 + d.room_buf.items[(rp + rlen - d4) % rlen] * 0.22
+        let rr_in = d.room_buf.items[(rp + rlen - d1) % rlen] * 0.42 + d.room_buf.items[(rp + rlen - d3) % rlen] * 0.3 + d.room_buf.items[(rp + rlen - d5) % rlen] * 0.18
+        d.room_lp_l += (rl_in - d.room_lp_l) * 0.35
+        d.room_lp_r += (rr_in - d.room_lp_r) * 0.35
+        ol += d.room_mic_gain * d.room_lp_l
+        orr += d.room_mic_gain * d.room_lp_r
+        d.room_pos = (rp + 1) % rlen
+    }
+    block.left.items.set(i, (block.left.items[i].to_f64() + ol * d.out_gain).to_f32())
+    block.right.items.set(i, (block.right.items[i].to_f64() + orr * d.out_gain).to_f32())
+}
+
+priv fn process_multisampler(mut d: Device, mut block: signal.Block, ctx: signal.Context, bank: Bank) -> Result<(), str> {
+    if d.regions.len() == 0 {
+        return .Err("stock.multisampler: no regions loaded")
+    }
+    for ri in 0..d.regions.len() {
+        let name = d.region_sample_names.items[ri]
+        if find_sample(d, name) < 0 {
+            return .Err("stock.multisampler: region sample is missing")
+        }
+    }
+    let n = block.left.len()
+    if n == 0 { return .Ok(()) }
+    validate_controls(ctx)?
+    let base_seq = d.next_seq
+    d.next_seq += ctx.notes.len()
+    for k in 0..ctx.notes.len() {
+        let nopt = ctx.notes.get_view(k)
+        let .Some(nt) = nopt else { continue }
+        let eff = if nt.offset >= n { n - 1 } else { nt.offset }
+        let expr = parse_ramp(nt.expression, 1.0, 0.0, 1.0, "expression")?
+        let bend = parse_ramp(nt.bend, 0.0, -4800.0, 4800.0, "bend")?
+        let vel = clamp(nt.velocity.to_f64(), 1.0, 127.0).to_u8()
+        let start_abs = std.u64.saturating_add(d.frame, eff)
+        let at_abs = std.u64.saturating_add(start_abs, nt.duration)
+        d.pending.push(PendingOff { at: at_abs, start: start_abs, pitch: nt.pitch, vel: vel, note: base_seq + k, dur: nt.duration, expr: expr, bend: bend, detune: nt.detune, pan: nt.pan })
+    }
+    for i in 0..n {
+        let abs = d.frame + i
+        apply_param_events_at(mut d, ctx, i, n)
+        loop {
+            let found: i64 = -1
+            let min_note: u64 = 0
+            for pi in 0..d.pending.len() {
+                let p = d.pending.items[pi]
+                if p.at != abs { continue }
+                if found < 0 || p.note < min_note {
+                    found = pi.to_i64()
+                    min_note = p.note
+                }
+            }
+            if found < 0 { break }
+            let fi = found.to_u64()
+            let p = d.pending.items[fi]
+            let j = fi
+            while j + 1 < d.pending.len() {
+                let x = d.pending.items[j + 1]
+                d.pending.items.set(j, x)
+                j += 1
+            }
+            d.pending.truncate(d.pending.len() - 1)
+            if d.pedal {
+                d.held.push(p)
+            } else {
+                release_note(mut d, p.note, p.pitch, p.vel, p.start, abs, p.expr, p.bend)
+            }
+        }
+        for k in 0..ctx.notes.len() {
+            let nopt = ctx.notes.get_view(k)
+            let .Some(nt) = nopt else { continue }
+            let eff = if nt.offset >= n { n - 1 } else { nt.offset }
+            if eff != i { continue }
+            let expr = parse_ramp(nt.expression, 1.0, 0.0, 1.0, "expression")?
+            let bend = parse_ramp(nt.bend, 0.0, -4800.0, 4800.0, "bend")?
+            let vel = clamp(nt.velocity.to_f64(), 1.0, 127.0).to_u8()
+            if nt.articulation.len() > 0 {
+                articulate(mut d, nt.articulation)
+            }
+            apply_keyswitch(mut d, nt.pitch)
+            trigger_spawn(mut d, false, nt.pitch, vel, base_seq + k, abs, 0.0, expr, bend, nt.detune, nt.pan)
+        }
+        while d.choke_cursor < d.scheduled_chokes.len() {
+            let m = d.scheduled_chokes.items[d.choke_cursor]
+            if m.frame == abs {
+                choke_by(mut d, m.group, abs)
+                d.choke_cursor += 1
+            } else if m.frame < abs {
+                return .Err("stock.multisampler: scheduled choke frame is in the past")
+            } else {
+                break
+            }
+        }
+        apply_events_at(mut d, ctx, i, n)
+        apply_controls_at(mut d, ctx, i, n)
+        render_ms_frame(mut d, mut block, i, bank)
+    }
+    let w: u64 = 0
+    for r in 0..d.m_voices.len() {
+        let v = d.m_voices.items[r]
+        if v.alive && v.choke > 0.0 {
+            if w != r {
+                d.m_voices.items.set(w, v)
+            }
+            w += 1
+        }
+    }
+    d.m_voices.truncate(w)
+    d.frame += n
+    .Ok(())
+}
+pub struct Bank {
+    priv left: Vec<Vec<f32>>
+    priv right: Vec<Vec<f32>>
+}
+
+pub fn Bank.empty() -> Bank {
+    Bank { left: [], right: [] }
+}
+
+pub fn take_bank(mut d: Device) -> Bank {
+    Bank { left: std.mem.take(mut d.samples_l), right: std.mem.take(mut d.samples_r) }
+}
+
+pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    process_banked(mut d, mut block, ctx, Bank.empty())
+}
+
+pub fn process_banked(mut d: Device, mut block: signal.Block, ctx: signal.Context, bank: Bank) -> Result<(), str> {
+    if block.left.len() != block.right.len() {
+        return .Err("sampler.process: stereo block channels differ in length")
+    }
+    validate_notes(ctx)?
+    validate_events(d.kind, ctx)?
+    if d.kind == KIND_SAMPLER {
+        return process_sampler(mut d, mut block, ctx)
+    }
+    if bank.left.len() != 0 {
+        return process_multisampler(mut d, mut block, ctx, bank)
+    }
+    let own = take_bank(mut d)
+    let res = process_multisampler(mut d, mut block, ctx, own)
+    let Bank { left, right } = move own
+    d.samples_l = left
+    d.samples_r = right
+    res
+}

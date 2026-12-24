@@ -1,0 +1,19 @@
+namespace signal
+
+test "native-stereo channels own independent buffers" {
+    let block = silence(256)
+    block.left[255] = 0.5
+    assert block.right[255] == 0.0
+    assert first_invalid(block) == .None
+    block.right[45] = std.f32.NAN
+    assert first_invalid(block) == .Some(45)
+}
+
+test "native-parameter access preserves valid false and zero" {
+    let inputs = std.json.Value.parse(r#"{"gain":0,"reverse":false,"mode":"beats"}"#)?
+    assert number(inputs, "gain", 1.0) == 0.0
+    assert !flag(inputs, "reverse", true)
+    assert text(inputs, "mode", "poly") == "beats"
+    assert number(inputs, "absent", 1.0) == 1.0
+    assert db(0.0) == 1.0
+}

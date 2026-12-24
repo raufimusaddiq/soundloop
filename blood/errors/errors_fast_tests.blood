@@ -1,0 +1,43 @@
+namespace errors
+
+priv fn scrub_value(mut t: std.Tape, depth: u64) -> std.json.Value {
+    let parts: [str; 6] = ["/home/u", "/home", "/u", "x", "/tmp/a", ""]
+    let pick = t.uint_span(0, if depth < 3 { 3 } else { 1 })
+    if pick == 0 { return .Null }
+    let text: str = ""
+    for _ in 0..t.uint_span(0, 2) { text.push(parts[t.uint_span(0, 5)]) }
+    if pick == 1 { return .Str { value: text } }
+    if pick == 2 {
+        let items = std.buf.new<std.json.Value>()
+        for _ in 0..t.uint_span(0, 3) { items.push(scrub_value(mut t, depth + 1)) }
+        return .List { items }
+    }
+    let out = std.json.object()
+    for _ in 0..t.uint_span(0, 3) {
+        let key = parts[t.uint_span(0, 5)].clone()
+        out.push(key, scrub_value(mut t, depth + 1))
+    }
+    out.finish()
+}
+
+priv fn scrub_roots() -> Vec<Root> {
+    let roots: Vec<Root> = []
+    roots.push(root("/home/u", "<home>"))
+    roots.push(root("/tmp/a", "<tmp>"))
+    roots
+}
+
+priv fn parsed(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => .Null,
+    }
+}
+
+test "native-errors-skipped-scrub-matches-full-scrub" {
+    verify.compare<str, str>(
+        .{ name: "scrub", seed: 9u64, trials: 500u64 },
+        |mut t: std.Tape| -> str { scrub_value(mut t, 0).encode() },
+        |text: str| -> str { scrub(parsed(text), scrub_roots()).encode() },
+        |text: str| -> str { sanitize_value(parsed(text), scrub_roots().view_of()).encode() },
+    )
+}

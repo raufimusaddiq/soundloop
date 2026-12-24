@@ -1,0 +1,42 @@
+namespace offline
+
+priv fn track_exists(score: std.json.Value, id: str) -> bool {
+    let .Some(tracks) = score.get_view("tracks") else { return false }
+    for i in 0..tracks.len() {
+        let track = tracks.at(i) ?? .Null
+        if ((track.get("id") ?? .Null).as_str() ?? "") == id { return true }
+    }
+    false
+}
+
+priv fn render_pair(score: std.json.Value, inputs: renderinputs.Inputs, a: str, b: str, from: u64, until: u64) -> Result<Vec<wav.Audio>, str> needs { plugrun.Plugins } {
+    let window = std.json.object()
+    window.push("sampleRate", std.json.Value.from_u64(48000))
+    window.push("fromFrame", std.json.Value.from_u64(from))
+    window.push("untilFrame", std.json.Value.from_u64(until))
+    window.push("tap", .Str { value: a.clone() })
+    renderer.collect(score, window.finish(), [a.clone(), b.clone()], inputs)
+}
+
+pub fn phase(score: std.json.Value, revision: str, inputs: renderinputs.Inputs, a: str, b: str, bar: u64) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
+    if a == b || !track_exists(score, a) || !track_exists(score, b) {
+        return .Err("BAD_TRACKS: phase requires two distinct track IDs")
+    }
+    if bar < 1 || bar >= timing.MAX_TICK { return .Err("BAD_BAR_RANGE: Use 1-based bars with untilBar > fromBar (exclusive)") }
+    let grid = timing.parse(score)?
+    let location = timing.bar_frames(grid, bar, bar + 1, 48000)?
+    let at = location.from_frame
+    let from = if at > 14400 { at - 14400 } else { 0u64 }
+    let until = at + 4800
+    let pair = render_pair(score, inputs, a, b, from, until)?
+    let report = levels.phase(pair[0].channels.view_of(), pair[1].channels.view_of(), 48000, at - from)?
+    let result = std.json.object()
+    result.push("revision", .Str { value: revision.clone() })
+    result.push("bar", std.json.Value.from_u64(bar))
+    result.push("a", .Str { value: a.clone() })
+    result.push("b", .Str { value: b.clone() })
+    if report is .Object { keys, values } {
+        for i in 0..keys.len() { result.push(keys[i], values[i]) }
+    }
+    .Ok(result.finish())
+}

@@ -1,0 +1,303 @@
+namespace hearing
+
+priv fn close(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+priv fn vecf(vals: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(vals.len())
+    for i in 0..vals.len() { out.push(vals[i]) }
+    out
+}
+
+priv fn zeros(n: u64) -> Vec<f32> {
+    Vec.filled(n, 0.0f32)
+}
+
+priv fn tone(n: u64, rate: u64, hz: f64, gain: f64, start: u64, end: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        if i >= start && i < end {
+            let t = i.to_f64() / rate.to_f64()
+            out.push((gain * std.f64.sin(2.0 * std.f64.PI * hz * t)).to_f32())
+        } else {
+            out.push(0.0f32)
+        }
+    }
+    out
+}
+
+priv fn mono(rate: u64, samples: Vec<f32>) -> wav.Audio {
+    let chs: Vec<Vec<f32>> = Vec.with_capacity(1u64)
+    chs.push(samples.clone())
+    wav.Audio { rate: rate, channels: chs }
+}
+
+priv fn stereo(rate: u64, left: Vec<f32>, right: Vec<f32>) -> wav.Audio {
+    let chs: Vec<Vec<f32>> = Vec.with_capacity(2u64)
+    chs.push(left.clone())
+    chs.push(right.clone())
+    wav.Audio { rate: rate, channels: chs }
+}
+
+priv fn stereo_dup(rate: u64, samples: Vec<f32>) -> wav.Audio {
+    let chs: Vec<Vec<f32>> = Vec.with_capacity(2u64)
+    chs.push(samples.clone())
+    chs.push(samples.clone())
+    wav.Audio { rate: rate, channels: chs }
+}
+
+priv fn ok_json(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => { std.test.fail_msg("unexpected error: ${e.clone()}"); std.json.Value.Null }
+    }
+}
+
+priv fn err_text(r: Result<std.json.Value, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => { std.test.fail_msg("expected an error"); "" }
+    }
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+priv fn num(v: std.json.Value, key: str) -> f64 {
+    field(v, key).as_f64() ?? -99999.0
+}
+
+priv fn opt_num(v: std.json.Value, key: str) -> Option<f64> {
+    field(v, key).as_f64()
+}
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    field(v, key).as_str() ?? ""
+}
+
+priv fn at(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) ?? std.json.Value.Null
+}
+
+priv fn list_len(v: std.json.Value, key: str) -> u64 {
+    match field(v, key) {
+        .List { items } => items.len(),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => 0
+    }
+}
+
+priv fn find_pair(out: std.json.Value, a: str, b: str) -> std.json.Value {
+    let pairs = field(out, "pairs")
+    match pairs {
+        .List { items } => {
+            for i in 0..items.len() {
+                let p = items.get(i).clone()
+                if text(p, "a") == a && text(p, "b") == b { return p }
+            }
+            std.json.Value.Null
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => std.json.Value.Null
+    }
+}
+
+test "native-impulse-response-vector-and-decay" {
+    let sr = 16000u64
+    let n = 16000u64
+    let x = zeros(n)
+    let onset = 160u64
+    x[onset] = 1.0f32
+    x[onset + 1600u64] = 0.5f32
+    let out = ok_json(impulse_response(mono(sr, x)))
+    assert close(num(out, "firstArrivalMs"), 10.0, 1e-9)
+    assert close(num(out, "clarityC80Db"), 6.0206, 1e-4)
+    assert close(num(out, "definitionD50"), 0.8, 1e-9)
+    assert close(num(out, "centerTimeMs"), 20.0, 1e-9)
+    assert opt_num(out, "estimatedT60Seconds") is .None
+    assert opt_num(out, "decayFitR2") is .None
+    assert text(out, "method").len() > 0
+    let decay: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        decay.push(std.f64.pow(0.001, i.to_f64() / (sr.to_f64() * 0.5)).to_f32())
+    }
+    let out2 = ok_json(impulse_response(mono(sr, decay)))
+    assert close(num(out2, "firstArrivalMs"), 0.0, 1e-9)
+    assert close(num(out2, "estimatedT60Seconds"), 0.5, 0.01)
+    assert (opt_num(out2, "decayFitR2") ?? 0.0) >= 0.999
+}
+
+test "native-impulse-response-silence-and-validation" {
+    let sr = 16000u64
+    let silent = ok_json(impulse_response(mono(sr, zeros(1024))))
+    assert silent is .Null
+    let empty = ok_json(impulse_response(mono(sr, Vec.new())))
+    assert empty is .Null
+    let stereo_silent = ok_json(impulse_response(stereo(sr, zeros(512), zeros(512))))
+    assert stereo_silent is .Null
+    assert impulse_response(mono(0u64, zeros(8))).is_err()
+    assert impulse_response(mono(4000001u64, zeros(8))).is_err()
+    let nochan: Vec<Vec<f32>> = Vec.new()
+    assert impulse_response(wav.Audio { rate: sr, channels: nochan }).is_err()
+    assert impulse_response(stereo(sr, vecf([1.0f32, 0.0f32]), vecf([1.0f32]))).is_err()
+    assert impulse_response(mono(sr, vecf([std.f32.NAN]))).is_err()
+    assert impulse_response(mono(sr, vecf([std.f32.INFINITY]))).is_err()
+    assert err_text(impulse_response(mono(0u64, zeros(8)))).contains("INVALID_INPUT")
+    assert !err_text(impulse_response(mono(0u64, zeros(8)))).contains("/")
+}
+
+test "native-hearing-timbre-spatial-silence-and-validation" {
+    let sr = 16000u64
+    let n = 16000u64
+    let silent = ok_json(hearing(mono(sr, zeros(2048))))
+    assert text(silent, "kind") == "estimate"
+    assert num(silent, "activeFrames") == 0.0
+    assert field(silent, "timbre") is .Null
+    assert field(silent, "spatial") is .Null
+    let low = ok_json(hearing(mono(sr, tone(n, sr, 260.0, 0.5, 0, n))))
+    let half = ok_json(hearing(mono(sr, tone(n, sr, 260.0, 0.25, 0, n))))
+    let high = ok_json(hearing(mono(sr, tone(n, sr, 4100.0, 0.5, 0, n))))
+    assert num(low, "activeFrames") == 16.0
+    let lt = field(low, "timbre")
+    let ht = field(half, "timbre")
+    assert close(num(lt, "centerErb"), num(ht, "centerErb"), 1e-4)
+    assert close(num(lt, "spreadErb"), num(ht, "spreadErb"), 1e-4)
+    assert close(num(lt, "upperExcitationShare"), num(ht, "upperExcitationShare"), 1e-4)
+    assert close(num(lt, "motion"), num(ht, "motion"), 1e-4)
+    assert num(field(high, "timbre"), "upperExcitationShare") > num(lt, "upperExcitationShare")
+    let left = tone(n, sr, 260.0, 0.5, 0, n)
+    let delay = 8u64
+    let right = zeros(n)
+    for i in delay..n { right[i] = left[i - delay] }
+    let spat = ok_json(hearing(stereo(sr, left, right)))
+    let sp = field(spat, "spatial")
+    assert close(num(sp, "coherence"), 1.0, 0.001)
+    assert close(num(sp, "meanAbsoluteLagMs"), 0.5, 0.001)
+    assert close(num(sp, "invertedShare"), 0.0, 1e-9)
+    assert num(sp, "windows") == 12.0
+    let inverted = ok_json(hearing(stereo(sr, left, tone(n, sr, 260.0, -0.5, 0, n))))
+    let inv = field(inverted, "spatial")
+    assert close(num(inv, "invertedShare"), 1.0, 0.001)
+    assert close(num(inv, "meanAbsoluteLagMs"), 0.0, 0.001)
+    assert hearing(mono(0u64, zeros(8))).is_err()
+    assert hearing(mono(4000001u64, zeros(8))).is_err()
+    let nochan: Vec<Vec<f32>> = Vec.new()
+    assert hearing(wav.Audio { rate: sr, channels: nochan }).is_err()
+    assert hearing(stereo(sr, vecf([1.0f32, 0.0f32]), vecf([1.0f32]))).is_err()
+    assert hearing(mono(sr, vecf([std.f32.NAN]))).is_err()
+    assert err_text(hearing(mono(sr, vecf([std.f32.INFINITY])))).contains("INVALID_INPUT")
+}
+
+test "native-masking-directional-similarity-forward-and-silence" {
+    let sr = 16000u64
+    let n = 14000u64
+    let f = 500.0
+    let loud = tone(n, sr, f, 0.6, 0, 5120)
+    let quiet = tone(n, sr, f, 0.03, 0, 5120)
+    let far = tone(n, sr, 4500.0, 0.03, 0, 5120)
+    let close_target = tone(n, sr, f, 0.002, 5900, 7100)
+    let distant_target = tone(n, sr, f, 0.002, 12000, 13200)
+    let silent = zeros(n)
+    let taps: Vec<wav.Audio> = Vec.with_capacity(6u64)
+    taps.push(stereo_dup(sr, loud))
+    taps.push(stereo_dup(sr, quiet))
+    taps.push(stereo_dup(sr, far))
+    taps.push(stereo_dup(sr, close_target))
+    taps.push(stereo_dup(sr, distant_target))
+    taps.push(stereo_dup(sr, silent))
+    let ids: Vec<str> = ["loud", "quiet", "far", "close", "distant", "silent"]
+    let out = ok_json(masking(taps, ids))
+    assert text(out, "kind") == "estimate"
+    assert list_len(out, "pairs") == 15
+    assert list_len(out, "rules") == 2
+    let rules = field(out, "rules")
+    assert text(at(rules, 0), "id") == "masking.directional"
+    assert close(num(at(rules, 0), "threshold"), 0.25, 1e-9)
+    assert text(at(rules, 1), "id") == "masking.similarity"
+    assert close(num(at(rules, 1), "threshold"), 0.35, 1e-9)
+    let lq = find_pair(out, "loud", "quiet")
+    assert close(num(lq, "similarity"), 1.0, 1e-9)
+    assert close(num(lq, "simultaneousMs"), 320.0, 1e-9)
+    let shared = field(lq, "sharedBandHz")
+    assert list_len(lq, "sharedBandHz") == 2
+    assert close((at(shared, 0)).as_f64() ?? -1.0, 500.0, 1e-9)
+    assert close((at(shared, 1)).as_f64() ?? -1.0, 2500.0, 1e-9)
+    assert close(num(lq, "bMinusADb"), -26.02, 0.02)
+    assert close(num(field(lq, "aMaskedByB"), "atRiskShare"), 0.0, 1e-9)
+    assert close(num(field(lq, "bMaskedByA"), "atRiskShare"), 1.0, 1e-9)
+    assert text(lq, "flag") == "Check the more exposed part with contribution"
+    let lq_ev = field(lq, "evidence")
+    assert text(at(lq_ev, 0), "rule") == "masking.directional"
+    assert text(at(lq_ev, 0), "status") == "warn"
+    assert text(at(lq_ev, 1), "rule") == "masking.similarity"
+    assert text(at(lq_ev, 1), "status") == "warn"
+    let lf = find_pair(out, "loud", "far")
+    assert (opt_num(field(lf, "bMaskedByA"), "atRiskShare") ?? 1.0) < 0.05
+    let lc = find_pair(out, "loud", "close")
+    assert (opt_num(field(lc, "bMaskedByA"), "forwardOnlyShare") ?? 0.0) > 0.5
+    let ld = find_pair(out, "loud", "distant")
+    assert (opt_num(field(ld, "bMaskedByA"), "forwardOnlyShare") ?? 1.0) < 0.01
+    let ls = find_pair(out, "loud", "silent")
+    assert field(field(ls, "bMaskedByA"), "atRiskShare") is .Null
+    assert field(ls, "similarity") is .Null
+    assert field(ls, "sharedBandHz") is .Null
+    assert field(ls, "bMinusADb") is .Null
+    assert field(ls, "flag") is .Null
+    let ls_ev = field(ls, "evidence")
+    assert text(at(ls_ev, 0), "status") == "pass"
+    assert text(at(ls_ev, 1), "status") == "unknown"
+}
+
+test "native-masking-validation-and-silence" {
+    let sr = 16000u64
+    let a = stereo_dup(sr, tone(2048, sr, 500.0, 0.5, 0, 2048))
+    let b = stereo_dup(sr, tone(2048, sr, 500.0, 0.1, 0, 2048))
+    let silent = stereo_dup(sr, zeros(2048))
+    let two: Vec<wav.Audio> = Vec.with_capacity(2u64)
+    two.push(a.clone())
+    two.push(b.clone())
+    let one: Vec<wav.Audio> = Vec.with_capacity(1u64)
+    one.push(a.clone())
+    let three: Vec<wav.Audio> = Vec.with_capacity(3u64)
+    three.push(a.clone())
+    three.push(b.clone())
+    three.push(silent.clone())
+    let both_silent = ok_json(masking(two_silent(sr), ["a", "b"]))
+    let sp = find_pair(both_silent, "a", "b")
+    assert field(sp, "similarity") is .Null
+    assert field(field(sp, "aMaskedByB"), "atRiskShare") is .Null
+    assert field(field(sp, "bMaskedByA"), "strongest") is .Null
+    assert field(sp, "flag") is .Null
+    let ev = field(sp, "evidence")
+    assert text(at(ev, 0), "status") == "unknown"
+    assert text(at(ev, 1), "status") == "unknown"
+    assert err_text(masking(two, ["a"])).contains("equal length")
+    assert err_text(masking(one, ["a"])).contains("at least two")
+    assert err_text(masking(two, ["", "b"])).contains("non-empty")
+    assert err_text(masking(two, ["a", "a"])).contains("unique")
+    let bad_rate: Vec<wav.Audio> = Vec.with_capacity(2u64)
+    bad_rate.push(a.clone())
+    bad_rate.push(stereo_dup(8000u64, zeros(2048)))
+    assert err_text(masking(bad_rate, ["a", "b"])).contains("sample rate")
+    let bad_len: Vec<wav.Audio> = Vec.with_capacity(2u64)
+    bad_len.push(a.clone())
+    bad_len.push(stereo_dup(sr, zeros(1024)))
+    assert err_text(masking(bad_len, ["a", "b"])).contains("equal length")
+    let bad_audio: Vec<wav.Audio> = Vec.with_capacity(2u64)
+    bad_audio.push(a.clone())
+    bad_audio.push(mono(sr, vecf([std.f32.NAN])))
+    assert err_text(masking(bad_audio, ["a", "b"])).contains("INVALID_INPUT")
+    let nochan: Vec<Vec<f32>> = Vec.new()
+    let bad_chan: Vec<wav.Audio> = Vec.with_capacity(2u64)
+    bad_chan.push(a.clone())
+    bad_chan.push(wav.Audio { rate: sr, channels: nochan })
+    assert masking(bad_chan, ["a", "b"]).is_err()
+}
+
+priv fn two_silent(rate: u64) -> Vec<wav.Audio> {
+    let taps: Vec<wav.Audio> = Vec.with_capacity(2u64)
+    taps.push(stereo_dup(rate, zeros(2048)))
+    taps.push(stereo_dup(rate, zeros(2048)))
+    taps
+}

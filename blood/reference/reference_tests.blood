@@ -1,0 +1,428 @@
+namespace reference
+
+priv fn j(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn ok(r: Result<std.json.Value, str>) -> std.json.Value {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => { assert false; .Null }
+    }
+}
+
+priv fn is_err(r: Result<std.json.Value, str>) -> bool {
+    match r {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn num(v: std.json.Value, key: str) -> f64 {
+    (field(v, key)).as_f64() ?? -99999.0
+}
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    (field(v, key)).as_str() ?? ""
+}
+
+priv fn list_len(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => 0,
+    }
+}
+
+priv fn item(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) ?? .Null
+}
+
+priv fn close(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+priv fn sine_mono(sr: u64, hz: f64, amp: f64, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        let t = i.to_f64() / sr.to_f64()
+        out.push((amp * std.f64.sin(2.0 * std.f64.PI * hz * t)).to_f32())
+    }
+    out
+}
+
+priv fn audio_mono(sr: u64, frames: u64, hz: f64, amp: f64) -> wav.Audio {
+    let chans: Vec<Vec<f32>> = Vec.with_capacity(1)
+    chans.push(sine_mono(sr, hz, amp, frames))
+    wav.Audio { rate: sr, channels: chans }
+}
+
+priv fn two_tone_mono(sr: u64, frames: u64, hz1: f64, a1: f64, hz2: f64, a2: f64) -> wav.Audio {
+    let out: Vec<f32> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        let t = i.to_f64() / sr.to_f64()
+        let v = a1 * std.f64.sin(2.0 * std.f64.PI * hz1 * t) + a2 * std.f64.sin(2.0 * std.f64.PI * hz2 * t)
+        out.push(v.to_f32())
+    }
+    let chans: Vec<Vec<f32>> = Vec.with_capacity(1)
+    chans.push(out)
+    wav.Audio { rate: sr, channels: chans }
+}
+
+priv fn audio_stereo(sr: u64, frames: u64, hz_l: f64, hz_r: f64, amp: f64) -> wav.Audio {
+    let chans: Vec<Vec<f32>> = Vec.with_capacity(2)
+    chans.push(sine_mono(sr, hz_l, amp, frames))
+    chans.push(sine_mono(sr, hz_r, amp, frames))
+    wav.Audio { rate: sr, channels: chans }
+}
+
+priv fn audio_antiphase(sr: u64, frames: u64, hz: f64, amp: f64) -> wav.Audio {
+    let left = sine_mono(sr, hz, amp, frames)
+    let right: Vec<f32> = Vec.with_capacity(frames)
+    for i in 0..frames { right.push(-left[i]) }
+    let chans: Vec<Vec<f32>> = Vec.with_capacity(2)
+    chans.push(left)
+    chans.push(right)
+    wav.Audio { rate: sr, channels: chans }
+}
+
+test "native-reference-identical-mono-tone" {
+    let sr = 16000u64
+    let frames = 25600u64
+    let a = audio_mono(sr, frames, 440.0, 0.5)
+    let b = audio_mono(sr, frames, 440.0, 0.5)
+    let v = ok(compare(a, b, j("{}")))
+    assert text(v, "kind") == "estimate"
+    assert num(v, "sampleRate") == 16000.0
+    let dur = field(v, "durationMs")
+    assert num(dur, "mix") == 1600.0
+    assert num(dur, "reference") == 1600.0
+    let tone = field(v, "tone")
+    assert num(tone, "tiltDeltaDbPerOctave") == 0.0
+    assert list_len(field(tone, "overRepresented")) == 0
+    assert list_len(field(tone, "underRepresented")) == 0
+    assert list_len(field(tone, "eqHints")) == 0
+    assert list_len(field(tone, "bands")) == 28
+    assert list_len(field(tone, "coarseBands")) >= 3
+    let bands = field(tone, "bands")
+    for i in 0..28u64 {
+        let band = item(bands, i)
+        let d = field(band, "deltaDb")
+        if !(d is .Null) {
+            assert close(num(band, "deltaDb"), 0.0, 1e-9)
+            assert close(num(band, "smoothedDeltaDb"), 0.0, 1e-9)
+        }
+    }
+    let dyn = field(v, "dynamics")
+    assert close(num(dyn, "loudnessOffsetDb"), 0.0, 1e-9)
+    assert close(num(dyn, "deltaPlrDb"), 0.0, 1e-9)
+    assert close(num(dyn, "deltaCrestDb"), 0.0, 1e-9)
+    let mix_lufs = field(dyn, "mixLufs")
+    assert !(mix_lufs is .Null)
+    let stereo = field(v, "stereo")
+    let zones = field(stereo, "zones")
+    assert list_len(zones) == 4
+    let sub = item(zones, 0)
+    assert text(sub, "name") == "sub"
+    assert close(num(sub, "correlation"), 1.0, 1e-9)
+    assert close(num(sub, "sideToMidDb"), -100.0, 1e-9)
+    assert close(num(sub, "deltaCorrelation"), 0.0, 1e-9)
+    assert close(num(sub, "deltaSideToMidDb"), 0.0, 1e-9)
+    let arc = field(v, "arc")
+    assert num(arc, "points") == 16.0
+    assert close(num(arc, "deltaContrastDb"), 0.0, 1e-9)
+    assert close(num(arc, "envelopeCorrelation"), 1.0, 1e-9)
+    assert list_len(field(arc, "mixLufs")) == 16
+    assert list_len(field(arc, "refLufs")) == 16
+    let timbre = field(v, "timbre")
+    assert close(num(timbre, "deltaErb"), 0.0, 1e-9)
+    let mix_erb = num(timbre, "mixCenterErb")
+    assert mix_erb > 9.0 && mix_erb < 11.0
+    let coarse = item(field(tone, "coarseBands"), 0)
+    assert num(coarse, "deltaDb") == 0.0
+    assert list_len(field(v, "findings")) == 0
+    assert list_len(field(v, "rules")) == 11
+    let summary = ok(compare(a, b, j("{\"summaryOnly\":true}")))
+    let st = field(summary, "tone")
+    assert (field(st, "bands") is .Null)
+    let sarc = field(summary, "arc")
+    assert (field(sarc, "mixLufs") is .Null)
+    assert (field(sarc, "refLufs") is .Null)
+}
+
+test "native-reference-different-spectrum-findings" {
+    let sr = 48000u64
+    let frames = 19200u64
+    let mix = two_tone_mono(sr, frames, 300.0, 0.5, 1500.0, 0.1)
+    let ref_audio = two_tone_mono(sr, frames, 300.0, 0.1, 1500.0, 0.5)
+    let v = ok(compare(mix, ref_audio, j("{}")))
+    let tone = field(v, "tone")
+    let tilt = num(tone, "tiltDeltaDbPerOctave")
+    assert tilt < -0.5
+    let over = field(tone, "overRepresented")
+    let under = field(tone, "underRepresented")
+    assert list_len(over) > 0
+    assert list_len(under) > 0
+    let first_over = item(over, 0)
+    let first_under = item(under, 0)
+    assert num(first_over, "deltaDb") >= 1.5
+    assert num(first_under, "deltaDb") <= -1.5
+    assert num(first_over, "centerHz") < num(first_under, "centerHz")
+    assert list_len(field(tone, "eqHints")) > 0
+    assert list_len(field(v, "findings")) > 0
+    let hint = item(field(tone, "eqHints"), 0)
+    assert text(hint, "shape") != ""
+    assert num(hint, "measuredDeltaDb") > 0.0 || num(hint, "measuredDeltaDb") < 0.0
+    assert list_len(field(v, "rules")) == 11
+}
+
+test "native-reference-tilt-uses-delta-db-at-edge-band" {
+    let sr = 48000u64
+    let frames = 19200u64
+    let mix = two_tone_mono(sr, frames, 12500.0, 0.4, 16000.0, 0.4)
+    let ref_audio = two_tone_mono(sr, frames, 12500.0, 0.4, 16000.0, 0.01)
+    let v = ok(compare(mix, ref_audio, j("{}")))
+    let tone = field(v, "tone")
+    let bands = field(tone, "bands")
+    let edge = item(bands, 27)
+    assert num(edge, "deltaDb") > 3.0
+    assert !close(num(edge, "deltaDb"), num(edge, "smoothedDeltaDb"), 0.1)
+    let xs: Vec<f64> = Vec.new()
+    let yd: Vec<f64> = Vec.new()
+    let ys: Vec<f64> = Vec.new()
+    let saw_diff = false
+    for i in 0..28u64 {
+        let band = item(bands, i)
+        let sm = field(band, "smoothedDeltaDb")
+        let de = field(band, "deltaDb")
+        if !(sm is .Null) && !(de is .Null) {
+            let c = field(band, "centerHz")
+            let cf = c.as_f64() ?? 1.0
+            xs.push(std.f64.log2(cf))
+            yd.push(num(band, "deltaDb"))
+            ys.push(num(band, "smoothedDeltaDb"))
+            if !close(num(band, "deltaDb"), num(band, "smoothedDeltaDb"), 1e-9) { saw_diff = true }
+        }
+    }
+    assert saw_diff
+    let n = xs.len()
+    assert n > 1
+    let mx = 0.0
+    for i in 0..n { mx += xs[i] }
+    mx /= n.to_f64()
+    let myd = 0.0
+    let mys = 0.0
+    for i in 0..n { myd += yd[i]; mys += ys[i] }
+    myd /= n.to_f64()
+    mys /= n.to_f64()
+    let sxx = 0.0
+    let sxd = 0.0
+    let sxs = 0.0
+    for i in 0..n {
+        let dx = xs[i] - mx
+        sxx += dx * dx
+        sxd += dx * (yd[i] - myd)
+        sxs += dx * (ys[i] - mys)
+    }
+    let sd = sxd / sxx
+    let ss = sxs / sxx
+    let tilt = num(tone, "tiltDeltaDbPerOctave")
+    assert close(tilt, sd, 0.006)
+    assert !close(sd, ss, 0.01)
+}
+
+test "native-reference-stereo-width-and-sections" {
+    let sr = 48000u64
+    let frames = 19200u64
+    let mix = audio_stereo(sr, frames, 60.0, 220.0, 0.4)
+    let ref_audio = audio_mono(sr, frames, 60.0, 0.4)
+    let args = j("{\"sections\":[{\"fromMs\":0,\"toMs\":200,\"lufs\":-18.0,\"role\":\"verse\"},{\"fromMs\":200,\"toMs\":400,\"lufs\":-12.5,\"role\":\"chorus\"}]}")
+    let v = ok(compare(mix, ref_audio, args))
+    let zones = field(field(v, "stereo"), "zones")
+    let sub = item(zones, 0)
+    assert num(sub, "correlation") < 0.99
+    let ref_sub_corr = num(sub, "refCorrelation")
+    assert close(ref_sub_corr, 1.0, 1e-9)
+    let arc = field(v, "arc")
+    let secs = field(arc, "mixSections")
+    assert !(secs is .Null)
+    let loudest = field(secs, "loudest")
+    let quietest = field(secs, "quietest")
+    assert text(loudest, "role") == "chorus"
+    assert text(quietest, "role") == "verse"
+    assert close(num(loudest, "lufs"), -12.5, 1e-9)
+    assert close(num(quietest, "lufs"), -18.0, 1e-9)
+    assert close(num(secs, "deltaDb"), 5.5, 1e-9)
+}
+
+test "native-reference-errors" {
+    let sr = 48000u64
+    let frames = 1024u64
+    let mono = audio_mono(sr, frames, 440.0, 0.5)
+    let other_rate = audio_mono(44100, frames, 440.0, 0.5)
+    assert is_err(compare(mono, other_rate, j("{}")))
+    assert is_err(compare(mono, mono, j("{\"summaryOnly\":\"yes\"}")))
+    assert is_err(compare(mono, mono, j("{\"sections\":[{\"fromMs\":\"bad\"}]}")))
+    assert is_err(compare(mono, mono, j("[]")))
+    let bad_ch: Vec<Vec<f32>> = Vec.with_capacity(3)
+    for c in 0..3 { bad_ch.push(sine_mono(sr, 440.0, 0.1, frames)) }
+    let three = wav.Audio { rate: sr, channels: bad_ch }
+    assert is_err(compare(three, mono, j("{}")))
+    let nonfinite = audio_mono(sr, frames, 440.0, 0.5)
+    nonfinite.channels[0][10] = std.f32.NAN
+    assert is_err(compare(nonfinite, mono, j("{}")))
+    let empty_ch: Vec<Vec<f32>> = Vec.new()
+    let empty = wav.Audio { rate: sr, channels: empty_ch }
+    assert is_err(compare(empty, empty, j("{}")))
+}
+
+test "native-translation-profiles-rms-and-detail" {
+    let sr = 48000u64
+    let frames = 48000u64
+    let mono = audio_mono(sr, frames, 1000.0, 0.5)
+    let v = ok(translation(mono, j("{}")))
+    assert num(v, "fromFrame") == 0.0
+    assert num(v, "untilFrame") == 48000.0
+    let profiles = field(v, "profiles")
+    assert list_len(profiles) == 5
+    let names = ["original", "mono", "phone", "laptop", "bassLight"]
+    let original_rms = num(item(profiles, 0), "rmsDbfs")
+    assert close(original_rms, -9.03, 0.05)
+    for i in 0..5u64 {
+        let p = item(profiles, i)
+        assert text(p, "name") == names[i]
+        assert close(num(p, "rmsDbfs"), original_rms, 0.5)
+        let change = field(p, "levelChangeDb")
+        assert !(change is .Null)
+    }
+    let orig = item(profiles, 0)
+    let mono_p = item(profiles, 1)
+    let phone = item(profiles, 2)
+    let laptop = item(profiles, 3)
+    let bass = item(profiles, 4)
+    assert num(phone, "highPassHz") == 250.0
+    assert num(phone, "lowPassHz") == 8000.0
+    assert (field(phone, "mono")).as_bool() == .Some(true)
+    assert num(laptop, "highPassHz") == 150.0
+    assert num(bass, "highPassHz") == 100.0
+    assert num(bass, "lowPassHz") == 0.0
+    assert (field(phone, "monoTones") is .Null)
+    assert !(field(orig, "monoTones") is .Null)
+    assert !(field(mono_p, "monoTones") is .Null)
+    let mb = field(v, "monoBass")
+    assert num(mb, "lowPassHz") == 120.0
+    assert (field(mb, "originalDbfs") is .Null)
+    assert (field(mb, "monoDbfs") is .Null)
+    assert (field(mb, "lossDb") is .Null)
+    assert (field(mb, "cancelled")).as_bool() == .Some(false)
+    assert num(mb, "minimumBassDbfs") == -60.0
+    assert text(field(mb, "evidence"), "rule") == "translation.monoBass"
+    assert list_len(field(v, "rules")) == 4
+    let detailed = ok(translation(mono, j("{\"detailed\":true,\"fromFrame\":4800,\"untilFrame\":28800}")))
+    assert num(detailed, "fromFrame") == 4800.0
+    assert num(detailed, "untilFrame") == 28800.0
+    let dprof = field(detailed, "profiles")
+    let dorig = item(dprof, 0)
+    assert !(field(dorig, "samplePeakDbfs") is .Null)
+    assert close(num(dorig, "samplePeakDbfs"), -6.02, 0.05)
+    assert !(field(dorig, "samplePeakFrame") is .Null)
+    assert !(field(dorig, "truePeakDbtp") is .Null)
+    assert !(field(dorig, "crestDb") is .Null)
+    assert !(field(dorig, "monoTones") is .Null)
+    let dphone = item(dprof, 2)
+    assert !(field(dphone, "monoTones") is .Null)
+    assert (field(dphone, "monoTones").get("channels") ?? .Null) is .Null
+}
+
+test "native-translation-monotone-and-loss" {
+    let sr = 48000u64
+    let frames = 48000u64
+    let loud = audio_mono(sr, frames, 1000.0, 0.5)
+    let v = ok(translation(loud, j("{}")))
+    let mono_p = item(field(v, "profiles"), 1)
+    let tones = field(mono_p, "monoTones")
+    let peaks = field(tones, "peaks")
+    assert list_len(peaks) > 0
+    let peak = item(peaks, 0)
+    assert close(num(peak, "hz"), 1000.0, 15.0)
+    assert num(peak, "rmsDbfs") > -20.0
+    assert list_len(field(peak, "bins")) > 0
+    let ev = field(tones, "evidence")
+    assert text(ev, "rule") == "translation.monoTone"
+    assert text(ev, "status") == "warn"
+    let low = audio_mono(sr, frames, 80.0, 0.5)
+    let lv = ok(translation(low, j("{}")))
+    let lphone = item(field(lv, "profiles"), 2)
+    assert num(lphone, "levelChangeDb") < -6.0
+    assert text(lphone, "warning") == "Large filtered loss; compare transients and bass harmonics on this profile"
+    assert text(field(lphone, "evidence"), "status") == "warn"
+    assert text(field(lphone, "evidence"), "rule") == "translation.loss"
+}
+
+test "native-translation-antiphase-cancellation-and-monobass" {
+    let sr = 48000u64
+    let frames = 48000u64
+    let anti = audio_antiphase(sr, frames, 60.0, 0.5)
+    let v = ok(translation(anti, j("{}")))
+    let profiles = field(v, "profiles")
+    let original = item(profiles, 0)
+    let mono_p = item(profiles, 1)
+    assert !(field(original, "rmsDbfs") is .Null)
+    assert (field(mono_p, "rmsDbfs") is .Null)
+    assert (field(mono_p, "levelChangeDb") is .Null)
+    assert text(mono_p, "warning") == "Signal cancelled. Mono bass loss below 120 Hz; check polarity and stereo processing"
+    let ev = field(mono_p, "evidence")
+    assert text(ev, "rule") == "translation.cancelled"
+    assert text(ev, "status") == "warn"
+    let mb = field(mono_p, "monoBass")
+    assert (field(mb, "cancelled")).as_bool() == .Some(true)
+    assert !(field(mb, "originalDbfs") is .Null)
+    assert (field(mb, "monoDbfs") is .Null)
+    assert (field(mb, "lossDb") is .Null)
+    let mev = field(mb, "evidence")
+    assert text(mev, "rule") == "translation.monoBass"
+    assert text(mev, "status") == "warn"
+    let top_mb = field(v, "monoBass")
+    assert (field(top_mb, "cancelled")).as_bool() == .Some(true)
+}
+
+test "native-translation-stereo-detail-and-errors" {
+    let sr = 48000u64
+    let frames = 48000u64
+    let stereo = audio_stereo(sr, frames, 440.0, 880.0, 0.3)
+    let v = ok(translation(stereo, j("{\"detailed\":true}")))
+    let profiles = field(v, "profiles")
+    let original = item(profiles, 0)
+    let otones = field(original, "monoTones")
+    let channels = field(otones, "channels")
+    assert !(channels is .Null)
+    let left = field(channels, "left")
+    let right = field(channels, "right")
+    assert text(left, "input") == "Left channel"
+    assert text(right, "input") == "Right channel"
+    assert list_len(field(left, "peaks")) > 0
+    assert list_len(field(right, "peaks")) > 0
+    let lpeak = item(field(left, "peaks"), 0)
+    let rpeak = item(field(right, "peaks"), 0)
+    assert close(num(lpeak, "hz"), 440.0, 15.0)
+    assert close(num(rpeak, "hz"), 880.0, 20.0)
+    let laptop = item(profiles, 3)
+    assert !(field(laptop, "monoTones") is .Null)
+    assert !(field(field(laptop, "monoTones"), "channels") is .Null)
+    let phone = item(profiles, 2)
+    assert (field(field(phone, "monoTones"), "channels") is .Null)
+    assert is_err(translation(stereo, j("{\"detailed\":\"yes\"}")))
+    assert is_err(translation(stereo, j("{\"fromFrame\":10,\"untilFrame\":10}")))
+    assert is_err(translation(stereo, j("{\"untilFrame\":999999}")))
+    assert is_err(translation(stereo, j("{\"fromFrame\":-1}")))
+    let low_rate = audio_mono(4000, 4001, 440.0, 0.5)
+    assert is_err(translation(low_rate, j("{}")))
+    let bad: Vec<Vec<f32>> = Vec.with_capacity(3)
+    for c in 0..3 { bad.push(sine_mono(sr, 440.0, 0.1, frames)) }
+    let three = wav.Audio { rate: sr, channels: bad }
+    assert is_err(translation(three, j("{}")))
+}

@@ -1,0 +1,864 @@
+namespace scripting
+
+priv const MAX_SOURCE_BYTES: u64 = 2097152
+priv const EXEC_TIMEOUT_MS: u64 = 1000
+priv const GEN_TIMEOUT_MS: u64 = 5000
+priv const GEN_MAX_BYTES: u64 = 16777216
+priv const MAX_TICK: u64 = 0x0fffffff
+priv const MAX_SAFE_INTEGER: u64 = 9007199254740991
+priv const DEFAULT_RATE: u64 = 48000
+
+priv const MUSIC_HELPERS: [str; 18] = [
+    "players",
+    "modulate",
+    "chord",
+    "note",
+    "scale",
+    "bar",
+    "barTick",
+    "barAt",
+    "tickToFrame",
+    "frameToTick",
+    "seconds",
+    "bpmAt",
+    "swing",
+    "groove",
+    "strum",
+    "voiceLead",
+    "phrase",
+    "humanize",
+]
+
+priv fn normalize_newlines(source: str) -> str {
+    source.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+priv fn arg_at(args: Vec<ps.Value>, i: u64) -> ps.Value {
+    if i < args.len() { args[i].clone() } else { ps.Value.Undefined }
+}
+
+priv fn unwrap_labeled(v: ps.Value) -> ps.Value {
+    match v {
+        .Labeled { value, .. } => unwrap_labeled(value),
+        other => other.clone(),
+    }
+}
+
+priv fn is_undefined_value(v: ps.Value) -> bool {
+    match v {
+        .Labeled { value, .. } => is_undefined_value(value),
+        .Undefined | .Hole => true,
+        _ => false,
+    }
+}
+
+priv fn is_omitted_arg(v: ps.Value) -> bool {
+    match v {
+        .Labeled { value, .. } => is_omitted_arg(value),
+        .Undefined | .Hole | .Function => true,
+        _ => false,
+    }
+}
+
+priv fn js_truthy_value(v: ps.Value) -> bool {
+    match v {
+        .Labeled { value, .. } => js_truthy_value(value),
+        .Undefined | .Hole | .Null => false,
+        .Bool { value } => value,
+        .Number { value } => value != 0.0 && !std.f64.is_nan(value),
+        .Str { value, .. } => value.len() > 0u64,
+        .Array { .. } | .Object { .. } | .Map { .. } | .Set { .. } | .Function | .Error { .. } | .Bytes { .. } => true,
+    }
+}
+
+priv fn js_truthy_json(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => {
+            let x: f64 = try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => 0.0 / 0.0 }
+            x != 0.0 && !std.f64.is_nan(x)
+        },
+        .Str { value } => value.len() > 0u64,
+        .List { .. } | .Object { .. } => true,
+    }
+}
+
+priv fn digit_value(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_i32() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_i32() + 10 }
+    -1
+}
+
+priv fn parse_radix_text(s: str, radix: i32) -> f64 {
+    if s.len() == 0u64 { return 0.0 / 0.0 }
+    let acc: f64 = 0.0
+    for i in 0..s.len() {
+        let d: i32 = digit_value(s.byte(i))
+        if d < 0 || d >= radix { return 0.0 / 0.0 }
+        acc = acc * radix.to_f64() + d.to_f64()
+    }
+    acc
+}
+
+priv fn parse_js_number_text(text: str) -> f64 {
+    let t: str = text.trim()
+    if t.len() == 0u64 { return 0.0 }
+    if t.len() >= 2u64 && t.byte(0) == '0' {
+        let c: u8 = t.byte(1)
+        if c == 'x' || c == 'X' { return parse_radix_text(t[2..t.len()].clone(), 16) }
+        if c == 'b' || c == 'B' { return parse_radix_text(t[2..t.len()].clone(), 2) }
+        if c == 'o' || c == 'O' { return parse_radix_text(t[2..t.len()].clone(), 8) }
+    }
+    try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => 0.0 / 0.0 }
+}
+
+priv fn js_string_of(v: ps.Value) -> str {
+    match v {
+        .Labeled { value, .. } => js_string_of(value),
+        .Undefined | .Hole => "undefined",
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => ecma_number(value),
+        .Str { value, .. } => value.clone(),
+        .Array { items } => {
+            let out: str = ""
+            for i in 0..items.len() {
+                if i > 0u64 { out.push(",") }
+                let item: ps.Value = unwrap_labeled(items[i].clone())
+                match item {
+                    .Undefined | .Hole | .Null => {}
+                    other => out.push(js_string_of(other)),
+                }
+            }
+            out
+        }
+        .Object { .. } => "[object Object]",
+        .Map { .. } => "[object Map]",
+        .Set { .. } => "[object Set]",
+        .Function => "function () { [native code] }",
+        .Error { name, message, .. } => "${name}: ${message}",
+        .Bytes { .. } => "[object Uint8Array]",
+    }
+}
+
+priv fn js_number_of(v: ps.Value) -> f64 {
+    match v {
+        .Labeled { value, .. } => js_number_of(value),
+        .Undefined | .Hole => 0.0 / 0.0,
+        .Null => 0.0,
+        .Bool { value } => if value { 1.0 } else { 0.0 },
+        .Number { value } => value,
+        .Str { value, .. } => parse_js_number_text(value),
+        .Array { items } => parse_js_number_text(js_string_of(ps.Value.Array { items: items.clone() })),
+        .Object { .. } | .Map { .. } | .Set { .. } | .Function | .Error { .. } | .Bytes { .. } => 0.0 / 0.0,
+    }
+}
+
+priv fn int_message(label: str, min: u64, max: u64) -> str {
+    "${label} must be an integer in ${min}..${max}"
+}
+
+priv fn integer_f64(x: f64, min: u64, max: u64, label: str) -> Result<u64, str> {
+    if !std.f64.is_finite(x) || x != std.f64.floor(x) || x < min.to_f64() || x > max.to_f64() {
+        return .Err(int_message(label, min, max))
+    }
+    .Ok(x.to_u64())
+}
+
+priv fn ecma_digit(d: u8) -> str {
+    let s: str = "0"
+    if d == 1u8 { s = "1" }
+    else if d == 2u8 { s = "2" }
+    else if d == 3u8 { s = "3" }
+    else if d == 4u8 { s = "4" }
+    else if d == 5u8 { s = "5" }
+    else if d == 6u8 { s = "6" }
+    else if d == 7u8 { s = "7" }
+    else if d == 8u8 { s = "8" }
+    else if d == 9u8 { s = "9" }
+    s
+}
+
+priv fn parse_exp_text(s: str) -> i64 {
+    let neg: bool = s.len() > 0u64 && s.byte(0) == '-'
+    let start: u64 = if s.len() > 0u64 && (s.byte(0) == '-' || s.byte(0) == '+') { 1u64 } else { 0u64 }
+    let v: i64 = 0
+    for i in start..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= '0' && c <= '9' { v = v * 10 + (c - '0').to_i64() }
+    }
+    if neg { -v } else { v }
+}
+
+priv fn ecma_number(x: f64) -> str {
+    if std.f64.is_nan(x) { return "NaN" }
+    if x == std.f64.INFINITY { return "Infinity" }
+    if x == std.f64.NEG_INFINITY { return "-Infinity" }
+    if x == 0.0 { return "0" }
+    let neg: bool = x < 0.0
+    let a: f64 = if neg { -x } else { x }
+    let raw: str = ""
+    raw.push_f64_shortest(a)
+    let nraw: u64 = raw.len()
+    let epos: u64 = loop (i: u64 = 0) {
+        if i >= nraw { break nraw }
+        if raw.byte(i) == 101u8 { break i }
+        continue(i + 1)
+    }
+    let mlen: u64 = epos
+    let exp: i64 = if epos < nraw { parse_exp_text(raw[epos + 1u64..nraw].clone()) } else { 0i64 }
+    let dpos: u64 = loop (i: u64 = 0) {
+        if i >= mlen { break mlen }
+        if raw.byte(i) == 46u8 { break i }
+        continue(i + 1)
+    }
+    let digits: Vec<u8> = []
+    for i in 0..mlen {
+        let b: u8 = raw.byte(i)
+        if b != 46u8 { digits.push(b - 48u8) }
+    }
+    let lead: u64 = 0
+    while lead < digits.len() {
+        if digits[lead] != 0u8 { break }
+        lead += 1
+    }
+    let last: u64 = digits.len()
+    while last > lead + 1 {
+        if digits[last - 1u64] != 0u8 { break }
+        last -= 1
+    }
+    let k: u64 = last - lead
+    let n: i64 = dpos.to_i64() + exp - lead.to_i64()
+    let out: str = ""
+    if neg { out.push("-") }
+    if n > 0i64 && n <= 21i64 {
+        let p: u64 = n.to_u64()
+        if k <= p {
+            for i in 0..k { out.push(ecma_digit(digits[lead + i])) }
+            for _i in 0..(p - k) { out.push("0") }
+        } else {
+            for i in 0..p { out.push(ecma_digit(digits[lead + i])) }
+            out.push(".")
+            for i in p..k { out.push(ecma_digit(digits[lead + i])) }
+        }
+    } else if n <= 0i64 && n > -6i64 {
+        out.push("0.")
+        for _i in 0..(0i64 - n).to_u64() { out.push("0") }
+        for i in 0..k { out.push(ecma_digit(digits[lead + i])) }
+    } else {
+        out.push(ecma_digit(digits[lead]))
+        if k > 1u64 {
+            out.push(".")
+            for i in 1..k { out.push(ecma_digit(digits[lead + i])) }
+        }
+        out.push("e")
+        let e: i64 = n - 1i64
+        if e >= 0i64 { out.push("+") }
+        out.push_i64(e)
+    }
+    out
+}
+
+priv fn number_result(x: f64) -> std.json.Value {
+    if !std.f64.is_finite(x) { return std.json.Value.Null }
+    std.json.Value.Number { value: std.json.Number { text: ecma_number(x) } }
+}
+
+priv fn number_arg(x: f64) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: ecma_number(x) } }
+}
+
+priv fn result_value(v: ps.Value) -> std.json.Value {
+    match v {
+        .Labeled { value, .. } => result_value(value),
+        .Undefined | .Hole | .Function | .Null => std.json.Value.Null,
+        .Bool { value } => std.json.Value.Bool { value },
+        .Number { value } => number_result(value),
+        .Str { value, .. } => std.json.Value.Str { value: value.clone() },
+        .Array { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(result_value(items[i].clone())) }
+            json_list(out)
+        }
+        .Object { keys, values } => {
+            let o = std.json.object()
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let cur: ps.Value = values[i].clone()
+                if !is_omitted_arg(cur) {
+                    o.push(keys[i].clone(), result_value(cur))
+                }
+            }
+            o.finish()
+        }
+        .Map { .. } | .Set { .. } | .Error { .. } => std.json.object().finish(),
+        .Bytes { data } => {
+            let o = std.json.object()
+            for i in 0..data.len() {
+                let k: str = ""
+                k.push_u64(i)
+                o.push(k, std.json.Value.from_u64(data[i].to_u64()))
+            }
+            o.finish()
+        }
+    }
+}
+
+priv fn arg_array_item(v: ps.Value) -> std.json.Value {
+    match v {
+        .Labeled { value, .. } => arg_array_item(value),
+        .Undefined | .Hole | .Function => std.json.Value.Null,
+        .Null => std.json.Value.Null,
+        .Bool { value } => std.json.Value.Bool { value },
+        .Number { value } => number_arg(value),
+        .Str { value, .. } => std.json.Value.Str { value: value.clone() },
+        .Array { .. } | .Object { .. } => arg_value(v),
+        .Map { .. } | .Set { .. } | .Error { .. } => std.json.object().finish(),
+        .Bytes { data } => {
+            let o = std.json.object()
+            for i in 0..data.len() {
+                let k: str = ""
+                k.push_u64(i)
+                o.push(k, std.json.Value.from_u64(data[i].to_u64()))
+            }
+            o.finish()
+        }
+    }
+}
+
+priv fn arg_value(v: ps.Value) -> std.json.Value {
+    match v {
+        .Labeled { value, .. } => arg_value(value),
+        .Undefined | .Hole | .Function => std.json.Value.Null,
+        .Null => std.json.Value.Null,
+        .Bool { value } => std.json.Value.Bool { value },
+        .Number { value } => number_arg(value),
+        .Str { value, .. } => std.json.Value.Str { value: value.clone() },
+        .Array { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(arg_array_item(items[i].clone())) }
+            json_list(out)
+        }
+        .Object { keys, values } => {
+            let o = std.json.object()
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let cur: ps.Value = values[i].clone()
+                if !is_omitted_arg(cur) {
+                    o.push(keys[i].clone(), arg_value(cur))
+                }
+            }
+            o.finish()
+        }
+        .Map { .. } | .Set { .. } | .Error { .. } => std.json.object().finish(),
+        .Bytes { data } => {
+            let o = std.json.object()
+            for i in 0..data.len() {
+                let k: str = ""
+                k.push_u64(i)
+                o.push(k, std.json.Value.from_u64(data[i].to_u64()))
+            }
+            o.finish()
+        }
+    }
+}
+
+priv fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for x in items { b.push(x.clone()) }
+    std.json.Value.List { items: b }
+}
+
+priv fn json_to_ps(v: std.json.Value) -> Result<ps.Value, str> {
+    match v {
+        .Null => .Ok(ps.Value.Null),
+        .Bool { value } => .Ok(ps.Value.Bool { value }),
+        .Number { value } => {
+            let n: f64 = try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => return .Err("invalid number in script binding") }
+            .Ok(ps.Value.Number { value: n })
+        }
+        .Str { value } => .Ok(ps.Value.Str { value: value.clone(), utf16: [] }),
+        .List { items } => {
+            let out: Vec<ps.Value> = []
+            for i in 0..items.len() {
+                match json_to_ps(items[i].clone()) {
+                    .Ok(x) => out.push(x),
+                    .Err(e) => return .Err(e),
+                }
+            }
+            .Ok(ps.Value.Array { items: out })
+        }
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let out: Vec<ps.Value> = []
+            let kout: Vec<str> = []
+            for i in 0..n {
+                match json_to_ps(values[i].clone()) {
+                    .Ok(x) => {
+                        kout.push(keys[i].clone())
+                        out.push(x)
+                    }
+                    .Err(e) => return .Err(e),
+                }
+            }
+            .Ok(ps.Value.Object { keys: kout, values: out })
+        }
+    }
+}
+
+priv fn get_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn require_integer_field(v: std.json.Value, key: str, min: u64, max: u64, label: str) -> Result<u64, str> {
+    match get_field(v, key) {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => integer_f64(n, min, max, label),
+            .None => .Err(int_message(label, min, max)),
+        },
+        .None => .Err(int_message(label, min, max)),
+    }
+}
+
+priv fn tempo_timing_of(v: ps.Value) -> Result<timing.Timing, str> {
+    let inner: ps.Value = unwrap_labeled(v)
+    match inner {
+        .Number { value } => {
+            let bpm: u64 = integer_f64(value, 30, 300, "bpm")?
+            .Ok(timing.Timing.constant(bpm))
+        }
+        .Array { items } => {
+            let points: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                let item: std.json.Value = arg_array_item(items[i].clone())
+                let at_tick: u64 = require_integer_field(item, "atTick", 0, MAX_TICK, "atTick")?
+                let bpm: u64 = require_integer_field(item, "bpm", 30, 300, "bpm")?
+                let p = std.json.object()
+                p.push("atTick", std.json.Value.from_u64(at_tick))
+                p.push("bpm", std.json.Value.from_u64(bpm))
+                match get_field(item, "curve") {
+                    .Some(cv) => p.push("curve", cv),
+                    .None => {}
+                }
+                points.push(p.finish())
+            }
+            if points.len() == 0u64 { return .Err("tempo map needs one or more segments") }
+            let first_tick: u64 = (get_field(points[0], "atTick") ?? .Null).as_u64() ?? 0
+            if first_tick != 0u64 { return .Err("first tempo segment must start at tick 0") }
+            for i in 1..points.len() {
+                let prev_tick: u64 = (get_field(points[i - 1u64], "atTick") ?? .Null).as_u64() ?? 0
+                let cur_tick: u64 = (get_field(points[i], "atTick") ?? .Null).as_u64() ?? 0
+                if cur_tick <= prev_tick { return .Err("tempo segments must increase in atTick") }
+            }
+            for i in 0..points.len() {
+                match get_field(points[i], "curve") {
+                    .Some(cv) => {
+                        let ok: bool = match cv {
+                            .Str { value } => value == "step" || value == "linear",
+                            _ => false,
+                        }
+                        if !ok {
+                            let got: str = cv.encode()
+                            return .Err("tempo curve must be \"step\" or \"linear\", got ${got}")
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            let first_bpm: u64 = (get_field(points[0], "bpm") ?? .Null).as_u64() ?? 30
+            let score = std.json.object()
+            score.push("bpm", std.json.Value.from_u64(first_bpm))
+            score.push("tempoMap", json_list(points))
+            timing.parse(score.finish())
+        }
+        .Object { .. } => {
+            let obj: std.json.Value = arg_value(inner)
+            let bpm: u64 = require_integer_field(obj, "bpm", 30, 300, "bpm")?
+            let score = std.json.object()
+            score.push("bpm", std.json.Value.from_u64(bpm))
+            match get_field(obj, "tempoMap") {
+                .Some(tm) => if js_truthy_json(tm) { score.push("tempoMap", tm) },
+                .None => {}
+            }
+            timing.parse(score.finish())
+        }
+        _ => .Err("tempo must be a bpm number, a tempo map array or a score"),
+    }
+}
+
+priv fn meter_timing_of(src: ps.Value) -> Result<timing.Timing, str> {
+    let inner: ps.Value = unwrap_labeled(src)
+    let map_opt: Option<std.json.Value> = match inner {
+        .Array { .. } => .Some(arg_value(inner)),
+        .Object { .. } => {
+            let obj: std.json.Value = arg_value(inner)
+            match get_field(obj, "meterMap") {
+                .Some(m) => if m.is_null() { .None } else { .Some(m) },
+                .None => .None,
+            }
+        }
+        _ => .None,
+    }
+    match map_opt {
+        .None => .Ok(timing.Timing.constant(120)),
+        .Some(m) => {
+            match m {
+                .List { items } => {
+                    if items.len() == 0u64 { return .Ok(timing.Timing.constant(120)) }
+                }
+                _ => return .Err("meterMap must be an array"),
+            }
+            let score = std.json.object()
+            score.push("bpm", std.json.Value.from_u64(120))
+            score.push("meterMap", m)
+            timing.parse(score.finish())
+        }
+    }
+}
+
+priv fn rate_from_args(args: Vec<ps.Value>, i: u64) -> Result<u64, str> {
+    if i >= args.len() { return .Ok(DEFAULT_RATE) }
+    let v: ps.Value = unwrap_labeled(args[i].clone())
+    match v {
+        .Undefined | .Hole | .Null => .Ok(DEFAULT_RATE),
+        _ => {
+            let n: f64 = js_number_of(v)
+            integer_f64(n, 1, 384000, "sampleRate")
+        }
+    }
+}
+
+priv fn run_timing_helper(helper: str, args: Vec<ps.Value>) -> Result<ps.Value, str> {
+    if helper == "barTick" {
+        let bar: u64 = integer_f64(js_number_of(arg_at(args, 0)), 1, MAX_TICK, "bar")?
+        let t: timing.Timing = meter_timing_of(arg_at(args, 1))?
+        let out: u64 = timing.bar_start(t, bar)
+        return .Ok(ps.Value.Number { value: out.to_f64() })
+    }
+    if helper == "barAt" {
+        let tick: u64 = integer_f64(js_number_of(arg_at(args, 0)), 0, MAX_TICK, "tick")?
+        let t: timing.Timing = meter_timing_of(arg_at(args, 1))?
+        let out: u64 = timing.bar_at(t, tick)
+        return .Ok(ps.Value.Number { value: out.to_f64() })
+    }
+    if helper == "tickToFrame" {
+        let tick: u64 = integer_f64(js_number_of(arg_at(args, 0)), 0, MAX_TICK, "tick")?
+        let t: timing.Timing = tempo_timing_of(arg_at(args, 1))?
+        let rate: u64 = rate_from_args(args, 2u64)?
+        let out: u64 = timing.frame_at(t, tick, rate)
+        return .Ok(ps.Value.Number { value: out.to_f64() })
+    }
+    if helper == "frameToTick" {
+        let frame: u64 = integer_f64(js_number_of(arg_at(args, 0)), 0, MAX_SAFE_INTEGER, "frame")?
+        let t: timing.Timing = tempo_timing_of(arg_at(args, 1))?
+        let rate: u64 = rate_from_args(args, 2u64)?
+        let out: u64 = timing.tick_at(t, frame, rate)
+        return .Ok(ps.Value.Number { value: out.to_f64() })
+    }
+    if helper == "seconds" {
+        let tick: u64 = integer_f64(js_number_of(arg_at(args, 0)), 0, MAX_TICK, "tick")?
+        let t: timing.Timing = tempo_timing_of(arg_at(args, 1))?
+        let out: f64 = timing.seconds_at(t, tick)
+        return .Ok(ps.Value.Number { value: out })
+    }
+    if helper == "bpmAt" {
+        let tick: u64 = integer_f64(js_number_of(arg_at(args, 0)), 0, MAX_TICK, "tick")?
+        let t: timing.Timing = tempo_timing_of(arg_at(args, 1))?
+        let out: f64 = timing.bpm_at(t, tick)
+        return .Ok(ps.Value.Number { value: out })
+    }
+    .Err("Unknown music helper: ${helper}")
+}
+
+priv fn is_timing_helper(helper: str) -> bool {
+    helper == "barTick" || helper == "barAt" || helper == "tickToFrame" || helper == "frameToTick" || helper == "seconds" || helper == "bpmAt"
+}
+
+priv fn num_arg(v: ps.Value) -> std.json.Value {
+    number_arg(js_number_of(v))
+}
+
+priv fn str_arg(v: ps.Value) -> std.json.Value {
+    std.json.Value.Str { value: js_string_of(v) }
+}
+
+priv fn run_music_helper(helper: str, args: Vec<ps.Value>) -> ps.Return {
+    if is_timing_helper(helper) {
+        match run_timing_helper(helper, args) {
+            .Ok(value) => return ps.Return.Value { value },
+            .Err(msg) => return ps.Return.Fail { failure: ps.failure("ExecutionFailure", msg) },
+        }
+    }
+    let a0: ps.Value = arg_at(args, 0u64)
+    let a1: ps.Value = arg_at(args, 1u64)
+    let a2: ps.Value = arg_at(args, 2u64)
+    let a3: ps.Value = arg_at(args, 3u64)
+    let json_args: Vec<std.json.Value> = []
+    if helper == "players" {
+        json_args.push(arg_value(a0))
+        json_args.push(num_arg(a1))
+        json_args.push(arg_value(a2))
+    } else if helper == "modulate" {
+        json_args.push(num_arg(a0))
+        json_args.push(arg_value(a1))
+    } else if helper == "chord" || helper == "note" {
+        json_args.push(str_arg(a0))
+        json_args.push(arg_value(a1))
+    } else if helper == "scale" {
+        let key: ps.Value = unwrap_labeled(a0)
+        match key {
+            .Number { value } => json_args.push(number_arg(value)),
+            _ => json_args.push(str_arg(key)),
+        }
+        json_args.push(str_arg(a1))
+    } else if helper == "bar" {
+        json_args.push(num_arg(a0))
+    } else if helper == "swing" {
+        json_args.push(arg_value(a0))
+        if is_undefined_value(a1) {
+            json_args.push(number_arg(1.0 / 3.0))
+        } else {
+            json_args.push(num_arg(a1))
+        }
+        json_args.push(arg_value(a2))
+    } else if helper == "groove" {
+        json_args.push(arg_value(a0))
+        json_args.push(str_arg(a1))
+        if is_undefined_value(a2) {
+            json_args.push(number_arg(1.0))
+        } else {
+            json_args.push(num_arg(a2))
+        }
+        json_args.push(arg_value(a3))
+    } else if helper == "humanize" {
+        json_args.push(arg_value(a0))
+        json_args.push(num_arg(a1))
+        json_args.push(arg_value(a2))
+    } else {
+        json_args.push(arg_value(a0))
+        json_args.push(arg_value(a1))
+    }
+    let arg_list: std.json.Value = json_list(json_args)
+    match music.call(helper, arg_list) {
+        .Ok(value) => match json_to_ps(value) {
+            .Ok(ps_value) => ps.Return.Value { value: ps_value },
+            .Err(msg) => ps.Return.Fail { failure: ps.failure("ExecutionFailure", msg) },
+        },
+        .Err(msg) => ps.Return.Fail { failure: ps.failure("ExecutionFailure", msg) },
+    }
+}
+
+priv layer ScriptHost(): ps.Host {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if name == "@m" && args.len() > 0u64 {
+            let raw: ps.Value = unwrap_labeled(args[0].clone())
+            let helper: str = match raw {
+                .Str { value, .. } => value,
+                _ => return ps.Return.Fail { failure: ps.failure("HostFailure", "unknown host function") },
+            }
+            let rest: Vec<ps.Value> = []
+            for i in 1..args.len() { rest.push(args[i].clone()) }
+            return run_music_helper(helper, rest)
+        }
+        ps.Return.Fail { failure: ps.failure("HostFailure", "unknown host function") }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("NotFound", "No host method registered.") }
+    }
+    fn module(_name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "Modules are not available.") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+priv layer GenHost(length_value: u64, rate_value: u64): ps.Host {
+    fn call(name: str, _args: Vec<ps.Value>) -> ps.Return {
+        if name == "length" {
+            return ps.Return.Value { value: ps.Value.Number { value: length_value.to_f64() } }
+        }
+        if name == "sampleRate" {
+            return ps.Return.Value { value: ps.Value.Number { value: rate_value.to_f64() } }
+        }
+        ps.Return.Fail { failure: ps.failure("HostFailure", "unknown host function") }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("NotFound", "No host method registered.") }
+    }
+    fn module(_name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "Modules are not available.") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+priv fn music_prefix() -> str {
+    let s: str = "(()=>{const c=globalThis[\"@m\"];const h={"
+    for i in 0..MUSIC_HELPERS.len() {
+        if i > 0u64 { s.push(",") }
+        let name: str = MUSIC_HELPERS[i]
+        s.push(name)
+        s.push(":c.bind(null,\"")
+        s.push(name)
+        s.push("\")")
+    }
+    s.push("};globalThis.music=h;globalThis[\"@m\"]=undefined;delete globalThis[\"@m\"]})();")
+    s.push("\n")
+    s
+}
+
+priv fn shift_stack_line(line: str) -> str {
+    if !line.starts_with("    at ") { return line.clone() }
+    let out: str = ""
+    let from: u64 = 0
+    let n: u64 = line.len()
+    loop {
+        match std.text.find_sub_in(line, from, n, "<program>:") {
+            .None => {
+                out.push(line[from..n].clone())
+                break
+            }
+            .Some(at) => {
+                out.push(line[from..at].clone())
+                out.push("<program>:")
+                let start: u64 = at + 10u64
+                let j: u64 = start
+                while j < n {
+                    let b: u8 = line.byte(j)
+                    if b < '0' || b > '9' { break }
+                    j += 1
+                }
+                let num: u64 = 0
+                for k in start..j {
+                    num = num * 10 + (line.byte(k) - '0').to_u64()
+                }
+                let shifted: u64 = if num > 1u64 { num - 1u64 } else { 1u64 }
+                out.push_u64(shifted)
+                from = j
+            }
+        }
+    }
+    out
+}
+
+priv fn shift_program_lines(text: str) -> str {
+    if !text.contains("\n    at ") { return text.clone() }
+    let out: str = ""
+    let from: u64 = 0
+    let n: u64 = text.len()
+    loop {
+        match std.text.find_sub_in(text, from, n, "\n") {
+            .None => {
+                out.push(shift_stack_line(text[from..n].clone()))
+                break
+            }
+            .Some(at) => {
+                out.push(shift_stack_line(text[from..at].clone()))
+                out.push("\n")
+                from = at + 1u64
+            }
+        }
+    }
+    out
+}
+
+priv fn error_json(e: ps.RunError, shift: u64) -> str {
+    let msg: str = if shift > 0u64 {
+        shift_program_lines(e.message)
+    } else {
+        e.message.clone()
+    }
+    let line: u32 = e.line
+    if shift > 0u64 && e.located && line.to_u64() > shift {
+        line = (line.to_u64() - shift).to_u32()
+    }
+    let o = std.json.object()
+    o.push("kind", std.json.Value.Str { value: e.kind.clone() })
+    o.push("message", std.json.Value.Str { value: msg })
+    if e.located {
+        let loc = std.json.object()
+        loc.push("line", std.json.Value.from_u64(line.to_u64()))
+        loc.push("column", std.json.Value.from_u64(e.column.to_u64()))
+        o.push("location", loc.finish())
+    }
+    if e.suggestions.len() > 0u64 {
+        let sugs: Vec<std.json.Value> = []
+        for i in 0..e.suggestions.len() { sugs.push(std.json.Value.Str { value: e.suggestions[i].clone() }) }
+        o.push("suggestions", json_list(sugs))
+    }
+    o.finish().encode()
+}
+
+pub fn execute(source: str, score: std.json.Value, review: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    if source.len() > MAX_SOURCE_BYTES {
+        return .Err("Expected up to 2 MiB of PsychoScript")
+    }
+    let normalized: str = normalize_newlines(source)
+    let original: ps.Script = ps.Script { name: "", code: normalized.clone() }
+    match ps.compile_script(original, false, .Some(MAX_SOURCE_BYTES)) {
+        .Err(error) => return .Err(error_json(error, 0)),
+        .Ok(_) => {}
+    }
+    let prefix: str = music_prefix()
+    let code: str = prefix.clone()
+    code.push(normalized)
+    let score_value: ps.Value = match json_to_ps(score) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let spec: ps.RunSpec = ps.run_spec_default()
+    spec.bindings.push(ps.Global.Value { name: "score", value: score_value })
+    if js_truthy_json(review) {
+        let review_value: ps.Value = match json_to_ps(review) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        spec.bindings.push(ps.Global.Value { name: "review", value: review_value })
+    }
+    spec.globals.push(ps.Global.HostFn { name: "@m" })
+    spec.limits.timeout_ms = .Some(EXEC_TIMEOUT_MS)
+    spec.limits.max_source_bytes = .Some(MAX_SOURCE_BYTES + prefix.len() + 1u64)
+    spec.limits.max_output_bytes = .Some(MAX_SOURCE_BYTES)
+    spec.limits.max_result_bytes = .Some(MAX_SOURCE_BYTES)
+    let outcome: ps.Outcome = provide { ScriptHost(), ps.InternalSecrets } {
+        ps.run_pure(spec, ps.Script { name: "", code: code })
+    }
+    match outcome.result {
+        .Done { value } => .Ok(result_value(value)),
+        .Failed { error } => .Err(error_json(error, 1)),
+    }
+}
+
+pub fn generate(source: str, length: u64, rate: u64) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    if source.len() == 0u64 {
+        return .Err("generateAsset: source must be a non-empty string")
+    }
+    if source.len() > MAX_SOURCE_BYTES {
+        return .Err("Expected up to 2 MiB of PsychoScript")
+    }
+    if rate < 1u64 || rate > 384000u64 {
+        return .Err("generateAsset: bad sampleRate ${rate}")
+    }
+    let normalized: str = normalize_newlines(source)
+    let spec: ps.RunSpec = ps.run_spec_default()
+    spec.globals.push(ps.Global.HostFn { name: "length" })
+    spec.globals.push(ps.Global.HostFn { name: "sampleRate" })
+    spec.limits.timeout_ms = .Some(GEN_TIMEOUT_MS)
+    spec.limits.max_source_bytes = .Some(MAX_SOURCE_BYTES)
+    spec.limits.max_output_bytes = .Some(GEN_MAX_BYTES)
+    spec.limits.max_result_bytes = .Some(GEN_MAX_BYTES)
+    let outcome: ps.Outcome = provide { GenHost(length, rate), ps.InternalSecrets } {
+        ps.run_pure(spec, ps.Script { name: "", code: normalized })
+    }
+    match outcome.result {
+        .Done { value } => .Ok(result_value(value)),
+        .Failed { error } => .Err(error_json(error, 0)),
+    }
+}

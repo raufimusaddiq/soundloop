@@ -1,0 +1,689 @@
+namespace mastering
+
+priv fn close(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+priv fn sine(rate: u64, frames: u64, hz: f64, amp: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        let t = i.to_f64() / rate.to_f64()
+        out.push((amp * std.f64.sin(2.0 * std.f64.PI * hz * t)).to_f32())
+    }
+    out
+}
+
+priv fn zeros(frames: u64) -> Vec<f32> {
+    Vec.filled(frames, 0.0f32)
+}
+
+priv fn mono_audio(rate: u64, samples: Vec<f32>) -> wav.Audio {
+    let chans: Vec<Vec<f32>> = Vec.with_capacity(1)
+    chans.push(samples.clone())
+    wav.Audio { rate: rate, channels: chans }
+}
+
+priv fn stereo_audio(rate: u64, left: Vec<f32>, right: Vec<f32>) -> wav.Audio {
+    let chans: Vec<Vec<f32>> = Vec.with_capacity(2)
+    chans.push(left.clone())
+    chans.push(right.clone())
+    wav.Audio { rate: rate, channels: chans }
+}
+
+priv fn sine_audio(rate: u64, frames: u64, hz: f64, amp: f64) -> wav.Audio {
+    mono_audio(rate, sine(rate, frames, hz, amp))
+}
+
+priv fn shifted(samples: Vec<f32>, lag: i64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(samples.len())
+    for i in 0..samples.len() {
+        let src = i.to_i64() - lag
+        if src >= 0 && src.to_u64() < samples.len() {
+            out.push(samples[src.to_u64()])
+        } else {
+            out.push(0.0f32)
+        }
+    }
+    out
+}
+
+priv fn ok(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg("unexpected error: ${e.clone()}")
+            std.json.Value.Null
+        },
+    }
+}
+
+priv fn err_text(r: Result<std.json.Value, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            std.test.fail_msg("expected an error")
+            ""
+        },
+    }
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+priv fn num(v: std.json.Value, key: str) -> f64 {
+    (field(v, key)).as_f64() ?? -99999.0
+}
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    (field(v, key)).as_str() ?? ""
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool {
+    (field(v, key)).as_bool() ?? false
+}
+
+priv fn is_null(v: std.json.Value, key: str) -> bool {
+    (field(v, key)) is .Null
+}
+
+priv fn list_len(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => 0,
+    }
+}
+
+priv fn item(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) ?? std.json.Value.Null
+}
+
+priv fn j(text_in: str) -> std.json.Value {
+    std.json.Value.parse(text_in) ?? std.json.Value.Null
+}
+
+test "native-method-constants" {
+    assert MONO_TONE_METHOD.starts_with("Strongest persistent local FFT peak per register")
+    assert MONO_TONE_METHOD.contains("120 ms")
+    assert MONO_TONE_METHOD.contains("±50 cents")
+    assert MONO_TONE_METHOD.contains("±1/3 octave")
+    assert MONO_TONE_METHOD.ends_with("safety prediction.")
+}
+
+test "native-alignment-finds-lag-and-handles-silence" {
+    let sr = 48000u64
+    let frames = 9600u64
+    let pre: Vec<f32> = zeros(frames)
+    pre[4800] = 1.0f32
+    let pre_audio = mono_audio(sr, pre)
+    let same = ok(alignment(pre_audio, pre_audio))
+    assert num(same, "lagFrames") == 0.0
+    assert num(same, "maxLagFrames") == 576.0
+    assert num(same, "correlation") == 1.0
+    assert num(same, "zeroLagCorrelation") == 1.0
+    assert flag(same, "aligned") == true
+    assert text(same, "method") == "normalized cross-correlation of the mono sums, 100 ms around the loudest premaster sample"
+    let post37 = mono_audio(sr, shifted(pre, 37))
+    let a37 = ok(alignment(pre_audio, post37))
+    assert num(a37, "lagFrames") == 37.0
+    assert flag(a37, "aligned") == false
+    assert num(a37, "correlation") == 1.0
+    assert num(a37, "zeroLagCorrelation") == 0.0
+    let postn20 = mono_audio(sr, shifted(pre, -20))
+    let an20 = ok(alignment(pre_audio, postn20))
+    assert num(an20, "lagFrames") == -20.0
+    assert flag(an20, "aligned") == false
+    let post37_stereo = stereo_audio(sr, shifted(pre, 37), shifted(pre, 37))
+    let pre_stereo = stereo_audio(sr, pre, pre)
+    let a_st = ok(alignment(pre_stereo, post37_stereo))
+    assert num(a_st, "lagFrames") == 37.0
+    assert num(a_st, "correlation") == 1.0
+    let quiet: Vec<f32> = zeros(frames)
+    quiet[4800] = 1e-6f32
+    let aq = ok(alignment(mono_audio(sr, quiet), pre_audio))
+    assert is_null(aq, "lagFrames")
+    assert is_null(aq, "correlation")
+    assert is_null(aq, "zeroLagCorrelation")
+    assert is_null(aq, "aligned")
+    assert num(aq, "maxLagFrames") == 576.0
+    let silent = mono_audio(sr, zeros(frames))
+    let asil = ok(alignment(silent, silent))
+    assert is_null(asil, "lagFrames")
+    assert is_null(asil, "aligned")
+    let empty = Vec.new<f32>()
+    let aempty = ok(alignment(mono_audio(sr, empty), mono_audio(sr, empty)))
+    assert is_null(aempty, "lagFrames")
+    assert num(aempty, "maxLagFrames") == 576.0
+}
+
+test "native-alignment-errors-and-rate-scaling" {
+    let sr = 48000u64
+    let pre = sine_audio(sr, 4800, 440.0, 0.1)
+    let wrong_rate = sine_audio(44100, 4800, 440.0, 0.1)
+    assert err_text(alignment(pre, wrong_rate)).contains("matching sample rates")
+    let stereo = stereo_audio(sr, sine(sr, 4800, 440.0, 0.1), sine(sr, 4800, 440.0, 0.1))
+    assert err_text(alignment(pre, stereo)).contains("matching channel counts")
+    let no_channels: wav.Audio = wav.Audio { rate: sr, channels: Vec.new<Vec<f32>>() }
+    assert err_text(alignment(no_channels, no_channels)).contains("at least one channel")
+    let unequal = stereo_audio(sr, sine(sr, 4800, 440.0, 0.1), sine(sr, 4700, 440.0, 0.1))
+    assert err_text(alignment(unequal, unequal)).contains("equal length")
+    let bad: Vec<f32> = sine(sr, 4800, 440.0, 0.1)
+    bad[10] = std.f32.INFINITY
+    assert err_text(alignment(mono_audio(sr, bad), pre)).contains("finite")
+    let rate0: wav.Audio = wav.Audio { rate: 0, channels: pre.channels }
+    assert err_text(alignment(rate0, rate0)).contains("sampleRate")
+    let pre44 = sine_audio(44100, 4410, 440.0, 0.1)
+    let a44 = ok(alignment(pre44, pre44))
+    assert num(a44, "maxLagFrames") == 529.0
+    assert flag(a44, "aligned") == true
+    let empty: Vec<f32> = Vec.new<f32>()
+    let ae = ok(alignment(mono_audio(sr, empty), mono_audio(sr, empty)))
+    assert is_null(ae, "lagFrames")
+    assert num(ae, "maxLagFrames") == 576.0
+}
+
+test "native-transient-loss-windows-gain-and-clipping" {
+    let sr = 48000u64
+    let frames = 14400u64
+    let pre = sine_audio(sr, frames, 1000.0, 0.25)
+    let identity = ok(transient_loss(pre, pre, 0, 100.0, 8))
+    assert num(identity, "windowMs") == 100.0
+    assert num(identity, "candidates") == 3.0
+    assert list_len(field(identity, "windows")) == 3
+    assert num(identity, "medianLossDb") == 0.0
+    assert num(identity, "maxLossDb") == 0.0
+    assert text(identity, "method") == "Peak-to-RMS in 100 ms windows. Picks the 8 most transient active premaster windows (RMS >= -50 dBFS) and measures the same aligned windows in the master."
+    let w0 = item(field(identity, "windows"), 0)
+    assert num(w0, "atMs") == 0.0
+    assert num(w0, "premasterCrestDb") == 3.01
+    assert num(w0, "masterCrestDb") == 3.01
+    assert num(w0, "lossDb") == 0.0
+    assert num(w0, "gainDb") == 0.0
+    let w2 = item(field(identity, "windows"), 2)
+    assert num(w2, "atMs") == 200.0
+    let half_samples: Vec<f32> = Vec.with_capacity(frames)
+    for i in 0..frames { half_samples.push((pre.channels[0][i].to_f64() * 0.5).to_f32()) }
+    let half = ok(transient_loss(pre, mono_audio(sr, half_samples), 0, 100.0, 8))
+    assert num(half, "medianLossDb") == 0.0
+    assert num(half, "maxLossDb") == 0.0
+    let hw = item(field(half, "windows"), 0)
+    assert close(num(hw, "gainDb"), -6.02, 0.001)
+    assert num(hw, "lossDb") == 0.0
+    let clipped: Vec<f32> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        let v = pre.channels[0][i]
+        if v > 0.125f32 { clipped.push(0.125f32) }
+        else if v < -0.125f32 { clipped.push(-0.125f32) }
+        else { clipped.push(v) }
+    }
+    let lim = ok(transient_loss(pre, mono_audio(sr, clipped), 0, 100.0, 8))
+    assert num(lim, "medianLossDb") > 1.5
+    assert num(lim, "medianLossDb") <= 3.01
+    assert num(lim, "maxLossDb") <= 3.01
+    let lw = item(field(lim, "windows"), 1)
+    assert num(lw, "lossDb") > 1.5
+    assert num(lw, "gainDb") < 0.0
+    let one = ok(transient_loss(pre, pre, 0, 50.0, 1))
+    assert num(one, "windowMs") == 50.0
+    assert num(one, "candidates") == 6.0
+    assert list_len(field(one, "windows")) == 1
+    let none = ok(transient_loss(pre, pre, 0, 100.0, 0))
+    assert num(none, "candidates") == 3.0
+    assert list_len(field(none, "windows")) == 0
+    assert is_null(none, "medianLossDb")
+    assert is_null(none, "maxLossDb")
+}
+
+test "native-transient-loss-lag-and-errors" {
+    let sr = 48000u64
+    let frames = 14440u64
+    let pre_samples = sine(sr, frames, 1000.0, 0.25)
+    let pre = mono_audio(sr, pre_samples)
+    let post = mono_audio(sr, shifted(pre_samples, 40))
+    let aligned = ok(transient_loss(pre, post, 40, 100.0, 8))
+    assert num(aligned, "candidates") == 3.0
+    assert num(aligned, "medianLossDb") == 0.0
+    assert num(aligned, "maxLossDb") == 0.0
+    assert list_len(field(aligned, "windows")) == 3
+    for i in 0..3u64 {
+        let w = item(field(aligned, "windows"), i)
+        assert num(w, "lossDb") == 0.0
+        assert num(w, "gainDb") == 0.0
+    }
+    let post_left = mono_audio(sr, shifted(pre_samples, -30))
+    let neg = ok(transient_loss(pre, post_left, -30, 100.0, 8))
+    assert num(neg, "candidates") == 3.0
+    assert num(neg, "maxLossDb") == 0.0
+    let neg_w0 = item(field(neg, "windows"), 0)
+    assert num(neg_w0, "atMs") == 0.6
+    assert num(neg_w0, "lossDb") == 0.0
+    assert err_text(transient_loss(pre, pre, 0, 0.0, 8)).contains("windowMs")
+    assert err_text(transient_loss(pre, pre, 0, -10.0, 8)).contains("windowMs")
+    assert err_text(transient_loss(pre, pre, 0, std.f64.INFINITY, 8)).contains("windowMs")
+    let wrong = sine_audio(44100, 4800, 1000.0, 0.25)
+    assert err_text(transient_loss(pre, wrong, 0, 100.0, 8)).contains("matching sample rates")
+    let stereo = stereo_audio(sr, sine(sr, 4800, 1000.0, 0.25), sine(sr, 4800, 1000.0, 0.25))
+    assert err_text(transient_loss(pre, stereo, 0, 100.0, 8)).contains("matching channel counts")
+    let huge_lag = ok(transient_loss(pre, pre, 1000000, 100.0, 8))
+    assert num(huge_lag, "candidates") == 0.0
+    assert list_len(field(huge_lag, "windows")) == 0
+    assert is_null(huge_lag, "medianLossDb")
+}
+
+test "native-mono-tones-sine-persists-and-reports-metadata" {
+    let sr = 48000u64
+    let audio = sine_audio(sr, 48000, 1318.51, 0.25)
+    let rep = ok(mono_tones(audio, 0))
+    assert list_len(field(rep, "peaks")) == 1
+    assert num(rep, "windowFrames") == 4096.0
+    assert num(rep, "spanFrames") == 10240.0
+    assert num(rep, "sampleRate") == 48000.0
+    assert num(rep, "windows") == 22.0
+    assert text(rep, "input") == "Mono average"
+    let peak = item(field(rep, "peaks"), 0)
+    assert close(num(peak, "hz"), 1318.51, 48000.0 / 4096.0)
+    assert num(peak, "loHz") == 900.0
+    assert num(peak, "hiHz") == 1600.0
+    assert close(num(peak, "rmsDbfs"), -15.05, 0.2)
+    assert close(num(peak, "relativeToRmsDb"), 0.0, 0.2)
+    assert num(peak, "prominenceDb") >= 12.0
+    assert list_len(field(peak, "bins")) == 4
+    assert num(peak, "fromFrame") >= 0.0
+    assert num(peak, "untilFrame") == num(peak, "fromFrame") + 10240.0
+    assert num(peak, "untilFrame") <= 48000.0
+    assert num(peak, "atMs") == std.f64.round(num(peak, "fromFrame") * 1000.0 / 48000.0 * 100.0) / 100.0
+    let ev = field(rep, "evidence")
+    assert text(ev, "rule") == "translation.monoTone"
+    assert text(ev, "metric") == "sustainedToneDbfs"
+    assert text(ev, "comparison") == ">="
+    assert num(ev, "threshold") == -20.0
+    assert text(ev, "unit") == "RMS dBFS"
+    assert text(ev, "status") == "warn"
+    assert num(ev, "value") == num(peak, "rmsDbfs")
+    assert text(ev, "reason").contains("A sustained narrow peak")
+    assert text(ev, "check").contains("Compare the named frequency")
+    assert !ev.encode().contains("note")
+    let with_origin = ok(mono_tones(audio, 4000))
+    let op = item(field(with_origin, "peaks"), 0)
+    assert num(op, "fromFrame") >= 4000.0
+    assert num(op, "untilFrame") <= 52000.0
+    let s8 = sine_audio(8000, 8000, 1318.51, 0.25)
+    let r8 = ok(mono_tones(s8, 0))
+    assert num(r8, "windowFrames") == 512.0
+    assert num(r8, "spanFrames") == 1536.0
+    assert num(r8, "windows") == 30.0
+    assert list_len(field(r8, "peaks")) == 1
+    assert close(num(item(field(r8, "peaks"), 0), "rmsDbfs"), -15.05, 0.2)
+    let s192 = sine_audio(192000, 57600, 1318.51, 0.25)
+    let r192 = ok(mono_tones(s192, 0))
+    assert num(r192, "windowFrames") == 16384.0
+    assert num(r192, "spanFrames") == 40960.0
+    assert num(r192, "windows") == 6.0
+    assert list_len(field(r192, "peaks")) == 1
+}
+
+test "native-mono-tones-silence-short-antiphase-and-low-level" {
+    let sr = 48000u64
+    let silent = sine_audio(sr, 48000, 1000.0, 0.0)
+    let rs = ok(mono_tones(silent, 0))
+    assert list_len(field(rs, "peaks")) == 0
+    let sev = field(rs, "evidence")
+    assert text(sev, "status") == "unknown"
+    assert is_null(sev, "value")
+    let short = sine_audio(sr, 3000, 1000.0, 0.25)
+    let rshort = ok(mono_tones(short, 0))
+    assert list_len(field(rshort, "peaks")) == 0
+    assert num(rshort, "windows") == 0.0
+    assert text(field(rshort, "evidence"), "status") == "unknown"
+    let x = sine(sr, 48000, 1500.0, 0.25)
+    let neg: Vec<f32> = Vec.with_capacity(48000)
+    for i in 0..48000 { neg.push(-x[i]) }
+    let ranti = ok(mono_tones(stereo_audio(sr, x, neg), 0))
+    assert list_len(field(ranti, "peaks")) == 0
+    assert text(field(ranti, "evidence"), "status") == "unknown"
+    let quiet = sine_audio(sr, 48000, 1000.0, 0.001)
+    let rq = ok(mono_tones(quiet, 0))
+    assert list_len(field(rq, "peaks")) == 1
+    assert num(item(field(rq, "peaks"), 0), "rmsDbfs") < -60.0
+    assert text(field(rq, "evidence"), "status") == "pass"
+    let sub = sine_audio(sr, 48000, 55.0, 0.25)
+    let rb = ok(mono_tones(sub, 0))
+    assert list_len(field(rb, "peaks")) == 0
+}
+
+test "native-mono-tones-intermittent-and-errors" {
+    let sr = 48000u64
+    let samples = zeros(48000)
+    let burst = sine(sr, 2048, 1850.0, 0.25)
+    for i in 0..2048 { samples[i] = burst[i] }
+    let rep = ok(mono_tones(mono_audio(sr, samples), 0))
+    assert list_len(field(rep, "peaks")) == 0
+    let ev = field(rep, "evidence")
+    assert text(ev, "status") == "unknown"
+    assert is_null(ev, "value")
+    assert text(ev, "note").contains("near")
+    assert text(ev, "note").contains("Hz at")
+    assert text(ev, "note").contains("ms.")
+    let inc = field(rep, "intermittent")
+    assert !(inc is .Null)
+    assert num(inc, "rmsDbfs") != 0.0
+    let base = sine_audio(sr, 4800, 1000.0, 0.25)
+    assert err_text(mono_tones(sine_audio(7999, 4800, 1000.0, 0.25), 0)).contains("8–192 kHz")
+    assert err_text(mono_tones(sine_audio(192001, 4800, 1000.0, 0.25), 0)).contains("8–192 kHz")
+    let no_ch: wav.Audio = wav.Audio { rate: sr, channels: Vec.new<Vec<f32>>() }
+    assert err_text(mono_tones(no_ch, 0)).contains("at least one channel")
+    let unequal = stereo_audio(sr, sine(sr, 4800, 1000.0, 0.25), sine(sr, 4700, 1000.0, 0.25))
+    assert err_text(mono_tones(unequal, 0)).contains("equal length")
+    let bad: Vec<f32> = sine(sr, 4800, 1000.0, 0.25)
+    bad[5] = std.f32.NAN
+    assert err_text(mono_tones(mono_audio(sr, bad), 0)).contains("finite")
+    let ok_edge = ok(mono_tones(base, 0))
+    assert num(ok_edge, "sampleRate") == 48000.0
+}
+
+priv fn evidence_args0() -> std.json.Value {
+    j("{\"limiterId\":\"lim\",\"telemetry\":{},\"chain\":[],\"centroidRatio\":1}")
+}
+
+test "native-evidence-advisory-measurements-and-rules" {
+    let sr = 48000u64
+    let pre = sine_audio(sr, 48000, 1175.0, 0.08)
+    let post = sine_audio(sr, 48000, 1175.0, 0.24)
+    let ev = ok(evidence(pre, post, evidence_args0()))
+    assert flag(ev, "advisory") == true
+    assert text(ev, "interpretation") == "Advisory measurements of what mastering changed. Warnings ask for a listen; they do not reject the master or imply a loudness target."
+    let al = field(ev, "alignment")
+    assert num(al, "lagFrames") == 0.0
+    assert num(al, "maxLagFrames") == 576.0
+    assert num(al, "correlation") == 1.0
+    assert num(al, "zeroLagCorrelation") == 1.0
+    assert flag(al, "aligned") == true
+    let crest = field(ev, "crest")
+    assert num(crest, "premasterDb") == 3.01
+    assert num(crest, "masterDb") == 3.01
+    assert num(crest, "lossDb") == 0.0
+    let tr = field(ev, "transients")
+    assert num(tr, "candidates") == 10.0
+    assert list_len(field(tr, "windows")) == 8
+    assert num(tr, "medianLossDb") == 0.0
+    assert num(tr, "maxLossDb") == 0.0
+    assert num(tr, "windowMs") == 100.0
+    let mt = field(ev, "monoTones")
+    assert text(mt, "method") == MONO_TONE_METHOD
+    let pre_rep = ok(mono_tones(pre, 0))
+    let post_rep = ok(mono_tones(post, 0))
+    assert field(mt, "premaster").encode() == pre_rep.encode()
+    assert field(mt, "master").encode() == post_rep.encode()
+    let pre_ev = field(pre_rep, "evidence")
+    let post_ev = field(post_rep, "evidence")
+    assert text(pre_ev, "status") == "pass"
+    assert text(post_ev, "status") == "warn"
+    let matched = field(mt, "matched")
+    assert text(matched, "method") == "Same frequency and time window in both taps, normalized by whole-signal programme RMS (programme gain), so a uniform level change cancels."
+    let master_peak = item(field(post_rep, "peaks"), 0)
+    assert num(matched, "hz") == num(master_peak, "hz")
+    assert num(matched, "atMs") == num(master_peak, "atMs")
+    assert close(num(matched, "masterDbfs"), num(master_peak, "rmsDbfs"), 0.001)
+    assert close(num(matched, "premasterDbfs"), num(item(field(pre_rep, "peaks"), 0), "rmsDbfs"), 0.05)
+    assert close(num(matched, "programmeGainDb"), 9.54, 0.05)
+    assert close(num(matched, "toneDeltaDb"), 9.54, 0.1)
+    assert close(num(matched, "matchedDeltaDb"), 0.0, 0.1)
+    assert is_null(ev, "gainReduction")
+    let evs = field(ev, "evidence")
+    assert list_len(evs) == 6
+    assert text(item(evs, 0), "rule") == "master.peakGainReduction"
+    assert text(item(evs, 0), "status") == "unknown"
+    assert is_null(item(evs, 0), "value")
+    assert num(item(evs, 0), "threshold") == 6.0
+    assert text(item(evs, 0), "comparison") == ">"
+    assert text(item(evs, 0), "unit") == "dB"
+    assert text(item(evs, 0), "device") == "lim"
+    assert text(item(evs, 0), "reason").contains("limiter's largest block gain reduction")
+    assert text(item(evs, 1), "rule") == "master.sustainedLimiting"
+    assert text(item(evs, 1), "status") == "unknown"
+    assert text(item(evs, 1), "note") == "mean gain reduction unknown dB; requires >= 2 dB"
+    assert text(item(evs, 1), "device") == "lim"
+    assert text(item(evs, 2), "rule") == "master.crestLoss"
+    assert text(item(evs, 2), "status") == "pass"
+    assert num(item(evs, 2), "value") == 0.0
+    assert num(item(evs, 2), "threshold") == 3.0
+    assert text(item(evs, 2), "comparison") == ">="
+    assert text(item(evs, 3), "rule") == "master.transientLoss"
+    assert text(item(evs, 3), "status") == "pass"
+    assert num(item(evs, 3), "threshold") == 2.0
+    assert text(item(evs, 4), "rule") == "master.tonalShift"
+    assert text(item(evs, 4), "status") == "pass"
+    assert num(item(evs, 4), "value") == 0.0
+    assert text(item(evs, 4), "comparison") == "|x|>="
+    assert num(item(evs, 4), "threshold") == 0.1
+    let tone_ev = item(evs, 5)
+    assert text(tone_ev, "rule") == "translation.monoTone"
+    assert text(tone_ev, "status") == "warn"
+    assert text(tone_ev, "unit") == "RMS dBFS"
+    assert num(tone_ev, "threshold") == -20.0
+    assert close(num(tone_ev, "value"), -15.41, 0.1)
+    let note = text(tone_ev, "note")
+    assert note.contains("Advisory context:")
+    assert note.contains("Hz at")
+    assert note.contains("matched tone change 0 dB relative to programme RMS.")
+    let warns = field(ev, "warnings")
+    assert list_len(warns) == 1
+    let w0 = (item(warns, 0)).as_str() ?? ""
+    assert w0.starts_with("[context] Advisory: A sustained narrow peak")
+    assert w0.contains("Near ")
+    assert w0.contains("Hz at ")
+    assert w0.contains("ms. Matched same-frequency/time change 0 dB relative to programme RMS")
+    assert w0.contains("programme gain 9.54 dB).")
+    let rules = field(ev, "rules")
+    assert list_len(rules) == 7
+    assert text(item(rules, 0), "id") == "master.peakGainReduction"
+    assert text(item(rules, 1), "id") == "master.sustainedLimiting"
+    assert text(item(rules, 2), "id") == "master.sustainedCompression"
+    assert text(item(rules, 3), "id") == "master.crestLoss"
+    assert text(item(rules, 4), "id") == "master.transientLoss"
+    assert text(item(rules, 5), "id") == "master.tonalShift"
+    assert text(item(rules, 6), "id") == "translation.monoTone"
+    assert num(item(rules, 1), "minimumMeanDb") == 2.0
+    assert num(item(rules, 2), "minimumMeanDb") == 3.0
+    assert num(item(rules, 6), "minimumProminenceDb") == 12.0
+    assert list_len(field(item(rules, 6), "tools")) == 4
+    assert text(item(rules, 6), "check").contains("Compare the named frequency")
+    assert !rules.encode().contains("condition")
+}
+
+test "native-evidence-telemetry-chain-centroid-and-lag" {
+    let sr = 48000u64
+    let pre_samples = sine(sr, 48000, 1175.0, 0.08)
+    let pre = mono_audio(sr, pre_samples)
+    let post = mono_audio(sr, shifted(sine(sr, 48000, 1175.0, 0.24), 40))
+    let args = j("{\"limiterId\":\"lim\",\"telemetry\":{\"lim\":{\"type\":\"stock.limiter\",\"blocks\":10,\"activeBlocks\":8,\"activeShare\":0.8,\"max\":{\"gainReductionDb\":7},\"mean\":{\"gainReductionDb\":2.5}},\"comp\":{\"type\":\"stock.compressor\",\"blocks\":5,\"activeShare\":0.6,\"max\":{\"gainReductionDb\":4},\"mean\":{\"gainReductionDb\":1}}},\"chain\":[{\"id\":\"comp\",\"type\":\"stock.compressor\"},{\"id\":\"eq\",\"type\":\"stock.eq\"}],\"centroidRatio\":1.2}")
+    let ev = ok(evidence(pre, post, args))
+    let al = field(ev, "alignment")
+    assert num(al, "lagFrames") == 40.0
+    assert flag(al, "aligned") == false
+    let gr = field(ev, "gainReduction")
+    assert num(gr, "maxDb") == 7.0
+    assert num(gr, "meanDb") == 2.5
+    assert num(gr, "activeShare") == 0.8
+    assert num(gr, "blocks") == 10.0
+    assert text(gr, "activeRule") == "block counts as active above 0.1 dB of reduction"
+    let evs = field(ev, "evidence")
+    assert list_len(evs) == 7
+    assert text(item(evs, 0), "status") == "warn"
+    assert num(item(evs, 0), "value") == 7.0
+    assert text(item(evs, 1), "status") == "warn"
+    assert num(item(evs, 1), "value") == 0.8
+    assert text(item(evs, 1), "note") == "mean gain reduction 2.5 dB; requires >= 2 dB"
+    assert text(item(evs, 2), "rule") == "master.sustainedCompression"
+    assert text(item(evs, 2), "status") == "pass"
+    assert num(item(evs, 2), "value") == 0.6
+    assert text(item(evs, 2), "note") == "mean gain reduction 1 dB; requires >= 3 dB"
+    assert text(item(evs, 2), "device") == "comp"
+    assert text(item(evs, 3), "rule") == "master.crestLoss"
+    assert text(item(evs, 4), "rule") == "master.transientLoss"
+    assert text(item(evs, 4), "status") == "pass"
+    assert num(item(evs, 4), "value") == 0.0
+    assert text(item(evs, 5), "rule") == "master.tonalShift"
+    assert text(item(evs, 5), "status") == "warn"
+    assert num(item(evs, 5), "value") == 0.2
+    assert text(item(evs, 6), "rule") == "translation.monoTone"
+    let tr = field(ev, "transients")
+    assert num(tr, "medianLossDb") == 0.0
+    assert num(tr, "maxLossDb") == 0.0
+    let mt = field(ev, "monoTones")
+    assert close(num(field(mt, "matched"), "matchedDeltaDb"), 0.0, 0.1)
+    let warns = field(ev, "warnings")
+    assert list_len(warns) == 5
+    let w0 = (item(warns, 0)).as_str() ?? ""
+    let w1 = (item(warns, 1)).as_str() ?? ""
+    let w2 = (item(warns, 2)).as_str() ?? ""
+    let w3 = (item(warns, 3)).as_str() ?? ""
+    let w4 = (item(warns, 4)).as_str() ?? ""
+    assert w0.starts_with("[lim] The limiter's largest block gain reduction is high")
+    assert w0.contains("(gainReduction.maxDb = 7 dB; rule gainReduction.maxDb > 6)")
+    assert w1.starts_with("[lim] The limiter reduces gain")
+    assert w1.contains("(gainReduction.activeShare = 0.8 share; rule gainReduction.activeShare >= 0.5)")
+    assert w2.starts_with("Spectral centroid moved")
+    assert w2.contains("(centroid.ratio - 1 = 0.2 ratio; rule centroid.ratio - 1 |x|>= 0.1)")
+    assert w3.starts_with("[context] Advisory: A sustained narrow peak")
+    assert w4 == "Premaster and master differ by 40 frames at the loudest peak; transient windows were compared at that lag."
+}
+
+test "native-evidence-picks-master-frequency-and-silent-premaster" {
+    let sr = 48000u64
+    let pre_l = sine(sr, 48000, 1175.0, 0.05)
+    let pre_r = sine(sr, 48000, 1318.0, 0.1)
+    let pre_s = sine(sr, 48000, 300.0, 0.1)
+    let pre_mix: Vec<f32> = Vec.with_capacity(48000)
+    for i in 0..48000 { pre_mix.push(pre_l[i] + pre_r[i] + pre_s[i]) }
+    let post_l = sine(sr, 48000, 1175.0, 0.25)
+    let post_r = sine(sr, 48000, 1318.0, 0.1)
+    let post_s = sine(sr, 48000, 300.0, 0.1)
+    let post_mix: Vec<f32> = Vec.with_capacity(48000)
+    for i in 0..48000 { post_mix.push(post_l[i] + post_r[i] + post_s[i]) }
+    let ev = ok(evidence(mono_audio(sr, pre_mix), mono_audio(sr, post_mix), evidence_args0()))
+    let mt = field(ev, "monoTones")
+    let pre_peak = item(field(field(mt, "premaster"), "peaks"), 0)
+    let post_peak = item(field(field(mt, "master"), "peaks"), 0)
+    assert close(num(pre_peak, "hz"), 1318.0, 12.0)
+    assert close(num(post_peak, "hz"), 1175.0, 12.0)
+    let tone_ev = item(field(ev, "evidence"), 5)
+    assert text(tone_ev, "status") == "warn"
+    assert num(field(mt, "matched"), "matchedDeltaDb") > 5.0
+    assert text(tone_ev, "note").contains("Hz at")
+    assert text(tone_ev, "note").contains("matched tone change")
+    let warns = field(ev, "warnings")
+    assert list_len(warns) == 1
+    assert ((item(warns, 0)).as_str() ?? "").contains("Matched same-frequency/time change")
+    let silent_pre = mono_audio(sr, zeros(48000))
+    let post_only = mono_audio(sr, sine(sr, 48000, 1175.0, 0.24))
+    let ev2 = ok(evidence(silent_pre, post_only, std.json.Value.Null))
+    let al2 = field(ev2, "alignment")
+    assert is_null(al2, "lagFrames")
+    assert is_null(al2, "aligned")
+    let crest2 = field(ev2, "crest")
+    assert is_null(crest2, "premasterDb")
+    assert num(crest2, "masterDb") == 3.01
+    assert is_null(crest2, "lossDb")
+    let tr2 = field(ev2, "transients")
+    assert num(tr2, "candidates") == 0.0
+    assert list_len(field(tr2, "windows")) == 0
+    assert is_null(tr2, "medianLossDb")
+    assert is_null(field(ev2, "monoTones"), "matched")
+    let tone_ev2 = item(field(ev2, "evidence"), 5)
+    assert text(tone_ev2, "status") == "warn"
+    assert is_null(tone_ev2, "note")
+    let warns2 = field(ev2, "warnings")
+    assert list_len(warns2) == 1
+    assert ((item(warns2, 0)).as_str() ?? "").contains("comparison unavailable")
+    assert is_null(ev2, "gainReduction")
+}
+
+test "native-evidence-matching-lag-keeps-intermittent-context" {
+    let sr = 48000u64
+    let pre: Vec<f32> = sine(sr, 48000, 1200.0, 0.08)
+    let burst = sine(sr, 4800, 2200.0, 0.24)
+    for i in 0..4800 { pre[10000 + i] = pre[10000 + i] + burst[i] }
+    for i in 0..512 { pre[i] = 0.0f32 }
+    for i in 47488..48000 { pre[i] = 0.0f32 }
+    let post: Vec<f32> = zeros(48000)
+    for i in 0..(48000u64 - 310u64) { post[i + 310] = pre[i] }
+    let ev = ok(evidence(mono_audio(sr, pre), mono_audio(sr, post), evidence_args0()))
+    assert num(field(ev, "alignment"), "lagFrames") == 310.0
+    let mt = field(ev, "monoTones")
+    assert close(num(field(mt, "matched"), "matchedDeltaDb"), 0.0, 0.2)
+    let tone_ev = item(field(ev, "evidence"), 5)
+    let note = text(tone_ev, "note")
+    assert note.contains("Intermittent")
+    assert note.contains("matched tone change")
+}
+
+test "native-evidence-argument-errors" {
+    let sr = 48000u64
+    let a = sine_audio(sr, 4800, 1000.0, 0.1)
+    assert err_text(evidence(a, a, j("{\"bogus\":1}"))).contains("Unknown evidence option")
+    assert err_text(evidence(a, a, j("{\"limiterId\":5}"))).contains("limiterId must be a string")
+    assert err_text(evidence(a, a, j("{\"telemetry\":[]}"))).contains("telemetry must be an object")
+    assert err_text(evidence(a, a, j("{\"chain\":\"x\"}"))).contains("chain must be an array")
+    assert err_text(evidence(a, a, j("{\"chain\":[{\"id\":\"a\"}]}"))).contains("chain[0].type")
+    assert err_text(evidence(a, a, j("{\"chain\":[{\"type\":\"stock.compressor\"}]}"))).contains("chain[0].id")
+    assert err_text(evidence(a, a, j("{\"centroidRatio\":\"x\"}"))).contains("centroidRatio")
+    assert err_text(evidence(a, a, j("[1]"))).contains("options must be an object")
+    assert err_text(evidence(a, a, j("{\"limiterId\":\"lim\",\"telemetry\":{\"lim\":{\"blocks\":1,\"max\":\"x\"}}}"))).contains("telemetry.lim.max must be an object")
+    assert err_text(evidence(a, a, j("{\"limiterId\":\"lim\",\"telemetry\":{\"lim\":{\"blocks\":1,\"max\":{\"gainReductionDb\":\"x\"}}}}"))).contains("telemetry.lim.max.gainReductionDb must be a finite number")
+    assert err_text(evidence(a, a, j("{\"limiterId\":\"lim\",\"telemetry\":{\"lim\":{\"blocks\":\"x\"}}}"))).contains("telemetry.lim.blocks must be a finite number")
+    assert err_text(evidence(a, sine_audio(44100, 4800, 1000.0, 0.1), evidence_args0())).contains("matching sample rates")
+    let low = sine_audio(4000, 4800, 1000.0, 0.1)
+    assert err_text(evidence(low, low, evidence_args0())).contains("8–192 kHz")
+    let stereo = stereo_audio(sr, sine(sr, 4800, 1000.0, 0.1), sine(sr, 4800, 1000.0, 0.1))
+    assert err_text(evidence(a, stereo, evidence_args0())).contains("matching channel counts")
+    let ok_null = ok(evidence(a, a, std.json.Value.Null))
+    assert flag(ok_null, "advisory") == true
+}
+
+test "native-mono-tones-masked-peak" {
+    let sr = 48000u64
+    let samples: Vec<f32> = Vec.with_capacity(48000)
+    let state: u64 = 12345u64
+    for i in 0..48000u64 {
+        state = (state * 1103515245u64 + 12345u64) % 2147483648u64
+        let u = state.to_f64() / 2147483648.0
+        samples.push(((u * 2.0 - 1.0) * 4.0).to_f32())
+    }
+    let rep = ok(mono_tones(mono_audio(sr, samples), 0))
+    assert list_len(field(rep, "peaks")) == 0
+    let ev = field(rep, "evidence")
+    assert text(ev, "status") == "unknown"
+    assert text(ev, "note").contains("Loud peak below the local prominence threshold")
+    let masked = field(rep, "maskedPeak")
+    assert !(masked is .Null)
+    assert (field(rep, "intermittent")) is .Null
+    assert list_len(field(rep, "peaks")) == 0
+}
+
+test "native-evidence-empty-limiter-and-zero-blocks" {
+    let sr = 48000u64
+    let pre = sine_audio(sr, 48000, 1000.0, 0.08)
+    let post = sine_audio(sr, 48000, 1000.0, 0.24)
+    let args = j("{\"telemetry\":{\"\":{\"blocks\":10,\"activeShare\":0.9,\"max\":{\"gainReductionDb\":7},\"mean\":{\"gainReductionDb\":2.5}}}}")
+    let ev = ok(evidence(pre, post, args))
+    let evs = field(ev, "evidence")
+    assert text(item(evs, 0), "device") == ""
+    assert text(item(evs, 0), "status") == "warn"
+    assert text(item(evs, 1), "status") == "warn"
+    let warns = field(ev, "warnings")
+    let w0 = (item(warns, 0)).as_str() ?? ""
+    assert w0.starts_with("The limiter's largest block gain reduction is high")
+    assert !w0.starts_with("[]")
+    let zero_args = j("{\"limiterId\":\"lim\",\"telemetry\":{\"lim\":{\"blocks\":0,\"activeShare\":0.9,\"max\":{\"gainReductionDb\":7},\"mean\":{\"gainReductionDb\":2.5}}}}")
+    let ev2 = ok(evidence(pre, post, zero_args))
+    let evs2 = field(ev2, "evidence")
+    assert text(item(evs2, 1), "status") == "unknown"
+    assert text(item(evs2, 1), "note") == "mean gain reduction 2.5 dB; requires >= 2 dB"
+    let gr = field(ev2, "gainReduction")
+    assert num(gr, "maxDb") == 7.0
+    assert num(gr, "blocks") == 0.0
+    assert num(gr, "activeShare") == 0.9
+    assert num(gr, "meanDb") == 2.5
+}

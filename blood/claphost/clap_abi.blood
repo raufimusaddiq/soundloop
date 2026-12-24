@@ -1,0 +1,487 @@
+namespace claphost
+
+pub const CLAP_VERSION_MAJOR: u32 = 1u32
+pub const CLAP_VERSION_MINOR: u32 = 2u32
+pub const CLAP_VERSION_REVISION: u32 = 6u32
+pub const CLAP_NAME_SIZE: u64 = 256u64
+pub const MAX_STATE: u64 = 64u64 * 1024u64 * 1024u64
+pub const STATE_INLINE_MAX: u64 = 256u64 * 1024u64
+pub const MAX_STATE_B64: u64 = 4u64 * ((STATE_INLINE_MAX + 2u64) / 3u64)
+pub const MAX_LINE: u64 = MAX_STATE_B64 + 64u64 * 1024u64
+pub const MAX_PENDING_OFFS: u64 = 4096u64
+pub const MAX_REQUEST_EVENTS: u64 = 1024u64
+pub const MAX_EVENTS: u64 = MAX_PENDING_OFFS + 2u64 * MAX_REQUEST_EVENTS
+pub const MAX_FRAMES_CAP: u64 = 65536u64
+pub const MAX_IN_BUSES: u64 = 2u64
+pub const MAX_OUT_BUSES: u64 = 8u64
+pub const MAX_NOTE_DURATION_SECONDS: f64 = 600.0f64
+pub const MAX_PORTS: u64 = 32u64
+pub const MAX_PARAMS: u64 = 4096u64
+pub const MAX_PLUGINS: u64 = 256u64
+pub const MAX_FEATURES: u64 = 64u64
+pub const MAX_DESC_STR: u64 = 4096u64
+
+@derive(Copy)
+@repr(C)
+pub struct EvList {
+    pub iface: ClapInputEvents
+    pub evs: u64
+    pub count: u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct OutList {
+    pub iface: ClapOutputEvents
+    pub count: u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapMemStream {
+    pub buf: u64
+    pub len: u64
+    pub pos: u64
+    pub cap: u64
+    pub err: u32
+    pub too_big: u32
+}
+
+pub const CLAP_PATH_SIZE: u64 = 1024u64
+pub const CLAP_CORE_EVENT_SPACE_ID: u16 = 0u16
+pub const CLAP_INVALID_ID: u32 = 0xffff_ffffu32
+pub const CLAP_BEATTIME_FACTOR: i64 = 2147483648i64
+pub const CLAP_SECTIME_FACTOR: i64 = 2147483648i64
+pub const CLAP_PLUGIN_FACTORY_ID: str = "clap.plugin-factory"
+pub const CLAP_PRESET_DISCOVERY_FACTORY_ID: str = "clap.preset-discovery-factory/2"
+pub const CLAP_EXT_PARAMS: str = "clap.params"
+pub const CLAP_EXT_STATE: str = "clap.state"
+pub const CLAP_EXT_LATENCY: str = "clap.latency"
+pub const CLAP_EXT_AUDIO_PORTS: str = "clap.audio-ports"
+pub const CLAP_EXT_NOTE_PORTS: str = "clap.note-ports"
+pub const CLAP_EXT_TAIL: str = "clap.tail"
+pub const CLAP_EXT_GUI: str = "clap.gui"
+pub const CLAP_EXT_PRESET_LOAD: str = "clap.preset-load/2"
+pub const CLAP_FEATURE_INSTRUMENT: str = "instrument"
+pub const CLAP_FEATURE_AUDIO_EFFECT: str = "audio-effect"
+pub const CLAP_FEATURE_UTILITY: str = "utility"
+pub const CLAP_FEATURE_SYNTHESIZER: str = "synthesizer"
+pub const CLAP_AUDIO_PORT_IS_MAIN: u32 = 1u32
+pub const CLAP_PARAM_IS_STEPPED: u32 = 1u32
+pub const CLAP_PARAM_IS_HIDDEN: u32 = 4u32
+pub const CLAP_PARAM_IS_READONLY: u32 = 8u32
+pub const CLAP_PARAM_IS_AUTOMATABLE: u32 = 32u32
+pub const CLAP_NOTE_DIALECT_CLAP: u32 = 1u32
+pub const CLAP_NOTE_DIALECT_MIDI: u32 = 2u32
+pub const CLAP_EVENT_NOTE_ON: u16 = 0u16
+pub const CLAP_EVENT_NOTE_OFF: u16 = 1u16
+pub const CLAP_EVENT_NOTE_CHOKE: u16 = 2u16
+pub const CLAP_EVENT_NOTE_END: u16 = 3u16
+pub const CLAP_EVENT_NOTE_EXPRESSION: u16 = 4u16
+pub const CLAP_EVENT_PARAM_VALUE: u16 = 5u16
+pub const CLAP_EVENT_PARAM_MOD: u16 = 6u16
+pub const CLAP_EVENT_TRANSPORT: u16 = 9u16
+pub const CLAP_EVENT_MIDI: u16 = 10u16
+pub const CLAP_NOTE_EXPRESSION_VOLUME: i32 = 0i32
+pub const CLAP_NOTE_EXPRESSION_PAN: i32 = 1i32
+pub const CLAP_NOTE_EXPRESSION_TUNING: i32 = 2i32
+pub const CLAP_NOTE_EXPRESSION_BRIGHTNESS: i32 = 5i32
+pub const CLAP_NOTE_EXPRESSION_PRESSURE: i32 = 6i32
+pub const CLAP_TRANSPORT_HAS_TEMPO: u32 = 1u32
+pub const CLAP_TRANSPORT_HAS_BEATS_TIMELINE: u32 = 2u32
+pub const CLAP_TRANSPORT_HAS_SECONDS_TIMELINE: u32 = 4u32
+pub const CLAP_TRANSPORT_HAS_TIME_SIGNATURE: u32 = 8u32
+pub const CLAP_TRANSPORT_IS_PLAYING: u32 = 16u32
+pub const CLAP_PROCESS_ERROR: i32 = 0i32
+pub const CLAP_PROCESS_CONTINUE: i32 = 1i32
+pub const CLAP_PRESET_DISCOVERY_LOCATION_FILE: u32 = 0u32
+pub const CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN: u32 = 1u32
+pub const CLAP_PRESET_DISCOVERY_IS_FACTORY_CONTENT: u32 = 1u32
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct ClapVersion {
+    pub major: u32
+    pub minor: u32
+    pub revision: u32
+}
+
+pub fn ClapVersion.init() -> ClapVersion {
+    ClapVersion { major: CLAP_VERSION_MAJOR, minor: CLAP_VERSION_MINOR, revision: CLAP_VERSION_REVISION }
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapEventHeader {
+    pub size: u32
+    pub time: u32
+    pub space_id: u16
+    pub kind: u16
+    pub flags: u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapEventNote {
+    pub header: ClapEventHeader
+    pub note_id: i32
+    pub port_index: i16
+    pub channel: i16
+    pub key: i16
+    pub velocity: f64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapEventNoteExpression {
+    pub header: ClapEventHeader
+    pub expression_id: i32
+    pub note_id: i32
+    pub port_index: i16
+    pub channel: i16
+    pub key: i16
+    pub value: f64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapEventParamValue {
+    pub header: ClapEventHeader
+    pub param_id: u32
+    pub cookie: u64
+    pub note_id: i32
+    pub port_index: i16
+    pub channel: i16
+    pub key: i16
+    pub value: f64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapEventMidi {
+    pub header: ClapEventHeader
+    pub port_index: u16
+    pub data: [u8; 3]
+}
+
+@derive(Copy)
+@repr(C, union)
+pub struct ClapEvent {
+    pub hdr: ClapEventHeader
+    pub note: ClapEventNote
+    pub param: ClapEventParamValue
+    pub midi: ClapEventMidi
+    pub expr: ClapEventNoteExpression
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapEventTransport {
+    pub header: ClapEventHeader
+    pub flags: u32
+    pub song_pos_beats: i64
+    pub song_pos_seconds: i64
+    pub tempo: f64
+    pub tempo_inc: f64
+    pub loop_start_beats: i64
+    pub loop_end_beats: i64
+    pub loop_start_seconds: i64
+    pub loop_end_seconds: i64
+    pub bar_start: i64
+    pub bar_number: i32
+    pub tsig_num: u16
+    pub tsig_denom: u16
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapInputEvents {
+    pub ctx: u64
+    pub size: u64
+    pub get: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapOutputEvents {
+    pub ctx: u64
+    pub try_push: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapAudioBuffer {
+    pub data32: u64
+    pub data64: u64
+    pub channel_count: u32
+    pub latency: u32
+    pub constant_mask: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapProcess {
+    pub steady_time: i64
+    pub frames_count: u32
+    pub transport: u64
+    pub audio_inputs: u64
+    pub audio_outputs: u64
+    pub audio_inputs_count: u32
+    pub audio_outputs_count: u32
+    pub in_events: u64
+    pub out_events: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPluginEntry {
+    pub clap_version: ClapVersion
+    pub init: u64
+    pub deinit: u64
+    pub get_factory: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPluginDescriptor {
+    pub clap_version: ClapVersion
+    pub id: u64
+    pub name: u64
+    pub vendor: u64
+    pub url: u64
+    pub manual_url: u64
+    pub support_url: u64
+    pub version: u64
+    pub description: u64
+    pub features: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPlugin {
+    pub desc: u64
+    pub plugin_data: u64
+    pub init: u64
+    pub destroy: u64
+    pub activate: u64
+    pub deactivate: u64
+    pub start_processing: u64
+    pub stop_processing: u64
+    pub reset: u64
+    pub process: u64
+    pub get_extension: u64
+    pub on_main_thread: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapHost {
+    pub clap_version: ClapVersion
+    pub host_data: u64
+    pub name: u64
+    pub vendor: u64
+    pub url: u64
+    pub version: u64
+    pub get_extension: u64
+    pub request_restart: u64
+    pub request_process: u64
+    pub request_callback: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPluginFactory {
+    pub get_plugin_count: u64
+    pub get_plugin_descriptor: u64
+    pub create_plugin: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapParamInfo {
+    pub id: u32
+    pub flags: u32
+    pub cookie: u64
+    pub name: [u8; 256]
+    pub module: [u8; 1024]
+    pub min_value: f64
+    pub max_value: f64
+    pub default_value: f64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPluginParams {
+    pub count: u64
+    pub get_info: u64
+    pub get_value: u64
+    pub value_to_text: u64
+    pub text_to_value: u64
+    pub flush: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapIStream {
+    pub ctx: u64
+    pub read: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapOStream {
+    pub ctx: u64
+    pub write: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPluginState {
+    pub save: u64
+    pub load: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPluginLatency {
+    pub get: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPluginTail {
+    pub get: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapAudioPortInfo {
+    pub id: u32
+    pub name: [u8; 256]
+    pub flags: u32
+    pub channel_count: u32
+    pub port_type: u64
+    pub in_place_pair: u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPluginAudioPorts {
+    pub count: u64
+    pub get: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapNotePortInfo {
+    pub id: u32
+    pub supported_dialects: u32
+    pub preferred_dialect: u32
+    pub name: [u8; 256]
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPluginNotePorts {
+    pub count: u64
+    pub get: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPluginPresetLoad {
+    pub from_location: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPresetDiscoveryFiletype {
+    pub name: u64,
+    pub description: u64,
+    pub file_extension: u64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPresetDiscoveryLocation {
+    pub flags: u32,
+    pub pad: u32,
+    pub name: u64,
+    pub kind: u32,
+    pub pad2: u32,
+    pub location: u64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPresetDiscoverySoundpack {
+    pub flags: u32,
+    pub pad: u32,
+    pub id: u64,
+    pub name: u64,
+    pub description: u64,
+    pub homepage_url: u64,
+    pub vendor: u64,
+    pub image_path: u64,
+    pub release_timestamp: u64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPresetDiscoveryProviderDescriptor {
+    pub clap_version: ClapVersion,
+    pub pad: u32,
+    pub id: u64,
+    pub name: u64,
+    pub vendor: u64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPresetDiscoveryIndexer {
+    pub clap_version: ClapVersion,
+    pub name: u64,
+    pub vendor: u64,
+    pub url: u64,
+    pub version: u64,
+    pub indexer_data: u64,
+    pub declare_filetype: u64,
+    pub declare_location: u64,
+    pub declare_soundpack: u64,
+    pub get_extension: u64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPresetDiscoveryMetadataReceiver {
+    pub receiver_data: u64,
+    pub on_error: u64,
+    pub begin_preset: u64,
+    pub add_plugin_id: u64,
+    pub set_soundpack_id: u64,
+    pub set_flags: u64,
+    pub add_creator: u64,
+    pub set_description: u64,
+    pub set_timestamps: u64,
+    pub add_feature: u64,
+    pub add_extra_info: u64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPresetDiscoveryFactory {
+    pub count: u64,
+    pub get_descriptor: u64,
+    pub create: u64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ClapPresetDiscoveryProvider {
+    pub desc: u64,
+    pub provider_data: u64,
+    pub init: u64,
+    pub destroy: u64,
+    pub get_metadata: u64,
+    pub get_extension: u64,
+}

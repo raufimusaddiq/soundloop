@@ -1,0 +1,301 @@
+namespace dspvm
+
+pub const MAX_SOURCE_BYTES: u64 = 32768
+pub const MAX_MEMORY_BYTES: u64 = 16777216
+pub const MAX_VOICES: u64 = 32
+pub const MAX_REPEAT: u64 = 64
+pub const MAX_EVENTS: u64 = 512
+pub const MAX_CODE_OPS: u64 = 250000
+pub const MAX_SAMPLE_OPS: u64 = 50000
+pub const MAX_DEPTH: u64 = 128
+pub const MAX_STACK: u64 = 256
+pub const MAX_LOCALS: u64 = 256
+pub const MAX_TABLE_SAMPLES: u64 = 2097152
+pub const MAX_TABLE_FRAMES: u64 = 1024
+pub const MAX_INLINE_SAMPLES: u64 = 8192
+pub const TABLE_FRAME_SAMPLES: u64 = 2048
+pub const DEFAULT_SAMPLE_RATE: f64 = 48000.0
+pub const DEFAULT_POLYPHONY: u64 = 8
+pub const PARAMS_OFFSET: u64 = 65600
+pub const VOICE_HEADER: u64 = 192
+pub const MAX_BLOCK: u64 = 1024
+
+pub const CTX_SR: u64 = 0
+pub const CTX_BPM: u64 = 1
+pub const CTX_SIDECHAIN_L: u64 = 2
+pub const CTX_SIDECHAIN_R: u64 = 3
+
+pub const MATH_SIN: u64 = 0
+pub const MATH_COS: u64 = 1
+pub const MATH_TAN: u64 = 2
+pub const MATH_TANH: u64 = 3
+pub const MATH_EXP: u64 = 4
+pub const MATH_LOG: u64 = 5
+pub const MATH_POW: u64 = 6
+pub const MATH_SQRT: u64 = 7
+pub const MATH_ABS: u64 = 8
+pub const MATH_SIGN: u64 = 9
+pub const MATH_FLOOR: u64 = 10
+pub const MATH_CEIL: u64 = 11
+pub const MATH_ROUND: u64 = 12
+pub const MATH_MIN: u64 = 13
+pub const MATH_MAX: u64 = 14
+
+pub const BUILTIN_FRACT: u64 = 0
+pub const BUILTIN_CLAMP: u64 = 1
+pub const BUILTIN_SAW: u64 = 2
+pub const BUILTIN_SQUARE: u64 = 3
+pub const BUILTIN_TRI: u64 = 4
+pub const BUILTIN_NOISE: u64 = 5
+pub const BUILTIN_WHITE_NOISE: u64 = 6
+pub const BUILTIN_ADSR: u64 = 7
+pub const BUILTIN_EXP_ADSR: u64 = 8
+pub const BUILTIN_PINK_NOISE: u64 = 9
+pub const BUILTIN_READ_DELAY: u64 = 10
+pub const BUILTIN_WRITE_DELAY: u64 = 11
+pub const BUILTIN_READ_TABLE: u64 = 12
+pub const BUILTIN_READ_TABLE_2D: u64 = 13
+
+pub const VF_FREQ: u64 = 0
+pub const VF_PITCH: u64 = 1
+pub const VF_BEND_CENTS: u64 = 2
+pub const VF_EXPRESSION: u64 = 3
+pub const VF_GATE: u64 = 4
+pub const VF_VEL: u64 = 5
+pub const VF_AGE: u64 = 6
+pub const VF_DURATION: u64 = 7
+pub const VF_RELEASE_AGE: u64 = 8
+pub const VF_VOICE_ID: u64 = 9
+pub const VF_SR: u64 = 10
+pub const VF_BPM: u64 = 11
+pub const VF_BEND: u64 = 12
+pub const VF_EXPR: u64 = 13
+pub const VF_MOD: u64 = 14
+pub const VF_PRESSURE: u64 = 15
+pub const VF_BRIGHT: u64 = 16
+pub const VF_SUSTAIN: u64 = 17
+pub const VF_LEGATO: u64 = 18
+pub const VF_PAN: u64 = 19
+
+pub const EVENT_NOTE: u64 = 0
+pub const EVENT_CC: u64 = 1
+pub const EVENT_PITCH_BEND: u64 = 2
+pub const EVENT_NOTE_EXPRESSION: u64 = 3
+
+pub const EXPR_TUNING: u64 = 0
+pub const EXPR_PAN: u64 = 1
+pub const EXPR_PRESSURE: u64 = 2
+pub const EXPR_BRIGHTNESS: u64 = 3
+
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    Parse,
+    Unsupported,
+    Limit,
+    Runtime,
+    Invalid,
+}
+
+pub struct Error {
+    pub kind: ErrorKind,
+    pub line: u64,
+    pub col: u64,
+    pub message: str,
+}
+
+pub fn ErrorKind.name(k: ErrorKind) -> str {
+    match k {
+        .Parse => "parse",
+        .Unsupported => "unsupported",
+        .Limit => "limit",
+        .Runtime => "runtime",
+        .Invalid => "invalid",
+    }
+}
+
+pub fn Error.text(e: Error) -> str {
+    "${ErrorKind.name(e.kind)} at ${e.line}:${e.col}: ${e.message}"
+}
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Effect,
+    Instrument,
+}
+
+pub struct ParamSpec {
+    pub name: str,
+    pub default_value: f64,
+    pub min: f64,
+    pub max: f64,
+    pub unit: str,
+}
+
+pub struct StateSpec {
+    pub name: str,
+    pub initial: f64,
+}
+
+pub struct StateArray {
+    pub name: str,
+    pub base: u64,
+    pub len: u64,
+}
+
+pub struct DelaySpec {
+    pub name: str,
+    pub max_samples: u64,
+}
+
+@derive(Copy, Eq)
+pub enum TableKind {
+    Inline,
+    Builtin,
+    Asset,
+    Slot,
+}
+
+pub struct TableSpec {
+    pub name: str,
+    pub frames: u64,
+    pub length: u64,
+    pub data: Vec<f64>,
+    pub kind: TableKind,
+    pub ref_text: str,
+}
+
+pub struct ParamEvent {
+    pub offset: f64,
+    pub parameter: str,
+    pub value: f64,
+}
+
+@derive(Copy)
+pub enum Op {
+    Const(f64),
+    LoadLocal(u64),
+    StoreLocal(u64),
+    LoadState(u64),
+    StoreState(u64),
+    LoadStateAt(u64, u64),
+    StoreStateAt(u64, u64),
+    LoadParam(u64),
+    LoadVoice(u64),
+    LoadCtx(u64),
+    LoadInL,
+    LoadInR,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Neg,
+    Not,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+    StrictEq,
+    StrictNe,
+    Jump(u64),
+    JumpIfFalse(u64),
+    JumpIfTrue(u64),
+    CallHelper(u64),
+    CallMath(u64),
+    CallBuiltin(u64),
+    CallModel(u64, u64),
+    ReadDelay(u64),
+    WriteDelay(u64),
+    ReadTable(u64),
+    ReadTable2D(u64),
+    Return,
+    ReturnPair,
+    Pop,
+    Dup,
+    BinLoads(u64, u64),
+    LoadConstOp(u64, f64),
+    TopConstOp(f64, u64),
+}
+
+pub struct FunctionIr {
+    pub name: str,
+    pub param_count: u64,
+    pub local_count: u64,
+    code: Vec<Op>,
+}
+
+pub struct Program {
+    pub mode: Mode,
+    pub stereo_voice: bool,
+    pub params: Vec<ParamSpec>,
+    pub state: Vec<StateSpec>,
+    pub state_arrays: Vec<StateArray>,
+    pub delays: Vec<DelaySpec>,
+    pub tables: Vec<TableSpec>,
+    pub polyphony: u64,
+    pub code_ops: u64,
+    pub per_frame_ops: u64,
+    pub spawn_ops: u64,
+    pub memory_bytes: u64,
+    pub helper_count: u64,
+    functions: Vec<FunctionIr>,
+    entry: u64,
+    plan: Plan,
+}
+
+@derive(Copy)
+pub struct Ramp {
+    pub from: f64,
+    pub to: f64,
+    pub start: u64,
+    pub frames: u64,
+}
+
+pub fn Ramp.fixed(value: f64) -> Ramp {
+    Ramp { from: value, to: value, start: 0, frames: 1 }
+}
+
+@derive(Copy)
+pub struct Event {
+    pub kind: u64,
+    pub offset: u64,
+    pub a: f64,
+    pub b: f64,
+    pub duration_frames: u64,
+    pub legato: bool,
+    pub c: f64,
+    pub bend_ramp: Ramp,
+    pub expression_ramp: Ramp,
+}
+
+pub fn Event.note(offset: u64, pitch: f64, velocity: f64, duration_frames: u64) -> Event {
+    Event { kind: EVENT_NOTE, offset: offset, a: pitch, b: velocity, duration_frames: duration_frames, legato: false, c: 0.0, bend_ramp: Ramp.fixed(0.0), expression_ramp: Ramp.fixed(1.0) }
+}
+
+pub fn Event.note_with_ramps(offset: u64, pitch: f64, velocity: f64, duration_frames: u64, legato: bool, bend_ramp: Ramp, expression_ramp: Ramp) -> Event {
+    Event { kind: EVENT_NOTE, offset: offset, a: pitch, b: velocity, duration_frames: duration_frames, legato: legato, c: 0.0, bend_ramp: bend_ramp, expression_ramp: expression_ramp }
+}
+
+pub fn Event.note_legato(offset: u64, pitch: f64, velocity: f64, duration_frames: u64) -> Event {
+    Event { kind: EVENT_NOTE, offset: offset, a: pitch, b: velocity, duration_frames: duration_frames, legato: true, c: 0.0, bend_ramp: Ramp.fixed(0.0), expression_ramp: Ramp.fixed(1.0) }
+}
+
+pub fn Event.cc(offset: u64, cc: f64, value: f64) -> Event {
+    Event { kind: EVENT_CC, offset: offset, a: cc, b: value, duration_frames: 0, legato: false, c: 0.0, bend_ramp: Ramp.fixed(0.0), expression_ramp: Ramp.fixed(1.0) }
+}
+
+pub fn Event.pitch_bend(offset: u64, semitones: f64) -> Event {
+    Event { kind: EVENT_PITCH_BEND, offset: offset, a: 0.0, b: semitones, duration_frames: 0, legato: false, c: 0.0, bend_ramp: Ramp.fixed(0.0), expression_ramp: Ramp.fixed(1.0) }
+}
+
+pub fn Event.note_expression(offset: u64, key: f64, expr_kind: u64, value: f64) -> Event {
+    Event { kind: EVENT_NOTE_EXPRESSION, offset: offset, a: key, b: value, duration_frames: 0, legato: false, c: expr_kind.to_f64(), bend_ramp: Ramp.fixed(0.0), expression_ramp: Ramp.fixed(1.0) }
+}
+
+pub struct Audio {
+    pub left: Vec<f64>,
+    pub right: Vec<f64>,
+}

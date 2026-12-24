@@ -1,0 +1,768 @@
+namespace pluginio
+
+@derive(Eq)
+pub struct StateDir {
+    priv dir: str,
+}
+
+pub fn str_has_nul(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len {
+        if s.byte(i) == 0u8 { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn str_to_vec(s: str) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    out.push_str(s)
+    out.into_vec()
+}
+
+pub fn StateDir.create(parent: str) -> Result<StateDir, PluginError> needs { std.sys.Fs, std.sys.Random } {
+    if parent.len() == 0 || str_has_nul(parent) {
+        return .Err(PluginError.make(.StateFailed, "invalid state directory parent"))
+    }
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(8u64)?
+    } catch {
+        std.os.Errno { .. } => return .Err(PluginError.make(.StateFailed, "secure random bytes are unavailable")),
+    }
+    if raw.len() < 8u64 {
+        return .Err(PluginError.make(.StateFailed, "secure random source returned too few bytes"))
+    }
+    let hex: str = ""
+    std.enc.push_hex(mut hex, raw.view_of(), 8u64)
+    let dir: str = std.path.join(parent, "soundloop-state-${hex}")
+    try {
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(PluginError.make(.StateFailed, "failed to create private state directory")),
+    }
+    .Ok(StateDir { dir })
+}
+
+pub fn StateDir.dir(d: StateDir) -> str {
+    d.dir.clone()
+}
+
+pub fn StateDir.path(d: StateDir, name: str) -> Result<str, PluginError> {
+    match path_join(d.dir, name) {
+        .Ok(p) => .Ok(p),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn StateDir.write(d: StateDir, name: str, bytes: [u8]) -> Result<(), PluginError> needs { std.sys.Fs } {
+    match validate_state_bytes(bytes) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    let path: str = match d.path(name) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let data: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    data.push_bytes(bytes)
+    try {
+        std.sys.Fs.write(path, data)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(PluginError.make(.StateFailed, "failed to write state file")),
+    }
+    .Ok(())
+}
+
+pub fn StateDir.read(d: StateDir, name: str) -> Result<Vec<u8>, PluginError> needs { std.sys.Fs } {
+    let path: str = match d.path(name) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                return .Err(PluginError.make(.StateFailed, "state file missing"))
+            }
+            return .Err(PluginError.make(.StateFailed, "state file is not readable"))
+        },
+    }
+    if st.kind is std.sys.FileKind.Symlink {
+        return .Err(PluginError.make(.StateFailed, "state file is a symbolic link"))
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        return .Err(PluginError.make(.StateFailed, "state path is not a regular file"))
+    }
+    if st.len > STATE_MAX_BYTES {
+        return .Err(PluginError.make(.StateTooLarge, "plugin state ${st.len} bytes exceeds ${STATE_MAX_BYTES}"))
+    }
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(PluginError.make(.StateFailed, "failed to read state file")),
+    }
+    if raw.len() > STATE_MAX_BYTES {
+        return .Err(PluginError.make(.StateTooLarge, "plugin state ${raw.len()} bytes exceeds ${STATE_MAX_BYTES}"))
+    }
+    .Ok(raw)
+}
+
+pub fn StateDir.remove(d: StateDir) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(d.dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn StateDir.remove_file(d: StateDir, name: str) -> bool needs { std.sys.Fs } {
+    match d.path(name) {
+        .Ok(path) => try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        },
+        .Err(_) => false,
+    }
+}
+
+pub fn default_state_parent() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        .Some(v) => if v.len() > 0 { return v.clone() },
+        .None => (),
+    }
+    match std.sys.Env.var("TEMP") {
+        .Some(v) => if v.len() > 0 { return v.clone() },
+        .None => (),
+    }
+    match std.sys.Env.var("TMP") {
+        .Some(v) => if v.len() > 0 { return v.clone() },
+        .None => (),
+    }
+    "/tmp"
+}
+
+@derive(Eq)
+pub struct HostConfig {
+    pub program: str,
+    pub timeout_ms: u64,
+    pub startup_timeout_ms: u64,
+    pub state_parent: str,
+    pub extra_env: Vec<(str, str)>,
+    pub trusted_roots: Vec<str>,
+}
+
+pub fn HostConfig.new(program: str, state_parent: str) -> HostConfig {
+    HostConfig {
+        program: program.clone(),
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+        startup_timeout_ms: DEFAULT_STARTUP_TIMEOUT_MS,
+        state_parent: state_parent.clone(),
+        extra_env: Vec.with_capacity<(str, str)>(0),
+        trusted_roots: Vec.with_capacity<str>(0),
+    }
+}
+
+pub fn HostConfig.defaults(program: str) -> HostConfig needs { std.sys.Env } {
+    HostConfig.new(program, default_state_parent())
+}
+
+priv fn env_key_ok(key: str) -> bool {
+    if key.len == 0 { return false }
+    let i: u64 = 0
+    while i < key.len {
+        let b: u8 = key.byte(i)
+        if b == 0u8 || b == '=' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn env_val_ok(value: str) -> bool {
+    !str_has_nul(value)
+}
+
+priv fn env_set_pair(entries: Vec<(str, str)>, key: str, value: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(entries.len() + 1)
+    let done: bool = false
+    for (k, v) in entries {
+        if k == key {
+            if !done {
+                out.push((key.clone(), value.clone()))
+                done = true
+            }
+        } else {
+            out.push((k.clone(), v.clone()))
+        }
+    }
+    if !done {
+        out.push((key.clone(), value.clone()))
+    }
+    out
+}
+
+pub fn build_child_env(cfg: HostConfig, state_dir: str) -> Result<Vec<str>, PluginError> needs { std.sys.Env } {
+    let entries: Vec<(str, str)> = std.sys.Env.vars()
+    entries = env_set_pair(entries, "SOUNDLOOP_STATE_DIR", state_dir)
+    for (k, v) in cfg.extra_env {
+        if !env_key_ok(k) || !env_val_ok(v) {
+            return .Err(PluginError.make(.BadRequest, "invalid environment entry"))
+        }
+        entries = env_set_pair(entries, k, v)
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(entries.len())
+    for (k, v) in entries {
+        out.push("${k}=${v}")
+    }
+    .Ok(out)
+}
+
+pub struct CallResult {
+    pub reply: std.json.Value,
+    pub audio: Option<Vec<StereoFrames>>,
+}
+
+pub struct PluginHost {
+    priv config: HostConfig,
+    priv state: StateDir,
+    priv child: Option<std.sys.IoChild>,
+    priv pending: std.bytes.Bytes,
+    priv stderr_tail: str,
+    priv dead: Option<PluginError>,
+    priv state_seq: u64,
+}
+
+const STDERR_TAIL_MAX: u64 = 2048
+const STDERR_DRAIN_MAX_READS: u64 = 8
+const STDERR_DRAIN_TIMEOUT_NS: u64 = 0
+const CHILD_CRASH_EXIT_WAIT_NS: u64 = 50_000_000
+
+priv fn trim_utf8_tail(text: str) -> str {
+    if text.len <= STDERR_TAIL_MAX {
+        return text.clone()
+    }
+    let i: u64 = text.len - STDERR_TAIL_MAX
+    while i < text.len && !text.is_char_boundary(i) {
+        i += 1
+    }
+    text[i..text.len].clone()
+}
+
+pub fn append_stderr_tail(tail: str, chunk: [u8]) -> str {
+    let text: str = std.text.from_utf8_lossy(chunk)
+    let a: str = trim_utf8_tail(tail)
+    let b: str = trim_utf8_tail(text)
+    if a.len == 0 { return b }
+    if b.len == 0 { return a }
+    trim_utf8_tail("${a}${b}")
+}
+
+priv fn drain_stderr(mut child: std.sys.IoChild, mut tail: str) {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    let reads: u64 = 0
+    while reads < STDERR_DRAIN_MAX_READS {
+        buf.clear()
+        let n: u64 = try {
+            child.read_stderr_within(mut buf, STDERR_DRAIN_TIMEOUT_NS)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0u64 { break }
+        tail = append_stderr_tail(tail, buf.view_of())
+        reads += 1
+    }
+}
+
+@derive(Copy, Eq)
+priv enum StdoutRead {
+    Data,
+    Eof,
+    Timeout,
+    Error,
+}
+
+priv fn read_stdout_step(mut child: std.sys.IoChild, mut host: PluginHost, timeout_ns: u64) -> StdoutRead {
+    let outcome: StdoutRead = try {
+        let n: u64 = child.read_stdout_within(mut host.pending, timeout_ns)?
+        if n == 0u64 { StdoutRead.Eof } else { StdoutRead.Data }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut { StdoutRead.Timeout } else { StdoutRead.Error },
+    }
+    drain_stderr(mut child, mut host.stderr_tail)
+    outcome
+}
+
+priv fn has_dotdot_segment(path: str) -> bool {
+    let n: u64 = path.len
+    let i: u64 = 0
+    while i < n {
+        if path.byte(i) == '.' && i + 1 < n && path.byte(i + 1) == '.' {
+            let before: bool = i == 0 || path.byte(i - 1) == '/' || path.byte(i - 1) == '\\'
+            let after: bool = i + 2 == n || path.byte(i + 2) == '/' || path.byte(i + 2) == '\\'
+            if before && after { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn resolve_and_stat(path: str) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } {
+    let resolved: str = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(resolved)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some((resolved, st))
+}
+
+pub fn validate_trusted_binary(path: str, roots: [str]) -> Result<str, PluginError> needs { std.sys.Fs } {
+    if path.len == 0 || str_has_nul(path) || has_dotdot_segment(path) {
+        return .Err(PluginError.make(.Untrusted, "invalid plugin binary path"))
+    }
+    if roots.len() == 0 {
+        return .Err(PluginError.make(.Untrusted, "no trusted plugin roots configured"))
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let canonical_roots: Vec<str> = Vec.with_capacity<str>(roots.len())
+    for root in roots {
+        if root.len == 0 || str_has_nul(root) || has_dotdot_segment(root) { continue }
+        match resolve_and_stat(root) {
+            .Some((resolved, st)) => if st.kind is std.sys.FileKind.Dir {
+                canonical_roots.push(resolved)
+            },
+            .None => (),
+        }
+    }
+    if canonical_roots.len() == 0 {
+        return .Err(PluginError.make(.Untrusted, "no valid trusted plugin roots"))
+    }
+    let binary: (str, std.sys.Stat) = match resolve_and_stat(path) {
+        .Some(v) => v,
+        .None => return .Err(PluginError.make(.Untrusted, "plugin binary not found or inaccessible")),
+    }
+    let resolved: str = binary.0
+    if !(binary.1.kind is std.sys.FileKind.File) {
+        return .Err(PluginError.make(.Untrusted, "plugin binary is not a regular file"))
+    }
+    let inside: bool = for root in canonical_roots {
+        if std.path.is_under_in(flavor, resolved, root) { break true }
+    } else { false }
+    if !inside {
+        return .Err(PluginError.make(.Untrusted, "plugin binary escapes trusted plugin roots"))
+    }
+    .Ok(resolved)
+}
+
+pub fn PluginHost.start(move cfg: HostConfig) -> Result<PluginHost, PluginError> needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env } {
+    if cfg.program.len() == 0 || str_has_nul(cfg.program) {
+        return .Err(PluginError.make(.BadRequest, "host program is required"))
+    }
+    if cfg.state_parent.len() == 0 || str_has_nul(cfg.state_parent) {
+        return .Err(PluginError.make(.StateFailed, "invalid state directory parent"))
+    }
+    let state: StateDir = match StateDir.create(cfg.state_parent) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let env: Vec<str> = match build_child_env(cfg, state.dir()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let _ = state.remove()
+            return .Err(e)
+        },
+    }
+    let cmd: std.sys.Command = std.sys.command(cfg.program)
+    cmd.env = .Some(env)
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = state.remove()
+            return .Err(PluginError.make(.Crashed, "failed to spawn host"))
+        },
+    }
+    .Ok(PluginHost {
+        config: cfg,
+        state,
+        child: .Some(child),
+        pending: std.bytes.Bytes.new(),
+        stderr_tail: "",
+        dead: .None,
+        state_seq: 0u64,
+    })
+}
+
+pub fn PluginHost.is_alive(host: PluginHost) -> bool {
+    host.dead.is_none() && host.child.is_some()
+}
+
+pub fn PluginHost.state_dir(host: PluginHost) -> str {
+    host.state.dir()
+}
+
+pub fn PluginHost.request(mut host: PluginHost, line: [u8], move audio: Option<Vec<StereoFrames>>) -> Result<CallResult, PluginError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    host.request_timeout(line, move audio, 0u64)
+}
+
+priv fn init_wire(line: [u8], roots: [str]) -> Result<str, PluginError> needs { std.sys.Fs } {
+    let request = parse_request_json(line)?
+    let path = json_get(request, "path").as_str() ?? ""
+    let resolved = validate_trusted_binary(path, roots)?
+    let msg = std.json.object()
+    if request is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "path" { msg.push(keys[i], values[i]) }
+        }
+    }
+    msg.push("path", .Str { value: resolved })
+    let text = msg.finish().encode()
+    validate_request_size(text)?
+    .Ok(text)
+}
+
+pub fn PluginHost.request_timeout(
+    mut host: PluginHost,
+    line: [u8],
+    move audio: Option<Vec<StereoFrames>>,
+    timeout_override_ms: u64,
+) -> Result<CallResult, PluginError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if host.dead is .Some(e) {
+        return .Err(error_clone(e))
+    }
+    let meta: RequestMeta = match parse_request(line) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e),
+    }
+    let init = if meta.op == "init" { init_wire(line, host.config.trusted_roots.view_of())? } else { "" }
+    let audio_buses: Vec<StereoFrames> = if meta.is_process {
+        match audio {
+            .Some(v) => v,
+            .None => return .Err(PluginError.make(.BadRequest, "process requires audio")),
+        }
+    } else {
+        match audio {
+            .Some(_) => return .Err(PluginError.make(.BadRequest, "audio provided for non-process request")),
+            .None => Vec.with_capacity<StereoFrames>(0),
+        }
+    }
+    let want_in: u64 = input_buses(meta.has_sidechain)
+    if meta.is_process && audio_buses.len() != want_in {
+        return .Err(PluginError.make(.BadRequest, "audio bus count mismatch"))
+    }
+    let payload: Vec<u8> = if meta.is_process {
+        match encode_audio(audio_buses.view_of(), meta.frames) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        Vec.with_capacity<u8>(0)
+    }
+    let wire: Vec<u8> = Vec.with_capacity<u8>(line.len() + 1 + if meta.is_process { payload.len() + 4 } else { 0 })
+    if init.is_empty() { wire.push_bytes(line) } else { wire.push_bytes(init) }
+    wire.push(10u8)
+    if meta.is_process {
+        let len_bytes: Vec<u8> = encode_u32_le(payload.len().to_u32())
+        wire.push_bytes(len_bytes.view_of())
+        wire.push_bytes(payload.view_of())
+    }
+    let base_timeout: u64 = request_timeout_ms(meta.op, host.config.startup_timeout_ms, host.config.timeout_ms, timeout_override_ms)
+    let effective_ms: u64 = worker_request_timeout_ms(base_timeout, 0u64)
+    let start_ns: u64 = std.sys.Clock.now()
+    let deadline: Deadline = Deadline.new(start_ns, effective_ms)
+    let child: std.sys.IoChild = match std.mem.replace<std.Option<std.sys.IoChild>>(mut host.child, .None) {
+        .Some(c) => c,
+        .None => {
+            host.dead = .Some(PluginError.make(.Crashed, "host is not running"))
+            return .Err(PluginError.make(.Crashed, "host is not running"))
+        },
+    }
+    let reply_value: std.json.Value = .Null
+    let reply_line: Vec<u8> = Vec.with_capacity<u8>(0)
+    let audio_out: Option<Vec<StereoFrames>> = .None
+    try {
+        let wv: [u8] = wire.view_of()
+        let written: u64 = 0
+        while written < wire.len() {
+            if deadline.expired(std.sys.Clock.now()) {
+                fail PluginError.make(.Timeout, "host request timed out")
+            }
+            let step: Option<u64> = try {
+                .Some(child.write_some(wv[written..wire.len()])?)
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is std.sys.IoKind.WouldBlock {
+                        .None
+                    } else if kind is std.sys.IoKind.TimedOut {
+                        fail PluginError.make(.Timeout, "host request timed out")
+                    } else if kind is std.sys.IoKind.BrokenPipe {
+                        fail PluginError.make(.Crashed, "host pipe closed")
+                    } else {
+                        fail PluginError.make(.Crashed, "host write failed")
+                    }
+                },
+            }
+            match step {
+                .Some(n) => {
+                    if n == 0u64 {
+                        std.sys.Clock.sleep(std.time.millis(1))
+                    } else {
+                        written += n
+                    }
+                },
+                .None => {
+                    let _out: StdoutRead = read_stdout_step(mut child, mut host, 0u64)
+                    std.sys.Clock.sleep(std.time.millis(1))
+                },
+            }
+        }
+        let line_bytes: Vec<u8> = Vec.with_capacity<u8>(0)
+        loop {
+            match take_line(host.pending.view_of(), RESP_MAX) {
+                .Ok(.Some(frame)) => {
+                    std.bytes.Bytes.consume(mut host.pending, frame.consumed)
+                    line_bytes = frame.bytes
+                    break
+                },
+                .Ok(.None) => {
+                    let rem: u64 = deadline.remaining_ns(std.sys.Clock.now())
+                    if rem == 0u64 {
+                        fail PluginError.make(.Timeout, "host request timed out")
+                    }
+                    match read_stdout_step(mut child, mut host, rem) {
+                        .Data => (),
+                        .Timeout => fail PluginError.make(.Timeout, "host request timed out"),
+                        .Eof => fail PluginError.make(.Crashed, "host closed its output"),
+                        .Error => fail PluginError.make(.Crashed, "host read failed"),
+                    }
+                },
+                .Err(e) => fail e,
+            }
+        }
+        let reply: ReplyMeta = match parse_reply(line_bytes.view_of()) {
+            .Ok(r) => r,
+            .Err(e) => fail e,
+        }
+        reply_value = reply.value
+        reply_line = line_bytes
+        if reply.ok && meta.is_process {
+            while host.pending.len() < 4u64 {
+                let rem: u64 = deadline.remaining_ns(std.sys.Clock.now())
+                if rem == 0u64 {
+                    fail PluginError.make(.Timeout, "host request timed out")
+                }
+                match read_stdout_step(mut child, mut host, rem) {
+                    .Data => (),
+                    .Timeout => fail PluginError.make(.Timeout, "host request timed out"),
+                    .Eof => fail PluginError.make(.Crashed, "host closed its output"),
+                    .Error => fail PluginError.make(.Crashed, "host read failed"),
+                }
+            }
+            let header: [u8] = host.pending.view_of()
+            let plen: u32 = std.bytes.load_u32_le(header, 0)
+            std.bytes.Bytes.consume(mut host.pending, 4u64)
+            let expect: u64 = match expected_audio_bytes(meta.frames, meta.out_buses) {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+            if plen.to_u64() != expect {
+                fail PluginError.make(.Protocol, "bad audio frame length ${plen}")
+            }
+            let want: u64 = plen.to_u64()
+            while host.pending.len() < want {
+                let rem: u64 = deadline.remaining_ns(std.sys.Clock.now())
+                if rem == 0u64 {
+                    fail PluginError.make(.Timeout, "host request timed out")
+                }
+                match read_stdout_step(mut child, mut host, rem) {
+                    .Data => (),
+                    .Timeout => fail PluginError.make(.Timeout, "host request timed out"),
+                    .Eof => fail PluginError.make(.Crashed, "host closed its output"),
+                    .Error => fail PluginError.make(.Crashed, "host read failed"),
+                }
+            }
+            let payload_view: [u8] = host.pending.view_of()
+            let payload_out: Vec<u8> = Vec.with_capacity<u8>(want)
+            payload_out.push_bytes(payload_view[0..want])
+            std.bytes.Bytes.consume(mut host.pending, want)
+            let decoded: Vec<StereoFrames> = match decode_audio(payload_out.view_of(), meta.frames, meta.out_buses) {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+            audio_out = .Some(decoded)
+        }
+    } catch {
+        PluginError { kind, code, message, .. } => {
+            let wait_ns: u64 = if kind is ErrorKind.Crashed { CHILD_CRASH_EXIT_WAIT_NS } else { 0u64 }
+            let exit_status: Option<std.sys.Exit> = try {
+                child.wait_within(wait_ns)?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            drain_stderr(mut child, mut host.stderr_tail)
+            let exit_code: Option<i64> = match exit_status {
+                .Some(std.sys.Exit.Code { code: c }) => .Some(c.to_i64()),
+                _ => .None,
+            }
+            let err: PluginError = PluginError {
+                kind,
+                code,
+                message,
+                child_exit_code: exit_code,
+                child_stderr_tail: host.stderr_tail.clone(),
+            }
+            let saved: PluginError = error_clone(err)
+            std.sys.IoChild.abort(move child)
+            let _ = host.state.remove()
+            host.dead = .Some(err)
+            return .Err(saved)
+        },
+    }
+    match std.mem.replace<std.Option<std.sys.IoChild>>(mut host.child, .Some(child)) {
+        .Some(old) => std.sys.IoChild.abort(move old),
+        .None => (),
+    }
+    let ok: bool = match json_get(reply_value, "ok").as_bool() {
+        .Some(b) => b,
+        .None => false,
+    }
+    if !ok {
+        let meta_reply: ReplyMeta = match parse_reply(reply_line.view_of()) {
+            .Ok(r) => r,
+            .Err(_) => ReplyMeta { ok: false, code: .Some("PLUGIN_CRASHED"), error: .Some("plugin host failed"), value: reply_value },
+        }
+        let re: PluginError = reply_error(meta_reply)
+        return .Err(PluginError {
+            kind: re.kind,
+            code: re.code,
+            message: re.message,
+            child_exit_code: .None,
+            child_stderr_tail: host.stderr_tail.clone(),
+        })
+    }
+    .Ok(CallResult { reply: reply_value, audio: audio_out })
+}
+
+priv fn stop(move host: PluginHost, graceful: bool) needs { std.sys.Process, std.sys.Fs } {
+    let PluginHost { config: _, state, child, pending: _, stderr_tail: _, dead: _, state_seq: _ } = move host
+    match move child {
+        .Some(c) => {
+            if graceful {
+                let command: [u8] = b"{\"op\":\"quit\"}\n"
+                let written = c.write_some(command) ?? 0
+                if written == command.len() {
+                    let _: Option<std.sys.Exit> = c.wait_within(500_000_000u64) ?? .None
+                }
+            }
+            std.sys.IoChild.abort(move c)
+        },
+        .None => (),
+    }
+    let _ = state.remove()
+}
+
+pub fn PluginHost.abort(move host: PluginHost) needs { std.sys.Process, std.sys.Fs } {
+    stop(move host, false)
+}
+
+pub fn PluginHost.dispose(move host: PluginHost) needs { std.sys.Process, std.sys.Fs } {
+    stop(move host, true)
+}
+
+pub fn PluginHost.save_state(mut host: PluginHost) -> Result<str, PluginError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let seq: u64 = host.state_seq
+    host.state_seq += 1u64
+    let name: str = "save-${seq}.bin"
+    let o = std.json.object()
+    o.push("op", .Str { value: "save_state" })
+    o.push("file", .Str { value: name.clone() })
+    let line: Vec<u8> = str_to_vec(o.finish().encode())
+    let timeout: u64 = host.config.startup_timeout_ms
+    let result: Result<CallResult, PluginError> = host.request_timeout(line.view_of(), .None, timeout)
+    let out: Result<str, PluginError> = match result {
+        .Ok(res) => {
+            let state_val: std.json.Value = json_get(res.reply, "state")
+            match state_val.as_str() {
+                .Some(s) => .Ok(s),
+                .None => {
+                    let file_val: std.json.Value = json_get(res.reply, "stateFile")
+                    match file_val.as_str() {
+                        .Some(f) => if f == name {
+                            match host.state.read(name) {
+                                .Ok(raw) => encode_state(raw.view_of()),
+                                .Err(e) => .Err(e),
+                            }
+                        } else {
+                            .Err(PluginError.make(.StateFailed, "plugin host returned neither inline state nor the requested state file"))
+                        },
+                        .None => .Err(PluginError.make(.StateFailed, "plugin host returned neither inline state nor the requested state file")),
+                    }
+                },
+            }
+        },
+        .Err(e) => .Err(e),
+    }
+    let _ = host.state.remove_file(name)
+    out
+}
+
+priv fn reset_request(mut host: PluginHost) -> Result<(), PluginError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let line: Vec<u8> = str_to_vec("{\"op\":\"reset\"}")
+    match host.request(line.view_of(), .None) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn PluginHost.load_state(mut host: PluginHost, state: str) -> Result<(), PluginError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let raw: Vec<u8> = match decode_state(state) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let timeout: u64 = host.config.startup_timeout_ms
+    let result: Result<(), PluginError> = .Ok(())
+    match state_transport(raw.len()) {
+        .Ok(.Inline) => {
+            let o = std.json.object()
+            o.push("op", .Str { value: "load_state" })
+            o.push("state", .Str { value: state.clone() })
+            let line: Vec<u8> = str_to_vec(o.finish().encode())
+            result = match host.request_timeout(line.view_of(), .None, timeout) {
+                .Ok(_) => .Ok(()),
+                .Err(e) => .Err(e),
+            }
+        },
+        .Ok(.File) => {
+            let seq: u64 = host.state_seq
+            host.state_seq += 1u64
+            let name: str = "load-${seq}.bin"
+            result = match host.state.write(name, raw.view_of()) {
+                .Ok(_) => {
+                    let o = std.json.object()
+                    o.push("op", .Str { value: "load_state" })
+                    o.push("file", .Str { value: name.clone() })
+                    let line: Vec<u8> = str_to_vec(o.finish().encode())
+                    match host.request_timeout(line.view_of(), .None, timeout) {
+                        .Ok(_) => .Ok(()),
+                        .Err(e) => .Err(e),
+                    }
+                },
+                .Err(e) => .Err(e),
+            }
+            let _ = host.state.remove_file(name)
+        },
+        .Err(e) => result = .Err(error_clone(e)),
+    }
+    match result {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    reset_request(mut host)
+}

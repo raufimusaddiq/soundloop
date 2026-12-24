@@ -1,0 +1,537 @@
+namespace presets
+
+priv fn ok(move r: Result<std.json.Value, std.json.Value>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.test.fail_msg("unexpected error: ${e.encode()}")
+            .Null
+        },
+    }
+}
+
+priv fn err_code_of(move r: Result<std.json.Value, std.json.Value>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => match member(e, "code") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        },
+    }
+}
+
+priv fn err_message_of(move r: Result<std.json.Value, std.json.Value>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => match member(e, "message") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        },
+    }
+}
+
+priv fn create(home: str, id: str, score: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts } {
+    match transaction.create(home, id, score) {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.test.fail_msg("create failed: ${e.encode()}")
+            ""
+        },
+    }
+}
+
+priv fn seed_invalid_legacy_project(home: str, id: str, value: std.json.Value) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts } {
+    let .Err(error) = transaction.create(home, id, value) else { std.test.fail_msg("invalid project accepted: $id"); return }
+    assert (error.get("code") ?? .Null).as_str() == .Some("INVALID_MIX")
+    assert store.create(home, id, value).is_ok()
+}
+
+priv fn param_f64(score: std.json.Value, id: str, name: str) -> Option<f64> {
+    let dev: std.json.Value = device_of(score, id) ?? .Null
+    let params: std.json.Value = member(dev, "params") ?? .Null
+    match member(params, name) {
+        .Some(v) => v.as_f64(),
+        .None => .None,
+    }
+}
+
+priv fn head_of(home: str, session: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    match store.head(home, session) {
+        .Ok(h) => h,
+        .Err(e) => {
+            std.test.fail_msg("head failed: ${e}")
+            ""
+        },
+    }
+}
+
+priv fn base_json(id: str, type: str, params: str) -> str {
+    "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"devices\":[{\"id\":\"${id}\",\"type\":\"${type}\",\"params\":${params}}],\"chains\":[{\"id\":\"chain\",\"owner\":\"main\",\"order\":[\"${id}\"]}]}"
+}
+
+test "native-presets-stock-roundtrip-list-and-idempotent-apply" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, plugrun.Unavailable } {
+        let dir = std.r#test.TempDir.with_prefix("presets")?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert handles("preset.save")
+        assert handles("preset.list")
+        assert handles("preset.apply")
+        assert !handles("plugins.presets")
+        assert err_code_of(call(home, "plugins.presets", std.json.object().finish())) == "UNKNOWN_COMMAND"
+
+        let _rev = create(home, "s1", std.json.Value.parse(base_json("fx", "stock.gain", "{\"trimDb\":-3}"))?)
+        let saved = ok(call(home, "preset.save", std.json.Value.parse(r#"{"session":"s1","device":"fx","name":"warm"}"#)?))
+        assert text_of(saved.clone(), "name") == "warm"
+        assert text_of(saved.clone(), "type") == "stock.gain"
+        assert text_of(saved.clone(), "device") == "fx"
+        assert text_of(saved.clone(), "digest").len() == 64u64
+        assert (member(saved.clone(), "offline") ?? .Null).as_bool() == .Some(true)
+
+        let file = std.path.join(home, "presets/warm.json")
+        assert std.sys.Fs.exists(file.clone())?
+        let stored = std.json.Value.parse(std.sys.Fs.read_text(file.clone())?)?
+        assert (member(stored.clone(), "format") ?? .Null).as_u64() == .Some(1)
+        let stored_device = member(stored.clone(), "device") ?? .Null
+        assert identity.hash(stored_device.clone()) == text_of(stored.clone(), "digest")
+        assert text_of(stored_device.clone(), "type") == "stock.gain"
+        assert !has_member(stored_device, "id")
+
+        let saved_again = ok(call(home, "preset.save", std.json.Value.parse(r#"{"session":"s1","device":"fx","name":"warm"}"#)?))
+        assert text_of(saved_again, "digest") == text_of(saved.clone(), "digest")
+
+        let listed = ok(call(home, "preset.list", std.json.object().finish()))
+        assert listed.len() == 1u64
+        assert text_of(listed.at(0) ?? .Null, "name") == "warm"
+        let filtered = ok(call(home, "preset.list", std.json.Value.parse(r#"{"query":"WARM"}"#)?))
+        assert filtered.len() == 1u64
+        let none = ok(call(home, "preset.list", std.json.Value.parse(r#"{"query":"zzz"}"#)?))
+        assert none.len() == 0u64
+        assert err_code_of(call(home, "preset.list", std.json.Value.parse(r#"{"query":5}"#)?)) == "INVALID_ARGUMENT"
+        assert err_code_of(call(home, "preset.list", std.json.Value.parse(r#"{"extra":1}"#)?)) == "UNKNOWN_ARGUMENT"
+
+        let _rev2 = create(home, "s2", std.json.Value.parse(base_json("fx", "stock.gain", "{\"trimDb\":6}"))?)
+        let rev2 = head_of(home, "s2")
+        let args = "{\"session\":\"s2\",\"base\":\"${rev2}\",\"requestId\":\"r1\",\"device\":\"fx\",\"name\":\"warm\"}"
+        let applied = ok(call(home, "preset.apply", std.json.Value.parse(args)?))
+        let r1 = text_of(applied.clone(), "revision")
+        assert r1.len() == 64u64
+        assert text_of(applied.clone(), "name") == "warm"
+        assert text_of(applied.clone(), "digest") == text_of(saved.clone(), "digest")
+        assert text_of(applied.clone(), "device") == "fx"
+        let after = match store.read(home, "s2", r1.clone()) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                std.json.Value.Null
+            },
+        }
+        assert param_f64(after.clone(), "fx", "trimDb") == .Some(-3.0)
+
+        let replay = ok(call(home, "preset.apply", std.json.Value.parse(args)?))
+        assert text_of(replay, "revision") == r1
+        let noop = ok(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s2\",\"base\":\"${r1}\",\"requestId\":\"r2\",\"device\":\"fx\",\"name\":\"warm\"}")?))
+        assert text_of(noop, "revision") == r1
+        let bad_base = call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s2\",\"base\":\"bad\",\"requestId\":\"r3\",\"device\":\"fx\",\"name\":\"warm\"}")?)
+        assert err_code_of(bad_base) == "BAD_REVISION"
+        let bad_base2 = call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s2\",\"base\":\"bad\",\"requestId\":\"r3\",\"device\":\"fx\",\"name\":\"warm\"}")?)
+        assert err_message_of(bad_base2) == "revision bad is not a digest"
+        assert err_code_of(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s2\",\"base\":\"${r1}\",\"requestId\":\"r4\",\"device\":\"missing\",\"name\":\"warm\"}")?)) == "NO_ENTITY"
+        assert err_code_of(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s2\",\"base\":\"${r1}\",\"requestId\":\"r5\",\"device\":\"fx\",\"name\":\"missing\"}")?)) == "UNKNOWN_PRESET"
+        assert err_code_of(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s2\",\"base\":\"${r1}\",\"requestId\":\"\",\"device\":\"fx\",\"name\":\"warm\"}")?)) == "BAD_REQUEST_ID"
+    }
+}
+
+test "native-presets-validation-and-name-safety" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, plugrun.Unavailable } {
+        let dir = std.r#test.TempDir.with_prefix("presets")?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let _rev = create(home, "s1", std.json.Value.parse(base_json("fx", "stock.gain", "{\"trimDb\":-3}"))?)
+
+        assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"s1","device":"fx","name":"../escape"}"#)?)) == "INVALID_PRESET_NAME"
+        assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"s1","device":"fx","name":".hidden"}"#)?)) == "INVALID_PRESET_NAME"
+        assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"s1","device":"fx","name":""}"#)?)) == "INVALID_PRESET_NAME"
+        assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"s1","device":"fx","name":"a/b"}"#)?)) == "INVALID_PRESET_NAME"
+        assert !std.sys.Fs.exists(std.path.join(home, "presets"))?
+        assert !std.sys.Fs.exists(std.path.join(home, "escape.json"))?
+
+        assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"s1","device":"missing","name":"ok"}"#)?)) == "NO_ENTITY"
+        assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"s1","device":"fx"}"#)?)) == "MISSING_ARGUMENT"
+        assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"s1","device":"fx","name":"ok","extra":1}"#)?)) == "UNKNOWN_ARGUMENT"
+        assert !std.sys.Fs.exists(std.path.join(home, "presets"))?
+
+        seed_invalid_legacy_project(home, "range", std.json.Value.parse(base_json("fx", "stock.gain", "{\"trimDb\":99}"))?)
+        assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"range","device":"fx","name":"ok"}"#)?)) == "INVALID_PARAMS"
+        seed_invalid_legacy_project(home, "unknown_param", std.json.Value.parse(base_json("fx", "stock.gain", "{\"bogus\":1}"))?)
+        assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"unknown_param","device":"fx","name":"ok"}"#)?)) == "INVALID_PARAMS"
+        seed_invalid_legacy_project(home, "bad_type", std.json.Value.parse(base_json("fx", "stock.gain", "{\"trimDb\":\"loud\"}"))?)
+        assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"bad_type","device":"fx","name":"ok"}"#)?)) == "INVALID_PARAMS"
+        seed_invalid_legacy_project(home, "bad_choice", std.json.Value.parse(base_json("fx", "stock.eq", "{\"phaseMode\":\"nope\"}"))?)
+        assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"bad_choice","device":"fx","name":"ok"}"#)?)) == "INVALID_PARAMS"
+        let div_dev = std.json.object()
+        div_dev.push("type", sval("stock.delay"))
+        let dp = std.json.object()
+        dp.push("time", sval("abc"))
+        div_dev.push("params", dp.finish())
+        let ddev = div_dev.finish()
+        let div_rec = std.json.object()
+        div_rec.push("format", std.json.Value.from_u64(1))
+        div_rec.push("name", sval("bad-div"))
+        div_rec.push("digest", sval(identity.hash(ddev.clone())))
+        div_rec.push("device", ddev)
+        std.sys.Fs.make_dir_all(std.path.join(home, "presets"))?
+        std.sys.write_text(std.path.join(home, "presets/bad-div.json"), div_rec.finish().encode())?
+        let _r6 = create(home, "good_div", std.json.Value.parse(base_json("fx", "stock.delay", "{\"time\":\"1/8.\"}"))?)
+        let gh = head_of(home, "good_div")
+        assert err_code_of(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"good_div\",\"base\":\"${gh}\",\"requestId\":\"bd\",\"device\":\"fx\",\"name\":\"bad-div\"}")?)) == "INVALID_PARAMS"
+        std.sys.Fs.remove(std.path.join(home, "presets/bad-div.json"))?
+        assert ok(call(home, "preset.save", std.json.Value.parse(r#"{"session":"good_div","device":"fx","name":"good-div"}"#)?)).get_view("name").is_some()
+        assert !std.sys.Fs.exists(std.path.join(home, "presets/ok.json"))?
+
+        let pdir = std.path.join(home, "presets")
+        std.sys.write_text(std.path.join(pdir.clone(), "broken.json"), "{not json")?
+        let listed = ok(call(home, "preset.list", std.json.object().finish()))
+        assert listed.len() == 1u64
+        assert text_of(listed.at(0) ?? .Null, "name") == "good-div"
+    }
+}
+
+test "native-presets-dsl-pinned-source-tamper-and-symlink" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, plugrun.Unavailable } {
+        let dir = std.r#test.TempDir.with_prefix("presets")?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = "function voice(v,p,s,d){return 0.2*v.gate}"
+        let dsl_score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"devices\":[{\"id\":\"dx\",\"type\":\"dsl\",\"params\":{},\"source\":\"${source}\"}],\"chains\":[{\"id\":\"chain\",\"owner\":\"main\",\"order\":[\"dx\"]}]}"
+        let _r = create(home, "d1", std.json.Value.parse(dsl_score)?)
+        let saved = ok(call(home, "preset.save", std.json.Value.parse(r#"{"session":"d1","device":"dx","name":"lead"}"#)?))
+        let stored = std.json.Value.parse(std.sys.Fs.read_text(std.path.join(home, "presets/lead.json"))?)?
+        let sdev = member(stored.clone(), "device") ?? .Null
+        assert text_of(sdev.clone(), "source") == source
+        assert !has_member(sdev, "patch")
+        assert text_of(saved, "type") == "dsl"
+
+        let other = "function voice(v,p,s,d){return 0.1*v.gate}"
+        let target_score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"devices\":[{\"id\":\"dx\",\"type\":\"dsl\",\"params\":{},\"source\":\"${other}\"}],\"chains\":[{\"id\":\"chain\",\"owner\":\"main\",\"order\":[\"dx\"]}]}"
+        let _r2 = create(home, "d2", std.json.Value.parse(target_score)?)
+        let head = head_of(home, "d2")
+        let applied = ok(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"d2\",\"base\":\"${head}\",\"requestId\":\"a1\",\"device\":\"dx\",\"name\":\"lead\"}")?))
+        let rev = text_of(applied, "revision")
+        let after = match store.read(home, "d2", rev) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                std.json.Value.Null
+            },
+        }
+        let dev = device_of(after, "dx") ?? .Null
+        assert text_of(dev.clone(), "source") == source
+        assert !has_member(dev, "patch")
+
+        let patch_src = catalog.patch_source("fm_ep") ?? ""
+        assert patch_src.len() > 0u64
+        let legacy_device = std.json.object()
+        legacy_device.push("type", sval("dsl"))
+        legacy_device.push("params", std.json.object().finish())
+        legacy_device.push("patch", sval("fm_ep"))
+        let shaped = legacy_device.finish()
+        let legacy_rec = std.json.object()
+        legacy_rec.push("format", std.json.Value.from_u64(1))
+        legacy_rec.push("name", sval("legacy"))
+        legacy_rec.push("digest", sval(identity.hash(shaped.clone())))
+        legacy_rec.push("device", shaped)
+        std.sys.write_text(std.path.join(home, "presets/legacy.json"), legacy_rec.finish().encode())?
+        let h2 = head_of(home, "d2")
+        let a2 = ok(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"d2\",\"base\":\"${h2}\",\"requestId\":\"a2\",\"device\":\"dx\",\"name\":\"legacy\"}")?))
+        let after2 = match store.read(home, "d2", text_of(a2, "revision")) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                std.json.Value.Null
+            },
+        }
+        let dev2 = device_of(after2, "dx") ?? .Null
+        assert text_of(dev2.clone(), "source") == patch_src
+        assert !has_member(dev2, "patch")
+
+        let bad_dsl = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"devices\":[{\"id\":\"dx\",\"type\":\"dsl\",\"params\":{},\"source\":\"function voice(\"}],\"chains\":[{\"id\":\"chain\",\"owner\":\"main\",\"order\":[\"dx\"]}]}"
+        seed_invalid_legacy_project(home, "d3", std.json.Value.parse(bad_dsl)?)
+        assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"d3","device":"dx","name":"broken"}"#)?)) == "INVALID_DSL"
+        let bad_param = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"devices\":[{\"id\":\"dx\",\"type\":\"dsl\",\"params\":{\"gain\":\"loud\"},\"source\":\"${source}\"}],\"chains\":[{\"id\":\"chain\",\"owner\":\"main\",\"order\":[\"dx\"]}]}"
+        seed_invalid_legacy_project(home, "d4", std.json.Value.parse(bad_param)?)
+        assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"d4","device":"dx","name":"badparam"}"#)?)) == "INVALID_PARAMS"
+
+        let tampered_device = std.json.object()
+        tampered_device.push("type", sval("stock.gain"))
+        let tp = std.json.object()
+        tp.push("trimDb", std.json.Value.from_u64(12))
+        tampered_device.push("params", tp.finish())
+        let tdev = tampered_device.finish()
+        let trec = std.json.object()
+        trec.push("format", std.json.Value.from_u64(1))
+        trec.push("name", sval("tampered"))
+        trec.push("digest", sval(identity.hash(sval("different"))))
+        trec.push("device", tdev)
+        std.sys.write_text(std.path.join(home, "presets/tampered.json"), trec.finish().encode())?
+        let listed = ok(call(home, "preset.list", std.json.object().finish()))
+        assert listed.len() == 2u64
+        assert text_of(listed.at(0) ?? .Null, "name") == "lead"
+        assert text_of(listed.at(1) ?? .Null, "name") == "legacy"
+        let h3 = head_of(home, "d2")
+        assert err_code_of(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"d2\",\"base\":\"${h3}\",\"requestId\":\"a3\",\"device\":\"dx\",\"name\":\"tampered\"}")?)) == "INVALID_PRESET"
+        assert head_of(home, "d2") == h3
+
+        let outside = std.path.join(home, "outside.json")
+        std.sys.write_text(outside.clone(), "{}")?
+        std.sys.Fs.remove(std.path.join(home, "presets/lead.json"))?
+        std.sys.Fs.symlink(outside.clone(), std.path.join(home, "presets/lead.json"))?
+        assert err_code_of(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"d2\",\"base\":\"${h3}\",\"requestId\":\"a4\",\"device\":\"dx\",\"name\":\"lead\"}")?)) == "SYMLINK"
+        let listed2 = ok(call(home, "preset.list", std.json.object().finish()))
+        assert listed2.len() == 1u64
+        assert text_of(listed2.at(0) ?? .Null, "name") == "legacy"
+    }
+}
+
+test "native-presets-assets-pack-and-multisampler-selectors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, plugrun.Unavailable } {
+        let dir = std.r#test.TempDir.with_prefix("presets")?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sample = "synthetic-sample-bytes"
+        let sample_hash = identity.digest(std.bytes.of_str(sample).view_of())
+        let sampler_score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"devices\":[{\"id\":\"sm\",\"type\":\"stock.sampler\",\"params\":{},\"asset\":\"${sample_hash}\"}],\"chains\":[{\"id\":\"chain\",\"owner\":\"main\",\"order\":[\"sm\"]}]}"
+        let _r = create(home, "s1", std.json.Value.parse(sampler_score)?)
+        let saved = ok(call(home, "preset.save", std.json.Value.parse(r#"{"session":"s1","device":"sm","name":"sample"}"#)?))
+        assert text_of(saved, "type") == "stock.sampler"
+
+        let _r2 = create(home, "s2", std.json.Value.parse(base_json("sm", "stock.sampler", "{}"))?)
+        let h2 = head_of(home, "s2")
+        assert err_code_of(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s2\",\"base\":\"${h2}\",\"requestId\":\"a1\",\"device\":\"sm\",\"name\":\"sample\"}")?)) == "MISSING_ASSET"
+        assert head_of(home, "s2") == h2
+
+        let session_dir = match paths.session_dir(std.path.join(home, "sessions"), "s2") {
+            .Ok(d) => d,
+            .Err(_) => {
+                assert false
+                ""
+            },
+        }
+        let assets_dir = std.path.join(session_dir, "assets")
+        std.sys.Fs.make_dir_all(assets_dir.clone())?
+        let asset_path = std.path.join(assets_dir.clone(), sample_hash.clone())
+        std.sys.write_text(asset_path.clone(), sample)?
+        let applied = ok(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s2\",\"base\":\"${h2}\",\"requestId\":\"a2\",\"device\":\"sm\",\"name\":\"sample\"}")?))
+        let rev2 = text_of(applied, "revision")
+        let score2 = match store.read(home, "s2", rev2.clone()) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                std.json.Value.Null
+            },
+        }
+        assert text_of(device_of(score2, "sm") ?? .Null, "asset") == sample_hash
+
+        std.sys.write_text(asset_path.clone(), "wrong-bytes")?
+        assert err_code_of(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s2\",\"base\":\"${rev2}\",\"requestId\":\"a3\",\"device\":\"sm\",\"name\":\"sample\"}")?)) == "CORRUPT_ASSET"
+        assert head_of(home, "s2") == rev2
+
+        let ms_score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"devices\":[{\"id\":\"ms\",\"type\":\"stock.multisampler\",\"params\":{},\"preset\":\"stock.keys\"}],\"chains\":[{\"id\":\"chain\",\"owner\":\"main\",\"order\":[\"ms\"]}]}"
+        let _r3 = create(home, "s3", std.json.Value.parse(ms_score)?)
+        ok(call(home, "preset.save", std.json.Value.parse(r#"{"session":"s3","device":"ms","name":"keys"}"#)?))
+
+        let ms_target = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"devices\":[{\"id\":\"ms\",\"type\":\"stock.multisampler\",\"params\":{},\"preset\":\"stock.kit\"}],\"chains\":[{\"id\":\"chain\",\"owner\":\"main\",\"order\":[\"ms\"]}]}"
+        let _r4 = create(home, "s4", std.json.Value.parse(ms_target)?)
+        let h4 = head_of(home, "s4")
+        let ms_applied = ok(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s4\",\"base\":\"${h4}\",\"requestId\":\"a4\",\"device\":\"ms\",\"name\":\"keys\"}")?))
+        let s4 = match store.read(home, "s4", text_of(ms_applied, "revision")) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                std.json.Value.Null
+            },
+        }
+        let msdev = device_of(s4, "ms") ?? .Null
+        assert text_of(msdev.clone(), "preset") == "stock.keys"
+        assert !has_member(msdev, "sfz")
+
+        let unknown_ms = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"devices\":[{\"id\":\"ms\",\"type\":\"stock.multisampler\",\"params\":{},\"preset\":\"nope\"}],\"chains\":[{\"id\":\"chain\",\"owner\":\"main\",\"order\":[\"ms\"]}]}"
+        seed_invalid_legacy_project(home, "s5", std.json.Value.parse(unknown_ms)?)
+        assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"s5","device":"ms","name":"nope"}"#)?)) == "UNKNOWN_PRESET"
+
+        let forged_dev = std.json.object()
+        forged_dev.push("type", sval("stock.multisampler"))
+        forged_dev.push("params", std.json.object().finish())
+        forged_dev.push("preset", sval("stock.keys"))
+        forged_dev.push("sfz", sval("<region> sample=gen/kick_v0_rr1.wav"))
+        let fdev = forged_dev.finish()
+        let forged_rec = std.json.object()
+        forged_rec.push("format", std.json.Value.from_u64(1))
+        forged_rec.push("name", sval("forged"))
+        forged_rec.push("digest", sval(identity.hash(fdev.clone())))
+        forged_rec.push("device", fdev)
+        std.sys.write_text(std.path.join(home, "presets/forged.json"), forged_rec.finish().encode())?
+        let h4b = head_of(home, "s4")
+        assert err_code_of(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s4\",\"base\":\"${h4b}\",\"requestId\":\"a5\",\"device\":\"ms\",\"name\":\"forged\"}")?)) == "INVALID_MIX"
+        assert head_of(home, "s4") == h4b
+
+        let pk_hash = "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let pack_source = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"packages\":[{\"id\":\"pk\",\"version\":\"1.0.0\",\"hash\":\"${pk_hash}\"}],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"devices\":[{\"id\":\"ms\",\"type\":\"stock.multisampler\",\"params\":{},\"pack\":\"pk\"}],\"chains\":[{\"id\":\"chain\",\"owner\":\"main\",\"order\":[\"ms\"]}]}"
+        let _r6 = create(home, "s6", std.json.Value.parse(pack_source)?)
+        ok(call(home, "preset.save", std.json.Value.parse(r#"{"session":"s6","device":"ms","name":"packp"}"#)?))
+        let .Err(failed_pack) = call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s4\",\"base\":\"${h4b}\",\"requestId\":\"a6\",\"device\":\"ms\",\"name\":\"packp\"}")?) else { assert false; return }
+        assert text_of(failed_pack, "code") == "INVALID_MIX"
+        assert text_of(failed_pack, "message").contains("pack \"pk\" is not in score.packages")
+        assert head_of(home, "s4") == h4b
+        let missing = verify_dependencies(home, "s4", std.json.Value.parse(ms_target)?, std.json.Value.parse(r#"{"type":"stock.multisampler","pack":"pk"}"#)?)
+        let .Err(missing_error) = missing else { assert false; return }
+        assert text_of(missing_error, "code") == "MISSING_PACKAGE"
+
+        let pack_target = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"packages\":[{\"id\":\"pk\",\"version\":\"1.0.0\",\"hash\":\"${pk_hash}\"}],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"devices\":[{\"id\":\"ms\",\"type\":\"stock.multisampler\",\"params\":{},\"preset\":\"stock.keys\"}],\"chains\":[{\"id\":\"chain\",\"owner\":\"main\",\"order\":[\"ms\"]}]}"
+        let _r7 = create(home, "s7", std.json.Value.parse(pack_target)?)
+        let h7 = head_of(home, "s7")
+        let pack_applied = ok(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s7\",\"base\":\"${h7}\",\"requestId\":\"a7\",\"device\":\"ms\",\"name\":\"packp\"}")?))
+        let s7 = match store.read(home, "s7", text_of(pack_applied, "revision")) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                std.json.Value.Null
+            },
+        }
+        let packdev = device_of(s7, "ms") ?? .Null
+        assert text_of(packdev.clone(), "pack") == "pk"
+        assert !has_member(packdev, "preset")
+    }
+}
+
+priv fn plugin_assets() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } {
+    let root: str = std.path.join(std.sys.temp_dir(), "soundloop-pluginhost-test-assets")
+    let cmd = std.sys.command("/bin/bash")
+    std.sys.arg(mut cmd, "pluginhost/prepare-assets.sh")
+    std.sys.arg(mut cmd, root.clone())
+    let out = try {
+        std.sys.run_bytes(cmd, 65536u64)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.test.fail_msg("cannot build the test plugins")
+            return ""
+        },
+    }
+    match out.status {
+        std.sys.Exit.Code { code } if code == 0u8 => root,
+        _ => {
+            if (std.sys.Env.var("SOUNDLOOP_ALLOW_PLUGIN_SKIP") ?? "") != "1" { std.test.fail_msg("cannot build the test plugins") }
+            ""
+        },
+    }
+}
+
+priv fn copy_file(from: str, to: str) needs { std.sys.Process, std.test.Asserts } {
+    let cmd = std.sys.command("/bin/cp")
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, from)
+    std.sys.arg(mut cmd, to)
+    try {
+        let _done = std.sys.run_bytes(cmd, 4096u64)?
+    } catch {
+        std.sys.IoError { .. } => std.test.fail_msg("cannot copy a test binary"),
+    }
+}
+
+priv fn plugin_score(params: str, extra: str) -> std.json.Value needs { std.test.Asserts } {
+    let text: str = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"devices\":[{\"id\":\"g\",\"type\":\"plugin\",\"plugin\":\"clap:soundloop.testgain\",\"params\":${params}${extra}}],\"chains\":[{\"id\":\"chain\",\"owner\":\"main\",\"order\":[\"g\"]}]}"
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            std.test.fail_msg("bad score")
+            .Null
+        },
+    }
+}
+
+priv fn run(home: str, name: str, args: str) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, plugrun.Plugins, std.test.Asserts } {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(args)?
+    } catch {
+        std.json.Bad { .. } => {
+            std.test.fail_msg("bad arguments")
+            .Null
+        },
+    }
+    call(home, name, parsed)
+}
+
+priv fn apply_args(home: str, session: str, request: str, name: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    "{\"session\":\"${session}\",\"base\":\"${head_of(home, session)}\",\"requestId\":\"${request}\",\"device\":\"g\",\"name\":\"${name}\"}"
+}
+
+test "native-presets-plugin-state-pins-and-errors" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, plugrun.Live } {
+        let assets = plugin_assets()
+        if assets.is_empty() { return }
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.path.join(dir.path(), "home")
+        let plugins = std.path.join(dir.path(), "plugins")
+        std.sys.Fs.make_dir_all(std.path.join(home, "plugins-build"))?
+        std.sys.Fs.make_dir_all(plugins.clone())?
+        for host in ["clap-host", "vst3-host"] {
+            copy_file(std.path.join(std.path.join(assets, "build"), host), std.path.join(std.path.join(home, "plugins-build"), host))
+        }
+        let binary = std.path.join(plugins, "testgain.clap")
+        copy_file(std.path.join(assets, "fixtures/clap-valid/testgain.clap"), binary.clone())
+        std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", plugins.clone())
+        assert pluginhost.call(home, "plugins.scan", std.json.object().finish()).is_ok()
+
+        let _a = create(home, "a", plugin_score("{\"1\":3}", ""))
+        let captured = ok(pluginhost.call(home, "plugins.state", std.json.Value.parse("{\"session\":\"a\",\"device\":\"g\"}")?).map_err { move e => sval(e) })
+        let hash = text_of(captured, "digest")
+        assert hash == "34d0f53a3dcf6cf6a32b690b55c977fac2dbe65afadc02a0f1cc669f4a69ce3e"
+        let _s = create(home, "s", plugin_score("{\"1\":3}", ""))
+        let _state = ok(pluginhost.call(home, "plugins.state", std.json.Value.parse("{\"session\":\"s\",\"device\":\"g\"}")?).map_err { move e => sval(e) })
+        let edit = "{\"session\":\"s\",\"base\":\"${head_of(home, "s")}\",\"requestId\":\"e\",\"replace\":[{\"kind\":\"device\",\"id\":\"g\",\"type\":\"plugin\",\"plugin\":\"clap:soundloop.testgain\",\"params\":{\"1\":3},\"state\":\"${hash}\"}]}"
+        assert transaction.edit(home, std.json.Value.parse(edit)?).is_ok()
+
+        let saved = ok(run(home, "preset.save", "{\"session\":\"s\",\"device\":\"g\",\"name\":\"pg\"}"))
+        assert text_of(saved, "digest") == "22f5d08bc16ca8ff2481cd1c36938dc5f094c7d88925ab71b4d3144953916032"
+        let stored = std.sys.Fs.read_text(std.path.join(home, "presets/pg.json"))?
+        assert stored.starts_with("{\n  \"format\": 1,")
+        assert stored.contains("\"stateBlob\": \"TkdMUwEAAAAAAAAAAAAIQAAAAAAAAAAA\"")
+        assert ok(run(home, "preset.list", "{\"query\":\"testgain\"}")).len() == 1u64
+
+        let _b = create(home, "b", plugin_score("{}", ""))
+        let applied = ok(run(home, "preset.apply", apply_args(home, "b", "1", "pg")))
+        assert text_of(applied, "name") == "pg"
+        let score = match store.read(home, "b", head_of(home, "b")) {
+            .Ok(v) => v,
+            .Err(_) => std.json.Value.Null,
+        }
+        let device = device_of(score, "g") ?? .Null
+        assert text_of(device, "state") == hash
+        assert (member(device, "params") ?? .Null).encode() == "{\"1\":3}"
+        assert std.sys.Fs.exists(std.path.join(home, "sessions/b/objects/${hash}"))?
+
+        std.sys.write_text(std.path.join(home, "presets/wrong.json"), "{\"format\":1,\"name\":\"wrong\",\"digest\":\"x\",\"device\":{\"type\":\"plugin\",\"plugin\":\"clap:soundloop.testgain\",\"params\":{\"9\":1}}}")?
+        assert err_message_of(run(home, "preset.apply", apply_args(home, "b", "2", "wrong"))) == "device g: unknown param 9 on clap:soundloop.testgain"
+
+        std.sys.write_text(std.path.join(home, "presets/blob.json"), stored.replace("TkdMUwEAAAAAAAAAAAAIQAAAAAAAAAAA", "AAAA").replace("\"name\": \"pg\"", "\"name\": \"blob\""))?
+        assert err_message_of(run(home, "preset.apply", apply_args(home, "b", "3", "blob"))).starts_with("preset \"blob\": state hash mismatch (expected ${hash}, got ")
+
+        let pinned = "a".repeat(64u64)
+        std.sys.write_text(std.path.join(home, "presets/absent.json"), "{\"format\":1,\"name\":\"absent\",\"digest\":\"x\",\"device\":{\"type\":\"plugin\",\"plugin\":\"clap:not.there\",\"params\":{},\"binaryDigest\":\"${pinned}\"}}")?
+        assert ok(run(home, "preset.apply", apply_args(home, "b", "a1", "absent"))).get_view("warnings").is_some()
+        assert err_message_of(run(home, "preset.apply", apply_args(home, "b", "a2", "pg"))) == "[device g, plugin clap:soundloop.testgain] plugin binary mismatch: expected ${pinned}, actual unknown"
+        let _restored = ok(run(home, "preset.apply", apply_args(home, "a", "a3", "pg")))
+
+        std.sys.Fs.remove(std.path.join(home, "sessions/s/objects/${hash}"))?
+        assert err_message_of(run(home, "preset.save", "{\"session\":\"s\",\"device\":\"g\",\"name\":\"gone\"}")) == "device g: plugin state object ${hash} is missing"
+
+        std.sys.write_text(binary.clone(), "changed")?
+        assert err_code_of(run(home, "preset.save", "{\"session\":\"a\",\"device\":\"g\",\"name\":\"changed\"}")) == "PLUGIN_MISMATCH"
+        assert err_code_of(run(home, "preset.apply", apply_args(home, "a", "4", "pg"))) == "PLUGIN_MISMATCH"
+
+        std.sys.Fs.remove(binary)?
+        assert err_code_of(run(home, "preset.apply", apply_args(home, "a", "5", "pg"))) == "PLUGIN_MISSING"
+    }
+}

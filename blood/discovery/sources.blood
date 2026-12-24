@@ -1,0 +1,242 @@
+namespace discovery
+
+pub fn empty_counts() -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("dslCustom", uval(0))
+    o.push("dslPatch", uval(0))
+    o.push("multisamplerPreset", uval(0))
+    o.push("multisamplerSfz", uval(0))
+    o.push("multisamplerPackAsset", uval(0))
+    o.push("stockSynth", uval(0))
+    o.push("stockDrum", uval(0))
+    o.push("stockSampler", uval(0))
+    o.push("plugin", uval(0))
+    o.push("missingEmpty", uval(0))
+    o.push("other", uval(0))
+    o.finish()
+}
+
+priv fn category_index(name: str) -> u64 {
+    if name == "dslCustom" { return 0 }
+    if name == "dslPatch" { return 1 }
+    if name == "multisamplerPreset" { return 2 }
+    if name == "multisamplerSfz" { return 3 }
+    if name == "multisamplerPackAsset" { return 4 }
+    if name == "stockSynth" { return 5 }
+    if name == "stockDrum" { return 6 }
+    if name == "stockSampler" { return 7 }
+    if name == "plugin" { return 8 }
+    if name == "missingEmpty" { return 9 }
+    10
+}
+
+priv fn category_name(idx: u64) -> str {
+    if idx == 0 { return "dslCustom" }
+    if idx == 1 { return "dslPatch" }
+    if idx == 2 { return "multisamplerPreset" }
+    if idx == 3 { return "multisamplerSfz" }
+    if idx == 4 { return "multisamplerPackAsset" }
+    if idx == 5 { return "stockSynth" }
+    if idx == 6 { return "stockDrum" }
+    if idx == 7 { return "stockSampler" }
+    if idx == 8 { return "plugin" }
+    if idx == 9 { return "missingEmpty" }
+    "other"
+}
+
+priv fn zero_counts() -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..11 { out.push(0) }
+    out
+}
+
+priv fn counts_value(counts: Vec<u64>) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    for i in 0..11 {
+        o.push(category_name(i), uval(counts.get_cloned(i) ?? 0))
+    }
+    o.finish()
+}
+
+priv fn patch_identifier(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        let ok: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn normalize_source(s: str) -> str {
+    s.replace("\r\n", "\n").replace("\r", "\n").trim()
+}
+
+priv fn is_library_patch_source(source: str) -> bool {
+    let wanted: str = normalize_source(source)
+    let empty: std.json.Value = std.json.object().finish()
+    let patches: std.json.Value = match catalog.query("patches", empty) {
+        .Ok(v) => v,
+        .Err(_) => .Null,
+    }
+    let patch_list = items_of(patches)
+    for i in 0..patch_list.len() {
+        let item: std.json.Value = patch_list.get_cloned(i) ?? .Null
+        let name: str = jstr(item, "name")
+        if name.len() == 0 { continue }
+        if catalog.patch_source(name) is .Some(other) {
+            if normalize_source(other) == wanted { return true }
+        }
+    }
+    false
+}
+
+pub fn classify_device(device: std.json.Value) -> str {
+    let ty: str = jtrim(device, "type")
+    if ty == "dsl" {
+        if jtrim(device, "patch").len() > 0 { return "dslPatch" }
+        let source: str = jtrim(device, "source")
+        if source.len() == 0 { return "missingEmpty" }
+        if source.starts_with("patch:") { return "dslPatch" }
+        if patch_identifier(source) && catalog.patch_source(source).is_some() { return "dslPatch" }
+        if is_library_patch_source(source) { return "dslPatch" }
+        return "dslCustom"
+    }
+    if ty == "stock.multisampler" {
+        let preset: str = jtrim(device, "preset")
+        if preset.starts_with("stock.") { return "multisamplerPreset" }
+        if jtrim(device, "sfz").len() > 0 { return "multisamplerSfz" }
+        if jtrim(device, "pack").len() > 0 || jtrim(device, "asset").len() > 0 { return "multisamplerPackAsset" }
+        if preset.len() > 0 { return "multisamplerPreset" }
+        return "missingEmpty"
+    }
+    if ty == "stock.synth" { return "stockSynth" }
+    if ty == "stock.drum" { return "stockDrum" }
+    if ty == "stock.sampler" {
+        if jtrim(device, "asset").len() > 0 { return "stockSampler" }
+        return "missingEmpty"
+    }
+    if ty == "plugin" { return "plugin" }
+    if ty.starts_with("stock.") { return "mix" }
+    "other"
+}
+
+pub fn source_counts(devices: std.json.Value) -> std.json.Value {
+    let counts = zero_counts()
+    let list = items_of(devices)
+    for i in 0..list.len() {
+        let device: std.json.Value = list.get_cloned(i) ?? .Null
+        let kind: str = classify_device(device)
+        if kind != "mix" {
+            let idx: u64 = category_index(kind)
+            counts[idx] = (counts.get_cloned(idx) ?? 0) + 1
+        }
+    }
+    counts_value(counts)
+}
+
+pub fn count_devices(devices: std.json.Value) -> std.json.Value {
+    let counts = zero_counts()
+    let list = items_of(devices)
+    let devices_count: u64 = list.len()
+    let mix_count: u64 = 0
+    let authored: u64 = 0
+    for i in 0..list.len() {
+        let device: std.json.Value = list.get_cloned(i) ?? .Null
+        let kind: str = classify_device(device)
+        if kind == "mix" {
+            mix_count += 1
+        } else {
+            let idx: u64 = category_index(kind)
+            counts[idx] = (counts.get_cloned(idx) ?? 0) + 1
+            if kind == "dslCustom" { authored += 1 }
+        }
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("devices", uval(devices_count))
+    o.push("mixDevices", uval(mix_count))
+    o.push("authoredDsl", uval(authored))
+    o.push("sources", counts_value(counts))
+    o.finish()
+}
+
+pub fn count_score(score: std.json.Value) -> std.json.Value {
+    match score {
+        .List { .. } => count_devices(score),
+        _ => count_devices(jget(score, "devices")),
+    }
+}
+
+pub fn count_store(sessions: std.json.Value) -> std.json.Value {
+    let counts = zero_counts()
+    let list = items_of(sessions)
+    let scanned: u64 = 0
+    let invalid: u64 = 0
+    let with_dsl: u64 = 0
+    let total_devices: u64 = 0
+    let mix_count: u64 = 0
+    for i in 0..list.len() {
+        let item: std.json.Value = list.get_cloned(i) ?? .Null
+        scanned += 1
+        let valid: bool = true
+        let score: std.json.Value = match item {
+            .Null => {
+                valid = false
+                .Null
+            },
+            .Object { .. } => {
+                match jget(item, "valid") {
+                    .Bool { value } => if !value { valid = false },
+                    _ => {}
+                }
+                match jget(item, "invalid") {
+                    .Bool { value } => if value { valid = false },
+                    _ => {}
+                }
+                let has_score: bool = match item.get_view("score") {
+                    .Some(_) => true,
+                    .None => false,
+                }
+                if has_score {
+                    let inner: std.json.Value = jget(item, "score")
+                    if !inner.is_object() { valid = false }
+                    inner
+                } else {
+                    item.clone()
+                }
+            },
+            _ => {
+                valid = false
+                .Null
+            },
+        }
+        if !valid {
+            invalid += 1
+            continue
+        }
+        let devices = items_of(jget(score, "devices"))
+        let authored: u64 = 0
+        for j in 0..devices.len() {
+            let device: std.json.Value = devices.get_cloned(j) ?? .Null
+            total_devices += 1
+            let kind: str = classify_device(device)
+            if kind == "mix" {
+                mix_count += 1
+            } else {
+                let idx: u64 = category_index(kind)
+                counts[idx] = (counts.get_cloned(idx) ?? 0) + 1
+                if kind == "dslCustom" { authored += 1 }
+            }
+        }
+        if authored > 0 { with_dsl += 1 }
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("sessionsScanned", uval(scanned))
+    o.push("invalidSessions", uval(invalid))
+    o.push("sessionsWithAuthoredDsl", uval(with_dsl))
+    o.push("devices", uval(total_devices))
+    o.push("mixDevices", uval(mix_count))
+    o.push("sources", counts_value(counts))
+    o.finish()
+}

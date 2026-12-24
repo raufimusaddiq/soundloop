@@ -1,0 +1,329 @@
+namespace transporthost
+
+priv fn approx_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { value } => match b {
+            .Bool { value: bv } => value == bv,
+            _ => false,
+        },
+        .Str { value } => match b {
+            .Str { value: bv } => value == bv,
+            _ => false,
+        },
+        .Number { .. } => match b {
+            .Number { .. } => {
+                let x: f64 = a.as_f64() ?? 0.0
+                let y: f64 = b.as_f64() ?? 0.0
+                if x == y { return true }
+                let diff: f64 = if x > y { x - y } else { y - x }
+                diff <= 1e-6
+            },
+            _ => false,
+        },
+        .List { items } => match b {
+            .List { items: bitems } => {
+                if items.len() != bitems.len() { return false }
+                for i in 0..items.len() {
+                    if !approx_equal(items.get(i).clone(), bitems.get(i).clone()) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Object { keys, values } => match b {
+            .Object { keys: bkeys, values: bvalues } => {
+                if keys.len() != bkeys.len() { return false }
+                for i in 0..keys.len() {
+                    if keys[i] != bkeys[i] { return false }
+                    if !approx_equal(values.get(i).clone(), bvalues.get(i).clone()) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+priv fn parse_json(text: str) -> std.json.Value needs { std.test.Asserts } {
+    let value: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            std.test.fail_msg("invalid test JSON")
+            .Null
+        },
+    }
+    value
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn error_text(v: std.json.Value) -> str {
+    field(v, "error").as_str() ?? ""
+}
+
+priv fn check(mut session: Session, home: str, tool: str, args: std.json.Value, expected: std.json.Value)
+    needs { std.test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Env, plugrun.Plugins } {
+    match call(mut session, home, tool, args) {
+        .Ok(value) => {
+            if !approx_equal(value, expected) {
+                std.test.fail_msg("${tool} mismatch: got ${value.encode()} want ${expected.encode()}")
+            }
+        },
+        .Err(reason) => std.test.fail_msg("${tool} error: ${reason}"),
+    }
+}
+
+priv fn check_error(mut session: Session, home: str, tool: str, args: std.json.Value, expected: str)
+    needs { std.test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Env, plugrun.Plugins } {
+    match call(mut session, home, tool, args) {
+        .Ok(value) => std.test.fail_msg("${tool} unexpectedly succeeded: ${value.encode()}"),
+        .Err(reason) => {
+            if reason != expected {
+                std.test.fail_msg("${tool} error mismatch: got [${reason}] want [${expected}]")
+            }
+        },
+    }
+}
+
+priv fn ok_call(mut session: Session, home: str, tool: str, args: std.json.Value)
+    -> std.json.Value needs { std.test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Env, plugrun.Plugins } {
+    match call(mut session, home, tool, args) {
+        .Ok(value) => value,
+        .Err(reason) => {
+            std.test.fail_msg("${tool} error: ${reason}")
+            .Null
+        },
+    }
+}
+
+priv fn create_with(home: str, id: str, base: std.json.Value, score: std.json.Value)
+    -> str needs { std.test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let .Ok(revision) = store.create(home, id, base) else {
+        std.test.fail_msg("store.create failed for ${id}")
+        return ""
+    }
+    let payload: std.json.Value = std.json.object().finish()
+    let .Ok(next) = store.commit(home, id, revision, "p1", payload, score) else {
+        std.test.fail_msg("store.commit failed for ${id}")
+        return ""
+    }
+    next
+}
+
+priv fn commit_on(home: str, id: str, base: str, request: str, score: std.json.Value)
+    -> str needs { std.test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let payload: std.json.Value = std.json.object().finish()
+    let .Ok(next) = store.commit(home, id, base, request, payload, score) else {
+        std.test.fail_msg("store.commit failed for ${id}")
+        return ""
+    }
+    next
+}
+
+test "native-transporthost-fixture" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let data: std.json.Value = parse_json(std.sys.Fs.read_text("../fixtures/blood/transporthost.json")?)
+        let expected: std.json.Value = field(data, "expected")
+        let core: std.json.Value = field(expected, "core")
+        let errs: std.json.Value = field(expected, "errors")
+        let pending: std.json.Value = field(expected, "pending")
+        let uneven: std.json.Value = field(expected, "uneven")
+        let timing_exp: std.json.Value = field(expected, "timing")
+        let base_score: std.json.Value = field(data, "baseScore")
+        let score1: std.json.Value = field(data, "score1")
+        let score2: std.json.Value = field(data, "score2")
+        let temp: std.r#test.TempDir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        let session: Session = Session.new()
+
+        let rev1: str = create_with(home, "core", base_score, score1)
+        assert rev1 == (field(data, "revision1").as_str() ?? "")
+
+        check(mut session, home, "transport.status", parse_json("{\"session\":\"core\"}"), field(core, "statusClosed"))
+        check_error(mut session, home, "transport.play", parse_json("{\"session\":\"core\",\"playing\":true}"), error_text(field(core, "playBefore")))
+        check_error(mut session, home, "transport.seek", parse_json("{\"session\":\"core\",\"bar\":1}"), error_text(field(core, "seekBefore")))
+        check_error(mut session, home, "transport.loop", parse_json("{\"session\":\"core\",\"startBar\":1,\"endBar\":2}"), error_text(field(core, "loopBefore")))
+
+        check_error(mut session, home, "transport.swap", parse_json("{\"session\":\"core\",\"fromBar\":1,\"untilBar\":2,\"device\":\"bogus\"}"), error_text(field(errs, "badDevice")))
+        check_error(mut session, home, "transport.swap", parse_json("{\"session\":\"core\",\"fromBar\":2,\"untilBar\":2,\"device\":\"offline\"}"), error_text(field(errs, "badRange")))
+        check_error(mut session, home, "transport.swap", parse_json("{\"session\":\"core\",\"fromBar\":1,\"untilBar\":2,\"revision\":\"nope\",\"device\":\"offline\"}"), error_text(field(errs, "badRevision")))
+        check_error(mut session, home, "transport.swap", parse_json("{\"session\":\"core\",\"fromBar\":0,\"untilBar\":1,\"device\":\"offline\"}"), error_text(field(errs, "badUntil")))
+
+        check(mut session, home, "transport.swap", parse_json("{\"session\":\"core\",\"fromBar\":1,\"untilBar\":2,\"device\":\"offline\"}"), field(core, "swap"))
+        check(mut session, home, "transport.status", parse_json("{\"session\":\"core\"}"), field(core, "statusOpen"))
+        check(mut session, home, "transport.play", parse_json("{\"session\":\"core\",\"playing\":true}"), field(core, "play"))
+        check(mut session, home, "transport.status", parse_json("{\"session\":\"core\"}"), field(core, "statusPlaying"))
+        check(mut session, home, "transport.loop", parse_json("{\"session\":\"core\",\"startBar\":1,\"endBar\":2}"), field(core, "loop"))
+        check(mut session, home, "transport.status", parse_json("{\"session\":\"core\"}"), field(core, "statusLoop"))
+        check(mut session, home, "transport.seek", parse_json("{\"session\":\"core\",\"bar\":1}"), field(core, "seekBar"))
+        check(mut session, home, "transport.seek", parse_json("{\"session\":\"core\",\"tick\":960}"), field(core, "seekTick"))
+        check(mut session, home, "transport.seek", parse_json("{\"session\":\"core\",\"frame\":12000}"), field(core, "seekFrame"))
+        check(mut session, home, "transport.play", parse_json("{\"session\":\"core\",\"playing\":false}"), field(core, "pause"))
+        check(mut session, home, "transport.status", parse_json("{\"session\":\"core\"}"), field(core, "statusPaused"))
+        check(mut session, home, "transport.loop", parse_json("{\"session\":\"core\",\"clear\":true}"), field(core, "clear"))
+        check(mut session, home, "transport.status", parse_json("{\"session\":\"core\"}"), field(core, "statusCleared"))
+
+        let _rev_err: str = create_with(home, "errors", base_score, score1)
+        let _ = ok_call(mut session, home, "transport.swap", parse_json("{\"session\":\"errors\",\"fromBar\":1,\"untilBar\":2,\"device\":\"offline\"}"))
+        check_error(mut session, home, "transport.seek", parse_json("{\"session\":\"errors\"}"), error_text(field(errs, "seekNone")))
+        check_error(mut session, home, "transport.seek", parse_json("{\"session\":\"errors\",\"bar\":1,\"tick\":0}"), error_text(field(errs, "seekTwo")))
+        check_error(mut session, home, "transport.seek", parse_json("{\"session\":\"errors\",\"bar\":0}"), error_text(field(errs, "seekBar0")))
+        check_error(mut session, home, "transport.seek", parse_json("{\"session\":\"errors\",\"bar\":3}"), error_text(field(errs, "seekBar3")))
+        check_error(mut session, home, "transport.seek", parse_json("{\"session\":\"errors\",\"tick\":-1}"), error_text(field(errs, "seekTickNeg")))
+        check_error(mut session, home, "transport.seek", parse_json("{\"session\":\"errors\",\"tick\":3841}"), error_text(field(errs, "seekTickOver")))
+        check_error(mut session, home, "transport.seek", parse_json("{\"session\":\"errors\",\"frame\":-1}"), error_text(field(errs, "seekFrameNeg")))
+        check_error(mut session, home, "transport.loop", parse_json("{\"session\":\"errors\"}"), error_text(field(errs, "loopNone")))
+        check_error(mut session, home, "transport.loop", parse_json("{\"session\":\"errors\",\"startBar\":0,\"endBar\":1}"), error_text(field(errs, "loopZero")))
+        check_error(mut session, home, "transport.loop", parse_json("{\"session\":\"errors\",\"startBar\":1,\"endBar\":1}"), error_text(field(errs, "loopSame")))
+        check(mut session, home, "transport.loop", parse_json("{\"session\":\"errors\",\"startBar\":2,\"endBar\":3}"), field(errs, "loopOut"))
+
+        let rev1_p: str = create_with(home, "pending", base_score, score1)
+        let rev2_p: str = commit_on(home, "pending", rev1_p, "p2", score2)
+        assert rev1_p == (field(data, "revision1").as_str() ?? "")
+        assert rev2_p == (field(data, "revision2").as_str() ?? "")
+        check(mut session, home, "transport.swap", parse_json("{\"session\":\"pending\",\"revision\":\"${rev1_p}\",\"fromBar\":1,\"untilBar\":2,\"device\":\"offline\"}"), field(pending, "swapRev1"))
+        check(mut session, home, "transport.play", parse_json("{\"session\":\"pending\",\"playing\":true}"), field(pending, "play"))
+        check(mut session, home, "transport.loop", parse_json("{\"session\":\"pending\",\"startBar\":1,\"endBar\":2}"), field(pending, "loop"))
+        check(mut session, home, "transport.seek", parse_json("{\"session\":\"pending\",\"tick\":960}"), field(pending, "seekMid"))
+        check(mut session, home, "transport.swap", parse_json("{\"session\":\"pending\",\"revision\":\"${rev2_p}\",\"fromBar\":1,\"untilBar\":2,\"device\":\"offline\"}"), field(pending, "swapPending"))
+        check(mut session, home, "transport.status", parse_json("{\"session\":\"pending\"}"), field(pending, "statusPending"))
+        check(mut session, home, "transport.swap", parse_json("{\"session\":\"pending\",\"revision\":\"${rev2_p}\",\"fromBar\":1,\"untilBar\":2,\"device\":\"offline\",\"atBar\":false}"), field(pending, "swapImmediate"))
+        check(mut session, home, "transport.swap", parse_json("{\"session\":\"pending\",\"revision\":\"${rev2_p}\",\"fromBar\":2,\"untilBar\":3,\"device\":\"offline\"}"), field(pending, "restart"))
+        check(mut session, home, "transport.status", parse_json("{\"session\":\"pending\"}"), field(pending, "statusRestart"))
+        check(mut session, home, "transport.swap", parse_json("{\"session\":\"pending\",\"revision\":\"${rev2_p}\",\"fromBar\":2,\"untilBar\":3,\"device\":\"offline\"}"), field(pending, "timingRestart"))
+
+        let rev1_t: str = create_with(home, "timing", base_score, score1)
+        let rev_fast: str = commit_on(home, "timing", rev1_t, "p3", field(data, "scoreFaster"))
+        assert rev_fast == (field(data, "revisionFaster").as_str() ?? "")
+        let _ = ok_call(mut session, home, "transport.swap", parse_json("{\"session\":\"timing\",\"revision\":\"${rev1_t}\",\"fromBar\":1,\"untilBar\":2,\"device\":\"offline\"}"))
+        check(mut session, home, "transport.swap", parse_json("{\"session\":\"timing\",\"fromBar\":1,\"untilBar\":2,\"device\":\"offline\"}"), field(timing_exp, "timingRestart"))
+        check(mut session, home, "transport.seek", parse_json("{\"session\":\"timing\",\"bar\":2}"), field(timing_exp, "seekBar2"))
+
+        let _uneven_rev: str = create_with(home, "uneven", base_score, field(data, "unevenScore"))
+        assert _uneven_rev == (field(data, "unevenRevision").as_str() ?? "")
+        check(mut session, home, "transport.swap", parse_json("{\"session\":\"uneven\",\"fromBar\":1,\"untilBar\":3,\"device\":\"offline\"}"), field(uneven, "unevenSwap"))
+        check(mut session, home, "transport.play", parse_json("{\"session\":\"uneven\",\"playing\":true}"), field(uneven, "unevenPlay"))
+        check_error(mut session, home, "transport.swap", parse_json("{\"session\":\"uneven\",\"fromBar\":1,\"untilBar\":3,\"device\":\"offline\"}"), error_text(field(uneven, "unevenReject")))
+        check(mut session, home, "transport.loop", parse_json("{\"session\":\"uneven\",\"startBar\":1,\"endBar\":3}"), field(uneven, "unevenLoop"))
+        check(mut session, home, "transport.seek", parse_json("{\"session\":\"uneven\",\"tick\":960}"), field(uneven, "unevenSeek"))
+        check(mut session, home, "transport.swap", parse_json("{\"session\":\"uneven\",\"fromBar\":1,\"untilBar\":3,\"device\":\"offline\"}"), field(uneven, "unevenPending"))
+        check(mut session, home, "transport.swap", parse_json("{\"session\":\"uneven\",\"fromBar\":1,\"untilBar\":3,\"device\":\"offline\",\"atBar\":false}"), field(uneven, "unevenImmediate"))
+
+        let _hw_rev: str = create_with(home, "hardware", base_score, score1)
+        check_error(mut session, home, "transport.swap", parse_json("{\"session\":\"hardware\",\"fromBar\":1,\"untilBar\":2,\"device\":\"default\"}"), "AUDIO_UNAVAILABLE: native audio hardware is unavailable; use device offline or null")
+        check(mut session, home, "transport.status", parse_json("{\"session\":\"hardware\"}"), parse_json("{\"open\":false}"))
+
+        let _null_rev: str = create_with(home, "nulls", base_score, score1)
+        let null_status: std.json.Value = ok_call(mut session, home, "transport.swap", parse_json("{\"session\":\"nulls\",\"fromBar\":1,\"untilBar\":2,\"device\":\"null\"}"))
+        assert field(null_status, "device").as_str() == .Some("null")
+        assert field(null_status, "activeSlot").as_i64() == .Some(0i64)
+        assert field(null_status, "durationTicks").as_u64() == .Some(3840u64)
+    }
+    }
+}
+
+test "native-transporthost-validation" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let session: Session = Session.new()
+        assert handles("transport.status") && handles("transport.play") && handles("transport.seek") && handles("transport.loop") && handles("transport.swap")
+        assert !handles("transport.nope")
+        check_error(mut session, "/h", "transport.nope", parse_json("{}"), "UNKNOWN_COMMAND: Unknown command transport.nope")
+        check_error(mut session, "/h", "transport.status", .Null, "BAD_ARGUMENTS: Expected a JSON object")
+        check_error(mut session, "/h", "transport.status", parse_json("{}"), "MISSING_ARGUMENT: Missing session")
+        check_error(mut session, "/h", "transport.play", parse_json("{\"session\":\"x\"}"), "MISSING_ARGUMENT: Missing playing")
+        check_error(mut session, "/h", "transport.play", parse_json("{\"session\":\"x\",\"playing\":1}"), "INVALID_ARGUMENT: Invalid argument playing")
+        check_error(mut session, "/h", "transport.status", parse_json("{\"session\":\"x\",\"bogus\":1}"), "UNKNOWN_ARGUMENT: Invalid argument bogus")
+        check_error(mut session, "/h", "transport.seek", parse_json("{\"session\":\"x\"}"), "ERROR: No native transport for this session: call transport.swap first")
+        check(mut session, "/h", "transport.status", parse_json("{\"session\":\"nope\"}"), parse_json("{\"open\":false}"))
+        check_error(mut session, "/h", "transport.swap", parse_json("{\"session\":\"nope\",\"fromBar\":1,\"untilBar\":2,\"device\":\"offline\"}"), "UNKNOWN_SESSION: no session nope")
+    }
+    }
+}
+
+test "native-transporthost-swap-with-audio-clip-and-close" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        let fixture = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/inputs_e2e.json")?)?
+        let cases = fixture.get("cases")?
+        let row: std.json.Value = .Null
+        for i in 0..cases.len() {
+            let item = cases.at(i)?
+            if item.get("name")?.as_str() == .Some("clip-transport") { row = item }
+        }
+        assert !row.is_null()
+        let name = "clip-transport"
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        match store.create(home, name, row.get("score")?) {
+            .Ok(_) => {},
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let dir = std.path.join(std.path.join(home, "sessions"), name)
+        let assets_dir = std.path.join(dir, "assets")
+        std.sys.Fs.make_dir_all(assets_dir)?
+        let files = row.get("files")?
+        if files is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let key: str = keys[i].clone()
+                let xs: Vec<f32> = Vec.with_capacity(48000u64)
+                for j in 0..48000u64 { xs.push(if j % 2u64 == 0u64 { 0.5f32 } else { -0.5f32 }) }
+                let ch: Vec<Vec<f32>> = [xs]
+                let bytes: Vec<u8> = match wav.encode(wav.Audio { rate: 48000u64, channels: ch }, "float32") { .Ok(b) => b, .Err(e) => { std.test.fail_msg(e); Vec.new<u8>() } }
+                let h: str = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+                if h != key { std.test.fail_msg("audio generator hash mismatch: ${h}") }
+                std.sys.Fs.write(std.path.join(assets_dir, key), bytes)?
+            }
+        }
+        let session: Session = Session.new()
+        let swap_args = parse_json("{\"session\":\"${name}\",\"fromBar\":1,\"untilBar\":2,\"device\":\"offline\"}")
+        check(mut session, home, "transport.swap", swap_args, row.get("swap")?)
+        let open_status: std.json.Value = ok_call(mut session, home, "transport.status", parse_json("{\"session\":\"${name}\"}"))
+        assert (open_status.get("open") ?? .Null).as_bool() == .Some(true)
+        close(mut session, name)
+        check(mut session, home, "transport.status", parse_json("{\"session\":\"${name}\"}"), parse_json("{\"open\":false}"))
+    }
+    }
+}
+
+test "native-transporthost-close-releases-and-caps-entries" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("TMPDIR", "/")
+        let home = "/home"
+        let score = parse_json("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")
+        match store.create(home, "new", score) {
+            .Ok(_) => {},
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let tm = match timing.parse(score) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); return } }
+        let key = timing.timing_key(tm)
+        let session: Session = Session.new()
+        for i in 0..256u64 {
+            let entry = match open_entry("old${i}", tm, key, 1u64, 2u64, "rev", "offline") {
+                .Ok(e) => e,
+                .Err(e) => { std.test.fail_msg(e); return },
+            }
+            session.entries.push(entry)
+        }
+        assert session.entries.len() == 256u64
+        let swap_args = parse_json("{\"session\":\"new\",\"fromBar\":1,\"untilBar\":2,\"device\":\"offline\"}")
+        let _ = ok_call(mut session, home, "transport.swap", swap_args)
+        assert session.entries.len() == 256u64
+        assert session.entries[0u64].session_id == "old1"
+        let old0 = ok_call(mut session, home, "transport.status", parse_json("{\"session\":\"old0\"}"))
+        assert (old0.get("open") ?? .Null).as_bool() == .Some(false)
+        close(mut session, "new")
+        assert session.entries.len() == 255u64
+        let closed = ok_call(mut session, home, "transport.status", parse_json("{\"session\":\"new\"}"))
+        assert (closed.get("open") ?? .Null).as_bool() == .Some(false)
+    }
+    }
+}

@@ -1,0 +1,381 @@
+namespace cache
+
+@derive(Eq, Hash, Copy)
+priv struct BcSlot {
+    priv key: u8,
+    priv val: u8,
+}
+
+@derive(Eq, Hash, Copy)
+priv struct BcModelState {
+    priv n: u8,
+    priv a: BcSlot,
+    priv b: BcSlot,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum BcAct {
+    Put { key: u8, val: u8 },
+    Get { key: u8 },
+    Peek { key: u8 },
+    Invalidate { key: u8 },
+}
+
+@derive(Copy)
+priv struct BcSpec {
+    priv bug: bool,
+}
+
+priv fn bs_empty() -> BcSlot { BcSlot { key: 255u8, val: 0u8 } }
+
+priv fn bs_has(s: BcModelState, key: u8) -> bool {
+    (s.n >= 1u8 && s.a.key == key) || (s.n >= 2u8 && s.b.key == key)
+}
+
+priv fn bs_get(s: BcModelState, key: u8) -> u8 {
+    if s.n >= 1u8 && s.a.key == key { return s.a.val }
+    if s.n >= 2u8 && s.b.key == key { return s.b.val }
+    255u8
+}
+
+priv fn bs_put(m: BcSpec, s: BcModelState, key: u8, val: u8) -> BcModelState {
+    let ns: BcSlot = BcSlot { key: key, val: val }
+    if m.bug && s.n == 2u8 && !bs_has(s, key) {
+        return BcModelState { n: 2u8, a: s.a, b: ns }
+    }
+    if s.n >= 1u8 && s.a.key == key {
+        if s.n == 1u8 {
+            return BcModelState { n: 1u8, a: ns, b: bs_empty() }
+        }
+        return BcModelState { n: 2u8, a: s.b, b: ns }
+    }
+    if s.n == 2u8 && s.b.key == key {
+        return BcModelState { n: 2u8, a: s.a, b: ns }
+    }
+    if s.n == 0u8 {
+        return BcModelState { n: 1u8, a: ns, b: bs_empty() }
+    }
+    if s.n == 1u8 {
+        return BcModelState { n: 2u8, a: s.a, b: ns }
+    }
+    BcModelState { n: 2u8, a: s.b, b: ns }
+}
+
+priv fn bs_touch(s: BcModelState, key: u8) -> BcModelState {
+    if s.n == 2u8 && s.a.key == key {
+        return BcModelState { n: 2u8, a: s.b, b: s.a }
+    }
+    s
+}
+
+priv fn bs_remove(s: BcModelState, key: u8) -> BcModelState {
+    if s.n == 1u8 && s.a.key == key {
+        return BcModelState { n: 0u8, a: bs_empty(), b: bs_empty() }
+    }
+    if s.n == 2u8 && s.a.key == key {
+        return BcModelState { n: 1u8, a: s.b, b: bs_empty() }
+    }
+    if s.n == 2u8 && s.b.key == key {
+        return BcModelState { n: 1u8, a: s.a, b: bs_empty() }
+    }
+    s
+}
+
+impl verify.Model<BcModelState, BcAct> for BcSpec {
+    fn init(_m: Self, mut out: Vec<BcModelState>) {
+        out.push(BcModelState { n: 0u8, a: bs_empty(), b: bs_empty() })
+    }
+    fn actions(_m: Self, s: BcModelState, mut out: Vec<BcAct>) {
+        for k: u8 in 0..3u8 {
+            for v: u8 in 0..2u8 {
+                out.push(BcAct.Put { key: k, val: v })
+            }
+            if bs_has(s, k) {
+                out.push(BcAct.Get { key: k })
+                out.push(BcAct.Peek { key: k })
+                out.push(BcAct.Invalidate { key: k })
+            }
+        }
+    }
+    fn step(m: Self, s: BcModelState, a: BcAct) -> Option<BcModelState> {
+        match a {
+            BcAct.Put { key, val } => Option.Some { value: bs_put(m, s, key, val) },
+            BcAct.Get { key } => if bs_has(s, key) { Option.Some { value: bs_touch(s, key) } } else { Option.None },
+            BcAct.Peek { key } => if bs_has(s, key) { Option.Some { value: s } } else { Option.None },
+            BcAct.Invalidate { key } => if bs_has(s, key) { Option.Some { value: bs_remove(s, key) } } else { Option.None },
+        }
+    }
+}
+
+impl verify.Named<BcAct> for BcSpec {
+    fn action_name(_m: Self, a: BcAct) -> str {
+        match a {
+            BcAct.Put { key, val } => "put_${key}_${val}",
+            BcAct.Get { key } => "get_${key}",
+            BcAct.Peek { key } => "peek_${key}",
+            BcAct.Invalidate { key } => "invalidate_${key}",
+        }
+    }
+}
+
+priv fn bs_prefix(key: u8) -> str {
+    let s: str = ""
+    s.push(std.text.from_scalar((97u8 + key).to_u32()))
+    s
+}
+
+priv fn bs_entry(val: u8) -> BlockStateEntry {
+    let snap: Vec<f64> = [val.to_f64()]
+    let all: Vec<Vec<f64>> = [snap]
+    BlockStateEntry { snapshots: all }
+}
+
+priv fn bs_key_of(prefix: str) -> u8 {
+    if prefix.len == 1u64 && prefix.byte(0u64) >= 97u8 && prefix.byte(0u64) <= 99u8 {
+        return prefix.byte(0u64) - 97u8
+    }
+    254u8
+}
+
+priv fn bs_val_of(slot: BlockSlot) -> u8 {
+    if slot.state.snapshots.len() != 1u64 || slot.state.snapshots[0].len() != 1u64 { return 254u8 }
+    let v: u64 = slot.state.snapshots[0][0].to_u64()
+    if v > 200u64 { return 254u8 }
+    v.to_u8()
+}
+
+priv struct BcSut {
+    priv c: BlockCache,
+}
+
+impl verify.Sut<BcModelState, BcAct> for BcSut {
+    fn reset(mut sut: Self) {
+        sut.c = BlockCache.new(350.0) ?? BlockCache.default()
+    }
+    fn apply(mut sut: Self, a: BcAct) fails { verify.Refused } {
+        match a {
+            BcAct.Put { key, val } => {
+                if !sut.c.put_state(bs_prefix(key), bs_entry(val)) { fail verify.Refused {} }
+            },
+            BcAct.Get { key } => {
+                if sut.c.get_state(bs_prefix(key)) is .None { fail verify.Refused {} }
+            },
+            BcAct.Peek { key } => {
+                if sut.c.peek_state(bs_prefix(key)) is .None { fail verify.Refused {} }
+            },
+            BcAct.Invalidate { key } => {
+                if sut.c.invalidate(bs_prefix(key)) != 1u64 { fail verify.Refused {} }
+            },
+        }
+        if sut.c.resident_bytes() > 350u64 { fail verify.Refused {} }
+        if sut.c.slots.len() > 2u64 { fail verify.Refused {} }
+    }
+    fn observe(sut: Self) -> BcModelState {
+        let order: Vec<(u64, u8, u8)> = []
+        for i in 0..sut.c.slots.len() {
+            let slot: BlockSlot = sut.c.slots[i]
+            if slot.kind != 1u8 { return BcModelState { n: 253u8, a: bs_empty(), b: bs_empty() } }
+            order.push((slot.last_used, bs_key_of(slot.prefix), bs_val_of(slot)))
+        }
+        order.sort()
+        let n: u8 = order.len().to_u8()
+        if n == 0u8 { return BcModelState { n: 0u8, a: bs_empty(), b: bs_empty() } }
+        let a: BcSlot = BcSlot { key: order[0].1, val: order[0].2 }
+        let b: BcSlot = if n == 2u8 { BcSlot { key: order[1].1, val: order[1].2 } } else { bs_empty() }
+        BcModelState { n: n, a: a, b: b }
+    }
+}
+
+test "native-block-cache-model-conform-never-above-budget-hits-equal-and-evicts-lru" {
+    let sp = verify.spec<BcSpec, BcModelState, BcAct>(BcSpec { bug: false })
+    let found = sp.try_explore(.{ name: "block_cache", deadlock: false })
+    let sut = BcSut { c: BlockCache.default() }
+    sp.conform(found.space, mut sut, .{ name: "block_cache", mode: .HarvestAll })
+}
+
+test "native-block-cache-model-mutant-wrong-eviction-is-caught" {
+    let sp = verify.spec<BcSpec, BcModelState, BcAct>(BcSpec { bug: true })
+    let found = sp.try_explore(.{ name: "block_cache_bug", deadlock: false })
+    let sut = BcSut { c: BlockCache.default() }
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "block_cache_bug" })
+    verify.breaks("wrong_eviction", proof, op: .Some("put_2_0"), kind: .Some(verify.FailureKind.ConformDrift)).assert_caught()
+}
+
+@derive(Eq, Hash, Copy)
+priv struct StSlot {
+    priv key: u8,
+    priv val: u8,
+}
+
+@derive(Eq, Hash, Copy)
+priv struct StModelState {
+    priv n: u8,
+    priv a: StSlot,
+    priv b: StSlot,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum StAct {
+    Put { key: u8, val: u8 },
+    Get { key: u8 },
+    Invalidate { key: u8 },
+}
+
+@derive(Copy)
+priv struct StSpec {
+    priv bug: bool,
+}
+
+priv fn st_empty() -> StSlot { StSlot { key: 255u8, val: 0u8 } }
+
+priv fn st_has(s: StModelState, key: u8) -> bool {
+    (s.n >= 1u8 && s.a.key == key) || (s.n >= 2u8 && s.b.key == key)
+}
+
+priv fn st_put(m: StSpec, s: StModelState, key: u8, val: u8) -> StModelState {
+    let ns: StSlot = StSlot { key: key, val: val }
+    if st_has(s, key) { return s }
+    if m.bug && s.n == 2u8 {
+        return StModelState { n: 2u8, a: s.a, b: ns }
+    }
+    if s.n == 0u8 {
+        return StModelState { n: 1u8, a: ns, b: st_empty() }
+    }
+    if s.n == 1u8 {
+        return StModelState { n: 2u8, a: s.a, b: ns }
+    }
+    StModelState { n: 2u8, a: s.b, b: ns }
+}
+
+priv fn st_touch(s: StModelState, key: u8) -> StModelState {
+    if s.n == 2u8 && s.a.key == key {
+        return StModelState { n: 2u8, a: s.b, b: s.a }
+    }
+    s
+}
+
+priv fn st_remove(s: StModelState, key: u8) -> StModelState {
+    if s.n == 1u8 && s.a.key == key {
+        return StModelState { n: 0u8, a: st_empty(), b: st_empty() }
+    }
+    if s.n == 2u8 && s.a.key == key {
+        return StModelState { n: 1u8, a: s.b, b: st_empty() }
+    }
+    if s.n == 2u8 && s.b.key == key {
+        return StModelState { n: 1u8, a: s.a, b: st_empty() }
+    }
+    s
+}
+
+impl verify.Model<StModelState, StAct> for StSpec {
+    fn init(_m: Self, mut out: Vec<StModelState>) {
+        out.push(StModelState { n: 0u8, a: st_empty(), b: st_empty() })
+    }
+    fn actions(_m: Self, s: StModelState, mut out: Vec<StAct>) {
+        for k: u8 in 0..3u8 {
+            for v: u8 in 0..2u8 {
+                out.push(StAct.Put { key: k, val: v })
+            }
+            if st_has(s, k) {
+                out.push(StAct.Get { key: k })
+                out.push(StAct.Invalidate { key: k })
+            }
+        }
+    }
+    fn step(m: Self, s: StModelState, a: StAct) -> Option<StModelState> {
+        match a {
+            StAct.Put { key, val } => Option.Some { value: st_put(m, s, key, val) },
+            StAct.Get { key } => if st_has(s, key) { Option.Some { value: st_touch(s, key) } } else { Option.None },
+            StAct.Invalidate { key } => if st_has(s, key) { Option.Some { value: st_remove(s, key) } } else { Option.None },
+        }
+    }
+}
+
+impl verify.Named<StAct> for StSpec {
+    fn action_name(_m: Self, a: StAct) -> str {
+        match a {
+            StAct.Put { key, val } => "put_${key}_${val}",
+            StAct.Get { key } => "get_${key}",
+            StAct.Invalidate { key } => "invalidate_${key}",
+        }
+    }
+}
+
+priv fn ss_prefix(key: u8) -> str {
+    let s: str = ""
+    s.push(std.text.from_scalar((97u8 + key).to_u32()))
+    s
+}
+
+priv fn ss_block(val: f32) -> signal.Block {
+    signal.Block { left: [val, val], right: [val, val] }
+}
+
+priv fn ss_key_of(key: str) -> u8 {
+    if key.len == 1u64 && key.byte(0u64) >= 97u8 && key.byte(0u64) <= 99u8 {
+        return key.byte(0u64) - 97u8
+    }
+    254u8
+}
+
+priv fn ss_val_of(entry: StemEntry) -> u8 {
+    if entry.pair.left.len() != 2u64 { return 254u8 }
+    let v: u64 = entry.pair.left[0].to_u64()
+    if v > 200u64 { return 254u8 }
+    v.to_u8()
+}
+
+priv struct StSut {
+    priv c: StemCache,
+}
+
+impl verify.Sut<StModelState, StAct> for StSut {
+    fn reset(mut sut: Self) {
+        sut.c = StemCache.new(32u64)
+    }
+    fn apply(mut sut: Self, a: StAct) fails { verify.Refused } {
+        match a {
+            StAct.Put { key, val } => {
+                let had: bool = sut.c.peek(ss_prefix(key)) is .Some(_)
+                let ok: bool = sut.c.put(ss_prefix(key), ss_block(val.to_f64().to_f32()), .None)
+                if ok == had { fail verify.Refused {} }
+            },
+            StAct.Get { key } => {
+                if sut.c.get(ss_prefix(key)) is .None { fail verify.Refused {} }
+            },
+            StAct.Invalidate { key } => {
+                if !sut.c.invalidate(ss_prefix(key)) { fail verify.Refused {} }
+            },
+        }
+        if sut.c.resident_bytes() > 32u64 { fail verify.Refused {} }
+        if sut.c.entries.len() > 2u64 { fail verify.Refused {} }
+    }
+    fn observe(sut: Self) -> StModelState {
+        let order: Vec<(u64, u8, u8)> = []
+        for i in 0..sut.c.entries.len() {
+            let e: StemEntry = sut.c.entries[i]
+            order.push((e.last_used, ss_key_of(e.key), ss_val_of(e)))
+        }
+        order.sort()
+        let n: u8 = order.len().to_u8()
+        if n == 0u8 { return StModelState { n: 0u8, a: st_empty(), b: st_empty() } }
+        let a: StSlot = StSlot { key: order[0].1, val: order[0].2 }
+        let b: StSlot = if n == 2u8 { StSlot { key: order[1].1, val: order[1].2 } } else { st_empty() }
+        StModelState { n: n, a: a, b: b }
+    }
+}
+
+test "native-stem-cache-model-conform-never-above-budget-hits-equal-and-evicts-lru" {
+    let sp = verify.spec<StSpec, StModelState, StAct>(StSpec { bug: false })
+    let found = sp.try_explore(.{ name: "stem_cache", deadlock: false })
+    let sut = StSut { c: StemCache.new(32u64) }
+    sp.conform(found.space, mut sut, .{ name: "stem_cache", mode: .HarvestAll })
+}
+
+test "native-stem-cache-model-mutant-wrong-eviction-is-caught" {
+    let sp = verify.spec<StSpec, StModelState, StAct>(StSpec { bug: true })
+    let found = sp.try_explore(.{ name: "stem_cache_bug", deadlock: false })
+    let sut = StSut { c: StemCache.new(32u64) }
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "stem_cache_bug" })
+    verify.breaks("wrong_stem_eviction", proof, op: .Some("put_2_0"), kind: .Some(verify.FailureKind.ConformDrift)).assert_caught()
+}

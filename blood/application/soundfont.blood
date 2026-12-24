@@ -1,0 +1,1308 @@
+namespace application
+
+priv const SF_MAX_BANK: u64 = 268435456
+priv const SF_MAX_PRESETS: u64 = 16384
+priv const SF_MAX_INSTS: u64 = 16384
+priv const SF_MAX_BAGS: u64 = 131072
+priv const SF_MAX_GENS: u64 = 524288
+priv const SF_MAX_SAMPLES: u64 = 65536
+priv const SF_MAX_PRESET_ZONES: u64 = 8192
+priv const SF_MAX_REGION_ATTEMPTS: u64 = 4096
+priv const SF_MAX_SAMPLE_FILE: u64 = 67108864
+priv const SF_MAX_OUTPUT: u64 = 268435456
+priv const SF_MAX_OGG_INPUT: u64 = 33554432
+priv const SF_MAX_DECODED_FRAMES: u64 = 8000000
+priv const SF_MAX_DECODED_BYTES: u64 = 268435456
+priv const SF_FFMPEG_MS: u64 = 10000
+
+priv struct Slice { off: u64, size: u64 }
+priv struct Bag { gen_ndx: u64, mod_ndx: u64 }
+@derive(Copy)
+priv struct GenRec { oper: u64, raw: u64, sval: i64 }
+priv struct Shdr {
+    name: str,
+    start: u64,
+    end: u64,
+    start_loop: u64,
+    end_loop: u64,
+    sample_rate: u64,
+    original_pitch: u64,
+    pitch_correction: i64,
+    sample_link: u64,
+    sample_type: u64,
+}
+priv struct PresetRec { bank: u64, program: u64, name: str, bag_start: u64, bag_end: u64 }
+priv struct InstRec { name: str, bag_start: u64, bag_end: u64 }
+priv struct Chunks {
+    smpl: Slice,
+    sm24: Option<Slice>,
+    phdr: Slice,
+    pbag: Slice,
+    pmod: Option<Slice>,
+    pgen: Slice,
+    inst: Slice,
+    ibag: Slice,
+    imod: Option<Slice>,
+    igen: Slice,
+    shdr: Slice,
+}
+priv struct Hydra {
+    presets: Vec<PresetRec>,
+    insts: Vec<InstRec>,
+    pbag: Vec<Bag>,
+    ibag: Vec<Bag>,
+    pgen_off: u64,
+    igen_off: u64,
+    samples: Vec<Shdr>,
+    smpl: Slice,
+    sm24: Option<Slice>,
+    has_mods: bool,
+}
+@derive(Copy)
+priv struct ZoneState {
+    key_lo: i64,
+    key_hi: i64,
+    vel_lo: i64,
+    vel_hi: i64,
+    start_fine: i64,
+    start_coarse: i64,
+    end_fine: i64,
+    end_coarse: i64,
+    loop_start_fine: i64,
+    loop_start_coarse: i64,
+    loop_end_fine: i64,
+    loop_end_coarse: i64,
+    coarse_tune: i64,
+    fine_tune: i64,
+    scale_tuning: i64,
+    attenuation: i64,
+    pan: i64,
+    filter_fc: i64,
+    filter_q: i64,
+    delay_tc: i64,
+    attack_tc: i64,
+    hold_tc: i64,
+    decay_tc: i64,
+    sustain_cb: i64,
+    release_tc: i64,
+    keynum_to_hold: i64,
+    keynum_to_decay: i64,
+    sample_mode: i64,
+    exclusive: i64,
+    sample_id: i64,
+    instrument: i64,
+    overriding_root: i64,
+    start_off: i64,
+    end_off: i64,
+    loop_start_off: i64,
+    loop_end_off: i64,
+}
+
+priv fn sf_fail(msg: str) -> str { "soundfont: ${msg}" }
+priv fn sf_bet(b: [u8], off: u64, n: u64) -> bool { off <= b.len() && n <= b.len() - off }
+priv fn sf_clamp(x: f64, lo: f64, hi: f64) -> f64 { std.num.min<f64>(hi, std.num.max<f64>(lo, x)) }
+
+priv fn u16le(b: [u8], off: u64) -> u64 {
+    if !sf_bet(b, off, 2) { return 0 }
+    b[off].to_u64() | (b[off + 1u64].to_u64() << 8u64)
+}
+priv fn u32le(b: [u8], off: u64) -> u64 {
+    if !sf_bet(b, off, 4) { return 0 }
+    b[off].to_u64() | (b[off + 1u64].to_u64() << 8u64) | (b[off + 2u64].to_u64() << 16u64) | (b[off + 3u64].to_u64() << 24u64)
+}
+priv fn i16le(b: [u8], off: u64) -> i64 {
+    let v: u64 = u16le(b, off)
+    if v >= 32768u64 { v.to_i64() - 65536i64 } else { v.to_i64() }
+}
+priv fn i8val(b: u8) -> i64 {
+    let v: u64 = b.to_u64()
+    if v >= 128u64 { v.to_i64() - 256i64 } else { v.to_i64() }
+}
+priv fn ascii4(b: [u8], off: u64) -> str {
+    if !sf_bet(b, off, 4) { return "" }
+    let out: str = ""
+    for i in 0..4u64 { out.push(std.text.from_scalar(b[off + i].to_u32())) }
+    out
+}
+priv fn read_name(b: [u8], off: u64, n: u64) -> str {
+    let out: str = ""
+    if !sf_bet(b, off, n) { return "" }
+    for i in 0..n {
+        let c: u8 = b[off + i]
+        if c == 0u8 { break }
+        if (c >= 32u8 && c <= 126u8) || c >= 160u8 { out.push(std.text.from_scalar(c.to_u32())) }
+    }
+    out.trim()
+}
+priv fn check_adv(off: u64, size: u64, end: u64, what: str) -> Result<u64, str> {
+    let data_end: u64 = off + 8u64 + size
+    if data_end > end { return .Err(sf_fail("${what} chunk exceeds parent bounds")) }
+    if data_end == end { return .Ok(end) }
+    let next: u64 = data_end + (size & 1u64)
+    if next > end { return .Err(sf_fail("${what} chunk padding exceeds parent bounds")) }
+    .Ok(next)
+}
+priv fn slice_found(found: bool, sl: Slice, name: str) -> Result<Slice, str> {
+    if found { .Ok(sl.clone()) } else { .Err(sf_fail("missing ${name} chunk")) }
+}
+
+priv fn parse_riff(b: [u8]) -> Result<Chunks, str> {
+    if b.len() > SF_MAX_BANK { return .Err(sf_fail("bank exceeds size limit")) }
+    if b.len() < 12u64 { return .Err(sf_fail("truncated RIFF header")) }
+    if ascii4(b, 0u64) != "RIFF" { return .Err(sf_fail("not a RIFF file")) }
+    let riff_size: u64 = u32le(b, 4u64)
+    if riff_size < 4u64 { return .Err(sf_fail("invalid RIFF size")) }
+    if riff_size > b.len() - 8u64 { return .Err(sf_fail("truncated RIFF body")) }
+    if ascii4(b, 8u64) != "sfbk" { return .Err(sf_fail("RIFF form is not SoundFont sfbk")) }
+    let end: u64 = 8u64 + riff_size
+    let saw_sdta: bool = false
+    let saw_pdta: bool = false
+    let smpl_f: bool = false
+    let sm24_f: bool = false
+    let phdr_f: bool = false
+    let pbag_f: bool = false
+    let pmod_f: bool = false
+    let pgen_f: bool = false
+    let inst_f: bool = false
+    let ibag_f: bool = false
+    let imod_f: bool = false
+    let igen_f: bool = false
+    let shdr_f: bool = false
+    let smpl_s: Slice = Slice { off: 0, size: 0 }
+    let sm24_s: Slice = Slice { off: 0, size: 0 }
+    let phdr_s: Slice = Slice { off: 0, size: 0 }
+    let pbag_s: Slice = Slice { off: 0, size: 0 }
+    let pmod_s: Slice = Slice { off: 0, size: 0 }
+    let pgen_s: Slice = Slice { off: 0, size: 0 }
+    let inst_s: Slice = Slice { off: 0, size: 0 }
+    let ibag_s: Slice = Slice { off: 0, size: 0 }
+    let imod_s: Slice = Slice { off: 0, size: 0 }
+    let igen_s: Slice = Slice { off: 0, size: 0 }
+    let shdr_s: Slice = Slice { off: 0, size: 0 }
+    let off: u64 = 12u64
+    while off < end {
+        if end - off < 8u64 { return .Err(sf_fail("truncated top-level chunk header")) }
+        let id: str = ascii4(b, off)
+        let size: u64 = u32le(b, off + 4u64)
+        if size > end - (off + 8u64) { return .Err(sf_fail("top-level chunk '${id}' length out of bounds")) }
+        let data: u64 = off + 8u64
+        if id == "LIST" {
+            if size < 4u64 { return .Err(sf_fail("truncated LIST chunk")) }
+            let list_type: str = ascii4(b, data)
+            let sub_start: u64 = data + 4u64
+            let sub_end: u64 = data + size
+            let is_sdta: bool = list_type == "sdta"
+            let is_pdta: bool = list_type == "pdta"
+            if is_sdta { saw_sdta = true }
+            if is_pdta { saw_pdta = true }
+            if is_sdta || is_pdta {
+                let so: u64 = sub_start
+                while so < sub_end {
+                    if sub_end - so < 8u64 { return .Err(sf_fail("truncated ${list_type} subchunk header")) }
+                    let sid: str = ascii4(b, so)
+                    let ssize: u64 = u32le(b, so + 4u64)
+                    if ssize > sub_end - (so + 8u64) { return .Err(sf_fail("${list_type} subchunk '${sid}' length out of bounds")) }
+                    let sl: Slice = Slice { off: so + 8u64, size: ssize }
+                    if is_sdta && sid == "smpl" { if smpl_f { return .Err(sf_fail("duplicate smpl chunk")) }; smpl_f = true; smpl_s = sl }
+                    if is_sdta && sid == "sm24" { if sm24_f { return .Err(sf_fail("duplicate sm24 chunk")) }; sm24_f = true; sm24_s = sl }
+                    if is_pdta {
+                        if sid == "phdr" { if phdr_f { return .Err(sf_fail("duplicate phdr chunk")) }; phdr_f = true; phdr_s = sl }
+                        if sid == "pbag" { if pbag_f { return .Err(sf_fail("duplicate pbag chunk")) }; pbag_f = true; pbag_s = sl }
+                        if sid == "pmod" { if pmod_f { return .Err(sf_fail("duplicate pmod chunk")) }; pmod_f = true; pmod_s = sl }
+                        if sid == "pgen" { if pgen_f { return .Err(sf_fail("duplicate pgen chunk")) }; pgen_f = true; pgen_s = sl }
+                        if sid == "inst" { if inst_f { return .Err(sf_fail("duplicate inst chunk")) }; inst_f = true; inst_s = sl }
+                        if sid == "ibag" { if ibag_f { return .Err(sf_fail("duplicate ibag chunk")) }; ibag_f = true; ibag_s = sl }
+                        if sid == "imod" { if imod_f { return .Err(sf_fail("duplicate imod chunk")) }; imod_f = true; imod_s = sl }
+                        if sid == "igen" { if igen_f { return .Err(sf_fail("duplicate igen chunk")) }; igen_f = true; igen_s = sl }
+                        if sid == "shdr" { if shdr_f { return .Err(sf_fail("duplicate shdr chunk")) }; shdr_f = true; shdr_s = sl }
+                    }
+                    so = check_adv(so, ssize, sub_end, sid)?
+                }
+            }
+        }
+        let next: u64 = off + size + 8u64
+        if (size & 1u64) != 0u64 && next + 12u64 <= end && ascii4(b, next) == "LIST" {
+            off = next
+        } else {
+            off = check_adv(off, size, end, id)?
+        }
+    }
+    if !saw_sdta { return .Err(sf_fail("missing sdta LIST")) }
+    if !saw_pdta { return .Err(sf_fail("missing pdta LIST")) }
+    let smpl: Slice = slice_found(smpl_f, smpl_s, "smpl")?
+    let phdr: Slice = slice_found(phdr_f, phdr_s, "phdr")?
+    let pbag: Slice = slice_found(pbag_f, pbag_s, "pbag")?
+    let pgen: Slice = slice_found(pgen_f, pgen_s, "pgen")?
+    let inst: Slice = slice_found(inst_f, inst_s, "inst")?
+    let ibag: Slice = slice_found(ibag_f, ibag_s, "ibag")?
+    let igen: Slice = slice_found(igen_f, igen_s, "igen")?
+    let shdr: Slice = slice_found(shdr_f, shdr_s, "shdr")?
+    let pmod: Option<Slice> = if pmod_f { .Some(pmod_s) } else { .None }
+    let imod: Option<Slice> = if imod_f { .Some(imod_s) } else { .None }
+    let sm24: Option<Slice> = if sm24_f { .Some(sm24_s) } else { .None }
+    .Ok(Chunks { smpl: smpl, sm24: sm24, phdr: phdr, pbag: pbag, pmod: pmod, pgen: pgen, inst: inst, ibag: ibag, imod: imod, igen: igen, shdr: shdr })
+}
+priv fn record_count(s: Slice, rec_size: u64, name: str, min: u64, max: u64) -> Result<u64, str> {
+    if (s.size % rec_size) != 0u64 { return .Err(sf_fail("${name} chunk size ${s.size} is not a multiple of ${rec_size}")) }
+    let n: u64 = s.size / rec_size
+    if n < min { return .Err(sf_fail("${name} chunk has too few records")) }
+    if n > max { return .Err(sf_fail("${name} record count exceeds limit")) }
+    .Ok(n)
+}
+priv fn gen_at(b: [u8], off: u64, i: u64) -> GenRec {
+    let p: u64 = off + i * 4u64
+    GenRec { oper: u16le(b, p), raw: u16le(b, p + 2u64), sval: i16le(b, p + 2u64) }
+}
+priv fn read_bag(b: [u8], gen_off: u64, gens: u64, bags: Vec<Bag>, bi: u64) -> Result<Vec<GenRec>, str> {
+    if bi >= bags.len() || bi + 1u64 >= bags.len() { return .Err(sf_fail("bag index out of bounds")) }
+    let start: u64 = bags[bi].gen_ndx
+    let end: u64 = bags[bi + 1u64].gen_ndx
+    if start > end || end > gens { return .Err(sf_fail("generator index out of bounds")) }
+    if end - start > 256u64 { return .Err(sf_fail("excessive generators in one SoundFont zone")) }
+    let out: Vec<GenRec> = Vec.new<GenRec>()
+    for i in start..end { out.push(gen_at(b, gen_off, i)) }
+    .Ok(out)
+}
+priv fn mod_count(raw: u64, bags: Vec<Bag>, label: str) -> Result<u64, str> {
+    let term: u64 = bags[bags.len() - 1u64].mod_ndx
+    if raw == 0u64 {
+        if term != 0u64 { return .Err(sf_fail("${label} terminal modulator index is invalid")) }
+        return .Ok(0u64)
+    }
+    if term != raw && term != raw - 1u64 { return .Err(sf_fail("${label} terminal modulator index is invalid")) }
+    .Ok(term)
+}
+priv fn check_bags(bags: Vec<Bag>, gen_n: u64, mod_n: u64, label: str) -> Result<(), str> {
+    if bags[0u64].gen_ndx != 0u64 { return .Err(sf_fail("${label} first bag generator index is not 0")) }
+    if bags[0u64].mod_ndx != 0u64 { return .Err(sf_fail("${label} first bag modulator index is not 0")) }
+    for i in 0..bags.len() {
+        let bg: Bag = bags[i]
+        if bg.gen_ndx > gen_n { return .Err(sf_fail("${label} bag generator index out of bounds")) }
+        if bg.mod_ndx > mod_n { return .Err(sf_fail("${label} bag modulator index out of bounds")) }
+        if i > 0u64 {
+            if bg.gen_ndx < bags[i - 1u64].gen_ndx { return .Err(sf_fail("${label} bag generator indices are not monotonic")) }
+            if bg.mod_ndx < bags[i - 1u64].mod_ndx { return .Err(sf_fail("${label} bag modulator indices are not monotonic")) }
+        }
+    }
+    if gen_n - bags[bags.len() - 1u64].gen_ndx > 1u64 { return .Err(sf_fail("${label} terminal bag does not end generators")) }
+    if bags[bags.len() - 1u64].mod_ndx != mod_n { return .Err(sf_fail("${label} terminal bag does not end modulators")) }
+    .Ok(())
+}
+
+priv fn parse_bank(b: [u8]) -> Result<Hydra, str> {
+    let c: Chunks = parse_riff(b)?
+    let phdr_n: u64 = record_count(c.phdr, 38u64, "phdr", 1u64, SF_MAX_PRESETS + 1u64)?
+    let pbag_n: u64 = record_count(c.pbag, 4u64, "pbag", 1u64, SF_MAX_BAGS)?
+    let pgen_n: u64 = record_count(c.pgen, 4u64, "pgen", 0u64, SF_MAX_GENS)?
+    let inst_n: u64 = record_count(c.inst, 22u64, "inst", 1u64, SF_MAX_INSTS + 1u64)?
+    let ibag_n: u64 = record_count(c.ibag, 4u64, "ibag", 1u64, SF_MAX_BAGS)?
+    let igen_n: u64 = record_count(c.igen, 4u64, "igen", 0u64, SF_MAX_GENS)?
+    let shdr_n: u64 = record_count(c.shdr, 46u64, "shdr", 1u64, SF_MAX_SAMPLES + 1u64)?
+    let pmod_raw: u64 = match c.pmod { .Some(s) => record_count(s, 10u64, "pmod", 0u64, SF_MAX_GENS)?, .None => 0u64 }
+    let imod_raw: u64 = match c.imod { .Some(s) => record_count(s, 10u64, "imod", 0u64, SF_MAX_GENS)?, .None => 0u64 }
+    let pbag: Vec<Bag> = Vec.with_capacity<Bag>(pbag_n)
+    for i in 0..pbag_n {
+        let p: u64 = c.pbag.off + i * 4u64
+        pbag.push(Bag { gen_ndx: u16le(b, p), mod_ndx: u16le(b, p + 2u64) })
+    }
+    let ibag: Vec<Bag> = Vec.with_capacity<Bag>(ibag_n)
+    for i in 0..ibag_n {
+        let p: u64 = c.ibag.off + i * 4u64
+        ibag.push(Bag { gen_ndx: u16le(b, p), mod_ndx: u16le(b, p + 2u64) })
+    }
+    let pmod_n: u64 = mod_count(pmod_raw, pbag.clone(), "pbag")?
+    let imod_n: u64 = mod_count(imod_raw, ibag.clone(), "ibag")?
+    check_bags(pbag.clone(), pgen_n, pmod_n, "pbag")?
+    check_bags(ibag.clone(), igen_n, imod_n, "ibag")?
+    let phdr_bag: Vec<(u64, u64, str, u64)> = Vec.new<(u64, u64, str, u64)>()
+    for i in 0..phdr_n {
+        let p: u64 = c.phdr.off + i * 38u64
+        phdr_bag.push((u16le(b, p + 22u64), u16le(b, p + 20u64), read_name(b, p, 20u64), u16le(b, p + 24u64)))
+    }
+    if phdr_bag[0u64].3 != 0u64 { return .Err(sf_fail("first preset bag index is not 0")) }
+    if phdr_bag[phdr_n - 1u64].3 != pbag_n - 1u64 { return .Err(sf_fail("terminal preset bag index is invalid")) }
+    for i in 0..phdr_bag.len() {
+        if phdr_bag[i].3 > pbag_n - 1u64 { return .Err(sf_fail("preset bag index out of bounds")) }
+        if i > 0u64 && phdr_bag[i].3 < phdr_bag[i - 1u64].3 { return .Err(sf_fail("preset bag indices are not monotonic")) }
+    }
+    let presets: Vec<PresetRec> = Vec.new<PresetRec>()
+    for i in 0..phdr_n - 1u64 {
+        let r: (u64, u64, str, u64) = phdr_bag[i]
+        let nx: (u64, u64, str, u64) = phdr_bag[i + 1u64]
+        if r.3 > nx.3 { return .Err(sf_fail("preset bag range is reversed")) }
+        if presets.len() > SF_MAX_PRESETS { return .Err(sf_fail("preset count exceeds limit")) }
+        presets.push(PresetRec { bank: r.0, program: r.1, name: r.2, bag_start: r.3, bag_end: nx.3 })
+    }
+    let inst_bag: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    for i in 0..inst_n {
+        let p: u64 = c.inst.off + i * 22u64
+        inst_bag.push((read_name(b, p, 20u64), u16le(b, p + 20u64)))
+    }
+    if inst_bag[0u64].1 != 0u64 { return .Err(sf_fail("first instrument bag index is not 0")) }
+    if inst_bag[inst_n - 1u64].1 != ibag_n - 1u64 { return .Err(sf_fail("terminal instrument bag index is invalid")) }
+    for i in 0..inst_bag.len() {
+        if inst_bag[i].1 > ibag_n - 1u64 { return .Err(sf_fail("instrument bag index out of bounds")) }
+        if i > 0u64 && inst_bag[i].1 < inst_bag[i - 1u64].1 { return .Err(sf_fail("instrument bag indices are not monotonic")) }
+    }
+    let insts: Vec<InstRec> = Vec.new<InstRec>()
+    for i in 0..inst_n - 1u64 {
+        let r: (str, u64) = inst_bag[i]
+        let nx: (str, u64) = inst_bag[i + 1u64]
+        insts.push(InstRec { name: r.0, bag_start: r.1, bag_end: nx.1 })
+    }
+    let samples: Vec<Shdr> = Vec.new<Shdr>()
+    for i in 0..shdr_n - 1u64 {
+        let p: u64 = c.shdr.off + i * 46u64
+        samples.push(Shdr {
+            name: read_name(b, p, 20u64),
+            start: u32le(b, p + 20u64),
+            end: u32le(b, p + 24u64),
+            start_loop: u32le(b, p + 28u64),
+            end_loop: u32le(b, p + 32u64),
+            sample_rate: u32le(b, p + 36u64),
+            original_pitch: if sf_bet(b, p + 40u64, 1) { b[p + 40u64].to_u64() } else { 0u64 },
+            pitch_correction: if sf_bet(b, p + 41u64, 1) { i8val(b[p + 41u64]) } else { 0i64 },
+            sample_link: u16le(b, p + 42u64),
+            sample_type: u16le(b, p + 44u64),
+        })
+    }
+    for i in 0..pbag[pbag.len() - 1u64].gen_ndx {
+        let g: GenRec = gen_at(b, c.pgen.off, i)
+        if g.oper == 41u64 && g.raw >= insts.len() { return .Err(sf_fail("preset generator references invalid instrument")) }
+        if g.oper == 43u64 || g.oper == 44u64 {
+            if (g.raw & 0xffu64) > ((g.raw >> 8u64) & 0xffu64) { return .Err(sf_fail("invalid preset key/velocity range")) }
+        }
+    }
+    for i in 0..ibag[ibag.len() - 1u64].gen_ndx {
+        let g: GenRec = gen_at(b, c.igen.off, i)
+        if g.oper == 53u64 && g.raw >= samples.len() { return .Err(sf_fail("instrument generator references invalid sample")) }
+        if g.oper == 43u64 || g.oper == 44u64 {
+            if (g.raw & 0xffu64) > ((g.raw >> 8u64) & 0xffu64) { return .Err(sf_fail("invalid instrument key/velocity range")) }
+        }
+    }
+    .Ok(Hydra {
+        presets: presets,
+        insts: insts,
+        pbag: pbag,
+        ibag: ibag,
+        pgen_off: c.pgen.off,
+        igen_off: c.igen.off,
+        samples: samples,
+        smpl: c.smpl,
+        sm24: c.sm24,
+        has_mods: pmod_n > 0u64 || imod_n > 0u64,
+    })
+}
+priv fn gen_name(oper: u64) -> str {
+    let names: [str; 59] = [
+        "startAddrsOffset", "endAddrsOffset", "startloopAddrsOffset", "endloopAddrsOffset",
+        "startAddrsCoarseOffset", "modLfoToPitch", "vibLfoToPitch", "modEnvToPitch",
+        "initialFilterFc", "initialFilterQ", "modLfoToFilterFc", "modEnvToFilterFc",
+        "endAddrsCoarseOffset", "modLfoToVolume", "unused1", "chorusEffectsSend",
+        "reverbEffectsSend", "pan", "unused2", "unused3",
+        "unused4", "delayModLFO", "freqModLFO", "delayVibLFO",
+        "freqVibLFO", "delayModEnv", "attackModEnv", "holdModEnv",
+        "decayModEnv", "sustainModEnv", "releaseModEnv", "keynumToModEnvHold",
+        "keynumToModEnvDecay", "delayVolEnv", "attackVolEnv", "holdVolEnv",
+        "decayVolEnv", "sustainVolEnv", "releaseVolEnv", "keynumToVolEnvHold",
+        "keynumToVolEnvDecay", "instrument", "reserved1", "keyRange",
+        "velRange", "startloopAddrsCoarseOffset", "keynum", "velocity",
+        "initialAttenuation", "reserved2", "endloopAddrsCoarseOffset", "coarseTune",
+        "fineTune", "sampleID", "sampleModes", "reserved3",
+        "scaleTuning", "exclusiveClass", "overridingRootKey",
+    ]
+    if oper < names.len() { return names[oper].clone() }
+    "generator ${oper}"
+}
+priv fn warn_once(mut ws: Vec<str>, w: str) {
+    if !ws.contains(w.clone()) { ws.push(w.clone()) }
+}
+priv fn warn_unsupported(g: GenRec, mut ws: Vec<str>) {
+    if g.sval == 0i64 && g.oper != 46u64 && g.oper != 47u64 { return }
+    warn_once(mut ws, "unsupported generator ${gen_name(g.oper)} ignored")
+}
+priv fn inst_defaults() -> ZoneState {
+    ZoneState {
+        key_lo: 0i64, key_hi: 127i64, vel_lo: 0i64, vel_hi: 127i64,
+        start_fine: 0i64, start_coarse: 0i64, end_fine: 0i64, end_coarse: 0i64,
+        loop_start_fine: 0i64, loop_start_coarse: 0i64, loop_end_fine: 0i64, loop_end_coarse: 0i64,
+        coarse_tune: 0i64, fine_tune: 0i64, scale_tuning: 100i64,
+        attenuation: 0i64, pan: 0i64, filter_fc: 13500i64, filter_q: 0i64,
+        delay_tc: -12000i64, attack_tc: -12000i64, hold_tc: -12000i64, decay_tc: -12000i64,
+        sustain_cb: 0i64, release_tc: -12000i64, keynum_to_hold: 0i64, keynum_to_decay: 0i64,
+        sample_mode: 0i64, exclusive: 0i64, sample_id: -1i64, instrument: -1i64,
+        overriding_root: -1i64, start_off: 0i64, end_off: 0i64, loop_start_off: 0i64, loop_end_off: 0i64,
+    }
+}
+priv fn preset_defaults() -> ZoneState {
+    ZoneState {
+        key_lo: 0i64, key_hi: 127i64, vel_lo: 0i64, vel_hi: 127i64,
+        start_fine: 0i64, start_coarse: 0i64, end_fine: 0i64, end_coarse: 0i64,
+        loop_start_fine: 0i64, loop_start_coarse: 0i64, loop_end_fine: 0i64, loop_end_coarse: 0i64,
+        coarse_tune: 0i64, fine_tune: 0i64, scale_tuning: 0i64,
+        attenuation: 0i64, pan: 0i64, filter_fc: 0i64, filter_q: 0i64,
+        delay_tc: 0i64, attack_tc: 0i64, hold_tc: 0i64, decay_tc: 0i64,
+        sustain_cb: 0i64, release_tc: 0i64, keynum_to_hold: 0i64, keynum_to_decay: 0i64,
+        sample_mode: 0i64, exclusive: 0i64, sample_id: -1i64, instrument: -1i64,
+        overriding_root: -1i64, start_off: 0i64, end_off: 0i64, loop_start_off: 0i64, loop_end_off: 0i64,
+    }
+}
+priv fn set_range(mut st: ZoneState, g: GenRec) {
+    let lo: i64 = (g.raw & 0xffu64).to_i64()
+    let hi: i64 = ((g.raw >> 8u64) & 0xffu64).to_i64()
+    if g.oper == 43u64 { st.key_lo = lo; st.key_hi = hi } else { st.vel_lo = lo; st.vel_hi = hi }
+}
+priv fn apply_inst_gens(mut st: ZoneState, gens: Vec<GenRec>, mut ws: Vec<str>) {
+    for i in 0..gens.len() {
+        let g: GenRec = gens[i]
+        match g.oper {
+            0u64 => st.start_fine = g.sval,
+            1u64 => st.end_fine = g.sval,
+            2u64 => st.loop_start_fine = g.sval,
+            3u64 => st.loop_end_fine = g.sval,
+            4u64 => st.start_coarse = g.sval,
+            12u64 => st.end_coarse = g.sval,
+            45u64 => st.loop_start_coarse = g.sval,
+            50u64 => st.loop_end_coarse = g.sval,
+            43u64 | 44u64 => set_range(mut st, g),
+            51u64 => st.coarse_tune = g.sval,
+            52u64 => st.fine_tune = g.sval,
+            56u64 => st.scale_tuning = g.sval,
+            48u64 => st.attenuation = g.sval,
+            17u64 => st.pan = g.sval,
+            8u64 => st.filter_fc = g.sval,
+            9u64 => st.filter_q = g.sval,
+            33u64 => st.delay_tc = g.sval,
+            34u64 => st.attack_tc = g.sval,
+            35u64 => st.hold_tc = g.sval,
+            36u64 => st.decay_tc = g.sval,
+            37u64 => st.sustain_cb = g.sval,
+            38u64 => st.release_tc = g.sval,
+            39u64 => { st.keynum_to_hold = g.sval; warn_unsupported(g, mut ws) },
+            40u64 => { st.keynum_to_decay = g.sval; warn_unsupported(g, mut ws) },
+            53u64 => st.sample_id = g.raw.to_i64(),
+            54u64 => st.sample_mode = g.raw.to_i64(),
+            57u64 => st.exclusive = g.raw.to_i64(),
+            58u64 => st.overriding_root = if g.sval >= 0i64 && g.sval <= 127i64 { g.sval } else { -1i64 },
+            46u64 | 47u64 => warn_unsupported(g, mut ws),
+            41u64 => st.instrument = g.raw.to_i64(),
+            _ => warn_unsupported(g, mut ws),
+        }
+    }
+}
+priv fn apply_preset_gens(mut st: ZoneState, gens: Vec<GenRec>, mut ws: Vec<str>) {
+    for i in 0..gens.len() {
+        let g: GenRec = gens[i]
+        match g.oper {
+            0u64 => st.start_fine = g.sval,
+            1u64 => st.end_fine = g.sval,
+            2u64 => st.loop_start_fine = g.sval,
+            3u64 => st.loop_end_fine = g.sval,
+            4u64 => st.start_coarse = g.sval,
+            12u64 => st.end_coarse = g.sval,
+            45u64 => st.loop_start_coarse = g.sval,
+            50u64 => st.loop_end_coarse = g.sval,
+            43u64 | 44u64 => set_range(mut st, g),
+            51u64 => st.coarse_tune = g.sval,
+            52u64 => st.fine_tune = g.sval,
+            56u64 => st.scale_tuning = g.sval,
+            48u64 => st.attenuation = g.sval,
+            17u64 => st.pan = g.sval,
+            8u64 => st.filter_fc = g.sval,
+            9u64 => st.filter_q = g.sval,
+            33u64 => st.delay_tc = g.sval,
+            34u64 => st.attack_tc = g.sval,
+            35u64 => st.hold_tc = g.sval,
+            36u64 => st.decay_tc = g.sval,
+            37u64 => st.sustain_cb = g.sval,
+            38u64 => st.release_tc = g.sval,
+            39u64 => { st.keynum_to_hold = g.sval; warn_unsupported(g, mut ws) },
+            40u64 => { st.keynum_to_decay = g.sval; warn_unsupported(g, mut ws) },
+            41u64 => st.instrument = g.raw.to_i64(),
+            _ => warn_unsupported(g, mut ws),
+        }
+    }
+}
+priv fn merge_zones(inst: ZoneState, pre: ZoneState) -> ZoneState {
+    let out: ZoneState = inst
+    out.key_lo = std.num.max<i64>(inst.key_lo, pre.key_lo)
+    out.key_hi = std.num.min<i64>(inst.key_hi, pre.key_hi)
+    out.vel_lo = std.num.max<i64>(inst.vel_lo, pre.vel_lo)
+    out.vel_hi = std.num.min<i64>(inst.vel_hi, pre.vel_hi)
+    out.start_off = inst.start_fine + pre.start_fine + (inst.start_coarse + pre.start_coarse) * 32768i64
+    out.end_off = inst.end_fine + pre.end_fine + (inst.end_coarse + pre.end_coarse) * 32768i64
+    out.loop_start_off = inst.loop_start_fine + pre.loop_start_fine + (inst.loop_start_coarse + pre.loop_start_coarse) * 32768i64
+    out.loop_end_off = inst.loop_end_fine + pre.loop_end_fine + (inst.loop_end_coarse + pre.loop_end_coarse) * 32768i64
+    out.coarse_tune = inst.coarse_tune + pre.coarse_tune
+    out.fine_tune = inst.fine_tune + pre.fine_tune
+    out.scale_tuning = inst.scale_tuning + pre.scale_tuning
+    out.attenuation = inst.attenuation + pre.attenuation
+    out.pan = inst.pan + pre.pan
+    out.filter_fc = inst.filter_fc + pre.filter_fc
+    out.filter_q = inst.filter_q + pre.filter_q
+    out.delay_tc = inst.delay_tc + pre.delay_tc
+    out.attack_tc = inst.attack_tc + pre.attack_tc
+    out.hold_tc = inst.hold_tc + pre.hold_tc
+    out.decay_tc = inst.decay_tc + pre.decay_tc
+    out.sustain_cb = inst.sustain_cb + pre.sustain_cb
+    out.release_tc = inst.release_tc + pre.release_tc
+    out.keynum_to_hold = inst.keynum_to_hold + pre.keynum_to_hold
+    out.keynum_to_decay = inst.keynum_to_decay + pre.keynum_to_decay
+    out
+}
+priv fn gens_effective(global: Vec<GenRec>, local: Vec<GenRec>) -> Vec<GenRec> {
+    let out: Vec<GenRec> = global.clone()
+    for i in 0..local.len() {
+        let g: GenRec = local[i]
+        let found: bool = false
+        for j in 0..out.len() {
+            if out[j].oper == g.oper { out[j] = g; found = true; break }
+        }
+        if !found { out.push(g) }
+    }
+    out
+}
+priv fn has_backslash(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) == 92u8 { return true } }
+    false
+}
+
+priv fn find_ffmpeg() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("SOUNDLOOP_FFMPEG") {
+        .Some(raw) => {
+            let configured: str = raw.trim()
+            if configured.len() > 0u64 {
+                if configured.contains("://") { return .Err(sf_fail("SOUNDLOOP_FFMPEG must be a local executable, not a URL")) }
+                if !configured.contains("/") && !has_backslash(configured.clone()) && !configured.contains(":") {
+                    match std.sys.which(configured, std.sys.WhichMode.BinaryOnly) {
+                        .Some(w) => return .Ok(w),
+                        .None => return .Err(sf_fail("SOUNDLOOP_FFMPEG not found on PATH")),
+                    }
+                }
+                let has_ffmpeg: bool = try { std.sys.Fs.exists(configured.clone())? } catch { std.sys.IoError { .. } => false }
+                if !has_ffmpeg { return .Err(sf_fail("SOUNDLOOP_FFMPEG path does not exist")) }
+                return .Ok(configured)
+            }
+        },
+        .None => {},
+    }
+    match std.sys.which("ffmpeg", std.sys.WhichMode.BinaryOnly) {
+        .Some(w) => .Ok(w),
+        .None => .Err(sf_fail("SF3 Ogg sample requires ffmpeg on PATH or SOUNDLOOP_FFMPEG")),
+    }
+}
+
+priv fn ffmpeg_temp_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        .Some(t) => if t.len() > 0u64 { t } else { "/tmp" },
+        .None => "/tmp",
+    }
+}
+
+priv fn read_trimmed(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .Err(sf_fail("SF3: could not read ffmpeg stderr")),
+        std.Malformed { .. } => return .Err(sf_fail("SF3: could not read ffmpeg stderr")),
+    }
+    .Ok(text.trim())
+}
+
+priv fn sf_remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn run_ffmpeg_ogg(ogg: [u8], timeout_ms: u64) -> Result<Vec<u8>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let bin: str = find_ffmpeg()?
+    let dir: str = ffmpeg_temp_dir()
+    let nonce: str = try {
+        let b: Vec<u8> = std.sys.Random.bytes(8u64)?
+        let id: str = ""
+        std.enc.push_hex(mut id, b.view_of(), 8u64)
+        id
+    } catch { std.os.Errno { .. } => "0" }
+    let inp: str = std.path.join(dir, ".soundloop-sf-${nonce}.ogg")
+    let outp: str = std.path.join(dir, ".soundloop-sf-${nonce}.wav")
+    let errp: str = std.path.join(dir, ".soundloop-sf-${nonce}.err")
+    defer {
+        let _ = sf_remove_quiet(inp)
+        let _ = sf_remove_quiet(outp)
+        let _ = sf_remove_quiet(errp)
+    }
+    let owned: Vec<u8> = Vec.with_capacity<u8>(ogg.len())
+    for i in 0..ogg.len() { owned.push(ogg[i]) }
+    try { std.sys.Fs.write(inp.clone(), owned)? } catch {
+        std.sys.IoError { .. } => return .Err(sf_fail("SF3: could not launch ffmpeg: write failed")),
+    }
+    let cmd: std.sys.Command = std.sys.command(bin)
+    let args: [str; 20] = [
+        "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-f", "ogg", "-i", inp.clone(),
+        "-vn", "-sn", "-dn", "-map", "0:a:0", "-map_metadata", "-1",
+        "-c:a", "pcm_s16le", "-f", "wav", outp.clone(),
+    ]
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.File { path: errp.clone(), append: false }
+    std.sys.timeout(mut cmd, timeout_ms * 1000000u64)
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.TimedOut {
+                return .Err(sf_fail("SF3: ffmpeg Ogg decode timed out after ${timeout_ms} ms"))
+            }
+            return .Err(sf_fail("SF3: could not launch ffmpeg: ${kind}"))
+        },
+    }
+    if out.timed_out { return .Err(sf_fail("SF3: ffmpeg Ogg decode timed out after ${timeout_ms} ms")) }
+    let exit_ok: bool = match out.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !exit_ok {
+        let err_text: str = read_trimmed(errp)?
+        let code_txt: str = match out.status {
+            std.sys.Exit.Code { code } => "${code}",
+            std.sys.Exit.Signal { number } => "${number}",
+            std.sys.Exit.Unknown => "unknown",
+        }
+        return .Err(sf_fail("SF3: ffmpeg Ogg decode failed (exit ${code_txt})${if err_text.len() > 0u64 { ": ${err_text}" } else { "" }}"))
+    }
+    let files: Vec<u8> = try { std.sys.Fs.read(outp.clone())? } catch {
+        std.sys.IoError { .. } => return .Err(sf_fail("SF3: ffmpeg produced no output")),
+    }
+    .Ok(files)
+}
+priv struct FileRec { name: str, bytes: Vec<u8>, frames: u64, rate: u64, channels: u64 }
+priv struct SfInstrument { sfz: str, files: Vec<FileRec>, warnings: Vec<str> }
+priv struct SampleMeta { sample: u64, compressed: bool, pcm_frames: u64 }
+priv struct DecodedSample { sample: u64, sample_rate: u64, channels: u64, frames: u64, pcm: Vec<u8> }
+
+priv fn js_fmt(n: f64, decimals: u64) -> Result<str, str> {
+    if !std.f64.is_finite(n) { return .Err(sf_fail("non-finite SFZ number")) }
+    let out: str = ""
+    std.text.push_f64_trimmed(mut out, n, decimals.to_u8())
+    if out == "-0" { return .Ok("0") }
+    .Ok(out)
+}
+priv fn tc_to_sec(tc: i64, lo: i64, hi: i64) -> f64 {
+    let t: i64 = if tc < lo { lo } else if tc > hi { hi } else { tc }
+    if t < -11950i64 { return 0.0 }
+    let sec: f64 = std.f64.pow(2.0, t.to_f64() / 1200.0)
+    if sec > 120.0 { 120.0 } else { sec }
+}
+priv fn safe_comment(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len() && out.len() < 80u64 {
+        let c: u8 = s.byte(i)
+        if c >= 32u8 && c <= 126u8 && c != 47u8 { out.push(std.text.from_scalar(c.to_u32())) } else { out.push("?") }
+        i += 1u64
+    }
+    out.trim()
+}
+
+priv fn make_wav(pcm: [u8], channels: u64, sample_rate: u64, bits: u64) -> Result<Vec<u8>, str> {
+    if channels < 1u64 || channels > 2u64 { return .Err(sf_fail("invalid WAV channel count")) }
+    if sample_rate < 1u64 || sample_rate > 384000u64 { return .Err(sf_fail("invalid WAV sample rate")) }
+    let align: u64 = channels * (bits / 8u64)
+    if align < 1u64 || (pcm.len() % align) != 0u64 { return .Err(sf_fail("invalid WAV frame alignment")) }
+    let data_size: u64 = pcm.len()
+    let pad: u64 = data_size & 1u64
+    let total: u64 = 44u64 + data_size + pad
+    if total > SF_MAX_SAMPLE_FILE { return .Err(sf_fail("sample asset exceeds size limit")) }
+    if total > 0xffffffffu64 { return .Err(sf_fail("WAV exceeds 32-bit RIFF size")) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_str("RIFF")
+    out.push_u32_le((36u64 + data_size + pad).to_u32())
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(channels.to_u16())
+    out.push_u32_le(sample_rate.to_u32())
+    out.push_u32_le((sample_rate * align).to_u32())
+    out.push_u16_le(align.to_u16())
+    out.push_u16_le(bits.to_u16())
+    out.push_str("data")
+    out.push_u32_le(data_size.to_u32())
+    out.push_bytes(pcm)
+    if pad != 0u64 { out.push_byte(0u8) }
+    .Ok(out.into_vec())
+}
+
+priv fn pcm_slice(bytes: [u8], smpl_off: u64, sm24_off: Option<u64>, start: u64, end: u64) -> Result<(Vec<u8>, u64), str> {
+    let frames: u64 = end - start
+    let has24: bool = sm24_off is .Some(_)
+    let bp: u64 = if has24 { 3u64 } else { 2u64 }
+    let data_size: u64 = frames * bp
+    if data_size > SF_MAX_SAMPLE_FILE - 44u64 { return .Err(sf_fail("PCM sample slice exceeds size limit")) }
+    let data: Vec<u8> = Vec.with_capacity<u8>(data_size)
+    if !has24 {
+        let from: u64 = smpl_off + start * 2u64
+        for i in 0..data_size { data.push(bytes[from + i]) }
+        return .Ok((data, 16u64))
+    }
+    let b24: u64 = match sm24_off { .Some(v) => v, .None => 0u64 }
+    for i in 0..frames {
+        let idx: u64 = start + i
+        let s: u64 = smpl_off + idx * 2u64
+        data.push(bytes[b24 + idx])
+        data.push(bytes[s])
+        data.push(bytes[s + 1u64])
+    }
+    .Ok((data, 24u64))
+}
+priv fn parse_ffmpeg_wav(d: [u8]) -> Result<DecodedSample, str> {
+    if d.len() < 44u64 { return .Err(sf_fail("SF3: ffmpeg produced truncated WAV")) }
+    if ascii4(d, 0u64) != "RIFF" || ascii4(d, 8u64) != "WAVE" { return .Err(sf_fail("SF3: ffmpeg produced invalid WAV")) }
+    let riff_size: u64 = u32le(d, 4u64)
+    let unknown_riff: bool = riff_size == 0xffffffffu64 || riff_size == 0u64
+    if !unknown_riff && (riff_size < 4u64 || riff_size > d.len() - 8u64) { return .Err(sf_fail("SF3: ffmpeg WAV RIFF size invalid")) }
+    let end: u64 = if unknown_riff { d.len() } else { std.num.min<u64>(d.len(), 8u64 + riff_size) }
+    let fmt_f: bool = false
+    let pcm_f: bool = false
+    let tag: u64 = 0u64
+    let chans: u64 = 0u64
+    let rate: u64 = 0u64
+    let align: u64 = 0u64
+    let bits: u64 = 0u64
+    let pcm_start: u64 = 0u64
+    let pcm_len: u64 = 0u64
+    let off: u64 = 12u64
+    while off + 8u64 <= end {
+        let id: str = ascii4(d, off)
+        let raw_size: u64 = u32le(d, off + 4u64)
+        let streaming: bool = id == "data" && raw_size == 0xffffffffu64
+        let size: u64 = if streaming { end - (off + 8u64) } else { raw_size }
+        if size > end - (off + 8u64) { return .Err(sf_fail("SF3: ffmpeg WAV chunk out of bounds")) }
+        if id == "fmt " {
+            if size < 16u64 { return .Err(sf_fail("SF3: ffmpeg WAV fmt chunk too short")) }
+            if fmt_f { return .Err(sf_fail("SF3: ffmpeg WAV duplicate fmt chunk")) }
+            fmt_f = true
+            tag = u16le(d, off + 8u64)
+            chans = u16le(d, off + 10u64)
+            rate = u32le(d, off + 12u64)
+            align = u16le(d, off + 20u64)
+            bits = u16le(d, off + 22u64)
+        } else if id == "data" {
+            if pcm_f { return .Err(sf_fail("SF3: ffmpeg WAV duplicate data chunk")) }
+            pcm_f = true
+            pcm_start = off + 8u64
+            pcm_len = size
+        }
+        off += 8u64 + size + (size & 1u64)
+        if streaming { break }
+    }
+    if !fmt_f || !pcm_f { return .Err(sf_fail("SF3: ffmpeg WAV missing fmt or data chunk")) }
+    if tag != 1u64 || bits != 16u64 { return .Err(sf_fail("SF3: ffmpeg WAV is not PCM16")) }
+    if chans < 1u64 || chans > 2u64 { return .Err(sf_fail("SF3: ffmpeg WAV channel count unsupported")) }
+    if rate < 1u64 || rate > 384000u64 { return .Err(sf_fail("SF3: ffmpeg WAV sample rate invalid")) }
+    let expected_align: u64 = chans * 2u64
+    if align != expected_align || (pcm_len % expected_align) != 0u64 { return .Err(sf_fail("SF3: ffmpeg WAV frame alignment invalid")) }
+    let frames: u64 = pcm_len / expected_align
+    if frames < 1u64 { return .Err(sf_fail("SF3: ffmpeg WAV has no frames")) }
+    if frames > SF_MAX_DECODED_FRAMES { return .Err(sf_fail("SF3: ffmpeg decoded frame count exceeds limit")) }
+    let pcm: Vec<u8> = Vec.with_capacity<u8>(pcm_len)
+    for i in 0..pcm_len { pcm.push(d[pcm_start + i]) }
+    .Ok(DecodedSample { sample: 0u64, sample_rate: rate, channels: chans, frames: frames, pcm: pcm })
+}
+
+priv fn sf_find_files(files: Vec<FileRec>, name: str) -> bool {
+    for i in 0..files.len() { if files[i].name == name { return true } }
+    false
+}
+priv fn sf_decoded_index(cache: Vec<DecodedSample>, si: u64) -> Option<u64> {
+    for i in 0..cache.len() { if cache[i].sample == si { return .Some(i) } }
+    .None
+}
+priv fn sf_meta_index(cache: Vec<SampleMeta>, si: u64) -> Option<u64> {
+    for i in 0..cache.len() { if cache[i].sample == si { return .Some(i) } }
+    .None
+}
+
+pub fn sound_font_presets(bytes: [u8]) -> Result<std.json.Value, str> {
+    let h: Hydra = parse_bank(bytes)?
+    let idx: Vec<u64> = Vec.with_capacity<u64>(h.presets.len())
+    for i in 0..h.presets.len() { idx.push(i) }
+    for i in 1..idx.len() {
+        let cur: u64 = idx[i]
+        let j: u64 = i
+        while j > 0u64 {
+            let prv: u64 = idx[j - 1u64]
+            let a: PresetRec = h.presets[prv]
+            let b: PresetRec = h.presets[cur]
+            let before: bool = a.bank < b.bank || (a.bank == b.bank && (a.program < b.program || (a.program == b.program && prv < cur)))
+            if before { break }
+            idx[j] = prv
+            j -= 1u64
+        }
+        idx[j] = cur
+    }
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..idx.len() {
+        let p: PresetRec = h.presets[idx[i]]
+        let o: std.json.ObjectBuilder = std.json.object()
+        o.push("bank", std.json.Value.from_u64(p.bank))
+        o.push("program", std.json.Value.from_u64(p.program))
+        o.push("name", .Str { value: p.name })
+        out.push(o.finish())
+    }
+    .Ok(.List { items: out })
+}
+
+priv fn sf_classify(si: u64, sh: Shdr, bytes: [u8], smpl: Slice) -> Result<(bool, u64), str> {
+    if sh.sample_rate < 400u64 || sh.sample_rate > 384000u64 {
+        return .Err(sf_fail("sample ${si} has invalid sample rate ${sh.sample_rate}"))
+    }
+    if (sh.sample_type & 0x8000u64) != 0u64 { return .Err(sf_fail("sample ${si} is a ROM sample (unsupported)")) }
+    let comp_flag: bool = (sh.sample_type & 0x30u64) != 0u64
+    let magic: bool = sh.start < sh.end && sh.start + 4u64 <= smpl.size && sh.end <= smpl.size && ascii4(bytes, smpl.off + sh.start) == "OggS"
+    let compressed: bool = comp_flag || magic
+    let pcm_frames: u64 = 0u64
+    if !compressed {
+        if (smpl.size % 2u64) != 0u64 { return .Err(sf_fail("smpl chunk size is not even")) }
+        pcm_frames = smpl.size / 2u64
+        if sh.start >= sh.end || sh.end > pcm_frames { return .Err(sf_fail("sample ${si} range [${sh.start},${sh.end}) is out of smpl bounds")) }
+    } else {
+        if !magic { return .Err(sf_fail("sample ${si} has compression flag but no OggS header")) }
+        if sh.start >= sh.end || sh.end > smpl.size { return .Err(sf_fail("sample ${si} Ogg byte range is out of smpl bounds")) }
+    }
+    .Ok((compressed, pcm_frames))
+}
+
+pub fn sound_font_instrument(bytes: [u8], bank: u64, program: u64) -> Result<SfInstrument, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if bank > 128u64 { return .Err(sf_fail("bank must be an integer 0..128")) }
+    if program > 127u64 { return .Err(sf_fail("program must be an integer 0..127")) }
+    let h: Hydra = parse_bank(bytes)?
+    let warnings: Vec<str> = Vec.new<str>()
+    if h.has_mods { warnings.push("modulators are ignored") }
+    let matches: Vec<u64> = Vec.new<u64>()
+    for i in 0..h.presets.len() {
+        if h.presets[i].bank == bank && h.presets[i].program == program { matches.push(i) }
+    }
+    if matches.len() == 0u64 { return .Err(sf_fail("preset bank ${bank} program ${program} not found")) }
+    if matches.len() > 1u64 { warn_once(mut warnings, "duplicate preset bank ${bank} program ${program}; using first") }
+    let preset: PresetRec = h.presets[matches[0u64]]
+    if preset.bag_end - preset.bag_start > SF_MAX_PRESET_ZONES { return .Err(sf_fail("preset zone count exceeds limit")) }
+    let pgen_total: u64 = h.pbag[h.pbag.len() - 1u64].gen_ndx
+    let igen_total: u64 = h.ibag[h.ibag.len() - 1u64].gen_ndx
+    let files: Vec<FileRec> = Vec.new<FileRec>()
+    let decoded: Vec<DecodedSample> = Vec.new<DecodedSample>()
+    let metas: Vec<SampleMeta> = Vec.new<SampleMeta>()
+    let lines: Vec<str> = Vec.new<str>()
+    let total_output: u64 = 0u64
+    let total_decoded: u64 = 0u64
+    let region_attempts: u64 = 0u64
+    let pre_global: Vec<GenRec> = Vec.new<GenRec>()
+    let pz_start: u64 = preset.bag_start
+    if preset.bag_start < preset.bag_end {
+        let first_p: Vec<GenRec> = read_bag(bytes, h.pgen_off, pgen_total, h.pbag.clone(), preset.bag_start)?
+        let has_inst: bool = false
+        for i in 0..first_p.len() { if first_p[i].oper == 41u64 { has_inst = true } }
+        if !has_inst { pre_global = first_p; pz_start = preset.bag_start + 1u64 }
+    }
+    let pbi: u64 = pz_start
+    while pbi < preset.bag_end {
+        let pre: ZoneState = preset_defaults()
+        let preset_warnings: Vec<str> = Vec.new<str>()
+        let ep: Vec<GenRec> = read_bag(bytes, h.pgen_off, pgen_total, h.pbag, pbi)?
+        apply_preset_gens(mut pre, gens_effective(pre_global, ep), mut preset_warnings)
+        let pre_inst: i64 = pre.instrument
+        if pre_inst < 0i64 { warn_once(mut warnings, "preset zone without instrument generator skipped"); pbi += 1u64; continue }
+        if pre_inst >= h.insts.len().to_i64() { return .Err(sf_fail("preset zone references invalid instrument")) }
+        let inst: InstRec = h.insts[pre_inst.to_u64()]
+        if inst.bag_start >= inst.bag_end { pbi += 1u64; continue }
+        let first_i: Vec<GenRec> = read_bag(bytes, h.igen_off, igen_total, h.ibag, inst.bag_start)?
+        let has_sample: bool = false
+        for i in 0..first_i.len() { if first_i[i].oper == 53u64 { has_sample = true } }
+        let zone_global: Vec<GenRec> = if has_sample { Vec.new<GenRec>() } else { first_i.clone() }
+        let iz_start: u64 = if has_sample { inst.bag_start } else { inst.bag_start + 1u64 }
+        let iz: u64 = iz_start
+        while iz < inst.bag_end {
+            region_attempts += 1u64
+            if region_attempts > SF_MAX_REGION_ATTEMPTS { return .Err(sf_fail("preset region expansion exceeds limit")) }
+            let izs: ZoneState = inst_defaults()
+            let zone_warnings: Vec<str> = Vec.new<str>()
+            let ig: Vec<GenRec> = read_bag(bytes, h.igen_off, igen_total, h.ibag, iz)?
+            apply_inst_gens(mut izs, gens_effective(zone_global, ig), mut zone_warnings)
+            let sample_id: i64 = izs.sample_id
+            if sample_id < 0i64 { warn_once(mut warnings, "instrument zone without sampleID skipped"); iz += 1u64; continue }
+            if sample_id >= h.samples.len().to_i64() { return .Err(sf_fail("instrument zone references invalid sample")) }
+            let m: ZoneState = merge_zones(izs, pre)
+            if m.key_lo > m.key_hi || m.vel_lo > m.vel_hi { iz += 1u64; continue }
+            let si: u64 = sample_id.to_u64()
+            let sh: Shdr = h.samples[si]
+            if (sh.sample_type & 14u64) != 0u64 { warn_once(mut warnings, "linked samples are exported as separate regions, not paired automatically") }
+            let meta_idx: Option<u64> = sf_meta_index(metas, si)
+            let compressed: bool = false
+            let pcm_frames: u64 = 0u64
+            match meta_idx {
+                .Some(mi) => { compressed = metas[mi].compressed; pcm_frames = metas[mi].pcm_frames }
+                .None => {
+                    let pair: (bool, u64) = sf_classify(si, sh, bytes, h.smpl)?
+                    compressed = pair.0
+                    pcm_frames = pair.1
+                    metas.push(SampleMeta { sample: si, compressed: compressed, pcm_frames: pcm_frames })
+                },
+            }
+            let base_loop_start: i64 = sh.start_loop.to_i64()
+            let base_loop_end: i64 = sh.end_loop.to_i64()
+            let mut_di: Option<u64> = .None
+            if compressed {
+                mut_di = sf_decoded_index(decoded, si)
+                if mut_di is .None {
+                    let ogg_len: u64 = sh.end - sh.start
+                    if ogg_len > SF_MAX_OGG_INPUT { return .Err(sf_fail("sample ${si} Ogg data exceeds input limit")) }
+                    if decoded.len() >= 256u64 || total_decoded >= SF_MAX_DECODED_BYTES { return .Err(sf_fail("SF3 decode budget exceeded")) }
+                    let ogg: Vec<u8> = Vec.with_capacity<u8>(ogg_len)
+                    for i in 0..ogg_len { ogg.push(bytes[h.smpl.off + sh.start + i]) }
+                    let wav_bytes: Vec<u8> = run_ffmpeg_ogg(ogg.view_of(), SF_FFMPEG_MS)?
+                    let mut_dec: DecodedSample = parse_ffmpeg_wav(wav_bytes.view_of())?
+                    if mut_dec.sample_rate != sh.sample_rate { warn_once(mut warnings, "sample ${si} header rate ${sh.sample_rate} differs from decoded ${mut_dec.sample_rate}; using decoded rate") }
+                    if mut_dec.pcm.len() > SF_MAX_DECODED_BYTES - total_decoded { return .Err(sf_fail("total decoded SF3 audio exceeds size limit")) }
+                    total_decoded += mut_dec.pcm.len()
+                    mut_dec.sample = si
+                    decoded.push(mut_dec)
+                    mut_di = .Some(decoded.len() - 1u64)
+                }
+            }
+            let ds: i64 = if compressed { 0i64 } else { sh.start.to_i64() }
+            let mut_de: i64 = 0i64
+            if compressed {
+                match mut_di {
+                    .Some(di) => mut_de = decoded[di].frames.to_i64(),
+                    .None => {},
+                }
+            } else {
+                mut_de = sh.end.to_i64()
+            }
+            let dt: i64 = if compressed { mut_de } else { pcm_frames.to_i64() }
+            let eff_start: i64 = ds + m.start_off
+            let eff_end: i64 = mut_de + m.end_off
+            if eff_start < 0i64 || eff_end > dt || eff_end <= eff_start {
+                warn_once(mut warnings, "sample ${si} generator offsets yield an out-of-range slice; region skipped")
+                iz += 1u64
+                continue
+            }
+            let mut_loop_mode: u8 = 0u8
+            let sm: i64 = m.sample_mode & 3i64
+            if sm == 1i64 { mut_loop_mode = 1u8 } else if sm == 3i64 { mut_loop_mode = 2u8 } else if sm != 0i64 {
+                warn_once(mut warnings, "unsupported sampleModes ${m.sample_mode} on sample ${si}; loop disabled")
+            }
+            let mut_ls_rel: i64 = 0i64
+            let mut_le_rel: i64 = 0i64
+            if mut_loop_mode != 0u8 {
+                let ls: i64 = base_loop_start + m.loop_start_off
+                let le: i64 = base_loop_end + m.loop_end_off
+                if ls < eff_start || le > eff_end || le <= ls + 1i64 {
+                    warn_once(mut warnings, "invalid loop points on sample ${si}; loop disabled")
+                    mut_loop_mode = 0u8
+                } else {
+                    mut_ls_rel = ls - eff_start
+                    mut_le_rel = le - 1i64 - eff_start
+                }
+            }
+            let file_name: str = "s${si}_${eff_start}_${eff_end}.wav"
+            if !sf_find_files(files, file_name) {
+                let wav_bytes: Vec<u8> = []
+                let wav_rate: u64 = sh.sample_rate
+                let wav_channels: u64 = 1u64
+                if compressed {
+                    let di: u64 = match mut_di { .Some(v) => v, .None => 0u64 }
+                    let dec: DecodedSample = decoded[di]
+                    let frame_bytes: u64 = dec.channels * 2u64
+                    let byte_start: u64 = eff_start.to_u64() * frame_bytes
+                    let byte_len: u64 = (eff_end - eff_start).to_u64() * frame_bytes
+                    if byte_len > SF_MAX_SAMPLE_FILE - 44u64 { return .Err(sf_fail("sample ${si} asset exceeds size limit")) }
+                    let slice_pcm: Vec<u8> = Vec.with_capacity<u8>(byte_len)
+                    for i in 0..byte_len { slice_pcm.push(dec.pcm[byte_start + i]) }
+                    wav_bytes = make_wav(slice_pcm.view_of(), dec.channels, dec.sample_rate, 16u64)?
+                    wav_rate = dec.sample_rate
+                    wav_channels = dec.channels
+                } else {
+                    let slice: (Vec<u8>, u64) = pcm_slice(bytes, h.smpl.off, match h.sm24 { .Some(s) => .Some(s.off), .None => .None }, eff_start.to_u64(), eff_end.to_u64())?
+                    wav_bytes = make_wav(slice.0.view_of(), 1u64, sh.sample_rate, slice.1)?
+                }
+                if wav_bytes.len() > SF_MAX_OUTPUT - total_output { return .Err(sf_fail("total sample asset output exceeds size limit")) }
+                total_output += wav_bytes.len()
+                files.push(FileRec { name: file_name.clone(), bytes: wav_bytes, frames: (eff_end - eff_start).to_u64(), rate: wav_rate, channels: wav_channels })
+            }
+            let root: u64 = if m.overriding_root >= 0i64 && m.overriding_root <= 127i64 { m.overriding_root.to_u64() } else if sh.original_pitch <= 127u64 { sh.original_pitch } else { 60u64 }
+            let tune_s: str = js_fmt(sh.pitch_correction.to_f64() + m.fine_tune.to_f64(), 4u64)?
+            let volume_db: f64 = -sf_clamp(m.attenuation.to_f64(), 0.0, 1440.0) / 10.0
+            let pan: f64 = sf_clamp(m.pan.to_f64(), -500.0, 500.0) / 5.0
+            let keytrack: f64 = sf_clamp(m.scale_tuning.to_f64(), 0.0, 1200.0)
+            let delay: f64 = tc_to_sec(m.delay_tc, -12000i64, 5000i64)
+            let attack: f64 = tc_to_sec(m.attack_tc, -12000i64, 8000i64)
+            let hold: f64 = tc_to_sec(m.hold_tc, -12000i64, 5000i64)
+            let decay: f64 = tc_to_sec(m.decay_tc, -12000i64, 8000i64)
+            let release: f64 = tc_to_sec(m.release_tc, -12000i64, 8000i64)
+            let sustain_cb: f64 = sf_clamp(m.sustain_cb.to_f64(), 0.0, 1440.0)
+            let sustain: f64 = sf_clamp(100.0 * std.f64.pow(10.0, -sustain_cb / 200.0), 0.0, 100.0)
+            let mut_ops: str = "sample=${file_name} lokey=${m.key_lo} hikey=${m.key_hi} lovel=${m.vel_lo} hivel=${m.vel_hi} pitch_keycenter=${root}"
+            mut_ops.push(" pitch_keytrack=${js_fmt(keytrack, 4u64)?} tune=${tune_s}")
+            mut_ops.push(" transpose=${js_fmt(m.coarse_tune.to_f64(), 4u64)?} amp_veltrack=100")
+            mut_ops.push(" volume=${js_fmt(volume_db, 4u64)?} pan=${js_fmt(pan, 4u64)?} offset=0 end=${eff_end - eff_start - 1i64}")
+            mut_ops.push(" ampeg_delay=${js_fmt(delay, 6u64)?} ampeg_attack=${js_fmt(attack, 6u64)?} ampeg_hold=${js_fmt(hold, 6u64)?}")
+            mut_ops.push(" ampeg_decay=${js_fmt(decay, 6u64)?} ampeg_sustain=${js_fmt(sustain, 4u64)?} ampeg_release=${js_fmt(release, 6u64)?}")
+            if mut_loop_mode != 0u8 {
+                mut_ops.push(if mut_loop_mode == 1u8 { " loop_mode=loop_continuous" } else { " loop_mode=loop_sustain" })
+                mut_ops.push(" loop_start=${mut_ls_rel} loop_end=${mut_le_rel}")
+            }
+            let fc: f64 = sf_clamp(m.filter_fc.to_f64(), 1500.0, 13500.0)
+            let q: f64 = sf_clamp(m.filter_q.to_f64(), 0.0, 960.0)
+            if fc < 13500.0 || q > 0.0 {
+                let cutoff: str = js_fmt(8.176 * std.f64.pow(2.0, fc / 1200.0), 3u64)?
+                mut_ops.push(" cutoff=${cutoff}")
+                if q > 0.0 { mut_ops.push(" resonance=${js_fmt(q / 10.0, 3u64)?}") }
+                mut_ops.push(" fil_type=lpf_2p")
+            }
+            if m.exclusive > 0i64 && m.exclusive <= 65535i64 {
+                mut_ops.push(" group=${m.exclusive} off_by=${m.exclusive}")
+            }
+            for i in 0..preset_warnings.len() { warn_once(mut warnings, preset_warnings[i].clone()) }
+            for i in 0..zone_warnings.len() { warn_once(mut warnings, zone_warnings[i].clone()) }
+            lines.push("<region> ${mut_ops}")
+            iz += 1u64
+        }
+        pbi += 1u64
+    }
+    if lines.len() == 0u64 { return .Err(sf_fail("preset bank ${bank} program ${program} has no playable regions")) }
+    let comment: str = "// soundfont bank ${bank} program ${program} ${safe_comment(preset.name)}".trim()
+    let sfz_text: str = comment.clone()
+    for i in 0..lines.len() {
+        sfz_text.push("\n")
+        sfz_text.push(lines[i].clone())
+    }
+    sfz_text.push("\n")
+    .Ok(SfInstrument { sfz: sfz_text, files: files, warnings: warnings })
+}
+
+priv fn sf_digest(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+priv fn sf_read_bank(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if path.len() == 0u64 { return .Err("Expected a local .sf2 or .sf3 file") }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("ENOENT: no such file or directory, stat '${path}'"),
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len > SF_MAX_BANK {
+        return .Err("Choose a regular SoundFont file up to 256 MiB")
+    }
+    try {
+        .Ok(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("ENOENT: no such file or directory, open '${path}'"),
+    }
+}
+
+pub fn soundfont_list(args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let path: str = (args.get("path") ?? .Null).as_str() ?? ""
+    let bytes: Vec<u8> = sf_read_bank(path)?
+    sound_font_presets(bytes.view_of())
+}
+
+priv fn sf_rewrite_sfz(text: str, aliases: Vec<(str, str)>) -> Result<str, str> {
+    let out: str = ""
+    let parts: Vec<str> = text.split("\n")
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push("\n") }
+        let line: str = parts[i].clone()
+        if line.starts_with("<region> sample=") {
+            let rest: str = line[16u64..line.len()].clone()
+            let end: u64 = rest.find(" ") ?? rest.len()
+            let name: str = rest[0..end].clone()
+            let hash: Option<str> = .None
+            for j in 0..aliases.len() {
+                if aliases[j].0 == name { hash = .Some(aliases[j].1.clone()); break }
+            }
+            match hash {
+                .Some(h) => {
+                    out.push("<region> sample=")
+                    out.push(h)
+                    out.push(rest[end..rest.len()].clone())
+                },
+                .None => return .Err("Unresolved sample in converted SoundFont"),
+            }
+        } else {
+            out.push(line)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn sf_contains_hash(xs: Vec<(str, Vec<u8>)>, hash: str) -> bool {
+    for i in 0..xs.len() { if xs[i].0 == hash { return true } }
+    false
+}
+
+pub fn soundfont_import(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random } {
+    let session: str = (args.get("session") ?? .Null).as_str() ?? ""
+    let path: str = (args.get("path") ?? .Null).as_str() ?? ""
+    let bank: u64 = (args.get("bank") ?? .Null).as_u64() ?? 0u64
+    let program: u64 = (args.get("program") ?? .Null).as_u64() ?? 0u64
+    let head: str = match store.head(home, session) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if bank > 128u64 || program > 127u64 {
+        return .Err("Expected zero-based bank (0..128) and program (0..127)")
+    }
+    let bytes: Vec<u8> = sf_read_bank(path)?
+    let inst: SfInstrument = sound_font_instrument(bytes.view_of(), bank, program)?
+    let aliases: Vec<(str, str)> = Vec.new<(str, str)>()
+    let samples: Vec<(str, Vec<u8>)> = Vec.new<(str, Vec<u8>)>()
+    let remaining: i64 = 67108864i64
+    for i in 0..inst.files.len() {
+        let fr: FileRec = inst.files[i]
+        let scaled: f64 = std.f64.ceil(fr.frames.to_f64() * 48000.0 / fr.rate.to_f64())
+        remaining -= (scaled * fr.channels.to_f64()).to_i64()
+        if remaining < 0i64 { return .Err("SoundFont: converted samples exceed 256 MiB") }
+        let hash: str = sf_digest(fr.bytes.view_of())
+        aliases.push((fr.name.clone(), hash.clone()))
+        if !sf_contains_hash(samples, hash) {
+            samples.push((hash, fr.bytes))
+        }
+    }
+    let mapped: str = sf_rewrite_sfz(inst.sfz, aliases)?
+    let parsed: sfz.Instrument = match sfz.parse(mapped.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    for i in 0..parsed.regions.len() {
+        if !sf_contains_hash(samples, parsed.regions[i].sample) {
+            return .Err("Unresolved SoundFont region")
+        }
+    }
+    let mapping: Vec<u8> = std.bytes.of_str(mapped.clone())
+    let asset: str = sf_digest(mapping.view_of())
+    let score: std.json.Value = match store.read(home, session, head.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let known: std.json.Value = score.get("assets") ?? .Null
+    let known_len: u64 = if known.is_array() { known.len() } else { 0u64 }
+    let added: Vec<(str, Vec<u8>)> = Vec.new<(str, Vec<u8>)>()
+    let existing: Vec<str> = Vec.new<str>()
+    if known.is_array() {
+        for i in 0..known.len() {
+            let row: std.json.Value = known.at(i) ?? .Null
+            let h: str = (row.get("hash") ?? .Null).as_str() ?? ""
+            existing.push(h)
+        }
+    }
+    for i in 0..samples.len() {
+        if !existing.contains(samples[i].0.clone()) { added.push(samples[i].clone()) }
+    }
+    if !existing.contains(asset.clone()) { added.push((asset.clone(), mapping.clone())) }
+    if known_len + added.len() > 1024u64 { return .Err("SoundFont exceeds project limit of 1024 assets") }
+    let all_hashes: Vec<str> = Vec.new<str>()
+    for i in 0..samples.len() { all_hashes.push(samples[i].0.clone()) }
+    all_hashes.push(asset.clone())
+    if known.is_array() {
+        for i in 0..known.len() {
+            let row: std.json.Value = known.at(i) ?? .Null
+            let old_id: str = (row.get("id") ?? .Null).as_str() ?? ""
+            let old_hash: str = (row.get("hash") ?? .Null).as_str() ?? ""
+            if all_hashes.contains(old_id.clone()) && old_id != old_hash {
+                return .Err("SoundFont asset ID conflicts with an existing project asset")
+            }
+        }
+    }
+    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let sample_count: u64 = samples.len()
+    let mut_added: Vec<(str, Vec<u8>)> = added.clone()
+    for i in 0..mut_added.len() {
+        let hash: str = mut_added[i].0.clone()
+        let row: std.json.ObjectBuilder = std.json.object()
+        row.push("kind", .Str { value: "asset" })
+        row.push("id", .Str { value: hash.clone() })
+        row.push("hash", .Str { value: hash.clone() })
+        if hash == asset {
+            let meta: std.json.ObjectBuilder = std.json.object()
+            meta.push("role", .Str { value: "sfz" })
+            meta.push("source", .Str { value: "soundfont" })
+            meta.push("sourceDigest", .Str { value: sf_digest(bytes.view_of()) })
+            meta.push("bank", std.json.Value.from_u64(bank))
+            meta.push("program", std.json.Value.from_u64(program))
+            row.push("meta", meta.finish())
+        } else {
+            let meta: std.json.ObjectBuilder = std.json.object()
+            meta.push("source", .Str { value: "soundfont" })
+            row.push("meta", meta.finish())
+        }
+        rows.push(row.finish())
+    }
+    let payload: std.json.ObjectBuilder = std.json.object()
+    payload.push("base", .Str { value: head.clone() })
+    payload.push("replace", .List { items: rows })
+    let payload_v: std.json.Value = payload.finish()
+    let next: std.json.Value = match changes.apply(score, payload_v) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match transaction.validate(next) {
+        .Ok(_) => {},
+        .Err(e) => {
+            let code: str = (e.get("code") ?? .Null).as_str() ?? "ERROR"
+            let message: str = (e.get("message") ?? .Null).as_str() ?? "invalid score"
+            return .Err("${code}: ${message}")
+        },
+    }
+    let dir: str = match paths.session_dir(std.path.join(home, "sessions"), session.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let assets_dir: str = std.path.join(dir, "assets")
+    try { std.sys.Fs.make_dir_all(assets_dir)? } catch { std.sys.IoError { .. } => return .Err("IO_ERROR: could not create asset directory") }
+    let created: Vec<str> = Vec.new<str>()
+    for i in 0..mut_added.len() {
+        let hash: str = mut_added[i].0.clone()
+        if hash == asset { continue }
+        let target: str = std.path.join(assets_dir, hash)
+        let exists: bool = try { std.sys.Fs.exists(target.clone())? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            let same: bool = try { sf_digest(std.sys.Fs.read(target.clone())?.view_of()) == hash } catch { std.sys.IoError { .. } => false }
+            if !same { return .Err("CORRUPT: asset ${hash} exists with different bytes") }
+            continue
+        }
+        try { std.sys.Fs.write_atomic(target.clone(), mut_added[i].1.view_of())? } catch {
+            std.sys.IoError { .. } => {
+                for j in 0..created.len() { let _ = sf_remove_quiet(created[j]) }
+                return .Err("IO_ERROR: could not publish asset")
+            },
+        }
+        created.push(target)
+    }
+    let request_id: str = match paths.new_id() {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let revision: str = match store.commit_asset(home, session, head, request_id, payload_v, next, mapping.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            for j in 0..created.len() { let _ = sf_remove_quiet(created[j]) }
+            return .Err(e)
+        },
+    }
+    let warning_list: Vec<str> = Vec.new<str>()
+    for i in 0..inst.warnings.len() { if !warning_list.contains(inst.warnings[i].clone()) { warning_list.push(inst.warnings[i].clone()) } }
+    for i in 0..parsed.warnings.len() { if !warning_list.contains(parsed.warnings[i].clone()) { warning_list.push(parsed.warnings[i].clone()) } }
+    let wbuf: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..warning_list.len() { wbuf.push(.Str { value: warning_list[i].clone() }) }
+    let device: std.json.ObjectBuilder = std.json.object()
+    device.push("id", .Str { value: "instrument" })
+    device.push("type", .Str { value: "stock.multisampler" })
+    device.push("asset", .Str { value: asset.clone() })
+    device.push("params", std.json.object().finish())
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("revision", .Str { value: revision })
+    out.push("asset", .Str { value: asset })
+    out.push("samples", std.json.Value.from_u64(sample_count))
+    out.push("regions", std.json.Value.from_u64(parsed.regions.len()))
+    out.push("warnings", .List { items: wbuf })
+    out.push("device", device.finish())
+    .Ok(out.finish())
+}

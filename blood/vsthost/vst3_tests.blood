@@ -1,0 +1,126 @@
+namespace vsthost
+
+test "native-abi-layout-vst3" {
+    assert std.mem.size_of<PFactoryInfo>() == 452u64
+    assert std.mem.size_of<PClassInfo>() == 116u64
+    assert std.mem.size_of<PClassInfo2>() == 440u64
+    assert std.mem.size_of<PClassInfoW>() == 696u64
+    assert std.mem.size_of<BusInfo>() == 276u64
+    assert std.mem.size_of<ParameterInfo>() == 792u64
+    assert std.mem.size_of<ProcessSetup>() == 24u64
+    assert std.mem.size_of<AudioBusBuffers>() == 24u64
+    assert std.mem.size_of<ProcessContext>() == 112u64
+    assert std.mem.size_of<ProcessData>() == 80u64
+    assert std.mem.align_of<PClassInfo2>() == 4u64
+    assert std.mem.align_of<ParameterInfo>() == 8u64
+    assert std.mem.align_of<ProcessData>() == 8u64
+}
+
+test "native-vst3-event-and-stream-layout" {
+    assert std.mem.size_of<VstEvent>() == 48u64
+    assert std.mem.size_of<EventPayload>() == 24u64
+    assert std.mem.size_of<NoteOnEvent>() == 20u64
+    assert std.mem.size_of<NoteOffEvent>() == 16u64
+    assert std.mem.size_of<PolyPressureEvent>() == 12u64
+    assert std.mem.size_of<NoteExpressionValueEvent>() == 16u64
+    assert std.mem.size_of<StreamObj>() == 48u64
+    assert llround_i64(1.5f64) == 2i64
+    assert llround_i64(-1.5f64) == -2i64
+}
+
+test "native-vst3-protocol-ping-and-typed-errors" {
+    provide { std.Unsafe } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Fs.Empty } {
+            provide { VstSys } {
+                provide { VstCall } {
+                    std.sys.Stdio.Capture.feed_text("{\"op\":\"ping\"}\nnot json\n{\"op\":\"no_such_op\"}\n{\"op\":\"list\"}\n{\"op\":\"list\",\"path\":\"/nonexistent/x.vst3\"}\n{\"op\":\"activate\"}\n{\"op\":\"params\"}\n{\"op\":\"get_param\",\"id\":1}\n{\"op\":\"save_state\"}\n{\"op\":\"load_state\",\"state\":\"AA==\"}\n{\"op\":\"list_presets\"}\n{\"op\":\"load_preset\",\"kind\":1,\"loadKey\":\"x\"}\n{\"op\":\"quit\"}\n")
+                    assert serve() == 0u8
+                    let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+                    assert out.contains("\"pong\":true")
+                    assert out.contains("\"code\":\"BAD_REQUEST\"")
+                    assert out.contains("\"code\":\"UNKNOWN_OP\"")
+                    assert out.contains("\"code\":\"LOAD_FAILED\"")
+                    assert out.contains("\"code\":\"NOT_LOADED\"")
+                    assert out.contains("\"code\":\"UNSUPPORTED\"")
+                    assert out.contains("no params extension")
+                    assert out.contains("no state extension")
+                    assert out.contains("\"supported\":false")
+                    assert out.contains("no preset-load extension")
+                    assert !out.contains("/nonexistent")
+                }
+            }
+        }
+    }
+}
+
+test "native-vst3-stream-and-event-callbacks" {
+    provide { std.Unsafe, VstSys } {
+        let com: u64 = VstSys.calloc(1u64, COM_SIZE)
+        assert com != 0u64
+        assert init_com(com)
+        let stream: u64 = com + OFF_STREAM_OBJ
+        let src: u64 = VstSys.malloc(64u64)
+        let dst: u64 = VstSys.malloc(64u64)
+        assert src != 0u64 && dst != 0u64
+        write_bytes_at(src, b"hello")
+        let put: u64 = com + OFF_SCRATCH + SCR_TMP
+        let got: u64 = put + 8u64
+        assert cb_stream_write(stream, src, 5u64, put) == K_RESULT_OK
+        assert cb_stream_tell(stream, got) == K_RESULT_OK
+        assert std.ffi.Ptr.from_raw<i64>(got).read() == 5i64
+        let seek_res: u64 = got + 8u64
+        assert cb_stream_seek(stream, 0u64, K_IB_SEEK_SET.to_u64(), seek_res) == K_RESULT_OK
+        assert cb_stream_read(stream, dst, 5u64, got) == K_RESULT_OK
+        let read_back: str = mem_read_bytes(dst, 5u64).to_str() ?? ""
+        assert read_back == "hello"
+        VstSys.free(src)
+        VstSys.free(dst)
+        VstSys.free(com)
+    }
+}
+
+test "native-vst3-param-and-event-list-callbacks" {
+    provide { std.Unsafe, VstSys } {
+        let com: u64 = VstSys.calloc(1u64, COM_SIZE)
+        assert com != 0u64
+        assert init_com(com)
+        let pts: u64 = com + OFF_POINTS
+        let pq: u64 = com + OFF_QUEUES
+        let evs: u64 = com + OFF_EVENTS
+        st_i32(pts, 12i32)
+        st_i32(pts + 4u64, 0i32)
+        st_f64(pts + 8u64, 0.75f64)
+        st_u64(pq, com + OFF_QUEUE_VT)
+        st_u32(pq + 8u64, 1u32)
+        st_i32(pq + 12u64, 1i32)
+        st_u64(pq + 16u64, pts)
+        let changes: u64 = com + OFF_CHANGES_IN
+        st_u64(changes, com + OFF_CHANGES_VT)
+        st_u64(changes + 8u64, pq)
+        st_i32(changes + 16u64, 1i32)
+        st_i32(changes + 20u64, 0i32)
+        st_u64(changes + 24u64, com + OFF_SINK)
+        assert cb_changes_get_count(changes) == 1i32
+        let q: u64 = cb_changes_get_data(changes, 0u64)
+        assert q == pq
+        assert cb_queue_get_id(q) == 1u32
+        assert cb_queue_get_count(q) == 1i32
+        let off: u64 = com + OFF_SCRATCH + SCR_TMP
+        let val: u64 = off + 8u64
+        assert cb_queue_get_point(q, 0u64, off, val) == K_RESULT_OK
+        assert std.ffi.Ptr.from_raw<i32>(off).read() == 12i32
+        assert std.ffi.Ptr.from_raw<f64>(val).read() == 0.75f64
+        let ev: VstEvent = VstEvent { bus_index: 0i32, sample_offset: 3i32, ppq_position: 0.0f64, flags: 0u16, event_type: K_NOTE_ON_EVENT, payload: EventPayload { note_on: NoteOnEvent { channel: 0i16, pitch: 60i16, tuning: 0.0f32, velocity: 1.0f32, length: 0i32, note_id: 7i32 } } }
+        std.ffi.MutPtr.from_raw<VstEvent>(evs).write(ev)
+        let el: u64 = com + OFF_EVLIST_IN
+        st_u64(el, com + OFF_EVLIST_VT)
+        st_u64(el + 8u64, evs)
+        st_i32(el + 16u64, 1i32)
+        assert cb_evlist_get_count(el) == 1i32
+        let out_ev: u64 = com + OFF_SCRATCH + SCR_TMP + 32u64
+        assert cb_evlist_get(el, 0u64, out_ev) == K_RESULT_OK
+        let read_ev: VstEvent = std.ffi.Ptr.from_raw<VstEvent>(out_ev).read()
+        assert read_ev.sample_offset == 3i32 && read_ev.event_type == K_NOTE_ON_EVENT && read_ev.payload.note_on.pitch == 60i16 && read_ev.payload.note_on.note_id == 7i32
+        VstSys.free(com)
+    }
+}

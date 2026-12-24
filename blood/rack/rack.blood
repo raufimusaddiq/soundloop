@@ -1,0 +1,1044 @@
+namespace rack
+
+const FX: u8 = 1
+const DY: u8 = 2
+const SFX: u8 = 3
+const SMP: u8 = 4
+const VC: u8 = 5
+const DSL: u8 = 6
+const PLUGIN: u8 = 7
+const MAX_RATE: u64 = 384000
+
+priv struct PluginState {
+    handle: u64,
+    latency: u64,
+    instrument: bool,
+    sidechain: bool,
+    out_buses: u64,
+    params: u64,
+    frames: u64,
+    blocks: u64,
+    left: Vec<f32>,
+    right: Vec<f32>,
+}
+
+pub struct Device {
+    priv kind: str
+    priv tag: u8
+    priv fx: Option<effects.Device>
+    priv dy: Option<dynamics.Device>
+    priv sfx: Option<spacefx.Device>
+    priv smp: Option<sampler.Device>
+    priv vc: Option<voices.Device>
+    priv dsl: Option<dspvm.Instance>
+    priv dsl_peak: f32
+    priv dsl_calls: u64
+    priv pl: Option<PluginState>
+}
+
+pub fn kind(d: Device) -> str {
+    d.kind.clone()
+}
+
+pub fn is_instrument(kind: str) -> bool {
+    kind == "stock.synth" || kind == "stock.drum" || kind == "stock.sampler" || kind == "stock.multisampler"
+}
+
+pub fn supports_sidechain(kind: str) -> bool {
+    kind == "stock.eq" || kind == "stock.compressor" || kind == "stock.gate"
+}
+
+pub struct ParamInfo {
+    pub name: str,
+    pub default_value: f64,
+    pub min: f64,
+    pub max: f64,
+    pub unit: str,
+}
+
+pub fn is_device_instrument(d: Device) -> bool {
+    if d.tag == PLUGIN {
+        if d.pl is .Some(p) { return p.instrument }
+        return false
+    }
+    if d.tag == DSL {
+        return match d.dsl {
+            .Some(inst) => dspvm.Instance.mode(inst) == dspvm.Mode.Instrument,
+            .None => false,
+        }
+    }
+    is_instrument(d.kind)
+}
+
+pub fn supports_sidechain_device(d: Device) -> bool {
+    if d.tag == PLUGIN {
+        if d.pl is .Some(p) { return p.sidechain }
+        return false
+    }
+    if d.tag == DSL {
+        return match d.dsl {
+            .Some(inst) => dspvm.Instance.mode(inst) == dspvm.Mode.Effect,
+            .None => false,
+        }
+    }
+    supports_sidechain(d.kind)
+}
+
+pub fn params_info(d: Device) -> Vec<ParamInfo> {
+    let out: Vec<ParamInfo> = Vec.new<ParamInfo>()
+    if d.tag == DSL {
+        match d.dsl {
+            .Some(inst) => {
+                let specs = dspvm.Instance.param_specs(inst)
+                for i in 0..specs.len() {
+                    out.push(ParamInfo {
+                        name: specs[i].name.clone(),
+                        default_value: specs[i].default_value,
+                        min: specs[i].min,
+                        max: specs[i].max,
+                        unit: specs[i].unit.clone(),
+                    })
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn open_dsl(prog: dspvm.Program, params: std.json.Value, tables: std.json.Value, rate: u64) -> Result<Device, str> {
+    if rate < 1u64 || rate > MAX_RATE {
+        return .Err("rack.open: sample rate must be between 1 and 384000 Hz")
+    }
+    let inst = match dspvm.Program.instantiate_with_tables(prog, params, tables) {
+        .Ok(x) => x,
+        .Err(e) => return .Err("dsl: ${dspvm.Error.text(e)}"),
+    }
+    let mut_inst = inst
+    match dspvm.Instance.set_sample_rate(mut mut_inst, rate.to_f64()) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("dsl: ${dspvm.Error.text(e)}"),
+    }
+    .Ok(Device { kind: "dsl", tag: DSL, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .Some(mut_inst), dsl_peak: 0.0, dsl_calls: 0, pl: .None })
+}
+
+priv fn family(kind: str) -> Result<u8, str> {
+    if kind == "stock.gain" || kind == "stock.eq" || kind == "stock.filter" || kind == "stock.tape" || kind == "stock.bitcrusher" || kind == "stock.saturation" {
+        return .Ok(FX)
+    }
+    if kind == "stock.compressor" || kind == "stock.gate" || kind == "stock.limiter" || kind == "stock.multiband" || kind == "stock.deesser" || kind == "stock.transient" {
+        return .Ok(DY)
+    }
+    if kind == "stock.delay" || kind == "stock.reverb" || kind == "stock.convolver" || kind == "stock.chorus" || kind == "stock.flanger" || kind == "stock.phaser" {
+        return .Ok(SFX)
+    }
+    if kind == "stock.sampler" || kind == "stock.multisampler" {
+        return .Ok(SMP)
+    }
+    if kind == "stock.synth" || kind == "stock.drum" {
+        return .Ok(VC)
+    }
+    .Err("rack.open: unsupported stock device kind ${kind}")
+}
+
+priv fn in_list(key: str, names: [str]) -> bool {
+    for i in 0..names.len() {
+        if key == names[i] { return true }
+    }
+    false
+}
+
+priv fn eq_band_key(key: str) -> bool {
+    for b in 1..=8u64 {
+        if key == "band${b}Type" || key == "band${b}Hz" || key == "band${b}GainDb" || key == "band${b}Q" ||
+           key == "band${b}Slope" || key == "band${b}Channel" || key == "band${b}DynThresholdDb" ||
+           key == "band${b}DynRangeDb" || key == "band${b}DynAttackMs" || key == "band${b}DynReleaseMs" ||
+           key == "band${b}DynSidechain" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mb_band_key(key: str) -> bool {
+    for b in 1..=4u64 {
+        if key == "band${b}ThresholdDb" || key == "band${b}Ratio" || key == "band${b}AttackMs" ||
+           key == "band${b}ReleaseMs" || key == "band${b}MakeupDb" || key == "band${b}Bypass" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mod_key(key: str) -> bool {
+    for m in 1..=4u64 {
+        if key == "mod${m}Src" || key == "mod${m}Dst" || key == "mod${m}Amt" { return true }
+    }
+    false
+}
+
+priv fn param_allowed(kind: str, key: str) -> bool {
+    if kind == "stock.gain" {
+        return in_list(key, ["trimDb", "fadeDb", "width", "mono", "invertL", "invertR"])
+    }
+    if kind == "stock.eq" {
+        if in_list(key, ["phaseMode", "hpHz", "lpHz", "hpSlope", "lpSlope", "bellGainDb", "bellHz", "bellQ", "midGainDb", "midHz", "midQ"]) {
+            return true
+        }
+        return eq_band_key(key)
+    }
+    if kind == "stock.convolver" {
+        return in_list(key, ["preset", "preDelayMs", "decayTrimS", "hpHz", "lpHz", "width", "mix", "outputGainDb"])
+    }
+    if kind == "stock.compressor" {
+        return in_list(key, ["thresholdDbfs", "ratio", "kneeDb", "attackMs", "releaseMs", "makeupDb", "detectorHpHz", "mix"])
+    }
+    if kind == "stock.delay" {
+        return in_list(key, ["time", "feedback", "pingPong", "hpHz", "lpHz", "mix"])
+    }
+    if kind == "stock.reverb" {
+        return in_list(key, ["algorithm", "preDelayMs", "decayS", "dampingDb", "lowCutHz", "width", "mix", "roomSize", "modRateHz", "modDepthMs", "erMix", "highCutHz"])
+    }
+    if kind == "stock.saturation" {
+        return in_list(key, ["mode", "driveDb", "toneHz", "oversample", "outputDb", "mix"])
+    }
+    if kind == "stock.limiter" {
+        return in_list(key, ["inputGainDb", "ceilingDbtp", "lookaheadMs", "releaseMs"])
+    }
+    if kind == "stock.synth" {
+        if in_list(key, ["waveform", "cutoffHz", "resonance", "filterMode", "filterDriveDb", "filterOversample", "attackS", "decayS", "sustain", "releaseS", "glideMs", "osc2Wave", "osc2DetuneCents", "osc2Level", "unisonVoices", "unisonDetuneCents", "unisonSpread", "unisonPhaseSeed", "subLevel", "noiseLevel", "pulseWidth", "filterEnvAmount", "filterAttackS", "filterDecayS", "filterSustain", "filterReleaseS", "lfoRate", "lfoShape", "lfoDest", "lfoAmount", "lfo2Rate", "lfo2Shape", "lfo2Dest", "lfo2Depth", "velCutoff", "pitchEnvAmount", "pitchEnvDecayMs", "maxVoices"]) {
+            return true
+        }
+        return mod_key(key)
+    }
+    if kind == "stock.drum" {
+        return in_list(key, ["pitchHz", "pitchDecayMs", "bodyDecayMs", "noise", "noiseDecayMs", "toneHz", "mode", "velPitch", "velDecay", "maxVoices"])
+    }
+    if kind == "stock.sampler" {
+        return in_list(key, ["tuningSt", "rootPitch", "attackMs", "releaseMs", "chokeGroup", "startMs", "endMs", "loop", "loopStartMs", "reverse", "gainDb", "velocityCurve", "maxVoices"])
+    }
+    if kind == "stock.multisampler" {
+        return in_list(key, ["velCurve", "releaseVolDb", "roomMicDb", "width", "outputGainDb", "quality", "maxVoices"])
+    }
+    if kind == "stock.gate" {
+        return in_list(key, ["thresholdDbfs", "attackMs", "holdMs", "releaseMs", "rangeDb"])
+    }
+    if kind == "stock.filter" {
+        return in_list(key, ["mode", "cutoffHz", "q", "driveDb", "lfoRateHz", "lfoDepth", "mix"])
+    }
+    if kind == "stock.chorus" {
+        return in_list(key, ["rateHz", "depthMs", "voices", "mix", "stereo"])
+    }
+    if kind == "stock.tape" {
+        return in_list(key, ["driveDb", "wowDepthMs", "wowRateHz", "flutterDepthMs", "flutterRateHz", "hissLevel", "toneHz"])
+    }
+    if kind == "stock.bitcrusher" {
+        return in_list(key, ["bits", "downsample", "mix"])
+    }
+    if kind == "stock.flanger" {
+        return in_list(key, ["rateHz", "depthMs", "delayMs", "feedback", "stereoPhase", "mix"])
+    }
+    if kind == "stock.phaser" {
+        return in_list(key, ["rateHz", "depth", "centerHz", "feedback", "stages", "stereoPhase", "mix"])
+    }
+    if kind == "stock.multiband" {
+        if in_list(key, ["bands", "lowHz", "midHz", "highHz", "mix"]) { return true }
+        return mb_band_key(key)
+    }
+    if kind == "stock.deesser" {
+        return in_list(key, ["mode", "freqHz", "bandwidthQ", "thresholdDb", "ratio", "maxReductionDb", "attackMs", "releaseMs", "listen"])
+    }
+    if kind == "stock.transient" {
+        return in_list(key, ["attackDb", "sustainDb", "attackMs", "releaseMs", "outputGainDb", "mix"])
+    }
+    false
+}
+
+priv fn check_params(kind: str, params: view std.json.Value) -> Result<(), str> {
+    if params is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys.get(i).clone()
+            if !param_allowed(kind, key) {
+                return .Err("rack.open: unsupported parameter ${key} for ${kind}")
+            }
+        }
+        return .Ok(())
+    }
+    .Err("rack.open: params must be a JSON object")
+}
+
+pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str> {
+    open_inner(kind, params, rate, .None)
+}
+
+pub fn open_with_latency(kind: str, params: std.json.Value, rate: u64, latency: u64) -> Result<Device, str> {
+    let _fam = family(kind)?
+    if rate < 1u64 || rate > MAX_RATE {
+        return .Err("rack.open: sample rate must be between 1 and 384000 Hz")
+    }
+    let max_ms: Option<f64> = if latency > 0u64 { .Some(latency.to_f64() * 1000.0 / rate.to_f64()) } else { .None }
+    open_inner(kind, params, rate, max_ms)
+}
+
+pub fn open_plugin(handle: u64, latency: u64, instrument: bool, sidechain: bool, out_buses: u64, params: u64) -> Device {
+    Device {
+        kind: "plugin",
+        tag: PLUGIN,
+        fx: .None,
+        dy: .None,
+        sfx: .None,
+        smp: .None,
+        vc: .None,
+        dsl: .None,
+        dsl_peak: 0.0,
+        dsl_calls: 0,
+        pl: .Some(PluginState { handle: handle, latency: latency, instrument: instrument, sidechain: sidechain, out_buses: out_buses, params: params, frames: 0u64, blocks: 0u64, left: Vec.new<f32>(), right: Vec.new<f32>() }),
+    }
+}
+
+pub fn plugin_handle(d: Device) -> u64 {
+    if d.pl is .Some(p) { return p.handle }
+    0u64
+}
+
+pub fn plugin_out_buses(d: Device) -> u64 {
+    if d.pl is .Some(p) { return p.out_buses }
+    1u64
+}
+
+pub fn plugin_take_output(mut d: Device, frames: u64) -> signal.Block {
+    let taken: Option<PluginState> = std.mem.replace<Option<PluginState>>(mut d.pl, .None)
+    match taken {
+        .Some(ps) => {
+            let h: u64 = ps.handle
+            let lat: u64 = ps.latency
+            let ins: bool = ps.instrument
+            let sc: bool = ps.sidechain
+            let ob: u64 = ps.out_buses
+            let pa: u64 = ps.params
+            let fr: u64 = ps.frames
+            let bl: u64 = ps.blocks
+            let l: Vec<f32> = ps.left
+            let r: Vec<f32> = ps.right
+            l.clear()
+            r.clear()
+            let i: u64 = 0u64
+            while i < frames { l.push(0.0f32); r.push(0.0f32); i += 1u64 }
+            d.pl = .Some(PluginState { handle: h, latency: lat, instrument: ins, sidechain: sc, out_buses: ob, params: pa, frames: fr, blocks: bl, left: Vec.new<f32>(), right: Vec.new<f32>() })
+            signal.Block { left: l, right: r }
+        },
+        .None => signal.Block { left: Vec.filled(frames, 0.0f32), right: Vec.filled(frames, 0.0f32) },
+    }
+}
+
+pub fn plugin_put_output(mut d: Device, move block: signal.Block) {
+    let taken: Option<PluginState> = std.mem.replace<Option<PluginState>>(mut d.pl, .None)
+    match taken {
+        .Some(ps) => {
+            let h: u64 = ps.handle
+            let lat: u64 = ps.latency
+            let ins: bool = ps.instrument
+            let sc: bool = ps.sidechain
+            let ob: u64 = ps.out_buses
+            let pa: u64 = ps.params
+            let fr: u64 = ps.frames
+            let bl: u64 = ps.blocks
+            let l: Vec<f32> = block.left
+            let r: Vec<f32> = block.right
+            d.pl = .Some(PluginState { handle: h, latency: lat, instrument: ins, sidechain: sc, out_buses: ob, params: pa, frames: fr, blocks: bl, left: l, right: r })
+        },
+        .None => {},
+    }
+}
+
+priv fn open_inner(kind: str, params: std.json.Value, rate: u64, max_latency_ms: Option<f64>) -> Result<Device, str> {
+    let fam = family(kind)?
+    if rate < 1u64 || rate > MAX_RATE {
+        return .Err("rack.open: sample rate must be between 1 and 384000 Hz")
+    }
+    check_params(kind, params)?
+    if fam == FX {
+        let dev = match max_latency_ms {
+            .Some(ms) => effects.open_with_latency(kind, params, rate, ms)?,
+            .None => effects.open(kind, params, rate)?,
+        }
+        return .Ok(Device { kind: kind.clone(), tag: FX, fx: .Some(dev), dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
+    }
+    if fam == DY {
+        let dev = dynamics.open(kind, params, rate)?
+        return .Ok(Device { kind: kind.clone(), tag: DY, fx: .None, dy: .Some(dev), sfx: .None, smp: .None, vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
+    }
+    if fam == SFX {
+        let dev = spacefx.open(kind, params, rate)?
+        return .Ok(Device { kind: kind.clone(), tag: SFX, fx: .None, dy: .None, sfx: .Some(dev), smp: .None, vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
+    }
+    if fam == SMP {
+        let dev = sampler.open(kind, params, rate)?
+        return .Ok(Device { kind: kind.clone(), tag: SMP, fx: .None, dy: .None, sfx: .None, smp: .Some(dev), vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
+    }
+    let dev = voices.open(kind, params, rate)?
+    .Ok(Device { kind: kind.clone(), tag: VC, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .Some(dev), dsl: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
+}
+
+pub fn validate_block(block: signal.Block) -> Result<(), str> {
+    if block.left.len() != block.right.len() {
+        return .Err("rack.process: stereo block channel lengths differ")
+    }
+    if signal.first_invalid(block) is .Some(i) {
+        return .Err("rack.process: non-finite sample at frame ${i}")
+    }
+    .Ok(())
+}
+
+priv fn check_context(d: Device, ctx: view signal.Context, frames: u64) -> Result<(), str> {
+    if !std.f64.is_finite(ctx.bpm) || ctx.bpm <= 0.0 {
+        return .Err("rack.process: bpm must be finite and positive")
+    }
+    if !std.f64.is_finite(ctx.bpm_end) || ctx.bpm_end <= 0.0 {
+        return .Err("rack.process: bpm_end must be finite and positive")
+    }
+    if !is_device_instrument(d) && (!ctx.notes.is_empty() || !ctx.controls.is_empty()) {
+        return .Err("rack.process: note input is unsupported for ${d.kind}")
+    }
+    for i in 0..ctx.controls.len() {
+        let control = ctx.controls[i]
+        if control.pitch > 127 || !std.f64.is_finite(control.value) || control.offset >= frames {
+            return .Err("rack.process: invalid per-note control")
+        }
+        if i > 0 && control.offset < ctx.controls[i - 1].offset {
+            return .Err("rack.process: per-note controls must be sorted by offset")
+        }
+        if control.kind != "tuning" && control.kind != "pressure" && control.kind != "brightness" && control.kind != "pan" {
+            return .Err("rack.process: invalid per-note control type")
+        }
+    }
+    let ne = ctx.events.len()
+    for i in 0..ne {
+        let eopt = ctx.events.get_view(i)
+        let .Some(e) = eopt else { return .Err("rack.process: invalid automation event") }
+        if !std.f64.is_finite(e.value) {
+            return .Err("rack.process: automation value must be finite")
+        }
+        if i > 0 && e.offset < ctx.events[i - 1u64].offset {
+            return .Err("rack.process: automation events must be sorted by offset")
+        }
+    }
+    if ctx.sidechain is .Some(sc) {
+        if !supports_sidechain_device(d) {
+            return .Err("rack.process: sidechain is unsupported for ${d.kind}")
+        }
+        if sc.left.len() != frames || sc.right.len() != frames {
+            return .Err("rack.process: sidechain length must match the audio block")
+        }
+        for i in 0..frames {
+            if !std.f32.is_finite(sc.left[i]) || !std.f32.is_finite(sc.right[i]) {
+                return .Err("rack.process: sidechain contains a non-finite sample")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn slice_block(block: signal.Block, from: u64, to: u64) -> signal.Block {
+    signal.Block { left: block.left.slice(from, to), right: block.right.slice(from, to) }
+}
+
+priv fn slice_ctx(ctx: signal.Context, from: u64, to: u64) -> signal.Context {
+    let sc: Option<signal.Block> = if ctx.sidechain is .Some(s) { .Some(slice_block(s, from, to)) } else { .None }
+    signal.Context { frame: ctx.frame + from, bpm: ctx.bpm, bpm_end: ctx.bpm_end, notes: [], events: [], sidechain: sc }
+}
+
+priv fn copy_back(mut block: signal.Block, sub: signal.Block, from: u64) {
+    for i in 0..sub.left.len() {
+        block.left[from + i] = sub.left[i]
+        block.right[from + i] = sub.right[i]
+    }
+}
+
+priv fn process_dynamics_events(mut dev: dynamics.Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    let n = block.left.len()
+    let ne = ctx.events.len()
+    let pos = 0
+    let k = 0
+    while pos < n {
+        while k < ne && ctx.events[k].offset <= pos {
+            let e = ctx.events[k]
+            dynamics.set_param(mut dev, e.parameter, e.value)?
+            k += 1
+        }
+        let next = if k < ne && ctx.events[k].offset < n && ctx.events[k].offset > pos { ctx.events[k].offset } else { n }
+        let sub = slice_block(block, pos, next)
+        let sctx = slice_ctx(ctx, pos, next)
+        dynamics.process(mut dev, mut sub, sctx)?
+        copy_back(mut block, sub, pos)
+        pos = next
+    }
+    .Ok(())
+}
+
+priv fn process_spacefx_events(mut dev: spacefx.Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    let n = block.left.len()
+    let ne = ctx.events.len()
+    let pos = 0
+    let k = 0
+    while pos < n {
+        while k < ne && ctx.events[k].offset <= pos {
+            let e = ctx.events[k]
+            spacefx.set_param(mut dev, e.parameter, e.value)?
+            k += 1
+        }
+        let next = if k < ne && ctx.events[k].offset < n && ctx.events[k].offset > pos { ctx.events[k].offset } else { n }
+        let sub = slice_block(block, pos, next)
+        let sctx = slice_ctx(ctx, pos, next)
+        spacefx.process(mut dev, mut sub, sctx)?
+        copy_back(mut block, sub, pos)
+        pos = next
+    }
+    .Ok(())
+}
+
+priv fn check_output(kind: str, block: signal.Block) -> Result<(), str> {
+    for i in 0..block.left.len() {
+        if !std.f32.is_finite(block.left[i]) {
+            return .Err("rack.process: non-finite output from ${kind} at frame ${i} channel left")
+        }
+        if !std.f32.is_finite(block.right[i]) {
+            return .Err("rack.process: non-finite output from ${kind} at frame ${i} channel right")
+        }
+    }
+    .Ok(())
+}
+
+priv fn ramp_from_json(v: std.json.Value, fallback: f64) -> dspvm.Ramp {
+    if v is .Object { .. } {
+        let from = (v.get("from") ?? .Null).as_f64() ?? fallback
+        let to = (v.get("to") ?? .Null).as_f64() ?? from
+        let start = (v.get("start") ?? .Null).as_u64() ?? 0
+        let frames = (v.get("frames") ?? .Null).as_u64() ?? 1
+        return dspvm.Ramp { from: from, to: to, start: start, frames: frames }
+    }
+    dspvm.Ramp.fixed(fallback)
+}
+
+priv fn control_kind_id(kind: str) -> Option<u64> {
+    if kind == "tuning" { return .Some(dspvm.EXPR_TUNING) }
+    if kind == "pan" { return .Some(dspvm.EXPR_PAN) }
+    if kind == "pressure" { return .Some(dspvm.EXPR_PRESSURE) }
+    if kind == "brightness" { return .Some(dspvm.EXPR_BRIGHTNESS) }
+    .None
+}
+
+priv fn dsl_process(mut inst: dspvm.Instance, mut block: signal.Block, ctx: view signal.Context, instrument: bool) -> Result<(), str> {
+    let n = block.left.len()
+    match dspvm.Instance.set_bpm(mut inst, ctx.bpm) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("dsl: ${dspvm.Error.text(e)}"),
+    }
+    let left: Vec<f64> = Vec.with_capacity<f64>(n)
+    let right: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        left.push(block.left[i].to_f64())
+        right.push(block.right[i].to_f64())
+    }
+    let side_left: Vec<f64> = Vec.new<f64>()
+    let side_right: Vec<f64> = Vec.new<f64>()
+    match ctx.sidechain {
+        .Some(sc) => {
+            for i in 0..n {
+                side_left.push(sc.left[i].to_f64())
+                side_right.push(sc.right[i].to_f64())
+            }
+        },
+        .None => {},
+    }
+    let note_events: Vec<dspvm.Event> = Vec.new<dspvm.Event>()
+    let expr_events: Vec<dspvm.Event> = Vec.new<dspvm.Event>()
+    if instrument {
+        for i in 0..ctx.notes.len() {
+            let off = ctx.notes[i].offset
+            let pitch = ctx.notes[i].pitch.to_f64()
+            let vel = ctx.notes[i].velocity.to_f64()
+            let dur = ctx.notes[i].duration
+            let bend = ramp_from_json(ctx.notes[i].bend, 0.0)
+            let expr = ramp_from_json(ctx.notes[i].expression, 1.0)
+            note_events.push(dspvm.Event.note_with_ramps(off, pitch, vel, dur, ctx.notes[i].legato, bend, expr))
+            if ctx.notes[i].detune != 0.0 {
+                note_events.push(dspvm.Event.note_expression(off, pitch, dspvm.EXPR_TUNING, ctx.notes[i].detune / 100.0))
+            }
+            if ctx.notes[i].pan != 0.0 {
+                note_events.push(dspvm.Event.note_expression(off, pitch, dspvm.EXPR_PAN, ctx.notes[i].pan))
+            }
+        }
+        for i in 0..ctx.controls.len() {
+            let c = ctx.controls[i]
+            match control_kind_id(c.kind) {
+                .Some(id) => expr_events.push(dspvm.Event.note_expression(c.offset, c.pitch.to_f64(), id, c.value)),
+                .None => {},
+            }
+        }
+    }
+    let ctrl_events: Vec<dspvm.Event> = Vec.new<dspvm.Event>()
+    let param_events: Vec<dspvm.ParamEvent> = Vec.new<dspvm.ParamEvent>()
+    for i in 0..ctx.events.len() {
+        let par = ctx.events[i].parameter.clone()
+        let off = ctx.events[i].offset
+        let val = ctx.events[i].value
+        if instrument && par == "pitchBend" {
+            ctrl_events.push(dspvm.Event.pitch_bend(off, val))
+        } else if instrument && (par == "cc1" || par == "modWheel") {
+            ctrl_events.push(dspvm.Event.cc(off, 1.0, val))
+        } else if instrument && par == "cc11" {
+            ctrl_events.push(dspvm.Event.cc(off, 11.0, val))
+        } else if instrument && (par == "cc64" || par == "sustain") {
+            ctrl_events.push(dspvm.Event.cc(off, 64.0, val))
+        } else {
+            param_events.push(dspvm.ParamEvent { offset: off.to_f64(), parameter: par.clone(), value: val })
+        }
+    }
+    let events: Vec<dspvm.Event> = Vec.with_capacity<dspvm.Event>(note_events.len() + expr_events.len() + ctrl_events.len())
+    let ia: u64 = 0
+    let ib: u64 = 0
+    let ic: u64 = 0
+    while ia < note_events.len() || ib < expr_events.len() || ic < ctrl_events.len() {
+        let no = if ia < note_events.len() { note_events[ia].offset } else { std.u64.MAX }
+        let eo = if ib < expr_events.len() { expr_events[ib].offset } else { std.u64.MAX }
+        let co = if ic < ctrl_events.len() { ctrl_events[ic].offset } else { std.u64.MAX }
+        if no <= eo && no <= co {
+            events.push(note_events[ia])
+            ia += 1
+        } else if eo <= co {
+            events.push(expr_events[ib])
+            ib += 1
+        } else {
+            events.push(ctrl_events[ic])
+            ic += 1
+        }
+    }
+    let audio = match dspvm.Instance.process_with_sidechain(mut inst, left, right, side_left, side_right, events, param_events) {
+        .Ok(x) => x,
+        .Err(e) => return .Err("dsl: ${dspvm.Error.text(e)}"),
+    }
+    if audio.left.len() != n || audio.right.len() != n {
+        return .Err("dsl: output length mismatch")
+    }
+    for i in 0..n {
+        block.left[i] = audio.left[i].to_f32()
+        block.right[i] = audio.right[i].to_f32()
+    }
+    .Ok(())
+}
+
+pub fn take_bank(mut d: Device) -> sampler.Bank {
+    let dev = match std.mem.replace<std.Option<sampler.Device>>(mut d.smp, .None) {
+        .Some(x) => x,
+        .None => return sampler.Bank.empty(),
+    }
+    let bank = sampler.take_bank(mut dev)
+    d.smp = .Some(dev)
+    bank
+}
+
+pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    validate_block(block)?
+    check_context(d, ctx, block.left.len())?
+    if d.tag == PLUGIN {
+        return .Err("rack.process: plugin devices are processed through plugrun")
+    }
+    let res = device_apply(mut d, mut block, ctx, sampler.Bank.empty())
+    if res.is_ok() { check_output(d.kind, block)? }
+    res
+}
+
+pub struct ProcessFaults {
+    pub input: Option<signal.ChannelFault>,
+    pub output: Option<signal.ChannelFault>,
+}
+
+priv fn zero_block(mut block: signal.Block) {
+    for i in 0..block.left.len() {
+        block.left[i] = 0.0f32
+        block.right[i] = 0.0f32
+    }
+}
+
+pub fn process_faulted(mut d: Device, mut block: signal.Block, ctx: signal.Context, contain: bool) -> Result<ProcessFaults, str> {
+    process_faulted_banked(mut d, mut block, ctx, contain, sampler.Bank.empty())
+}
+
+pub fn process_faulted_banked(mut d: Device, mut block: signal.Block, ctx: signal.Context, contain: bool, bank: sampler.Bank) -> Result<ProcessFaults, str> {
+    if block.left.len() != block.right.len() {
+        return .Err("rack.process: stereo block channel lengths differ")
+    }
+    let input_fault = signal.first_fault(block)
+    if !contain {
+        if input_fault is .Some(_) {
+            return .Ok(ProcessFaults { input: input_fault, output: .None })
+        }
+    } else {
+        if input_fault is .Some(_) { zero_block(mut block) }
+    }
+    check_context(d, ctx, block.left.len())?
+    match device_apply(mut d, mut block, ctx, bank) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    match signal.first_fault(block) {
+        .Some(f) => {
+            if contain {
+                zero_block(mut block)
+                reset(mut d)
+            }
+            .Ok(ProcessFaults { input: input_fault, output: .Some(f) })
+        },
+        .None => .Ok(ProcessFaults { input: input_fault, output: .None }),
+    }
+}
+
+priv fn device_apply(mut d: Device, mut block: signal.Block, ctx: signal.Context, bank: sampler.Bank) -> Result<(), str> {
+    if d.tag == DSL {
+        let inst = match std.mem.replace<Option<dspvm.Instance>>(mut d.dsl, .None) {
+            .Some(x) => x,
+            .None => return .Err("rack.process: missing dsl device state"),
+        }
+        let instrument = dspvm.Instance.mode(inst) == dspvm.Mode.Instrument
+        let res = dsl_process(mut inst, mut block, ctx, instrument)
+        d.dsl = .Some(inst)
+        let n = block.left.len()
+        if n > 0 {
+            let peak = d.dsl_peak
+            for i in 0..n { peak = std.f32.maximum(peak, std.f32.maximum(std.f32.abs(block.left[i]), std.f32.abs(block.right[i]))) }
+            d.dsl_peak = peak
+            d.dsl_calls += 1
+        }
+        return res
+    }
+    if d.tag == FX {
+        let dev = match std.mem.replace<std.Option<effects.Device>>(mut d.fx, .None) {
+            .Some(x) => x,
+            .None => return .Err("rack.process: missing effects device state"),
+        }
+        let res = effects.process(mut dev, mut block, ctx)
+        d.fx = .Some(dev)
+        return res
+    }
+    if d.tag == DY {
+        let dev = match std.mem.replace<std.Option<dynamics.Device>>(mut d.dy, .None) {
+            .Some(x) => x,
+            .None => return .Err("rack.process: missing dynamics device state"),
+        }
+        let res = if ctx.events.is_empty() { dynamics.process(mut dev, mut block, ctx) } else { process_dynamics_events(mut dev, mut block, ctx) }
+        d.dy = .Some(dev)
+        return res
+    }
+    if d.tag == SFX {
+        let dev = match std.mem.replace<std.Option<spacefx.Device>>(mut d.sfx, .None) {
+            .Some(x) => x,
+            .None => return .Err("rack.process: missing spacefx device state"),
+        }
+        let res = if ctx.events.is_empty() { spacefx.process(mut dev, mut block, ctx) } else { process_spacefx_events(mut dev, mut block, ctx) }
+        d.sfx = .Some(dev)
+        return res
+    }
+    if d.tag == SMP {
+        let dev = match std.mem.replace<std.Option<sampler.Device>>(mut d.smp, .None) {
+            .Some(x) => x,
+            .None => return .Err("rack.process: missing sampler device state"),
+        }
+        let res = sampler.process_banked(mut dev, mut block, ctx, bank)
+        d.smp = .Some(dev)
+        return res
+    }
+    let dev = match std.mem.replace<std.Option<voices.Device>>(mut d.vc, .None) {
+        .Some(x) => x,
+        .None => return .Err("rack.process: missing voices device state"),
+    }
+    let res = voices.process(mut dev, mut block, ctx)
+    d.vc = .Some(dev)
+    res
+}
+
+pub fn reset(mut d: Device) {
+    if d.tag == PLUGIN { return }
+    if d.tag == DSL {
+        let inst = match std.mem.replace<Option<dspvm.Instance>>(mut d.dsl, .None) {
+            .Some(x) => x,
+            .None => return,
+        }
+        let mut_inst = inst
+        dspvm.Instance.reset(mut mut_inst)
+        d.dsl = .Some(mut_inst)
+        d.dsl_peak = 0.0
+        d.dsl_calls = 0
+        return
+    }
+    if d.tag == FX {
+        let dev = match std.mem.replace<std.Option<effects.Device>>(mut d.fx, .None) {
+            .Some(x) => x,
+            .None => return,
+        }
+        effects.reset(mut dev)
+        d.fx = .Some(dev)
+        return
+    }
+    if d.tag == DY {
+        let dev = match std.mem.replace<std.Option<dynamics.Device>>(mut d.dy, .None) {
+            .Some(x) => x,
+            .None => return,
+        }
+        dynamics.reset(mut dev)
+        d.dy = .Some(dev)
+        return
+    }
+    if d.tag == SFX {
+        let dev = match std.mem.replace<std.Option<spacefx.Device>>(mut d.sfx, .None) {
+            .Some(x) => x,
+            .None => return,
+        }
+        spacefx.reset(mut dev)
+        d.sfx = .Some(dev)
+        return
+    }
+    if d.tag == SMP {
+        let dev = match std.mem.replace<std.Option<sampler.Device>>(mut d.smp, .None) {
+            .Some(x) => x,
+            .None => return,
+        }
+        sampler.reset(mut dev)
+        d.smp = .Some(dev)
+        return
+    }
+    let dev = match std.mem.replace<std.Option<voices.Device>>(mut d.vc, .None) {
+        .Some(x) => x,
+        .None => return,
+    }
+    voices.reset(mut dev)
+    d.vc = .Some(dev)
+}
+
+pub fn latency(d: Device) -> u64 {
+    if d.tag == PLUGIN {
+        if d.pl is .Some(p) { return p.latency }
+        return 0u64
+    }
+    if d.fx is .Some(dev) { return effects.latency(dev) }
+    if d.dy is .Some(dev) { return dynamics.latency(dev) }
+    if d.sfx is .Some(dev) { return spacefx.latency(dev) }
+    if d.smp is .Some(dev) { return sampler.latency(dev) }
+    if d.vc is .Some(dev) { return voices.latency(dev) }
+    0
+}
+
+pub fn plugin_record_block(mut d: Device, frames: u64) {
+    let taken: Option<PluginState> = std.mem.replace<Option<PluginState>>(mut d.pl, .None)
+    match taken {
+        .Some(ps) => {
+            let h: u64 = ps.handle
+            let lat: u64 = ps.latency
+            let ins: bool = ps.instrument
+            let sc: bool = ps.sidechain
+            let ob: u64 = ps.out_buses
+            let pa: u64 = ps.params
+            let fr: u64 = ps.frames + frames
+            let bl: u64 = ps.blocks + 1u64
+            let l: Vec<f32> = ps.left
+            let r: Vec<f32> = ps.right
+            d.pl = .Some(PluginState { handle: h, latency: lat, instrument: ins, sidechain: sc, out_buses: ob, params: pa, frames: fr, blocks: bl, left: l, right: r })
+        },
+        .None => {},
+    }
+}
+
+pub fn telemetry(d: Device) -> std.json.Value {
+    if d.tag == PLUGIN {
+        let o = std.json.object()
+        if d.pl is .Some(p) {
+            o.push("latency", std.json.Value.from_u64(p.latency))
+            o.push("frames", std.json.Value.from_u64(p.frames))
+            o.push("blocks", std.json.Value.from_u64(p.blocks))
+            o.push("params", std.json.Value.from_u64(p.params))
+            o.push("shmActive", std.json.Value.from_u64(0u64))
+        }
+        return o.finish()
+    }
+    if d.tag == DSL {
+        match d.dsl {
+            .Some(inst) => {
+                let o = std.json.object()
+                o.push("voices", std.json.Value.from_u64(dspvm.Instance.active_voices(inst)))
+                o.push("peak", std.json.Value.from_f64(d.dsl_peak.to_f64()))
+                o.push("calls", std.json.Value.from_u64(d.dsl_calls))
+                return o.finish()
+            },
+            .None => return std.json.Value.Null,
+        }
+    }
+    if d.fx is .Some(dev) { return effects.telemetry(dev) }
+    if d.dy is .Some(dev) { return dynamics.telemetry(dev) }
+    if d.sfx is .Some(dev) { return spacefx.telemetry(dev) }
+    if d.smp is .Some(dev) { return sampler.telemetry(dev) }
+    if d.vc is .Some(dev) { return voices.telemetry(dev) }
+    .Null
+}
+
+pub fn set_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    if d.tag == PLUGIN { return .Err("rack.set_param: plugin parameters are set through plugrun") }
+    if d.tag == DSL {
+        let inst = match std.mem.replace<Option<dspvm.Instance>>(mut d.dsl, .None) {
+            .Some(x) => x,
+            .None => return .Err("rack.set_param: missing dsl device state"),
+        }
+        let mut_inst = inst
+        let res = dspvm.Instance.set_param(mut mut_inst, name, value)
+        d.dsl = .Some(mut_inst)
+        return match res {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err("dsl: ${dspvm.Error.text(e)}"),
+        }
+    }
+    if d.tag == VC {
+        let dev = match std.mem.replace<Option<voices.Device>>(mut d.vc, .None) {
+            .Some(voice_dev) => voice_dev,
+            .None => return .Err("rack.set_param: missing voice device state"),
+        }
+        let status = voices.set_param(mut dev, name, value)
+        d.vc = .Some(dev)
+        return status
+    }
+    if !param_allowed(d.kind, name) {
+        return .Err("rack.set_param: unsupported parameter ${name} for ${d.kind}")
+    }
+    if d.tag == FX {
+        let dev = match std.mem.replace<std.Option<effects.Device>>(mut d.fx, .None) {
+            .Some(x) => x,
+            .None => return .Err("rack.set_param: missing effects device state"),
+        }
+        let res = effects.set_param(mut dev, name, value)
+        d.fx = .Some(dev)
+        return res
+    }
+    if d.tag == DY {
+        let dev = match std.mem.replace<std.Option<dynamics.Device>>(mut d.dy, .None) {
+            .Some(x) => x,
+            .None => return .Err("rack.set_param: missing dynamics device state"),
+        }
+        let res = dynamics.set_param(mut dev, name, value)
+        d.dy = .Some(dev)
+        return res
+    }
+    if d.tag == SFX {
+        let dev = match std.mem.replace<std.Option<spacefx.Device>>(mut d.sfx, .None) {
+            .Some(x) => x,
+            .None => return .Err("rack.set_param: missing spacefx device state"),
+        }
+        let res = spacefx.set_param(mut dev, name, value)
+        d.sfx = .Some(dev)
+        return res
+    }
+    .Err("rack.set_param: runtime parameters are unsupported for ${d.kind}")
+}
+
+pub fn set_sample(mut d: Device, move left: Vec<f32>, move right: Vec<f32>) -> Result<(), str> {
+    if d.kind != "stock.sampler" {
+        return .Err("rack.set_sample: device is not stock.sampler")
+    }
+    let dev = match std.mem.replace<std.Option<sampler.Device>>(mut d.smp, .None) {
+        .Some(x) => x,
+        .None => return .Err("rack.set_sample: missing sampler state"),
+    }
+    let res = sampler.set_sample(mut dev, move left, move right)
+    d.smp = .Some(dev)
+    res
+}
+
+pub fn set_ir(mut d: Device, left: Vec<f32>, right: Vec<f32>) -> Result<(), str> {
+    if d.kind != "stock.convolver" {
+        return .Err("rack.set_ir: device is not stock.convolver")
+    }
+    let dev = match std.mem.replace<std.Option<spacefx.Device>>(mut d.sfx, .None) {
+        .Some(x) => x,
+        .None => return .Err("rack.set_ir: missing convolver state"),
+    }
+    let res = spacefx.set_ir(mut dev, left, right)
+    d.sfx = .Some(dev)
+    res
+}
+
+pub fn add_sample(mut d: Device, name: str, move left: Vec<f32>, move right: Vec<f32>, rate: u64) -> Result<(), str> {
+    if d.kind != "stock.multisampler" {
+        return .Err("rack.add_sample: device is not stock.multisampler")
+    }
+    if rate < 1u64 || rate > MAX_RATE {
+        return .Err("rack.add_sample: sample rate must be between 1 and 384000 Hz")
+    }
+    let dev = match std.mem.replace<std.Option<sampler.Device>>(mut d.smp, .None) {
+        .Some(x) => x,
+        .None => return .Err("rack.add_sample: missing multisampler state"),
+    }
+    let res = sampler.add_sample(mut dev, name, move left, move right, rate)
+    d.smp = .Some(dev)
+    res
+}
+
+pub fn set_regions_json(mut d: Device, value: std.json.Value) -> Result<(), str> {
+    if d.kind != "stock.multisampler" {
+        return .Err("rack.set_regions_json: device is not stock.multisampler")
+    }
+    let dev = match std.mem.replace<std.Option<sampler.Device>>(mut d.smp, .None) {
+        .Some(x) => x,
+        .None => return .Err("rack.set_regions_json: missing multisampler state"),
+    }
+    let res = sampler.set_regions_json(mut dev, value)
+    d.smp = .Some(dev)
+    res
+}
+
+pub fn schedule_choke(mut d: Device, frame: u64, group: u64) -> Result<(), str> {
+    if d.kind != "stock.multisampler" {
+        return .Err("rack.schedule_choke: device is not stock.multisampler")
+    }
+    let dev = match std.mem.replace<std.Option<sampler.Device>>(mut d.smp, .None) {
+        .Some(x) => x,
+        .None => return .Err("rack.schedule_choke: missing multisampler state"),
+    }
+    let res = sampler.schedule_choke(mut dev, frame, group)
+    d.smp = .Some(dev)
+    res
+}
+
+pub struct PlanNote {
+    pub start: u64,
+    pub end: u64,
+    pub pitch: u8,
+    pub velocity: u8,
+    pub articulation: str,
+}
+
+@derive(Copy)
+pub struct GroupTrigger {
+    pub frame: u64,
+    pub group: u64,
+}
+
+pub fn plan_triggers(mut d: Device, notes: Vec<PlanNote>) -> Result<Vec<GroupTrigger>, str> {
+    if d.kind != "stock.multisampler" {
+        return .Err("rack.plan_triggers: device is not stock.multisampler")
+    }
+    let dev = match std.mem.replace<std.Option<sampler.Device>>(mut d.smp, .None) {
+        .Some(x) => x,
+        .None => return .Err("rack.plan_triggers: missing multisampler state"),
+    }
+    let input: Vec<sampler.PlanNote> = Vec.with_capacity<sampler.PlanNote>(notes.len())
+    for i in 0..notes.len() {
+        let n_opt = notes.get_view(i)
+        let .Some(n) = n_opt else { continue }
+        input.push(sampler.PlanNote { start: n.start, end: n.end, pitch: n.pitch, velocity: n.velocity, articulation: n.articulation.clone() })
+    }
+    let res = sampler.plan_triggers(mut dev, input)
+    d.smp = .Some(dev)
+    let hits = res?
+    let out: Vec<GroupTrigger> = Vec.with_capacity<GroupTrigger>(hits.len())
+    for i in 0..hits.len() {
+        out.push(GroupTrigger { frame: hits[i].frame, group: hits[i].group })
+    }
+    .Ok(out)
+}

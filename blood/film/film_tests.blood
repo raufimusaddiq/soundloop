@@ -1,0 +1,375 @@
+namespace film;
+
+priv fn val<T: std.Clone>(r: Result<T, str>) -> T fails { NotFound } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => fail NotFound {},
+    }
+}
+
+priv fn err_of<T: ?Discard>(r: Result<T, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => "unexpected Ok",
+    }
+}
+
+priv fn starts() -> Vec<SectionStart> {
+    let out: Vec<SectionStart> = [
+        SectionStart {
+            id: .Some("open"), name: .Some("Opening"), role: "intro",
+            startBar: 1, tick: 0, scoreSample: 0,
+        },
+        SectionStart {
+            id: .None, name: .None, role: "verse",
+            startBar: 2, tick: 3_840, scoreSample: 96_000,
+        },
+        SectionStart {
+            id: .Some("lift"), name: .Some("Lift"), role: "chorus",
+            startBar: 3, tick: 7_680, scoreSample: 192_000,
+        },
+        SectionStart {
+            id: .None, name: .None, role: "outro",
+            startBar: 5, tick: 13_440, scoreSample: 320_531,
+        },
+    ]
+    out
+}
+
+priv fn bars_of(cues: Vec<FilmCue>) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    for cue in cues {
+        out.push(cue.startBar)
+    }
+    out
+}
+
+test "native-rational rates parse reduce and reject malformed input" {
+    let def = val(parseRate("24/1"))?
+    assert def.num == 24 && def.den == 1
+    let reduced = val(parseRate("48000/2002"))?
+    assert reduced.num == 24_000 && reduced.den == 1_001
+    let high = val(parseRate("300001/1000"))?
+    assert high.num == 300_001 && high.den == 1_000
+    assert val(parseRate("300/1"))?.num == 300
+    assert val(rateString("48000/2002"))? == "24000/1001"
+    let parts = val(parseRateParts(48_000, 2_002))?
+    assert parts.num == 24_000 && parts.den == 1_001
+    assert err_of(parseRate("24")) == "fps must be a rational string \"num/den\", got \"24\""
+    assert err_of(parseRate("23.976/1")) == "fps must be a rational string \"num/den\", got \"23.976/1\""
+    assert err_of(parseRate("24/1x")) == "fps must be a rational string \"num/den\", got \"24/1x\""
+    assert err_of(parseRate("0/1")) == "fps must be a positive rational"
+    assert err_of(parseRate("24/0")) == "fps must be a positive rational"
+    assert err_of(parseRate("1/2")) == "fps 1/2 must be at least 1/1"
+    assert err_of(parseRate("9007199254740992/1")) == "fps exceeds safe integer range: 9007199254740992/1"
+    assert err_of(parseRate("-24/1")).contains("rational string")
+    assert err_of(parseRate("24/-1")).contains("rational string")
+    assert err_of(parseRate("24/1/2")).contains("rational string")
+    assert err_of(parseRateParts(9_007_199_254_740_992, 1)) == "fps numerator and denominator must be positive safe integers"
+    assert err_of(parseRateParts(24, 0)) == "fps must be a positive rational"
+}
+
+test "native-frame sample conversions match exact rounded anchors and negatives" {
+    assert val(frameToSample(1, "24/1", FILM_SAMPLE_RATE))? == 2_000
+    assert val(frameToSample(-1, "24/1", FILM_SAMPLE_RATE))? == -2_000
+    assert val(frameToSample(30, "24/1", FILM_SAMPLE_RATE))? == 60_000
+    assert val(frameToSample(1, "30000/1001", FILM_SAMPLE_RATE))? == 1_602
+    assert val(frameToSample(-1, "30000/1001", FILM_SAMPLE_RATE))? == -1_602
+    assert val(frameToSample(1, "24000/1001", FILM_SAMPLE_RATE))? == 2_002
+    assert val(frameToSample(24, "24000/1001", FILM_SAMPLE_RATE))? == 48_048
+    assert val(frameToSample(1, "60000/1001", FILM_SAMPLE_RATE))? == 801
+    assert val(frameToSample(1, "25/1", FILM_SAMPLE_RATE))? == 1_920
+    assert val(sampleToFrame(1_000, "24/1", FILM_SAMPLE_RATE))? == 1
+    assert val(sampleToFrame(-1_000, "24/1", FILM_SAMPLE_RATE))? == -1
+    assert val(sampleToFrame(60_043, "24/1", FILM_SAMPLE_RATE))? == 30
+    assert val(frameToSample(12_345, "30000/1001", FILM_SAMPLE_RATE))? == 19_771_752
+    assert val(sampleToFrame(19_771_752, "30000/1001", FILM_SAMPLE_RATE))? == 12_345
+    assert val(frameToSample(0, "24000/1001", FILM_SAMPLE_RATE))? == 0
+    assert err_of(frameToSample(9_007_199_254_740_992, "24/1", FILM_SAMPLE_RATE)) == "frame must be a safe integer"
+    assert err_of(sampleToFrame(1, "24/1", 0)) == "sampleRate must be a positive safe integer"
+    let max_frame = 9_007_199_254_740_991
+    assert err_of(frameToSample(max_frame, "24/1", FILM_SAMPLE_RATE)) == "sample exceeds safe integer range"
+    assert err_of(sampleToFrame(max_frame, "9007199254740991/1", FILM_SAMPLE_RATE)) == "frame exceeds safe integer range"
+}
+
+test "native-frame sample rounding inversion and monotonicity span every rate" {
+    let rates: Vec<str> = [
+        "24/1", "24000/1001", "25/1", "30/1",
+        "30000/1001", "50/1", "60/1", "60000/1001",
+    ]
+    for fps in rates {
+        let rate = val(parseRate(fps))?
+        for step in 0..=600 {
+            let frame = step.to_i64() - 300
+            let sample = val(frameToSample(frame, fps, FILM_SAMPLE_RATE))?
+            let err = sample * rate.num - frame * FILM_SAMPLE_RATE * rate.den
+            let abs_err = if err < 0 { -err } else { err }
+            assert 2 * abs_err <= rate.num
+            if frame != 0 {
+                assert val(frameToSample(-frame, fps, FILM_SAMPLE_RATE))? == -sample
+            }
+            assert val(sampleToFrame(sample, fps, FILM_SAMPLE_RATE))? == frame
+            assert val(frameToSample(frame + 3, fps, FILM_SAMPLE_RATE))? > sample
+        }
+    }
+}
+
+test "native-smpte drop and non-drop timecode anchors round trip" {
+    assert val(formatTimecode(0, "30000/1001", true))? == "00:00:00;00"
+    assert val(formatTimecode(1_799, "30000/1001", true))? == "00:00:59;29"
+    assert val(formatTimecode(1_800, "30000/1001", true))? == "00:01:00;02"
+    assert val(formatTimecode(17_981, "30000/1001", true))? == "00:09:59;29"
+    assert val(formatTimecode(17_982, "30000/1001", true))? == "00:10:00;00"
+    assert val(formatTimecode(107_892, "30000/1001", true))? == "01:00:00;00"
+    assert val(timecodeToFrames("01:00:00;00", "30000/1001"))? == 107_892
+    assert val(timecodeToFrames("00:01:00;02", "30000/1001"))? == 1_800
+    assert val(formatTimecode(215_784, "60000/1001", true))? == "01:00:00;00"
+    assert val(timecodeToFrames("00:01:00;04", "60000/1001"))? == 3_600
+    assert val(formatTimecode(107_892, "30000/1001", false))? == "00:59:56:12"
+    assert val(timecodeToFrames("00:59:56:12", "30000/1001"))? == 107_892
+    assert val(formatTimecode(24, "24000/1001", false))? == "00:00:01:00"
+    assert val(timecodeToFrames("00:00:01:00", "24000/1001"))? == 24
+    assert val(formatTimecode(12, "24/1", false))? == "00:00:00:12"
+    let round = val(sampleToFrame(val(frameToSample(12, "24000/1001", FILM_SAMPLE_RATE))?, "24000/1001", FILM_SAMPLE_RATE))?
+    assert val(formatTimecode(round, "24000/1001", false))? == "00:00:00:12"
+    assert err_of(parseTimecode("00:00:00;00", "24/1")).contains("drop-frame")
+    assert err_of(parseTimecode("00:00:00;00", "30/1")).contains("drop-frame")
+    assert err_of(parseTimecode("00:00:00;00", "60/1")).contains("drop-frame")
+    assert err_of(formatTimecode(0, "30/1", true)).contains("drop-frame")
+    assert err_of(formatTimecode(0, "60/1", true)).contains("drop-frame")
+    assert err_of(parseTimecode("00:01:00;00", "30000/1001")) == "invalid drop-frame timecode \"00:01:00;00\""
+    assert err_of(parseTimecode("00:01:00;01", "30000/1001")) == "invalid drop-frame timecode \"00:01:00;01\""
+    let parsed = val(parseTimecode("00:01:00;02", "30000/1001"))?
+    assert parsed.frames == 1_800 && parsed.dropFrame && parsed.nominalFps == 30
+    assert parsed.rate.num == 30_000 && parsed.rate.den == 1_001
+    assert err_of(parseTimecode("00:00:00:24", "24/1")) == "timecode out of range for 24 fps: \"00:00:00:24\""
+    assert err_of(parseTimecode("24:00:00:00", "24/1")) == "timecode out of range for 24 fps: \"24:00:00:00\""
+    assert err_of(parseTimecode("00:00:00.00", "24/1")) == "timecode must be HH:MM:SS:FF or HH:MM:SS;FF, got \"00:00:00.00\""
+    assert val(shiftTimecode("23:59:59:23", 1, "24/1"))? == "00:00:00:00"
+    assert val(shiftTimecode("00:01:00;02", -1_800, "30000/1001"))? == "00:00:00;00"
+    assert val(framesToTimecode(12, "24/1", false))? == "00:00:00:12"
+    assert err_of(formatTimecode(-1, "24/1", false)) == "timecode frame must be non-negative"
+    assert err_of(formatTimecode(9_007_199_254_740_992, "24/1", false)) == "timecode frame must be a safe integer"
+    assert err_of(shiftTimecode("00:00:00:00", 9_007_199_254_740_992, "24/1")) == "offsetFrames must be a safe integer"
+}
+
+test "native-midnight nominal bounds and reversible timecode labels hold" {
+    let day24 = 24 * 86_400
+    let last24 = day24 - 1
+    let last = val(parseTimecode("23:59:59:23", "24/1"))?
+    assert last.frames == last24 && !last.dropFrame && last.nominalFps == 24
+    assert val(formatTimecode(last24, "24/1", false))? == "23:59:59:23"
+    assert val(formatTimecode(day24, "24/1", false))? == "00:00:00:00"
+    assert err_of(parseTimecode("23:60:00:00", "24/1")).contains("out of range")
+    let day_drop = 2_589_408
+    assert val(parseTimecode("23:59:59;29", "30000/1001"))?.frames == day_drop - 1
+    assert val(formatTimecode(day_drop - 1, "30000/1001", true))? == "23:59:59;29"
+    assert val(formatTimecode(day_drop, "30000/1001", true))? == "00:00:00;00"
+    assert err_of(parseTimecode("23:59:59;30", "30000/1001")).contains("out of range")
+    assert err_of(parseTimecode("23:59:60;00", "30000/1001")).contains("out of range")
+    assert val(formatTimecode(99, "100/1", false))? == "00:00:00:99"
+    assert val(timecodeToFrames("00:00:00:99", "100/1"))? == 99
+    assert val(formatTimecode(100, "100/1", false))? == "00:00:01:00"
+    assert val(timecodeToFrames("00:00:01:00", "100/1"))? == 100
+    assert val(parseRate("120/1"))?.num == 120
+    assert err_of(formatTimecode(0, "120/1", false)).contains("nominal rate")
+    assert err_of(parseTimecode("00:00:00:00", "120/1")).contains("nominal rate")
+    assert err_of(parseTimecode("00:00:00;00", "120000/1001")).contains("nominal rate")
+    assert val(parseRate("48001/2002"))?.num == 48_001
+    assert err_of(formatTimecode(0, "48001/2002", false)).contains("nominal rate")
+    let rates: Vec<str> = ["30000/1001", "60000/1001", "24000/1001", "24/1", "25/1", "100/1"]
+    for fps in rates {
+        let drop = fps == "30000/1001" || fps == "60000/1001"
+        let text = if drop { "01:00:00;00" } else { "01:00:00:00" }
+        let frames = val(timecodeToFrames(text, fps))?
+        assert val(timecodeToFrames(val(formatTimecode(frames, fps, drop))?, fps))? == frames
+    }
+}
+
+test "native-timecode label round trips across deterministic ranges" {
+    let rates: Vec<str> = ["24/1", "24000/1001", "25/1", "30/1", "30000/1001", "60/1", "60000/1001"]
+    for fps in rates {
+        let nominal = val(parseTimecode("00:00:00:00", fps))?.nominalFps
+        for raw in 0..2_000 {
+            let h = (raw % 24).to_i64()
+            let m = ((raw * 7) % 60).to_i64()
+            let s = ((raw * 13) % 60).to_i64()
+            let f: i64 = (raw.to_i64() * 17) % nominal
+            let text = "${pad2_test(h)}:${pad2_test(m)}:${pad2_test(s)}:${pad2_test(f)}"
+            let frames = val(timecodeToFrames(text, fps))?
+            assert frames == ((h * 60 + m) * 60 + s) * nominal + f
+            assert val(formatTimecode(frames, fps, false))? == text
+        }
+    }
+    let drop_rates: Vec<str> = ["30000/1001", "60000/1001"]
+    for fps in drop_rates {
+        let day = if fps == "30000/1001" { 2_589_408 } else { 5_178_816 }
+        for raw in 0..2_000 {
+            let frames = (raw.to_i64() * 1_297) % day
+            let text = val(formatTimecode(frames, fps, true))?
+            let back = val(parseTimecode(text, fps))?
+            assert back.frames == frames && back.dropFrame
+            if fps == "30000/1001" {
+                assert val(parseTimecode("01:00:00;00", fps))?.frames < 108_000
+            }
+        }
+        let boundaries: Vec<i64> = [0, 1, 1_798, 1_799, 1_800, 1_801, 17_981, 17_982, 107_891, 107_892, day - 1]
+        for boundary in boundaries {
+            let text = val(formatTimecode(boundary, fps, true))?
+            assert val(parseTimecode(text, fps))?.frames == boundary
+        }
+    }
+}
+
+priv fn pad2_test(n: i64) -> str {
+    let u = n.to_u64()
+    if u < 10 { "0${u}" } else { "${u}" }
+}
+
+test "native-picture frames use exact rational ceiling across rates" {
+    let cases: Vec<(str, i64, i64)> = [
+        ("24/1", 1, 1), ("24/1", 2_000, 1), ("24/1", 2_001, 2),
+        ("25/1", 1_920, 1), ("25/1", 1_921, 2),
+        ("30000/1001", 1_601, 1), ("30000/1001", 1_602, 2),
+        ("24000/1001", 2_002, 1), ("24000/1001", 2_003, 2),
+        ("30000/1001", 48_001, 30),
+        ("24/1", 48_001, 25), ("24/1", 691_200_001, 345_601),
+        ("100/1", 480_000_001, 1_000_001),
+    ]
+    for item in cases {
+        let (fps, samples, span) = item
+        assert val(pictureFrames(samples, fps))? == span
+    }
+    assert val(pictureFrames(0, "24/1"))? == 0
+    assert val(pictureFrames(-1, "24/1"))? == 0
+    assert val(pictureFrames(-2_001, "24/1"))? == -1
+}
+
+test "native-cues place start timecode once and filter exclusive end" {
+    let out = val(filmCues(starts(), 48_001, "24/1", "00:00:00:00"))?
+    assert out.len() == 1
+    let cue = out[0]
+    assert cue.id == "open" && cue.name == "Opening" && cue.role == "intro"
+    assert cue.startBar == 1 && cue.tick == 0 && cue.sample == 0
+    assert cue.frame == 0 && cue.timecode == "00:00:00:00"
+    let placed = val(filmCues(starts(), 192_001, "24/1", "00:00:05:00"))?
+    assert placed.len() == 3
+    let samples: Vec<i64> = [240_000, 336_000, 432_000]
+    let frames: Vec<i64> = [120, 168, 216]
+    let tcs: Vec<str> = ["00:00:05:00", "00:00:07:00", "00:00:09:00"]
+    for i in 0..3 {
+        assert placed[i].sample == samples[i]
+        assert placed[i].frame == frames[i]
+        assert placed[i].timecode == tcs[i]
+        assert placed[i].tick == starts()[i].tick
+    }
+    let last = val(filmCues(starts(), 320_532, "24/1", "00:00:00:00"))?
+    assert last.len() == 4 && last[3].startBar == 5
+}
+
+test "native-cue inclusion boundaries are exclusive at the WAV end" {
+    let counts: Vec<(i64, i64)> = [
+        (95_999, 1), (96_000, 1), (96_001, 2), (192_000, 2),
+        (192_001, 3), (320_531, 3), (320_532, 4),
+    ]
+    for item in counts {
+        let (samples, len) = item
+        let cues = val(filmCues(starts(), samples, "24/1", "00:00:00:00"))?
+        assert cues.len() == len.to_u64()
+    }
+    let at_end = bars_of(val(filmCues(starts(), 192_000, "24/1", "00:00:00:00"))?)
+    assert at_end == [1, 2]
+    let past = bars_of(val(filmCues(starts(), 192_001, "24/1", "00:00:00:00"))?)
+    assert past == [1, 2, 3]
+    let edge = bars_of(val(filmCues(starts(), 320_531, "24/1", "00:00:00:00"))?)
+    assert edge == [1, 2, 3]
+    let beyond = bars_of(val(filmCues(starts(), 320_532, "24/1", "00:00:00:00"))?)
+    assert beyond == [1, 2, 3, 5]
+}
+
+test "native-drop frame cues include placement once and handle midnight" {
+    let fps = "30000/1001"
+    let start = "01:00:00;00"
+    let start_frames = val(timecodeToFrames(start, fps))?
+    assert start_frames == 107_892
+    let placement = val(frameToSample(start_frames, fps, FILM_SAMPLE_RATE))?
+    let out = val(filmCues(starts(), 192_000, fps, start))?
+    assert out.len() == 2
+    assert out[0].sample == placement
+    assert out[0].frame == start_frames && out[0].timecode == start
+    for cue in out {
+        let score_sample = if cue.startBar == 1 { 0 } else { 96_000 }
+        assert cue.sample == placement + score_sample
+        assert cue.frame == val(sampleToFrame(placement + score_sample, fps, FILM_SAMPLE_RATE))?
+        assert cue.timecode == val(formatTimecode(cue.frame, fps, true))?
+    }
+    let one_more = val(filmCues(starts(), 192_001, fps, start))?
+    assert one_more.len() == 3
+    let near = val(filmCues(starts(), 96_001, "24/1", "23:59:59:23"))?
+    let day = 24 * 86_400
+    assert near.len() == 2
+    assert near[0].frame == day - 1 && near[0].timecode == "23:59:59:23"
+    assert near[1].timecode == "00:00:01:23"
+    let df = val(filmCues(starts(), 48_001, fps, "23:59:59;29"))?
+    let df_frames = val(timecodeToFrames("23:59:59;29", fps))?
+    assert df_frames == 2_589_407
+    let df_start = val(frameToSample(df_frames, fps, FILM_SAMPLE_RATE))?
+    assert df[0].sample == df_start && df[0].timecode == "23:59:59;29"
+    let span = val(pictureFrames(48_001, fps))?
+    assert span == 30
+    assert val(shiftTimecode("23:59:59;29", span, fps))? == "00:00:00;29"
+}
+
+test "native-cue ids names roles and long placements follow legacy rules" {
+    let custom: Vec<SectionStart> = [
+        SectionStart { id: .Some("x"), name: .Some("A"), role: "music", startBar: 1, tick: 0, scoreSample: 0 },
+        SectionStart { id: .Some("x"), name: .None, role: "verse", startBar: 1, tick: 0, scoreSample: 0 },
+        SectionStart { id: .Some("x-2"), name: .None, role: "chorus", startBar: 1, tick: 0, scoreSample: 0 },
+        SectionStart { id: .Some("x"), name: .Some("D"), role: "outro", startBar: 1, tick: 0, scoreSample: 0 },
+    ]
+    let out = val(filmCues(custom, 96_001, "24/1", "00:00:00:00"))?
+    let ids: Vec<str> = ["x", "x-2", "x-2-2", "x-3"]
+    let names: Vec<str> = ["A", "x", "x-2", "D"]
+    for i in 0..4 {
+        assert out[i].id == ids[i]
+        assert out[i].name == names[i]
+    }
+    let long = val(filmCues(starts(), 192_001, "24/1", "06:00:00:00"))?
+    let at = 1_036_800_000
+    assert long.len() == 3
+    let cue_samples: Vec<i64> = [at, at + 96_000, at + 192_000]
+    let cue_frames: Vec<i64> = [518_400, 518_448, 518_496]
+    let cue_tcs: Vec<str> = ["06:00:00:00", "06:00:02:00", "06:00:04:00"]
+    for i in 0..3 {
+        assert long[i].sample == cue_samples[i]
+        assert long[i].frame == cue_frames[i]
+        assert long[i].timecode == cue_tcs[i]
+    }
+    let near = val(filmCues(starts(), 48_000, "24/1", "03:59:59:23"))?
+    assert near.len() == 1 && near[0].sample == 691_198_000
+    let empty: Vec<SectionStart> = Vec.new()
+    assert val(filmCues(empty, 48_000, "24/1", "00:00:00:00"))?.len() == 0
+}
+
+test "native-cue assembly rejects malformed placement and sample inputs" {
+    assert err_of(filmCues(starts(), 0, "24/1", "00:00:00:00")) == "filmManifest: frames must be a positive audio sample-frame count"
+    assert err_of(filmCues(starts(), -1, "24/1", "00:00:00:00")) == "filmManifest: frames must be a positive audio sample-frame count"
+    assert err_of(filmCues(starts(), 9_007_199_254_740_992, "24/1", "00:00:00:00")) == "filmManifest: frames must be a positive audio sample-frame count"
+    assert err_of(filmCues(starts(), 24, "30/1", "00:00:00;00")).contains("drop-frame")
+    assert err_of(filmCues(starts(), 24, "120/1", "00:00:00:00")).contains("nominal rate")
+    assert err_of(filmCues(starts(), 24, "24/1", "00:00:00:24")).contains("out of range")
+    let past_end: Vec<SectionStart> = [
+        SectionStart {
+            id: .None, name: .None, role: "music",
+            startBar: 1, tick: 0, scoreSample: 9_007_199_254_740_991,
+        },
+    ]
+    assert val(filmCues(past_end, 48_001, "24/1", "00:00:05:00"))?.len() == 0
+    let huge: Vec<SectionStart> = [
+        SectionStart {
+            id: .None, name: .None, role: "music",
+            startBar: 1, tick: 0, scoreSample: 9_007_199_254_740_000,
+        },
+    ]
+    assert err_of(filmCues(huge, 9_007_199_254_740_991, "24/1", "00:00:05:00")) == "filmManifest: cue sample exceeds safe integer range"
+}

@@ -1,0 +1,165 @@
+namespace deliverhost
+
+priv struct CatalogParam {
+    name: str,
+    unit: str,
+    min: f64,
+    max: f64,
+    default_value: std.json.Value,
+    is_bool: bool,
+    is_choice: bool,
+}
+
+priv fn catalog_params(kind: str) -> Result<Vec<CatalogParam>, str> {
+    let q: std.json.ObjectBuilder = std.json.object()
+    q.push("type", .Str { value: kind.clone() })
+    let device: std.json.Value = catalog.query("device", q.finish())?
+    let params: std.json.Value = value(device, "params")
+    let out: Vec<CatalogParam> = Vec.with_capacity<CatalogParam>(params.len())
+    for i in 0..params.len() {
+        let item: std.json.Value = params.at(i) ?? .Null
+        let name: str = text(item, "name")
+        let unit: str = text(item, "unit")
+        let is_bool: bool = unit == "bool"
+        let is_choice: bool = !is_bool && unit.contains("|") && !unit.ends_with("|division")
+        let mn: f64 = value(item, "min").as_f64() ?? 0.0
+        let mx: f64 = value(item, "max").as_f64() ?? 0.0
+        let def: std.json.Value = item.get("default") ?? .Null
+        out.push(CatalogParam {
+            name: name,
+            unit: unit,
+            min: mn,
+            max: mx,
+            default_value: def,
+            is_bool: is_bool,
+            is_choice: is_choice,
+        })
+    }
+    .Ok(out)
+}
+
+priv fn find_param(specs: Vec<CatalogParam>, name: str) -> Option<u64> {
+    for i in 0..specs.len() {
+        if specs[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn param_error(p: CatalogParam, v: std.json.Value) -> Option<str> {
+    if p.name == "oversample" && v is .Bool { return .None }
+    if p.is_bool {
+        if v is .Bool { return .None }
+        return .Some("${p.name} ${js_value_string(v)} is not bool")
+    }
+    if p.is_choice {
+        match v {
+            .Str { value } => {
+                let choices: Vec<str> = p.unit.split("|")
+                if contains_str(choices, value) { return .None }
+                return .Some("${p.name} ${js_value_string(v)} not in ${p.unit}")
+            }
+            _ => return .Some("${p.name} ${js_value_string(v)} not in ${p.unit}"),
+        }
+    }
+    match v.as_f64() {
+        .Some(x) => if std.f64.is_finite(x) && x >= p.min && x <= p.max {
+            return .None
+        } else {
+            return .Some("${p.name} ${js_value_string(v)} out of ${rules.js_number_text(p.min)}..${rules.js_number_text(p.max)}")
+        },
+        .None => .Some("${p.name} ${js_value_string(v)} out of ${rules.js_number_text(p.min)}..${rules.js_number_text(p.max)}"),
+    }
+}
+
+priv fn stage_error(arg: str, k: str, kind: str, actual: std.json.Value, expected: str) -> str {
+    let ent = std.json.object()
+    ent.push("kind", .Str { value: "argument" })
+    ent.push("id", .Str { value: arg.clone() })
+    ent.push("tool", .Str { value: "master" })
+    let sug: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    sug.push(.Str { value: "Remove ${arg}.${k} or send a valid ${kind} value." })
+    let det = std.json.object()
+    det.push("entity", ent.finish())
+    det.push("expected", .Str { value: expected.clone() })
+    det.push("actual", actual.clone())
+    det.push("suggestions", .List { items: sug })
+    det.finish().encode()
+}
+
+priv fn validate_stage(kind: str, params: std.json.Value, arg: str) -> Result<(), str> {
+    let specs: Vec<CatalogParam> = catalog_params(kind)?
+    match params {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys[i].clone()
+                let v: std.json.Value = values[i].clone()
+                match find_param(specs, k) {
+                    .Some(idx) => match param_error(specs[idx].clone(), v) {
+                        .Some(msg) => {
+                            let p: CatalogParam = specs[idx].clone()
+                            let unit: str = if p.unit.len() > 0u64 { " ${p.unit}" } else { "" }
+                            let expected: str = "${p.name} (${rules.js_number_text(p.min)}..${rules.js_number_text(p.max)}${unit})"
+                            return .Err("INVALID_ARGUMENT: master: ${arg}.${k}: ${msg}\u{1f}${stage_error(arg.clone(), k.clone(), kind.clone(), v, expected)}")
+                        },
+                        .None => {}
+                    },
+                    .None => {
+                        let names: Vec<str> = Vec.new<str>()
+                        for j in 0..specs.len() { names.push(specs[j].name.clone()) }
+                        let expected: str = std.text.join(names, ", ")
+                        let det: str = stage_error(arg.clone(), k.clone(), kind.clone(), v, expected)
+                        return .Err("INVALID_ARGUMENT: master: ${arg}.${k}: ${k} is not a ${kind} parameter\u{1f}${det}")
+                    },
+                }
+            }
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+priv fn resolve_stage(kind: str, params: std.json.Value) -> Result<std.json.Value, str> {
+    let specs: Vec<CatalogParam> = catalog_params(kind)?
+    let keys_out: Vec<str> = Vec.new<str>()
+    let vals_out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    match params {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                keys_out.push(keys[i].clone())
+                vals_out.push(values[i].clone())
+            }
+        }
+        _ => {}
+    }
+    for si in 0..specs.len() {
+        let spec: CatalogParam = specs[si].clone()
+        let idx: Option<u64> = {
+            let found: Option<u64> = .None
+            for j in 0..keys_out.len() {
+                if found is .None && keys_out[j] == spec.name { found = .Some(j) }
+            }
+            found
+        }
+        let resolved: std.json.Value = match idx {
+            .Some(j) => match param_error(spec, vals_out[j].clone()) {
+                .None => vals_out[j].clone(),
+                .Some(_) => spec.default_value.clone(),
+            },
+            .None => spec.default_value.clone(),
+        }
+        match idx {
+            .Some(j) => vals_out[j] = resolved,
+            .None => {
+                keys_out.push(spec.name.clone())
+                vals_out.push(resolved)
+            }
+        }
+    }
+    let out: std.json.ObjectBuilder = std.json.object()
+    for i in 0..keys_out.len() {
+        out.push(keys_out[i].clone(), vals_out[i].clone())
+    }
+    .Ok(out.finish())
+}

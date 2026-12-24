@@ -1,0 +1,1295 @@
+namespace freezehost
+
+priv const SAMPLE_RATE: u64 = 48000u64
+priv const MAX_TICK: u64 = 0x0fffffff
+
+priv fn sval(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn bval(b: bool) -> std.json.Value {
+    .Bool { value: b }
+}
+
+priv fn uval(n: u64) -> std.json.Value {
+    .Number { value: std.json.Number { text: u64_text(n) } }
+}
+
+priv fn u64_text(n: u64) -> str {
+    let s: str = ""
+    s.push_u64(n)
+    s
+}
+
+priv fn numval(x: f64) -> std.json.Value {
+    if std.f64.is_finite(x) && x == std.f64.floor(x) && x >= 0.0 && x <= 9007199254740991.0 {
+        return uval(x.to_u64())
+    }
+    std.json.Value.from_f64(x)
+}
+
+priv fn value(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    (v.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+priv fn is_false(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => !value,
+        _ => false,
+    }
+}
+
+priv fn list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    match v {
+        .List { items } => {
+            for i in 0..items.len() { out.push(items.get(i).clone()) }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn objects(v: std.json.Value) -> Vec<std.json.Value> {
+    list_items(v)
+}
+
+priv fn str_items(items: Vec<str>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { out.push(sval(items[i].clone())) }
+    .List { items: out }
+}
+
+priv fn arr_items(items: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    .List { items: out }
+}
+
+priv fn with_field(base: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let out: std.json.ObjectBuilder = std.json.object()
+    let found: bool = false
+    let mut_replacement: Option<std.json.Value> = .Some(val.clone())
+    match base {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k == key {
+                    match mut_replacement {
+                        .Some(rep) => {
+                            out.push(k, rep)
+                            mut_replacement = .None
+                        },
+                        .None => {},
+                    }
+                    found = true
+                } else {
+                    out.push(k, values.get(i).clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    if !found { out.push(key, val) }
+    out.finish()
+}
+
+priv fn without_field(base: std.json.Value, key: str) -> std.json.Value {
+    let out: std.json.ObjectBuilder = std.json.object()
+    match base {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) != key { out.push(keys.get(i).clone(), values.get(i).clone()) }
+            }
+        },
+        _ => {},
+    }
+    out.finish()
+}
+
+priv fn with_kind(kind: str, body: std.json.Value) -> std.json.Value {
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("kind", sval(kind))
+    match body {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n { out.push(keys.get(i).clone(), values.get(i).clone()) }
+        },
+        _ => {},
+    }
+    out.finish()
+}
+
+priv fn find_by_id(items: [std.json.Value], id: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if text(items[i].clone(), "id") == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn contains_str(items: [str], needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+priv fn track_index(score: std.json.Value, id: str) -> Option<u64> {
+    let tracks: Vec<std.json.Value> = objects(value(score, "tracks"))
+    find_by_id(tracks, id)
+}
+
+priv fn frozen_truthy(track: std.json.Value) -> bool {
+    match track.get_view("frozen") {
+        .None => false,
+        .Some(x) => match x {
+            .Null => false,
+            .Bool { value } => value,
+            _ => true,
+        },
+    }
+}
+
+priv fn is_track_control(p: str) -> bool {
+    p == "cc1" || p == "cc11" || p == "cc64" || p == "pitchBend"
+}
+
+priv fn stock_instrument(typ: str) -> bool {
+    typ == "stock.synth" || typ == "stock.drum" || typ == "stock.sampler" || typ == "stock.multisampler"
+}
+
+priv fn device_is_instrument(device: std.json.Value) -> bool {
+    let typ: str = text(device.clone(), "type")
+    if typ == "dsl" {
+        let source: str = text(device.clone(), "source")
+        let src: str = match dspcheck.resolve(source) {
+            .Ok(v) => v,
+            .Err(_) => "",
+        }
+        if src.len() > 0u64 {
+            match dspcheck.describe(src) {
+                .Ok(v) => return text(v, "kind") == "instrument",
+                .Err(_) => return false,
+            }
+        }
+        return false
+    }
+    stock_instrument(typ)
+}
+
+priv fn error_text(e: std.json.Value) -> str {
+    let code: str = text(e.clone(), "code")
+    let message: str = text(e, "message")
+    if code.is_empty() { return message }
+    "${code}: ${message}"
+}
+
+priv fn session_dir(home: str, session: str) -> Result<str, str> needs { std.sys.Fs } {
+    paths.session_dir(std.path.join(home, "sessions"), session)
+}
+
+priv fn score_of(home: str, session: str, base: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    store.read(home, session, base)
+}
+
+priv fn json_opt_str(v: std.json.Value) -> Option<str> {
+    match v.get_view("code") {
+        .Some(_) => .None,
+        .None => .None,
+    }
+}
+
+priv fn text_field_or_empty(v: std.json.Value, key: str) -> str {
+    text(v, key)
+}
+
+priv fn name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn bare_name(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        if !name_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn pinned_object(device: std.json.Value, source: str) -> std.json.Value {
+    let out: std.json.ObjectBuilder = std.json.object()
+    let wrote: bool = false
+    let mut_source: Option<std.json.Value> = .Some(sval(source.clone()))
+    match device {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k != "patch" {
+                    if k == "source" {
+                        match mut_source {
+                            .Some(rep) => {
+                                out.push("source", rep)
+                                mut_source = .None
+                            },
+                            .None => {},
+                        }
+                        wrote = true
+                    } else {
+                        out.push(k, values.get(i).clone())
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    if !wrote { out.push("source", sval(source)) }
+    out.finish()
+}
+
+priv fn pin_device(device: std.json.Value) -> (std.json.Value, bool) {
+    if text(device.clone(), "type") != "dsl" { return (device.clone(), false) }
+    match device.get_view("patch") {
+        .Some(pv) => {
+            let name: str = pv.as_str() ?? ""
+            match catalog.patch_source(name) {
+                .Some(src) => return (pinned_object(device, src), true),
+                .None => return (device.clone(), false),
+            }
+        },
+        .None => {},
+    }
+    let src: str = text(device.clone(), "source")
+    if src.is_empty() { return (device.clone(), false) }
+    let resolved: Option<str> = if src.starts_with("patch:") {
+        let rest: str = src[6..src.len()].clone()
+        catalog.patch_source(rest)
+    } else if bare_name(src.clone()) {
+        catalog.patch_source(src.clone())
+    } else {
+        .None
+    }
+    match resolved {
+        .Some(full) => (pinned_object(device, full), true),
+        .None => (device.clone(), false),
+    }
+}
+
+priv fn patch_pins(score: std.json.Value, order: std.json.Value) -> Vec<std.json.Value> {
+    let wanted: Set<str> = Set.new()
+    match order {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items.get(i).as_str() {
+                    .Some(id) => { let _ = wanted.insert(id.clone()) },
+                    .None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let devices: Vec<std.json.Value> = objects(value(score, "devices"))
+    for i in 0..devices.len() {
+        let d: std.json.Value = devices[i].clone()
+        let id: str = text(d.clone(), "id")
+        if !wanted.contains(id) { continue }
+        let (pinned, changed) = pin_device(d.clone())
+        if changed { out.push(with_kind("device", pinned)) }
+    }
+    out
+}
+
+priv fn frozen_pattern_ticks(frames: u64, score: std.json.Value) -> Result<u64, str> {
+    let tm: timing.Timing = timing.parse(score)?
+    let ticks: u64 = std.num.max<u64>(1u64, timing.tick_at(tm, frames, SAMPLE_RATE))
+    while ticks <= MAX_TICK && timing.frame_at(tm, ticks, SAMPLE_RATE) < frames {
+        ticks += 1u64
+    }
+    while ticks > 1u64 && ticks <= MAX_TICK && timing.frame_at(tm, ticks - 1u64, SAMPLE_RATE) >= frames {
+        ticks -= 1u64
+    }
+    .Ok(ticks)
+}
+
+priv fn plan_inputs(args: std.json.Value, extra: str) -> std.json.Value {
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("tap", sval(extra))
+    let _ = args
+    out.finish()
+}
+
+priv fn render_score(score: std.json.Value, track_id: str) -> std.json.Value {
+    let tracks: Vec<std.json.Value> = objects(value(score, "tracks"))
+    let out_tracks: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let redirected_track: Set<str> = Set.new()
+    for i in 0..tracks.len() {
+        let t: std.json.Value = tracks[i].clone()
+        if text(t.clone(), "id") != track_id && text(t.clone(), "output") == track_id {
+            let _ = redirected_track.insert(text(t, "id"))
+        }
+    }
+    let other_solo: bool = {
+        let found: bool = false
+        for i in 0..tracks.len() {
+            let t: std.json.Value = tracks[i].clone()
+            if text(t.clone(), "id") != track_id && (value(t, "solo").as_bool() ?? false) { found = true }
+        }
+        found
+    }
+    for i in 0..tracks.len() {
+        let t: std.json.Value = tracks[i].clone()
+        let id: str = text(t.clone(), "id")
+        if id == track_id {
+            let solo: bool = (value(t.clone(), "solo").as_bool() ?? false) || other_solo
+            let mut_t: std.json.Value = with_field(t, "gainDb", uval(0u64))
+            mut_t = with_field(mut_t, "pan", uval(0u64))
+            mut_t = with_field(mut_t, "mute", bval(false))
+            mut_t = with_field(mut_t, "solo", bval(solo))
+            out_tracks.push(mut_t)
+        } else if text(t.clone(), "output") == track_id {
+            out_tracks.push(with_field(t, "output", sval("premaster")))
+        } else {
+            out_tracks.push(t)
+        }
+    }
+    let mut_score: std.json.Value = with_field(score.clone(), "tracks", arr_items(out_tracks))
+    if has(score.clone(), "buses") {
+        let buses: Vec<std.json.Value> = objects(value(score.clone(), "buses"))
+        let out_buses: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        for i in 0..buses.len() {
+            let b: std.json.Value = buses[i].clone()
+            if text(b.clone(), "output") == track_id {
+                out_buses.push(with_field(b, "output", sval("premaster")))
+            } else {
+                out_buses.push(b)
+            }
+        }
+        mut_score = with_field(mut_score, "buses", arr_items(out_buses))
+    }
+    if has(score.clone(), "returns") {
+        let returns: Vec<std.json.Value> = objects(value(score.clone(), "returns"))
+        let out_returns: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        for i in 0..returns.len() {
+            let r: std.json.Value = returns[i].clone()
+            if text(r.clone(), "output") == track_id {
+                out_returns.push(with_field(r, "output", sval("premaster")))
+            } else {
+                out_returns.push(r)
+            }
+        }
+        mut_score = with_field(mut_score, "returns", arr_items(out_returns))
+    }
+    if has(score.clone(), "automation") {
+        let autos: Vec<std.json.Value> = objects(value(score.clone(), "automation"))
+        let kept: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        for i in 0..autos.len() {
+            let lane: std.json.Value = autos[i].clone()
+            let target: std.json.Value = value(lane.clone(), "target")
+            let drop: bool = text(target.clone(), "kind") == "track" && text(target.clone(), "id") == track_id && !is_track_control(text(target, "parameter"))
+            if !drop { kept.push(lane) }
+        }
+        mut_score = with_field(mut_score, "automation", arr_items(kept))
+    }
+    let _ = redirected_track
+    mut_score
+}
+
+priv fn ids_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let items: Vec<std.json.Value> = objects(v)
+    for i in 0..items.len() {
+        match items[i] {
+            .Str { value } => out.push(value.clone()),
+            _ => out.push(text(items[i].clone(), "id")),
+        }
+    }
+    out
+}
+
+priv fn all_frozen_flag(tracks: Vec<std.json.Value>, flag: str) -> bool {
+    let any: bool = false
+    for i in 0..tracks.len() {
+        let f: std.json.Value = value(tracks[i].clone(), "frozen")
+        any = true
+        if !is_false(value(f, flag)) { return false }
+    }
+    any
+}
+
+priv fn frozen_array_exists(score: std.json.Value, key: str, frozen_tracks: Vec<std.json.Value>, id_field: str, match_field: str) -> bool {
+    let existed: bool = has(score.clone(), key)
+    if !existed || frozen_tracks.len() == 0u64 { return existed }
+    if !all_frozen_flag(frozen_tracks.clone(), "${key}Existed") { return existed }
+    let rows: Vec<std.json.Value> = objects(value(score, key))
+    for i in 0..rows.len() {
+        let row_id: str = text(rows[i].clone(), id_field)
+        let covered: bool = {
+            let yes: bool = false
+            for j in 0..frozen_tracks.len() {
+                let f: std.json.Value = value(frozen_tracks[j].clone(), "frozen")
+                if is_false(value(f.clone(), "${key}Existed")) && text(f, match_field) == row_id { yes = true }
+            }
+            yes
+        }
+        if !covered { return true }
+    }
+    false
+}
+
+priv fn freeze_track(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, plugrun.Plugins } {
+    let session: str = text(args.clone(), "session")
+    let track_id: str = text(args.clone(), "track")
+    let base: str = text(args.clone(), "base")
+    let request_id: str = text(args, "requestId")
+    let score: std.json.Value = score_of(home, session.clone(), base.clone())?
+    let tracks: Vec<std.json.Value> = objects(value(score.clone(), "tracks"))
+    let ti: u64 = match find_by_id(tracks, track_id.clone()) {
+        .Some(i) => i,
+        .None => return .Err("no track ${track_id}"),
+    }
+    let track: std.json.Value = tracks[ti].clone()
+    if frozen_truthy(track.clone()) { return .Err("track ${track_id} is already frozen; thaw it first") }
+    let chains: Vec<std.json.Value> = objects(value(score.clone(), "chains"))
+    let existing_chain_idx: Option<u64> = {
+        let found: Option<u64> = .None
+        for i in 0..chains.len() {
+            if text(chains[i].clone(), "owner") == track_id { found = .Some(i); break }
+        }
+        found
+    }
+    let existing_chain: Option<std.json.Value> = match existing_chain_idx {
+        .Some(i) => .Some(chains[i].clone()),
+        .None => .None,
+    }
+    let chain_order: std.json.Value = match existing_chain {
+        .Some(c) => value(c.clone(), "order"),
+        .None => .List { items: std.buf.new<std.json.Value>() },
+    }
+    let devices: Vec<std.json.Value> = objects(value(score.clone(), "devices"))
+    let chain_device_ids: Vec<str> = ids_of(chain_order.clone())
+    let has_effects: bool = {
+        let found: bool = false
+        for i in 0..chain_device_ids.len() {
+            let id: str = chain_device_ids[i].clone()
+            match find_by_id(devices, id) {
+                .Some(di) => {
+                    if !device_is_instrument(devices[di].clone()) { found = true }
+                },
+                .None => {},
+            }
+        }
+        found
+    }
+    let incoming_tracks: Vec<std.json.Value> = {
+        let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        for i in 0..tracks.len() {
+            let t: std.json.Value = tracks[i].clone()
+            if text(t.clone(), "id") != track_id && text(t.clone(), "output") == track_id { out.push(t) }
+        }
+        out
+    }
+    let incoming_buses: Vec<std.json.Value> = {
+        let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        let rows: Vec<std.json.Value> = objects(value(score.clone(), "buses"))
+        for i in 0..rows.len() {
+            if text(rows[i].clone(), "output") == track_id { out.push(rows[i].clone()) }
+        }
+        out
+    }
+    let incoming_returns: Vec<std.json.Value> = {
+        let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        let rows: Vec<std.json.Value> = objects(value(score.clone(), "returns"))
+        for i in 0..rows.len() {
+            if text(rows[i].clone(), "output") == track_id { out.push(rows[i].clone()) }
+        }
+        out
+    }
+    let incoming_outputs: Vec<str> = Vec.new<str>()
+    for i in 0..incoming_tracks.len() { incoming_outputs.push("track ${text(incoming_tracks[i].clone(), "id")}") }
+    for i in 0..incoming_buses.len() { incoming_outputs.push("bus ${text(incoming_buses[i].clone(), "id")}") }
+    for i in 0..incoming_returns.len() { incoming_outputs.push("return ${text(incoming_returns[i].clone(), "id")}") }
+    if incoming_outputs.len() > 0u64 && has_effects {
+        return .Err("freeze: track ${track_id} has incoming routing from ${std.text.join(incoming_outputs, ", ")} through insert effects; route it through a send")
+    }
+    let incoming_sends: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let incoming_send_ids: Set<str> = Set.new()
+    let sends: Vec<std.json.Value> = objects(value(score.clone(), "sends"))
+    for i in 0..sends.len() {
+        let s: std.json.Value = sends[i].clone()
+        if text(s.clone(), "to") == track_id {
+            let _ = incoming_send_ids.insert(text(s.clone(), "id"))
+            incoming_sends.push(s)
+        }
+    }
+    let dir: str = session_dir(home.clone(), session.clone())?
+    let inputs: renderinputs.Inputs = renderinputs.collect(home.clone(), dir.clone(), score.clone(), SAMPLE_RATE)?
+    let rscore: std.json.Value = render_score(score.clone(), track_id.clone())
+    let plan_args: std.json.Value = plan_inputs(args.clone(), track_id.clone())
+    let plan: std.json.Value = planner.bounce_plan(rscore.clone(), plan_args, inputs)?
+    let end_tick: u64 = (plan.get("tapEndTick") ?? .Null).as_u64() ?? 0u64
+    let baked_tail_ms: f64 = (plan.get("tapTailMs") ?? .Null).as_f64() ?? 0.0
+    let audio: wav.Audio = renderer.render(rscore, plan, inputs)?
+    let wav_bytes: Vec<u8> = wav.encode(audio.clone(), "float32")?
+    let asset_hash: str = identity.digest(wav_bytes.view_of())
+    let frames: u64 = if audio.channels.len() > 0u64 { audio.channels[0].len() } else { 0u64 }
+    let ticks: u64 = frozen_pattern_ticks(frames, score.clone())?
+    if ticks > MAX_TICK { return .Err("frozen track ${track_id} is too long for one pattern (${ticks} ticks)") }
+    let patterns: Vec<std.json.Value> = objects(value(score.clone(), "patterns"))
+    let pattern_id: str = {
+        let candidate: str = "frozen-${track_id}"
+        while find_by_id(patterns, candidate.clone()).is_some() { candidate.push("-x") }
+        candidate
+    }
+    let sampler_id: str = {
+        let candidate: str = "frozen-${track_id}"
+        while find_by_id(devices, candidate.clone()).is_some() { candidate.push("-x") }
+        candidate
+    }
+    let created_chain: Option<str> = match existing_chain {
+        .Some(_) => .None,
+        .None => {
+            let candidate: str = "frozen-chain-${track_id}"
+            while find_by_id(chains, candidate.clone()).is_some() { candidate.push("-x") }
+            .Some(candidate)
+        },
+    }
+    let frozen_chain: std.json.Value = match existing_chain.clone() {
+        .Some(c) => {
+            let o = std.json.object()
+            o.push("id", sval(text(c.clone(), "id")))
+            o.push("owner", sval(text(c.clone(), "owner")))
+            o.push("order", value(c, "order"))
+            o.finish()
+        },
+        .None => .Null,
+    }
+    let chain_body: std.json.Value = {
+        let o = std.json.object()
+        match existing_chain.clone() {
+            .Some(c) => o.push("id", sval(text(c.clone(), "id"))),
+            .None => o.push("id", sval(created_chain ?? "")),
+        }
+        o.push("owner", sval(track_id.clone()))
+        let order: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        order.push(sval(sampler_id.clone()))
+        o.push("order", .List { items: order })
+        o.finish()
+    }
+    let baked_automation: Vec<std.json.Value> = {
+        let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        let autos: Vec<std.json.Value> = objects(value(score.clone(), "automation"))
+        for i in 0..autos.len() {
+            let lane: std.json.Value = autos[i].clone()
+            let device_id: str = text(lane.clone(), "device")
+            let target: std.json.Value = value(lane.clone(), "target")
+            let baked: bool = has(lane.clone(), "device") && contains_str(chain_device_ids, device_id)
+                || (text(target.clone(), "kind") == "track" && text(target.clone(), "id") == track_id && is_track_control(text(target.clone(), "parameter")))
+                || (text(target.clone(), "kind") == "send" && incoming_send_ids.contains(text(target, "id")))
+            if baked { out.push(lane) }
+        }
+        out
+    }
+    let frozen_tracks: Vec<std.json.Value> = {
+        let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        for i in 0..tracks.len() {
+            let t: std.json.Value = tracks[i].clone()
+            if has(t.clone(), "frozen") && !value(t.clone(), "frozen").is_null() { out.push(t) }
+        }
+        out
+    }
+    let assets_existed: bool = frozen_array_exists(score.clone(), "assets", frozen_tracks.clone(), "hash", "asset")
+    let devices_existed: bool = frozen_array_exists(score.clone(), "devices", frozen_tracks.clone(), "id", "sampler")
+    let chains_existed: bool = frozen_array_exists(score.clone(), "chains", frozen_tracks.clone(), "id", "createdChain")
+    let frozen_obj: std.json.Value = {
+        let o = std.json.object()
+        o.push("chain", frozen_chain.clone())
+        match created_chain {
+            .Some(cid) => o.push("createdChain", sval(cid)),
+            .None => {},
+        }
+        o.push("sampler", sval(sampler_id.clone()))
+        o.push("asset", sval(asset_hash.clone()))
+        o.push("pattern", sval(pattern_id.clone()))
+        o.push("endTick", uval(end_tick))
+        o.push("bakedTailMs", numval(baked_tail_ms))
+        o.push("clips", value(track.clone(), "clips"))
+        let audio_clips: std.json.Value = value(track.clone(), "audioClips")
+        if audio_clips.is_array() && audio_clips.len() > 0u64 { o.push("audioClips", audio_clips) }
+        if has(track.clone(), "gainDb") { o.push("gainDb", value(track.clone(), "gainDb")) }
+        if has(track.clone(), "pan") { o.push("pan", value(track.clone(), "pan")) }
+        if baked_automation.len() > 0u64 {
+            o.push("bakedAutomation", arr_items(baked_automation.clone()))
+            o.push("automationOrder", str_items(ids_of(value(score.clone(), "automation"))))
+        }
+        if incoming_sends.len() > 0u64 {
+            o.push("incomingSends", arr_items(incoming_sends.clone()))
+            o.push("sendOrder", str_items(ids_of(value(score.clone(), "sends"))))
+        }
+        o.push("assetsExisted", bval(assets_existed))
+        o.push("devicesExisted", bval(devices_existed))
+        o.push("chainsExisted", bval(chains_existed))
+        o.finish()
+    }
+    let new_clips: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    {
+        let c = std.json.object()
+        c.push("pattern", sval(pattern_id.clone()))
+        c.push("at", uval(0u64))
+        c.push("repeats", uval(1u64))
+        c.push("transpose", uval(0u64))
+        new_clips.push(c.finish())
+    }
+    let new_track: std.json.Value = {
+        let o = std.json.object()
+        match track {
+            .Object { keys, values } => {
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let k: str = keys.get(i).clone()
+                    if k == "audioClips" { continue }
+                    if k == "clips" {
+                        o.push("clips", .List { items: std.buf.new<std.json.Value>() })
+                    } else {
+                        o.push(k, values.get(i).clone())
+                    }
+                }
+            },
+            _ => {},
+        }
+        o.finish()
+    }
+    let new_track_built: std.json.Value = {
+        let clips_buf: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let c = std.json.object()
+        c.push("pattern", sval(pattern_id.clone()))
+        c.push("at", uval(0u64))
+        c.push("repeats", uval(1u64))
+        c.push("transpose", uval(0u64))
+        clips_buf.push(c.finish())
+        let t1: std.json.Value = with_field(new_track, "clips", .List { items: clips_buf })
+        with_field(t1, "frozen", frozen_obj.clone())
+    }
+    let asset_meta: std.json.Value = {
+        let m = std.json.object()
+        m.push("source", sval("freeze"))
+        m.push("role", sval("frozen"))
+        let tags: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        tags.push(sval("frozen"))
+        m.push("tags", .List { items: tags })
+        m.finish()
+    }
+    let pattern_note: std.json.Value = {
+        let n = std.json.object()
+        n.push("id", sval("frozen-note"))
+        n.push("at", uval(0u64))
+        n.push("duration", uval(ticks))
+        n.push("pitch", uval(60u64))
+        n.push("velocity", uval(127u64))
+        n.finish()
+    }
+    let sampler_params: std.json.Value = {
+        let p = std.json.object()
+        p.push("rootPitch", uval(60u64))
+        p.push("attackMs", uval(0u64))
+        p.push("releaseMs", uval(0u64))
+        p.push("loop", bval(false))
+        p.push("gainDb", uval(0u64))
+        p.push("velocityCurve", uval(1u64))
+        p.finish()
+    }
+    let replace: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    {
+        let a = std.json.object()
+        a.push("kind", sval("asset"))
+        a.push("id", sval(asset_hash.clone()))
+        a.push("hash", sval(asset_hash.clone()))
+        a.push("meta", asset_meta)
+        replace.push(a.finish())
+    }
+    {
+        let p = std.json.object()
+        p.push("kind", sval("pattern"))
+        p.push("id", sval(pattern_id.clone()))
+        p.push("length", uval(ticks))
+        let notes: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        notes.push(pattern_note)
+        p.push("notes", .List { items: notes })
+        replace.push(p.finish())
+    }
+    {
+        let pins: Vec<std.json.Value> = patch_pins(score.clone(), chain_order)
+        for i in 0..pins.len() { replace.push(pins[i].clone()) }
+    }
+    {
+        let d = std.json.object()
+        d.push("kind", sval("device"))
+        d.push("id", sval(sampler_id.clone()))
+        d.push("type", sval("stock.sampler"))
+        d.push("asset", sval(asset_hash.clone()))
+        d.push("params", sampler_params)
+        replace.push(d.finish())
+    }
+    {
+        let c = std.json.object()
+        c.push("kind", sval("chain"))
+        match chain_body {
+            .Object { keys, values } => {
+                for i in 0..keys.len() { c.push(keys.get(i).clone(), values.get(i).clone()) }
+            },
+            _ => {},
+        }
+        replace.push(c.finish())
+    }
+    replace.push(with_kind("track", new_track_built))
+    let remove: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..baked_automation.len() {
+        let row = std.json.object()
+        row.push("kind", sval("automation"))
+        row.push("id", sval(text(baked_automation[i].clone(), "id")))
+        remove.push(row.finish())
+    }
+    for i in 0..incoming_sends.len() {
+        let row = std.json.object()
+        row.push("kind", sval("send"))
+        row.push("id", sval(text(incoming_sends[i].clone(), "id")))
+        remove.push(row.finish())
+    }
+    let payload: std.json.Value = {
+        let o = std.json.object()
+        o.push("base", sval(base.clone()))
+        o.push("replace", arr_items(replace))
+        if remove.len() > 0u64 { o.push("remove", arr_items(remove)) }
+        o.finish()
+    }
+    let candidate: std.json.Value = changes.apply(score, payload.clone())?
+    match transaction.validate(candidate.clone()) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(error_text(e)),
+    }
+    let revision: str = store.commit_asset(home, session, base, request_id, payload, candidate, wav_bytes.view_of())?
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("revision", sval(revision))
+    out.push("track", sval(track_id))
+    out.push("asset", sval(asset_hash))
+    out.push("sampler", sval(sampler_id))
+    out.push("pattern", sval(pattern_id))
+    .Ok(out.finish())
+}
+
+priv fn collect_clip_assets(home: str, dir: str, score: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let out: std.json.ObjectBuilder = std.json.object()
+    let seen_refs: Set<str> = Set.new()
+    let seen_hashes: Set<str> = Set.new()
+    let tracks: Vec<std.json.Value> = objects(value(score.clone(), "tracks"))
+    let asset_rows: Vec<std.json.Value> = objects(value(score.clone(), "assets"))
+    for ti in 0..tracks.len() {
+        let track: std.json.Value = tracks[ti].clone()
+        let clips: Vec<std.json.Value> = objects(value(track.clone(), "audioClips"))
+        for ci in 0..clips.len() {
+            let clip: std.json.Value = clips[ci].clone()
+            let ref_id: str = text(clip.clone(), "asset")
+            if seen_refs.contains(ref_id.clone()) { continue }
+            let _ = seen_refs.insert(ref_id.clone())
+            let mut_asset: Option<std.json.Value> = .None
+            for ai in 0..asset_rows.len() {
+                let a: std.json.Value = asset_rows[ai].clone()
+                if text(a.clone(), "id") == ref_id || text(a, "hash") == ref_id { mut_asset = .Some(asset_rows[ai].clone()); break }
+            }
+            let asset: std.json.Value = match mut_asset {
+                .Some(a) => a,
+                .None => return .Err("Missing audio asset ${ref_id} for clip ${text(clip.clone(), "id")} on track ${text(track.clone(), "id")}"),
+            }
+            let hash: str = text(asset.clone(), "hash")
+            if seen_hashes.contains(hash.clone()) { continue }
+            let _ = seen_hashes.insert(hash.clone())
+            let bytes = libraries.read_asset(dir, hash.clone(), 134217728u64)?
+            out.push(hash, sval(std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)))
+        }
+    }
+    let devices: Vec<std.json.Value> = objects(value(score.clone(), "devices"))
+    for di in 0..devices.len() {
+        let d: std.json.Value = devices[di].clone()
+        if text(d.clone(), "type") != "stock.sampler" { continue }
+        let ref_id: str = if has(d.clone(), "asset") { text(d.clone(), "asset") } else { text(d.clone(), "id") }
+        let mut_asset: Option<std.json.Value> = .None
+        for ai in 0..asset_rows.len() {
+            if text(asset_rows[ai].clone(), "id") == ref_id { mut_asset = .Some(asset_rows[ai].clone()); break }
+        }
+        let asset: std.json.Value = match mut_asset {
+            .Some(a) => a,
+            .None => return .Err("Missing sampler asset: ${text(d.clone(), "id")}"),
+        }
+        let hash: str = text(asset.clone(), "hash")
+        let bytes = libraries.read_asset(dir, hash, 134217728u64)?
+        let decoded = libraries.decode_audio(bytes.view_of())?
+        if decoded.rate != SAMPLE_RATE {
+            return .Err("asset ${text(asset.clone(), "id")} is ${decoded.rate} Hz, expected ${SAMPLE_RATE} Hz")
+        }
+    }
+    .Ok(out.finish())
+}
+
+priv fn consolidate_track(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let session: str = text(args.clone(), "session")
+    let track_id: str = text(args.clone(), "track")
+    let base: str = text(args.clone(), "base")
+    let request_id: str = text(args, "requestId")
+    let score: std.json.Value = score_of(home, session.clone(), base.clone())?
+    let tracks: Vec<std.json.Value> = objects(value(score.clone(), "tracks"))
+    let ti: u64 = match find_by_id(tracks, track_id.clone()) {
+        .Some(i) => i,
+        .None => return .Err("no track ${track_id}"),
+    }
+    let track: std.json.Value = tracks[ti].clone()
+    if frozen_truthy(track.clone()) { return .Err("track ${track_id} is frozen; thaw it first") }
+    let clips: Vec<std.json.Value> = objects(value(track.clone(), "audioClips"))
+    let any_unmuted: bool = {
+        let found: bool = false
+        for i in 0..clips.len() {
+            if !(value(clips[i].clone(), "muted").as_bool() ?? false) { found = true }
+        }
+        found
+    }
+    if !any_unmuted { return .Err("consolidate: track ${track_id} has no sounding audio clips (MIDI tracks: use freeze)") }
+    let dir: str = session_dir(home.clone(), session.clone())?
+    let assets: std.json.Value = collect_clip_assets(home.clone(), dir, score.clone())?
+    let streamer: audioinput.AudioTrackStreamer = match audioinput.compile(track.clone(), score.clone(), SAMPLE_RATE, assets) {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => return .Err("consolidate: track ${track_id} has no sounding audio clips (MIDI tracks: use freeze)"),
+        .Err(e) => return .Err(e),
+    }
+    let frames: u64 = streamer.end - streamer.start
+    let block: signal.Block = audioinput.AudioTrackStreamer.read(streamer, streamer.start, streamer.end)?
+    let audio: wav.Audio = wav.Audio { rate: SAMPLE_RATE, channels: [block.left, block.right] }
+    let wav_bytes: Vec<u8> = wav.encode(audio.clone(), "float32")?
+    let asset: str = identity.digest(wav_bytes.view_of())
+    let clip_id: str = {
+        let candidate: str = "consolidated-${track_id}"
+        while {
+            let exists: bool = false
+            for i in 0..clips.len() {
+                if text(clips[i].clone(), "id") == candidate { exists = true }
+            }
+            exists
+        } { candidate.push("-x") }
+        candidate
+    }
+    let clip: std.json.Value = {
+        let c = std.json.object()
+        c.push("id", sval(clip_id.clone()))
+        c.push("asset", sval(asset.clone()))
+        let anchor = std.json.object()
+        anchor.push("frame", uval(streamer.start))
+        c.push("anchor", anchor.finish())
+        c.finish()
+    }
+    let meta: std.json.Value = {
+        let m = std.json.object()
+        m.push("source", sval("consolidate"))
+        m.push("role", sval("consolidated"))
+        let tags: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        tags.push(sval("consolidated"))
+        m.push("tags", .List { items: tags })
+        m.finish()
+    }
+    let clip_list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    clip_list.push(clip)
+    let new_track: std.json.Value = with_field(track, "audioClips", .List { items: clip_list })
+    let replace: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    {
+        let a = std.json.object()
+        a.push("kind", sval("asset"))
+        a.push("id", sval(asset.clone()))
+        a.push("hash", sval(asset.clone()))
+        a.push("meta", meta)
+        replace.push(a.finish())
+    }
+    replace.push(with_kind("track", new_track))
+    let payload: std.json.Value = {
+        let o = std.json.object()
+        o.push("base", sval(base.clone()))
+        o.push("replace", arr_items(replace))
+        o.finish()
+    }
+    let candidate: std.json.Value = changes.apply(score, payload.clone())?
+    match transaction.validate(candidate.clone()) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(error_text(e)),
+    }
+    let revision: str = store.commit_asset(home, session, base, request_id, payload, candidate, wav_bytes.view_of())?
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("revision", sval(revision))
+    out.push("track", sval(track_id))
+    out.push("asset", sval(asset))
+    out.push("clip", sval(clip_id))
+    out.push("startFrame", uval(streamer.start))
+    out.push("frames", uval(frames))
+    out.push("sampleRate", uval(SAMPLE_RATE))
+    .Ok(out.finish())
+}
+
+priv fn merge_order(saved: std.json.Value, kept: std.json.Value, restored: std.json.Value) -> std.json.Value {
+    let pending: Set<str> = Set.new()
+    let kept_rows: Vec<std.json.Value> = objects(kept)
+    let restored_rows: Vec<std.json.Value> = objects(restored)
+    for i in 0..kept_rows.len() {
+        let _ = pending.insert(text(kept_rows[i].clone(), "id"))
+    }
+    for i in 0..restored_rows.len() {
+        let _ = pending.insert(text(restored_rows[i].clone(), "id"))
+    }
+    let out: Vec<str> = Vec.new<str>()
+    let saved_rows: Vec<std.json.Value> = objects(saved)
+    for i in 0..saved_rows.len() {
+        let id: str = match saved_rows[i].as_str() {
+            .Some(s) => s.clone(),
+            .None => text(saved_rows[i].clone(), "id"),
+        }
+        if pending.remove(id.clone()) { out.push(id) }
+    }
+    for i in 0..kept_rows.len() {
+        let id: str = text(kept_rows[i].clone(), "id")
+        if pending.remove(id.clone()) { out.push(id) }
+    }
+    for i in 0..restored_rows.len() {
+        let id: str = text(restored_rows[i].clone(), "id")
+        if pending.remove(id.clone()) { out.push(id) }
+    }
+    str_items(out)
+}
+
+priv fn thaw_track(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let session: str = text(args.clone(), "session")
+    let track_id: str = text(args.clone(), "track")
+    let base: str = text(args.clone(), "base")
+    let request_id: str = text(args, "requestId")
+    let score: std.json.Value = score_of(home, session.clone(), base.clone())?
+    let tracks: Vec<std.json.Value> = objects(value(score.clone(), "tracks"))
+    let ti: u64 = match find_by_id(tracks, track_id.clone()) {
+        .Some(i) => i,
+        .None => return .Err("no track ${track_id}"),
+    }
+    let track: std.json.Value = tracks[ti].clone()
+    if !frozen_truthy(track.clone()) { return .Err("track ${track_id} is not frozen") }
+    let frozen: std.json.Value = value(track.clone(), "frozen")
+    let mut_restored: std.json.Value = with_field(track.clone(), "clips", value(frozen.clone(), "clips"))
+    mut_restored = without_field(mut_restored, "frozen")
+    if has(frozen.clone(), "audioClips") && !value(frozen.clone(), "audioClips").is_null() {
+        mut_restored = with_field(mut_restored, "audioClips", value(frozen.clone(), "audioClips"))
+    }
+    mut_restored = without_field(mut_restored, "gainDb")
+    mut_restored = without_field(mut_restored, "pan")
+    if has(frozen.clone(), "gainDb") { mut_restored = with_field(mut_restored, "gainDb", value(frozen.clone(), "gainDb")) }
+    if has(frozen.clone(), "pan") { mut_restored = with_field(mut_restored, "pan", value(frozen.clone(), "pan")) }
+    let replace: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    replace.push(with_kind("track", mut_restored))
+    let frozen_chain: std.json.Value = value(frozen.clone(), "chain")
+    if !frozen_chain.is_null() {
+        replace.push(with_kind("chain", frozen_chain.clone()))
+    }
+    let chain_order: std.json.Value = value(frozen_chain, "order")
+    {
+        let pins: Vec<std.json.Value> = patch_pins(score.clone(), chain_order)
+        for i in 0..pins.len() { replace.push(pins[i].clone()) }
+    }
+    let baked: Vec<std.json.Value> = objects(value(frozen.clone(), "bakedAutomation"))
+    for i in 0..baked.len() { replace.push(with_kind("automation", baked[i].clone())) }
+    let incoming: Vec<std.json.Value> = objects(value(frozen.clone(), "incomingSends"))
+    for i in 0..incoming.len() { replace.push(with_kind("send", incoming[i].clone())) }
+    let asset: str = text(frozen.clone(), "asset")
+    let sampler: str = text(frozen.clone(), "sampler")
+    let device_rows: Vec<std.json.Value> = objects(value(score.clone(), "devices"))
+    let mut_still: bool = false
+    for i in 0..device_rows.len() {
+        let d: std.json.Value = device_rows[i].clone()
+        if text(d.clone(), "id") != sampler && text(d.clone(), "asset") == asset { mut_still = true }
+    }
+    if !mut_still {
+        let track_rows: Vec<std.json.Value> = objects(value(score.clone(), "tracks"))
+        for i in 0..track_rows.len() {
+            let t: std.json.Value = track_rows[i].clone()
+            if text(t.clone(), "id") != track_id && text(value(t.clone(), "frozen"), "asset") == asset { mut_still = true }
+        }
+    }
+    let remove: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    {
+        let o = std.json.object()
+        o.push("kind", sval("device"))
+        o.push("id", sval(sampler))
+        remove.push(o.finish())
+    }
+    {
+        let o = std.json.object()
+        o.push("kind", sval("pattern"))
+        o.push("id", sval(text(frozen.clone(), "pattern")))
+        remove.push(o.finish())
+    }
+    if !mut_still {
+        let o = std.json.object()
+        o.push("kind", sval("asset"))
+        o.push("id", sval(asset))
+        remove.push(o.finish())
+    }
+    if frozen_chain.is_null() && has(frozen.clone(), "createdChain") {
+        let o = std.json.object()
+        o.push("kind", sval("chain"))
+        o.push("id", sval(text(frozen.clone(), "createdChain")))
+        remove.push(o.finish())
+    }
+    let unset: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if is_false(value(frozen.clone(), "assetsExisted")) { unset.push(sval("assets")) }
+    if is_false(value(frozen.clone(), "devicesExisted")) { unset.push(sval("devices")) }
+    if is_false(value(frozen.clone(), "chainsExisted")) { unset.push(sval("chains")) }
+    let mut_order: std.json.Value = std.json.object().finish()
+    if has(frozen.clone(), "automationOrder") {
+        let auto_order: std.json.Value = merge_order(value(frozen.clone(), "automationOrder"), value(score.clone(), "automation"), value(frozen.clone(), "bakedAutomation"))
+        mut_order = with_field(mut_order, "automation", auto_order)
+    }
+    if has(frozen.clone(), "sendOrder") {
+        let send_order: std.json.Value = merge_order(value(frozen.clone(), "sendOrder"), value(score.clone(), "sends"), value(frozen.clone(), "incomingSends"))
+        mut_order = with_field(mut_order, "send", send_order)
+    }
+    let payload: std.json.Value = {
+        let o = std.json.object()
+        o.push("base", sval(base.clone()))
+        o.push("replace", arr_items(replace))
+        o.push("remove", arr_items(remove))
+        if unset.len() > 0u64 { o.push("unset", arr_items(unset)) }
+        if match mut_order { .Object { keys, .. } => keys.len() > 0u64, _ => false } { o.push("order", mut_order) }
+        o.finish()
+    }
+    let candidate: std.json.Value = changes.apply(score, payload.clone())?
+    match transaction.validate(candidate.clone()) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(error_text(e)),
+    }
+    let revision: str = store.commit(home, session, base, request_id, payload, candidate)?
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("revision", sval(revision))
+    out.push("track", sval(track_id))
+    out.push("restored", bval(true))
+    .Ok(out.finish())
+}
+
+priv struct PluginCheck {
+    status: str
+    expected: str
+    actual: str
+}
+
+priv fn plugin_entries(home: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let path: str = std.path.join(std.path.join(home, "plugins"), "inventory.json")
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch {
+        std.sys.IoError { .. } => return Vec.new<std.json.Value>(),
+    }
+    if !exists { return Vec.new<std.json.Value>() }
+    let raw: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return Vec.new<std.json.Value>(),
+        std.Malformed { .. } => return Vec.new<std.json.Value>(),
+    }
+    if raw.is_empty() { return Vec.new<std.json.Value>() }
+    let parsed: std.json.Value = std.json.Value.parse(raw) ?? .Null
+    objects(value(parsed, "plugins"))
+}
+
+priv fn check_plugin(home: str, device: std.json.Value, plugins: [std.json.Value]) -> PluginCheck needs { std.sys.Fs } {
+    let plugin_id: str = text(device.clone(), "plugin")
+    let mut_entry: Option<std.json.Value> = .None
+    for i in 0..plugins.len() {
+        if text(plugins[i].clone(), "id") == plugin_id { mut_entry = .Some(plugins[i].clone()); break }
+    }
+    let entry: std.json.Value = match mut_entry {
+        .Some(e) => e,
+        .None => return PluginCheck { status: "missing", expected: "", actual: "" },
+    }
+    let format: str = text(entry.clone(), "format")
+    if text(entry.clone(), "status") == "unsupported" || (format.len() > 0u64 && format != "clap" && format != "vst3") {
+        return PluginCheck { status: "missing", expected: "", actual: "" }
+    }
+    let path: str = text(entry.clone(), "path")
+    if path.is_empty() { return PluginCheck { status: "missing", expected: "", actual: "" } }
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, 536870912u64)?
+    } catch {
+        std.sys.IoError { .. } => return PluginCheck { status: "missing", expected: "", actual: "" },
+    }
+    let actual: str = identity.digest(bytes.view_of())
+    let inventory_digest: Option<str> = match entry.get_view("binaryDigest") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    match inventory_digest {
+        .Some(d) => if d != actual { return PluginCheck { status: "mismatch", expected: d, actual: actual } },
+        .None => {},
+    }
+    match device.get_view("binaryDigest") {
+        .Some(v) => {
+            let pinned: str = v.as_str() ?? ""
+            if pinned != actual { return PluginCheck { status: "mismatch", expected: pinned, actual: actual } }
+        },
+        .None => {},
+    }
+    PluginCheck { status: "ok", expected: "", actual: actual }
+}
+
+priv fn ensure_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env } {
+    let session: str = text(args.clone(), "session")
+    let head: str = store.head(home.clone(), session.clone())?
+    let revision: str = (args.get("revision") ?? .Null).as_str() ?? head
+    if !paths.valid_digest(revision.clone()) {
+        return .Err("Invalid revision digest")
+    }
+    let score: std.json.Value = store.read(home.clone(), session, revision)?
+    let registry: std.json.Value = cataloghost.registry()?
+    let locks: std.json.Value = value(score.clone(), "packages")
+    let locks_value: std.json.Value = if locks.is_null() {
+        .List { items: std.buf.new<std.json.Value>() }
+    } else {
+        locks
+    }
+    let pkg: std.json.Value = samplesets.ensure(home.clone(), registry, locks_value)?
+    let devices_rows: Vec<std.json.Value> = objects(value(score.clone(), "devices"))
+    let plugins: Vec<std.json.Value> = plugin_entries(home.clone())
+    let live_ids: Set<str> = Set.new()
+    let chains: Vec<std.json.Value> = objects(value(score.clone(), "chains"))
+    for i in 0..chains.len() {
+        let raw_order: Vec<str> = ids_of(value(chains[i].clone(), "order"))
+        for j in 0..raw_order.len() {
+            let _ = live_ids.insert(raw_order[j].clone())
+        }
+    }
+    let missing_plugins: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mismatched: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let live_list: Vec<str> = Vec.new<str>()
+    for id in live_ids.items_view() { live_list.push(id.clone()) }
+    for i in 0..live_list.len() {
+        let id: str = live_list[i].clone()
+        let found: Option<std.json.Value> = {
+            let f: Option<std.json.Value> = .None
+            for j in 0..devices_rows.len() {
+                if text(devices_rows[j].clone(), "id") == id { f = .Some(devices_rows[j].clone()); break }
+            }
+            f
+        }
+        match found {
+            .Some(d) => {
+                if text(d.clone(), "type") != "plugin" { continue }
+                let plugin_id: str = text(d.clone(), "plugin")
+                let check: PluginCheck = check_plugin(home, d, plugins)
+                if check.status == "mismatch" {
+                    let row = std.json.object()
+                    row.push("device", sval(id))
+                    row.push("plugin", sval(plugin_id))
+                    row.push("expected", sval(check.expected))
+                    row.push("actual", sval(check.actual))
+                    mismatched.push(row.finish())
+                } else if check.status != "ok" {
+                    let row = std.json.object()
+                    row.push("id", sval(plugin_id.clone()))
+                    row.push("plugin", sval(plugin_id))
+                    row.push("device", sval(id))
+                    row.push("kind", sval("plugin"))
+                    missing_plugins.push(row.finish())
+                }
+            },
+            .None => {},
+        }
+    }
+    let frozen_dependencies: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let tracks: Vec<std.json.Value> = objects(value(score.clone(), "tracks"))
+    for i in 0..tracks.len() {
+        let t: std.json.Value = tracks[i].clone()
+        let chain: std.json.Value = value(value(t.clone(), "frozen"), "chain")
+        let order: Vec<str> = ids_of(value(chain, "order"))
+        for j in 0..order.len() {
+            let did: str = order[j].clone()
+            let found: Option<std.json.Value> = {
+                let f: Option<std.json.Value> = .None
+                for k in 0..devices_rows.len() {
+                    if text(devices_rows[k].clone(), "id") == did { f = .Some(devices_rows[k].clone()); break }
+                }
+                f
+            }
+            match found {
+                .Some(d) => {
+                    if text(d.clone(), "type") != "plugin" { continue }
+                    let check: PluginCheck = check_plugin(home, d, plugins)
+                    let row = std.json.object()
+                    row.push("device", sval(did))
+                    row.push("plugin", sval(text(d.clone(), "plugin")))
+                    row.push("track", sval(text(t, "id")))
+                    row.push("available", bval(check.status == "ok"))
+                    frozen_dependencies.push(row.finish())
+                },
+                .None => {},
+            }
+        }
+    }
+    let mut_missing: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    {
+        let items: Vec<std.json.Value> = objects(value(pkg.clone(), "missing"))
+        for i in 0..items.len() { mut_missing.push(items[i].clone()) }
+    }
+    for i in 0..missing_plugins.len() { mut_missing.push(missing_plugins[i].clone()) }
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("ok", bval((pkg.get("ok") ?? .Null).as_bool() == .Some(true) && missing_plugins.len() == 0u64 && mismatched.len() == 0u64))
+    out.push("missing", arr_items(mut_missing))
+    out.push("mismatched", arr_items(mismatched))
+    out.push("frozenDependencies", arr_items(frozen_dependencies))
+    .Ok(out.finish())
+}
+
+pub fn handles(name: str) -> bool {
+    name == "freeze" || name == "consolidate" || name == "thaw" || name == "ensure"
+}
+
+priv fn ensure_code(e: str) -> str {
+    let i: u64 = 0
+    let n: u64 = e.len()
+    while i < n {
+        let c: u8 = e.byte(i)
+        if c == ':' {
+            if i > 0u64 && i + 1u64 < n && e.byte(i + 1u64) == ' ' {
+                return e.clone()
+            }
+            return "ERROR: ${e}"
+        }
+        let upper: bool = c >= 'A' && c <= 'Z'
+        let digit: bool = c >= '0' && c <= '9'
+        if !(upper || digit || c == '_') {
+            return "ERROR: ${e}"
+        }
+        i += 1u64
+    }
+    "ERROR: ${e}"
+}
+
+pub fn call(mut host: publication.Host, home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, plugrun.Plugins } {
+    let _ = host
+    if !handles(name) { return .Err("UNKNOWN_COMMAND: Unknown command ${name}") }
+    let result: Result<std.json.Value, str> = if name == "freeze" {
+        freeze_track(home, args)
+    } else if name == "consolidate" {
+        consolidate_track(home, args)
+    } else if name == "thaw" {
+        thaw_track(home, args)
+    } else {
+        ensure_result(home, args)
+    }
+    match result {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ensure_code(e)),
+    }
+}

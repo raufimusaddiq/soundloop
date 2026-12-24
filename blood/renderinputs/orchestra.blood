@@ -1,0 +1,427 @@
+namespace renderinputs
+
+priv const TAU: f64 = 6.283185307179586
+priv const ORCH_FRAMES: u64 = 79380u64
+priv const ORCH_LOOP_START: u64 = 18522u64
+priv const ORCH_LOOP_END: u64 = 53801u64
+priv const ORCH_CROSSFADE: u64 = 3969u64
+priv const ORCH_TABLE: u64 = 4096u64
+
+priv struct OrchPlayer {
+    cents: f64,
+    pan: f64,
+    amp: f64,
+    vib_rate: f64,
+    vib_depth: f64,
+    vib_delay: f64,
+    vib_fade: f64,
+    vib_phase: f64,
+    phase: f64,
+}
+
+priv struct OrchRecipe {
+    base_amps: Vec<f64>,
+    edge_amps: Vec<f64>,
+    phases: Vec<f64>,
+    attack: f64,
+    edge_atk: f64,
+    edge_sus: f64,
+    edge_tau: f64,
+    noise_mode: str,
+    noise_amp: f64,
+    noise_atk: f64,
+    noise_tau: f64,
+    players: Vec<OrchPlayer>,
+}
+
+priv fn orch_all_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+priv fn orch_high(family: str, center: u64) -> Option<u64> {
+    if family == "strings" {
+        if center == 36u64 { return .Some(41u64) }
+        if center == 48u64 { return .Some(53u64) }
+        if center == 60u64 { return .Some(65u64) }
+        if center == 72u64 { return .Some(77u64) }
+        if center == 84u64 { return .Some(91u64) }
+        return .None
+    }
+    if family == "winds" {
+        if center == 48u64 { return .Some(54u64) }
+        if center == 60u64 { return .Some(66u64) }
+        if center == 72u64 { return .Some(78u64) }
+        if center == 84u64 { return .Some(91u64) }
+        return .None
+    }
+    if family == "brass" {
+        if center == 36u64 { return .Some(41u64) }
+        if center == 48u64 { return .Some(53u64) }
+        if center == 60u64 { return .Some(65u64) }
+        if center == 72u64 { return .Some(77u64) }
+        if center == 84u64 { return .Some(91u64) }
+        return .None
+    }
+    .None
+}
+
+priv fn orch_parse(name: str) -> Option<(str, u64, u64)> {
+    if !name.starts_with("gen/") || !name.ends_with(".wav") { return .None }
+    let body: str = name[4u64..name.len() - 4u64].clone()
+    let parts = body.split("_")
+    if parts.len() != 3u64 { return .None }
+    let family: str = parts[0].clone()
+    if family != "strings" && family != "winds" && family != "brass" { return .None }
+    if !orch_all_digits(parts[1]) { return .None }
+    let center = try {
+        std.num.parse_u64(parts[1])?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    match orch_high(family, center) {
+        .Some(_) => {},
+        .None => return .None,
+    }
+    let layer: Option<u64> = if parts[2] == "soft" {
+        .Some(0u64)
+    } else if parts[2] == "mid" {
+        .Some(1u64)
+    } else if parts[2] == "hard" {
+        .Some(2u64)
+    } else {
+        .None
+    }
+    match layer {
+        .Some(v) => .Some((family, center, v)),
+        .None => .None,
+    }
+}
+
+@overflow(wrap)
+priv fn orch_seed(family: str, center: u64, layer: u64) -> u32 {
+    let base: u32 = if family == "strings" { 0x51f15eu32 } else if family == "winds" { 0x771d5u32 } else { 0xb4a55u32 }
+    base ^ (center.to_u32() * 2654435761u32) ^ (layer.to_u32() * 40503u32)
+}
+
+priv fn orch_pick3(a: f64, b: f64, c: f64, i: u64) -> f64 {
+    if i == 0u64 { return a }
+    if i == 1u64 { return b }
+    c
+}
+
+priv fn orch_gauss_log(f: f64, peak: f64, width: f64) -> f64 {
+    let d = std.f64.ln(f / peak) / width
+    std.f64.exp(-d * d)
+}
+
+priv fn orch_make_players(mut state: u32, cents: [f64], pans: [f64], amps: [f64], vib_depth: f64, vib_delay: f64, vib_fade: f64) -> Vec<OrchPlayer> {
+    let out: Vec<OrchPlayer> = Vec.with_capacity<OrchPlayer>(cents.len())
+    let total: f64 = 0.0
+    for i in 0..amps.len() { total += amps[i] * amps[i] }
+    let scale = 1.0 / std.f64.sqrt(total)
+    for i in 0..cents.len() {
+        let vib_rate = 5.0 + lcg_next(mut state) * 0.9
+        let vd = vib_depth * (0.7 + 0.6 * std.f64.abs(lcg_next(mut state)))
+        let vdel = vib_delay * (0.75 + 0.5 * std.f64.abs(lcg_next(mut state)))
+        let vp = lcg_next(mut state) * TAU
+        let ph = std.f64.abs(lcg_next(mut state)) * 0.04
+        out.push(OrchPlayer {
+            cents: cents[i], pan: pans[i], amp: amps[i] * scale,
+            vib_rate: vib_rate, vib_depth: vd, vib_delay: vdel, vib_fade: vib_fade,
+            vib_phase: vp, phase: ph,
+        })
+    }
+    out
+}
+
+priv fn orch_recipe(family: str, center: u64, layer_idx: u64) -> OrchRecipe {
+    let high: u64 = match orch_high(family, center) {
+        .Some(v) => v,
+        .None => center,
+    }
+    let f0: f64 = 440.0 * std.f64.pow(2.0, (center.to_f64() - 69.0) / 12.0)
+    let top_shift: f64 = std.f64.pow(2.0, (high.to_f64() - center.to_f64()) / 12.0)
+    let cap_h: u64 = if family == "brass" { 36u64 } else if family == "winds" { 28u64 } else { 32u64 }
+    let max_h_f: f64 = std.f64.floor((0.45 * GEN_RATE.to_f64()) / (f0 * top_shift))
+    let max_h: u64 = std.num.max<u64>(1u64, std.num.min<u64>(cap_h, max_h_f.to_u64()))
+    let state: u32 = orch_seed(family, center, layer_idx)
+    let highness: f64 = std.num.max<f64>(0.0, std.num.min<f64>(1.0, (center.to_f64() - 36.0) / 48.0))
+    let base_amps: Vec<f64> = Vec.with_capacity<f64>(max_h)
+    let edge_amps: Vec<f64> = Vec.with_capacity<f64>(max_h)
+    let phases: Vec<f64> = Vec.with_capacity<f64>(max_h)
+    for hi in 0..max_h {
+        let h = hi + 1u64
+        let f = f0 * h.to_f64()
+        let a: f64 = if family == "strings" {
+            let f1 = 190.0 + 180.0 * highness
+            let f2 = 700.0 + 550.0 * highness
+            let f3 = 2200.0 + 900.0 * highness
+            let p = orch_pick3(2.05, 1.58, 1.2, layer_idx) - 0.08 * highness
+            let weight = 0.55 + 1.15 * orch_gauss_log(f, f1, 0.55) + 0.55 * orch_gauss_log(f, f2, 0.45) + 0.3 * orch_gauss_log(f, f3, 0.4)
+            weight / std.f64.pow(h.to_f64(), p)
+        } else if family == "winds" {
+            let av: f64 = if center <= 54u64 {
+                let p = orch_pick3(1.75, 1.35, 1.05, layer_idx) - 0.05 * highness
+                let weight = 0.7 + 0.95 * orch_gauss_log(f, 480.0, 0.45) + 0.55 * orch_gauss_log(f, 1250.0, 0.4)
+                let odd: f64 = if h % 2u64 == 1u64 { 1.18 } else { 0.82 }
+                odd * weight / std.f64.pow(h.to_f64(), p)
+            } else if center <= 72u64 {
+                let p = orch_pick3(1.58, 1.24, 0.96, layer_idx) - 0.04 * highness
+                let weight = 0.62 + 1.25 * orch_gauss_log(f, 1050.0, 0.4) + 0.7 * orch_gauss_log(f, 2600.0, 0.36)
+                let odd: f64 = if h % 2u64 == 1u64 { 1.08 } else { 0.92 }
+                odd * weight / std.f64.pow(h.to_f64(), p)
+            } else {
+                let p = orch_pick3(2.05, 1.72, 1.38, layer_idx) - 0.04 * highness
+                let weight = 0.9 + 0.55 * orch_gauss_log(f, 600.0, 0.7) + 0.3 * orch_gauss_log(f, 2400.0, 0.5)
+                weight / std.f64.pow(h.to_f64(), p)
+            }
+            if h == 1u64 { av * 1.55 } else { av }
+        } else {
+            let p: f64 = if center <= 48u64 {
+                orch_pick3(2.1, 1.62, 1.12, layer_idx)
+            } else if center <= 60u64 {
+                orch_pick3(1.9, 1.4, 0.96, layer_idx)
+            } else {
+                orch_pick3(1.72, 1.24, 0.86, layer_idx)
+            }
+            let f1: f64 = if center <= 48u64 { 260.0 } else if center <= 60u64 { 350.0 } else { 480.0 }
+            let f2: f64 = if center <= 48u64 { 750.0 } else if center <= 60u64 { 1050.0 } else { 1500.0 }
+            let f3: f64 = if center <= 48u64 { 1800.0 } else if center <= 60u64 { 2500.0 } else { 3000.0 }
+            let weight = 0.5 + 1.1 * orch_gauss_log(f, f1, 0.48) + 0.8 * orch_gauss_log(f, f2, 0.4) + 0.55 * orch_gauss_log(f, f3, 0.38)
+            let av = weight / std.f64.pow(h.to_f64(), p)
+            if h == 1u64 { av * 1.6 } else { av }
+        }
+        base_amps.push(std.f64.max(1e-7, a))
+        edge_amps.push(std.f64.max(1e-7, a * std.f64.pow(h.to_f64(), 0.55)))
+        let phase_base = (hi.to_f64() * 1.93 + center.to_f64() * 0.37 + layer_idx.to_f64() * 0.91 + family.len().to_f64() * 0.61) % TAU
+        phases.push(phase_base + lcg_next(mut state) * 0.25)
+    }
+    if family == "strings" {
+        let a = orch_pick3(0.14, 0.085, 0.05, layer_idx)
+        let edge_atk = orch_pick3(0.18, 0.26, 0.34, layer_idx)
+        let edge_sus = orch_pick3(0.03, 0.06, 0.1, layer_idx)
+        let edge_tau = orch_pick3(0.12, 0.09, 0.07, layer_idx)
+        let noise_amp = orch_pick3(0.018, 0.011, 0.007, layer_idx)
+        let cents: [f64; 6] = [-0.36, -0.22, -0.08, 0.08, 0.22, 0.36]
+        let pans: [f64; 6] = [-0.72, -0.43, -0.12, 0.14, 0.44, 0.7]
+        let amps: [f64; 6] = [0.82, 0.95, 1.0, 0.97, 0.9, 0.78]
+        let players = orch_make_players(mut state, cents, pans, amps, 0.0038, 0.22, 0.22)
+        return OrchRecipe { base_amps: base_amps, edge_amps: edge_amps, phases: phases, attack: a, edge_atk: edge_atk, edge_sus: edge_sus, edge_tau: edge_tau, noise_mode: "rosin", noise_amp: noise_amp, noise_atk: 0.0, noise_tau: 0.03, players: players }
+    }
+    if family == "winds" {
+        let a = orch_pick3(0.075, 0.045, 0.026, layer_idx)
+        let edge_atk = orch_pick3(0.22, 0.32, 0.45, layer_idx)
+        let edge_sus = orch_pick3(0.04, 0.08, 0.14, layer_idx)
+        let edge_tau = orch_pick3(0.06, 0.05, 0.04, layer_idx)
+        let noise_amp = orch_pick3(0.032, 0.022, 0.014, layer_idx)
+        let noise_atk = orch_pick3(0.9, 0.7, 0.45, layer_idx)
+        let cents: [f64; 2] = [0.0, 0.0]
+        let pans: [f64; 2] = [-0.18, 0.18]
+        let amps: [f64; 2] = [0.9, 1.0]
+        let players = orch_make_players(mut state, cents, pans, amps, 0.0034, 0.14, 0.18)
+        return OrchRecipe { base_amps: base_amps, edge_amps: edge_amps, phases: phases, attack: a, edge_atk: edge_atk, edge_sus: edge_sus, edge_tau: edge_tau, noise_mode: "breath", noise_amp: noise_amp, noise_atk: noise_atk, noise_tau: 0.07, players: players }
+    }
+    let a = orch_pick3(0.07, 0.042, 0.028, layer_idx)
+    let edge_atk = orch_pick3(0.18, 0.38, 0.62, layer_idx)
+    let edge_sus = orch_pick3(0.04, 0.12, 0.22, layer_idx)
+    let edge_tau = orch_pick3(0.16, 0.12, 0.085, layer_idx)
+    let noise_amp = orch_pick3(0.01, 0.006, 0.004, layer_idx)
+    let noise_atk = orch_pick3(0.5, 0.4, 0.25, layer_idx)
+    let cents: [f64; 4] = [-0.3, -0.1, 0.1, 0.3]
+    let pans: [f64; 4] = [-0.55, -0.18, 0.2, 0.58]
+    let amps: [f64; 4] = [0.85, 1.0, 1.0, 0.9]
+    let players = orch_make_players(mut state, cents, pans, amps, 0.0011, 0.34, 0.25)
+    OrchRecipe { base_amps: base_amps, edge_amps: edge_amps, phases: phases, attack: a, edge_atk: edge_atk, edge_sus: edge_sus, edge_tau: edge_tau, noise_mode: "air", noise_amp: noise_amp, noise_atk: noise_atk, noise_tau: 0.04, players: players }
+}
+
+priv fn orch_norm(acc: Vec<f64>) -> Vec<f32> {
+    let p: f64 = 0.0
+    for i in 0..ORCH_TABLE { p += acc[i] * acc[i] }
+    let g: f64 = 1.0 / std.f64.sqrt(std.f64.max(p / ORCH_TABLE.to_f64(), 1e-18))
+    let out: Vec<f32> = Vec.with_capacity<f32>(ORCH_TABLE + 1u64)
+    for i in 0..ORCH_TABLE { out.push((acc[i] * g).to_f32()) }
+    out.push(out[0])
+    out
+}
+
+priv fn orch_tables(base_amps: Vec<f64>, edge_amps: Vec<f64>, phases: Vec<f64>) -> (Vec<f32>, Vec<f32>) {
+    let acc_a: Vec<f64> = Vec.filled<f64>(ORCH_TABLE, 0.0f64)
+    let acc_b: Vec<f64> = Vec.filled<f64>(ORCH_TABLE, 0.0f64)
+    for hi in 0..base_amps.len() {
+        let h = hi + 1u64
+        let a = base_amps[hi]
+        let b = edge_amps[hi]
+        if a == 0.0 && b == 0.0 { continue }
+        let step = TAU * h.to_f64() / ORCH_TABLE.to_f64()
+        let s: f64 = std.f64.sin(phases[hi])
+        let c: f64 = std.f64.cos(phases[hi])
+        let sn = std.f64.sin(step)
+        let cs = std.f64.cos(step)
+        for i in 0..ORCH_TABLE {
+            acc_a.items.set(i, acc_a[i] + a * s)
+            acc_b.items.set(i, acc_b[i] + b * s)
+            let ns = s * cs + c * sn
+            c = c * cs - s * sn
+            s = ns
+        }
+    }
+    (orch_norm(acc_a), orch_norm(acc_b))
+}
+
+priv fn orch_fold(mut ch: Vec<f32>) {
+    for k in 0..ORCH_CROSSFADE {
+        let tail = ORCH_LOOP_END - ORCH_CROSSFADE + 1u64 + k
+        let head = ORCH_LOOP_START - ORCH_CROSSFADE + k
+        let w = (k + 1u64).to_f64() / ORCH_CROSSFADE.to_f64()
+        let v = ch[tail].to_f64() * (1.0 - w) + ch[head].to_f64() * w
+        ch.items.set(tail, v.to_f32())
+    }
+}
+
+priv fn orch_synth(family: str, center: u64, layer_idx: u64) -> wav.Audio {
+    let rec = orch_recipe(family, center, layer_idx)
+    let (table_base, table_edge) = orch_tables(rec.base_amps, rec.edge_amps, rec.phases)
+    let left: Vec<f32> = Vec.filled<f32>(ORCH_FRAMES, 0.0f32)
+    let right: Vec<f32> = Vec.filled<f32>(ORCH_FRAMES, 0.0f32)
+    let f0: f64 = 440.0 * std.f64.pow(2.0, (center.to_f64() - 69.0) / 12.0)
+    let edge_decay = std.f64.exp(-1.0 / (rec.edge_tau * GEN_RATE.to_f64()))
+    for pi in 0..rec.players.len() {
+        let p = rec.players[pi]
+        let phase: f64 = p.phase
+        let inc0 = (f0 * std.f64.pow(2.0, p.cents / 1200.0)) / GEN_RATE.to_f64()
+        let pan_angle = ((p.pan + 1.0) * PI) / 4.0
+        let gl = std.f64.cos(pan_angle) * p.amp
+        let gr = std.f64.sin(pan_angle) * p.amp
+        let vstep = (TAU * p.vib_rate) / GEN_RATE.to_f64()
+        let vcs = std.f64.cos(vstep)
+        let vsn = std.f64.sin(vstep)
+        let vs: f64 = std.f64.sin(p.vib_phase)
+        let vc: f64 = std.f64.cos(p.vib_phase)
+        let delay_f: u64 = js_round(p.vib_delay * GEN_RATE.to_f64()).to_u64()
+        let fade_f_raw: u64 = js_round(p.vib_fade * GEN_RATE.to_f64()).to_u64()
+        let fade_f: u64 = if fade_f_raw < 1u64 { 1u64 } else { fade_f_raw }
+        let edge_t: f64 = rec.edge_atk - rec.edge_sus
+        for i in 0..ORCH_FRAMES {
+            let vig: f64 = if i >= delay_f {
+                let raw = (i - delay_f).to_f64() / fade_f.to_f64()
+                if raw > 1.0 { 1.0 } else { raw }
+            } else {
+                0.0
+            }
+            let vidx = phase * ORCH_TABLE.to_f64()
+            let i0 = vidx.to_u64()
+            let frac = vidx - i0.to_f64()
+            let base = table_base[i0].to_f64() + frac * (table_base[i0 + 1u64].to_f64() - table_base[i0].to_f64())
+            let edge = rec.edge_sus + edge_t
+            let bright = table_edge[i0].to_f64() + frac * (table_edge[i0 + 1u64].to_f64() - table_edge[i0].to_f64())
+            let s = base + edge * bright
+            left.items.set(i, (left[i].to_f64() + s * gl).to_f32())
+            right.items.set(i, (right[i].to_f64() + s * gr).to_f32())
+            phase += inc0 * (1.0 + p.vib_depth * vig * vs)
+            phase -= std.f64.floor(phase)
+            edge_t *= edge_decay
+            let ns = vs * vcs + vc * vsn
+            vc = vc * vcs - vs * vsn
+            vs = ns
+        }
+    }
+    let fc_f: f64 = if rec.noise_mode == "rosin" { 4200.0 } else if rec.noise_mode == "breath" { 3200.0 } else { 1800.0 }
+    let fc_s: f64 = if rec.noise_mode == "rosin" { 900.0 } else if rec.noise_mode == "breath" { 650.0 } else { 280.0 }
+    let a_f = 1.0 - std.f64.exp((-TAU * fc_f) / GEN_RATE.to_f64())
+    let a_s = 1.0 - std.f64.exp((-TAU * fc_s) / GEN_RATE.to_f64())
+    let rl: u32 = orch_seed(family, center, layer_idx) ^ 0x1234567u32
+    let rr: u32 = orch_seed(family, center, layer_idx) ^ 0x7654321u32
+    let lpf_l: f64 = 0.0
+    let lps_l: f64 = 0.0
+    let lpf_r: f64 = 0.0
+    let lps_r: f64 = 0.0
+    let attack_f_raw: u64 = js_round(rec.attack * GEN_RATE.to_f64()).to_u64()
+    let attack_f: u64 = if attack_f_raw < 1u64 { 1u64 } else { attack_f_raw }
+    let noise_decay = std.f64.exp(-1.0 / (rec.noise_tau * GEN_RATE.to_f64()))
+    let noise_t: f64 = rec.noise_atk
+    let noise_gain = rec.noise_amp * 2.2
+    for i in 0..ORCH_FRAMES {
+        let wl = lcg_next(mut rl)
+        let wr = lcg_next(mut rr)
+        lpf_l += a_f * (wl - lpf_l)
+        lps_l += a_s * (wl - lps_l)
+        lpf_r += a_f * (wr - lpf_r)
+        lps_r += a_s * (wr - lps_r)
+        let n_g = noise_gain * (1.0 + noise_t)
+        let env: f64 = if i < attack_f {
+            let u = i.to_f64() / attack_f.to_f64()
+            u * u * (3.0 - 2.0 * u)
+        } else {
+            1.0
+        }
+        left.items.set(i, ((left[i].to_f64() + (lpf_l - lps_l) * n_g) * env).to_f32())
+        right.items.set(i, ((right[i].to_f64() + (lpf_r - lps_r) * n_g) * env).to_f32())
+        noise_t *= noise_decay
+    }
+    orch_fold(mut left)
+    orch_fold(mut right)
+    let wa: u64 = js_round(0.25 * GEN_RATE.to_f64()).to_u64()
+    let wb: u64 = js_round(1.35 * GEN_RATE.to_f64()).to_u64()
+    let power: f64 = 0.0
+    for i in wa..wb {
+        power += left[i].to_f64() * left[i].to_f64() + right[i].to_f64() * right[i].to_f64()
+    }
+    let rms = std.f64.sqrt(power / (2.0 * (wb - wa).to_f64()))
+    let gain_base = std.f64.pow(10.0, -16.0 / 20.0) / std.f64.max(rms, 1e-12)
+    let peak: f64 = 0.0
+    for i in 0..ORCH_FRAMES {
+        let pl = std.f64.abs(left[i].to_f64()) * gain_base
+        let pr = std.f64.abs(right[i].to_f64()) * gain_base
+        if pl > peak { peak = pl }
+        if pr > peak { peak = pr }
+    }
+    let gain = gain_base
+    if peak > 0.95 { gain *= 0.95 / peak }
+    for i in 0..ORCH_FRAMES {
+        left.items.set(i, (left[i].to_f64() * gain).to_f32())
+        right.items.set(i, (right[i].to_f64() * gain).to_f32())
+    }
+    let channels: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+    channels.push(left)
+    channels.push(right)
+    wav.Audio { rate: GEN_RATE, channels: channels }
+}
+
+priv fn orchestra_sample(name: str) -> Option<wav.Audio> {
+    match orch_parse(name) {
+        .Some(p) => .Some(orch_synth(p.0, p.1, p.2)),
+        .None => .None,
+    }
+}
+
+priv fn orchestra_regions(header: str, family: str, centers: [u64], lows: [u64], highs: [u64], rel0: str, rel1: str, rel2: str) -> str {
+    let s: str = header.clone()
+    for z in 0..centers.len() {
+        let c = centers[z]
+        let lo = lows[z]
+        let hi = highs[z]
+        s.push("\n<region> sample=gen/${family}_${c}_soft.wav lokey=${lo} hikey=${hi} pitch_keycenter=${c} lovel=1 hivel=60 xfout_lovel=42 xfout_hivel=60 ampeg_release=${rel0}")
+        s.push("\n<region> sample=gen/${family}_${c}_mid.wav lokey=${lo} hikey=${hi} pitch_keycenter=${c} lovel=42 hivel=90 xfin_lovel=42 xfin_hivel=60 xfout_lovel=72 xfout_hivel=90 ampeg_release=${rel1}")
+        s.push("\n<region> sample=gen/${family}_${c}_hard.wav lokey=${lo} hikey=${hi} pitch_keycenter=${c} lovel=72 hivel=127 xfin_lovel=72 xfin_hivel=90 ampeg_release=${rel2}")
+    }
+    s
+}
+
+priv fn orchestra_preset_sfz(preset: str) -> Option<str> {
+    if preset == "stock.strings" {
+        return .Some(orchestra_regions("// stock.strings: procedural orchestral string section: 5 register zones G1-G6 (cello/contrabass to high violins), 3 velocity layers with equal-power crossfades, micro-detuned bowed ensemble with body resonances and rosin noise, seamless looped sustain and envelope-only release (no release samples)\n<global> loop_mode=loop_sustain loop_start=18522 loop_end=53801 ampeg_attack=0.004 amp_veltrack=90 pitch_keytrack=100", "strings", [36u64, 48u64, 60u64, 72u64, 84u64], [31u64, 42u64, 54u64, 66u64, 78u64], [41u64, 53u64, 65u64, 77u64, 91u64], "0.34", "0.27", "0.21"))
+    }
+    if preset == "stock.winds" {
+        return .Some(orchestra_regions("// stock.winds: procedural orchestral woodwinds: 4 register zones G2-G6 (bassoon/low reed through oboe/clarinet to flute), 3 velocity layers with equal-power crossfades, register-shaped reed and flute spectra, breath noise and onset chiff, seamless looped sustain and envelope-only release (no release samples)\n<global> loop_mode=loop_sustain loop_start=18522 loop_end=53801 ampeg_attack=0.004 amp_veltrack=90 pitch_keytrack=100", "winds", [48u64, 60u64, 72u64, 84u64], [43u64, 55u64, 67u64, 79u64], [54u64, 66u64, 78u64, 91u64], "0.2", "0.15", "0.11"))
+    }
+    if preset == "stock.brass" {
+        return .Some(orchestra_regions("// stock.brass: procedural orchestral brass section: 5 register zones G1-G6 (tuba/horn to high trumpet), 3 velocity layers with equal-power crossfades, micro-detuned ensemble with register formants and onset brightness bloom, seamless looped sustain and envelope-only release (no release samples)\n<global> loop_mode=loop_sustain loop_start=18522 loop_end=53801 ampeg_attack=0.004 amp_veltrack=90 pitch_keytrack=100", "brass", [36u64, 48u64, 60u64, 72u64, 84u64], [31u64, 42u64, 54u64, 66u64, 78u64], [41u64, 53u64, 65u64, 77u64, 91u64], "0.26", "0.21", "0.16"))
+    }
+    .None
+}

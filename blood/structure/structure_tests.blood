@@ -1,0 +1,154 @@
+namespace structure
+
+priv fn j(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn tf(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn at(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) ?? .Null
+}
+
+priv fn okv(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg("unexpected error: ${e}")
+            .Null
+        }
+    }
+}
+
+priv fn err_of(r: Result<std.json.Value, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => "",
+    }
+}
+
+priv fn fixture() -> std.json.Value needs { std.sys.Fs } {
+    std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/structure.json") ?? "") ?? .Null
+}
+
+test "native-layers-fixture-parity" {
+    provide { std.sys.SystemFs } {
+        let root = fixture()
+        let cases = tf(root, "cases")
+        assert cases.len() > 0u64
+        let count: u64 = 0
+        for i in 0..cases.len() {
+            let c = at(cases, i)
+            let score_v = tf(c, "score")
+            let args = tf(c, "args")
+            let assets = tf(c, "assets")
+            let expected = tf(c, "expectedLayers")
+            let actual = okv(layers_with(score_v, args, assets))
+            assert actual.encode() == expected.encode()
+            let wrapped = okv(layers(score_v, args))
+            let null_assets = okv(layers_with(tf(c, "score"), tf(c, "args"), .Null))
+            assert wrapped.encode() == null_assets.encode()
+            count += 1
+        }
+        assert count == cases.len()
+    }
+}
+
+test "native-arrangement-fixture-parity" {
+    provide { std.sys.SystemFs } {
+        let root = fixture()
+        let cases = tf(root, "cases")
+        let count: u64 = 0
+        for i in 0..cases.len() {
+            let c = at(cases, i)
+            if c.get_view("expectedArrangement").is_some() {
+                let actual = okv(arrangement(tf(c, "score"), tf(c, "args")))
+                let expected = tf(c, "expectedArrangement")
+                assert actual.encode() == expected.encode()
+                count += 1
+            }
+        }
+        assert count > 0u64
+    }
+}
+
+test "native-layers-errors-and-arrangement-errors" {
+    let score = j("{\"version\":1,\"bpm\":120,\"meterMap\":[{\"atTick\":0,\"numerator\":3,\"denominator\":4}],\"patterns\":[{\"id\":\"p\",\"length\":5760,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100},{\"id\":\"b\",\"at\":2880,\"duration\":480,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t1\",\"name\":\"T1\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    assert err_of(layers(score, j("{\"tracks\":[]}"))) == "Choose 1..128 distinct track IDs"
+    assert err_of(layers(score, j("{\"tracks\":[\"nope\"]}"))) == "Choose 1..128 distinct track IDs"
+    assert err_of(layers(score, j("{\"fromBar\":0}"))) == "fromBar must be a positive integer"
+    assert err_of(layers(score, j("{\"fromBar\":2,\"untilBar\":2}"))) == "BAD_BAR_RANGE: Use 1-based bars with untilBar > fromBar (exclusive)"
+    let arr = j("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n1\",\"at\":480,\"duration\":480,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"early\",\"name\":\"Early\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    assert err_of(arrangement(arr, j("{\"fromBar\":1,\"untilBar\":34,\"againstBar\":40}"))) == "Compare at most 32 bars"
+    assert err_of(arrangement(arr, j("{\"fromBar\":1,\"untilBar\":2,\"againstBar\":1}"))) == "Compare two different section starts"
+    assert err_of(arrangement(arr, j("{\"fromBar\":1,\"untilBar\":2}"))) == "MISSING_ARGUMENT: Missing againstBar"
+    assert err_of(arrangement(arr, j("{\"fromBar\":1,\"untilBar\":2,\"againstBar\":3,\"intent\":\"nope\"}"))) == "BAD_INTENT: intent must be one of lift, contrast, reduction, sustain, release, breakdown; got \"nope\""
+}
+
+test "native-windows-and-profiles" {
+    let list = profiles()
+    assert list.len() == 5
+    assert list[0].name == "original"
+    assert list[1].name == "mono"
+    assert list[2].name == "phone"
+    assert list[3].name == "laptop"
+    assert list[4].name == "bassLight"
+    let p = match profile("phone") {
+        .Ok(x) => x,
+        .Err(_) => {
+            assert false
+            Profile { name: "", mono: false, high_pass_hz: 0, low_pass_hz: 0 }
+        }
+    }
+    assert p.mono && p.high_pass_hz == 250 && p.low_pass_hz == 8000
+    match profile("bad") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == "BAD_PROFILE: Expected profile: original, mono, phone, laptop, bassLight",
+    }
+    let score = j("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[]}")
+    let tm = match timing.parse(score) {
+        .Ok(t) => t,
+        .Err(_) => timing.Timing.constant(120),
+    }
+    let range = match bar_range(tm, 1, 2, 0) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            (0u64, 0u64)
+        }
+    }
+    assert range.0 == 0 && range.1 == 96000
+    match bar_range(tm, 1, 2, 48000) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == "BAD_BAR_RANGE: Requested bars precede the start of the WAV",
+    }
+    match bar_range(tm, 2, 2, 0) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == "BAD_BAR_RANGE: Use 1-based bars with untilBar > fromBar (exclusive)",
+    }
+}
+
+test "native-layers-audio-clip-length-follows-sample-rate" {
+    let score = j(r#"{"version":1,"bpm":120,"patterns":[],"tracks":[{"id":"t","name":"x","clips":[],"audioClips":[{"id":"a1","asset":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","anchor":{"tick":0}}]}]}"#)
+    let assets = j(r#"{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":{"frames":52000,"sampleRate":44100}}"#)
+    let report = okv(layers_with(score, j("{}"), assets))
+    assert report.encode().contains("\"occupiedTicks\":2264")
+    let clip = at(tf(at(tf(score, "tracks"), 0), "audioClips"), 0)
+    assert audio_sounds(score, assets, clip, 56000, 60000) is .Ok(true)
+    assert audio_sounds(score, assets, clip, 56600, 60000) is .Ok(false)
+    let cut = j(r#"{"id":"a2","asset":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","anchor":{"frame":0},"sourceStartFrame":0,"sourceEndFrame":44100}"#)
+    assert audio_sounds(score, assets, cut, 47999, 60000) is .Ok(true)
+    assert audio_sounds(score, assets, cut, 48000, 60000) is .Ok(false)
+}
+
+test "native-layers-frozen-object-is-not-a-written-part" {
+    let score = j(r#"{"version":1,"bpm":120,"patterns":[{"id":"p","length":3840,"notes":[{"id":"n","at":0,"duration":480,"pitch":60,"velocity":100}]}],"tracks":[{"id":"a","name":"A","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}],"frozen":{"asset":"x","chain":{"order":[]}}},{"id":"b","name":"B","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}]}"#)
+    let report = okv(layers(score, j("{}")))
+    assert tf(report, "frozen").encode() == "[\"a\"]"
+    assert tf(report, "active").encode() == "1"
+    let changes = okv(arrangement(score, j(r#"{"fromBar":2,"untilBar":3,"againstBar":1}"#)))
+    assert tf(at(tf(changes, "tracks"), 0), "change").encode() == "\"unknown\""
+    assert tf(at(tf(changes, "tracks"), 1), "change").encode() == "\"left\""
+}

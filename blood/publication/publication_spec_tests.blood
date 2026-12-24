@@ -1,0 +1,272 @@
+namespace publication
+
+priv const PJ_NONE: u8 = 0u8
+priv const PJ_QUEUED: u8 = 1u8
+priv const PJ_RUNNING: u8 = 2u8
+priv const PJ_DONE: u8 = 3u8
+priv const PJ_FAILED: u8 = 4u8
+priv const PJ_CANCELLED: u8 = 5u8
+
+@derive(Eq, Hash, Copy)
+priv struct PjState {
+    priv as_: u8,
+    priv ak: u8,
+    priv bs: u8,
+    priv bk: u8,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum PjAct {
+    Submit { key: u8 },
+    Cancel { key: u8 },
+    Resume { key: u8 },
+    Complete { key: u8 },
+    Fail { key: u8 },
+}
+
+@derive(Copy)
+priv struct PjSpec {
+    priv bug: bool,
+}
+
+priv fn pj_get(s: PjState, key: u8) -> (u8, u8) {
+    if key == 0u8 { (s.as_, s.ak) } else { (s.bs, s.bk) }
+}
+
+priv fn pj_set(s: PjState, key: u8, st: u8, k: u8) -> PjState {
+    if key == 0u8 {
+        PjState { as_: st, ak: k, ..s }
+    } else {
+        PjState { bs: st, bk: k, ..s }
+    }
+}
+
+priv fn pj_other(s: PjState, key: u8) -> u8 {
+    if key == 0u8 { s.bs } else { s.as_ }
+}
+
+priv fn pj_pump(s: PjState) -> PjState {
+    let a: u8 = s.as_
+    let b: u8 = s.bs
+    if a == PJ_RUNNING || b == PJ_RUNNING { return s }
+    if a == PJ_QUEUED { return PjState { as_: PJ_RUNNING, ..s } }
+    if b == PJ_QUEUED { return PjState { bs: PJ_RUNNING, ..s } }
+    s
+}
+
+impl verify.Model<PjState, PjAct> for PjSpec {
+    fn init(_m: Self, mut out: Vec<PjState>) {
+        out.push(PjState { as_: 0u8, ak: 0u8, bs: 0u8, bk: 0u8 })
+    }
+    fn actions(m: Self, s: PjState, mut out: Vec<PjAct>) {
+        for key in 0u8..2u8 {
+            let pair = pj_get(s, key)
+            let st: u8 = pair.0
+            let slots: u8 = pair.1
+            if st != PJ_FAILED && st != PJ_CANCELLED && slots < 2u8 {
+                out.push(PjAct.Submit { key: key })
+            }
+            if slots > 0u8 {
+                out.push(PjAct.Cancel { key: key })
+            }
+            if st == PJ_FAILED || st == PJ_CANCELLED {
+                out.push(PjAct.Resume { key: key })
+            }
+            if st == PJ_RUNNING {
+                out.push(PjAct.Complete { key: key })
+                out.push(PjAct.Fail { key: key })
+            }
+        }
+        let _ = m
+    }
+    fn step(m: Self, s: PjState, a: PjAct) -> Option<PjState> {
+        match a {
+            PjAct.Submit { key } => {
+                let pair = pj_get(s, key)
+                let st: u8 = pair.0
+                let slots: u8 = pair.1
+                if st == PJ_FAILED || st == PJ_CANCELLED || slots >= 2u8 { return .None }
+                if st == PJ_NONE {
+                    .Some(pj_pump(pj_set(s, key, PJ_QUEUED, 1u8)))
+                } else {
+                    .Some(pj_set(s, key, st, slots + 1u8))
+                }
+            },
+            PjAct.Cancel { key } => {
+                let pair = pj_get(s, key)
+                let st: u8 = pair.0
+                let slots: u8 = pair.1
+                if slots == 0u8 { return .None }
+                let ns: u8 = slots - 1u8
+                if m.bug && st == PJ_QUEUED && ns == 0u8 {
+                    return .Some(pj_set(s, key, PJ_QUEUED, 0u8))
+                }
+                if st == PJ_QUEUED && ns == 0u8 {
+                    .Some(pj_set(s, key, PJ_CANCELLED, 0u8))
+                } else {
+                    .Some(pj_set(s, key, st, ns))
+                }
+            },
+            PjAct.Resume { key } => {
+                let pair = pj_get(s, key)
+                let st: u8 = pair.0
+                if st != PJ_FAILED && st != PJ_CANCELLED { return .None }
+                if m.bug {
+                    return .Some(pj_set(s, key, PJ_DONE, 1u8))
+                }
+                .Some(pj_pump(pj_set(s, key, PJ_QUEUED, 1u8)))
+            },
+            PjAct.Complete { key } => {
+                let pair = pj_get(s, key)
+                if pair.0 != PJ_RUNNING { return .None }
+                .Some(pj_pump(pj_set(s, key, PJ_DONE, pair.1)))
+            },
+            PjAct.Fail { key } => {
+                let pair = pj_get(s, key)
+                if pair.0 != PJ_RUNNING { return .None }
+                .Some(pj_pump(pj_set(s, key, PJ_FAILED, 0u8)))
+            },
+        }
+    }
+}
+
+impl verify.Named<PjAct> for PjSpec {
+    fn action_name(_m: Self, a: PjAct) -> str {
+        match a {
+            PjAct.Submit { key } => "Submit_${key}",
+            PjAct.Cancel { key } => "Cancel_${key}",
+            PjAct.Resume { key } => "Resume_${key}",
+            PjAct.Complete { key } => "Complete_${key}",
+            PjAct.Fail { key } => "Fail_${key}",
+        }
+    }
+}
+
+priv fn pj_key_name(key: u8) -> str {
+    if key == 0u8 { "a" } else { "b" }
+}
+
+priv struct PjSut {
+    priv host: Host,
+    priv id_a: str,
+    priv id_b: str,
+    priv h_a: Vec<cache.JobHandle>,
+    priv h_b: Vec<cache.JobHandle>,
+}
+
+priv fn pj_new_sut() -> PjSut {
+    PjSut {
+        host: Host.new(),
+        id_a: "",
+        id_b: "",
+        h_a: Vec.new<cache.JobHandle>(),
+        h_b: Vec.new<cache.JobHandle>(),
+    }
+}
+
+priv fn pj_id_of(sut: PjSut, key: u8) -> str {
+    if key == 0u8 { sut.id_a.clone() } else { sut.id_b.clone() }
+}
+
+priv fn pj_slot_count(sut: PjSut, key: u8) -> u8 {
+    if key == 0u8 { sut.h_a.len().to_u8() } else { sut.h_b.len().to_u8() }
+}
+
+priv fn pj_status_of(sut: PjSut, key: u8) -> u8 {
+    let id: str = pj_id_of(sut, key)
+    if id.len == 0u64 { return PJ_NONE }
+    match sut.host.jobs.status(id) {
+        .Some(s) => match s {
+            cache.JobStatus.Queued => PJ_QUEUED,
+            cache.JobStatus.Running => PJ_RUNNING,
+            cache.JobStatus.Done => PJ_DONE,
+            cache.JobStatus.Failed => PJ_FAILED,
+            cache.JobStatus.Cancelled => PJ_CANCELLED,
+        },
+        .None => PJ_NONE,
+    }
+}
+
+priv fn pj_bytes() -> Vec<u8> { [7u8] }
+
+impl verify.Sut<PjState, PjAct> for PjSut {
+    fn reset(mut sut: Self) {
+        sut.host = Host.new()
+        sut.id_a = ""
+        sut.id_b = ""
+        sut.h_a.clear()
+        sut.h_b.clear()
+    }
+    fn apply(mut sut: Self, a: PjAct) fails { verify.Refused } {
+        match a {
+            PjAct.Submit { key } => {
+                let old_id: str = pj_id_of(sut, key)
+                let old_status: u8 = pj_status_of(sut, key)
+                let handle: cache.JobHandle = match sut.host.jobs.submit(pj_key_name(key), "r", 1u64, false) {
+                    .Ok(h) => h,
+                    .Err(_) => fail verify.Refused {},
+                }
+                if old_id.len > 0u64 && old_status != PJ_FAILED && old_status != PJ_CANCELLED {
+                    if handle.id != old_id { fail verify.Refused {} }
+                } else {
+                    if key == 0u8 { sut.id_a = handle.id.clone() } else { sut.id_b = handle.id.clone() }
+                    if key == 0u8 { sut.h_a.clear() } else { sut.h_b.clear() }
+                }
+                if key == 0u8 { sut.h_a.push(handle) } else { sut.h_b.push(handle) }
+            },
+            PjAct.Cancel { key } => {
+                if pj_slot_count(sut, key) == 0u8 { fail verify.Refused {} }
+                let handle: cache.JobHandle = if key == 0u8 { sut.h_a.pop() ?? (fail verify.Refused {}) } else { sut.h_b.pop() ?? (fail verify.Refused {}) }
+                if !sut.host.jobs.cancel(handle) { fail verify.Refused {} }
+            },
+            PjAct.Resume { key } => {
+                let id: str = pj_id_of(sut, key)
+                let handle: cache.JobHandle = match sut.host.jobs.resume(id) {
+                    .Some(h) => h,
+                    .None => return fail verify.Refused {},
+                }
+                if key == 0u8 { sut.h_a.clear() } else { sut.h_b.clear() }
+                if key == 0u8 { sut.h_a.push(handle) } else { sut.h_b.push(handle) }
+            },
+            PjAct.Complete { key } => {
+                let id: str = pj_id_of(sut, key)
+                match sut.host.jobs.complete(id, pj_bytes()) {
+                    .Ok(art) => if art.data.len() != 1u64 { fail verify.Refused {} },
+                    .Err(_) => fail verify.Refused {},
+                }
+                if !sut.host.jobs.has(pj_key_name(key)) { fail verify.Refused {} }
+            },
+            PjAct.Fail { key } => {
+                let id: str = pj_id_of(sut, key)
+                match sut.host.jobs.fail_job(id) {
+                    .Ok(_) => (),
+                    .Err(_) => fail verify.Refused {},
+                }
+                if key == 0u8 { sut.h_a.clear() } else { sut.h_b.clear() }
+            },
+        }
+    }
+    fn observe(sut: Self) -> PjState {
+        PjState {
+            as_: pj_status_of(sut, 0u8),
+            ak: pj_slot_count(sut, 0u8),
+            bs: pj_status_of(sut, 1u8),
+            bk: pj_slot_count(sut, 1u8),
+        }
+    }
+}
+
+test "native-publication-host-jobs-model-conform-cancel-resume-and-same-request-twice-share-one-job" {
+    let sp = verify.spec<PjSpec, PjState, PjAct>(PjSpec { bug: false })
+    let found = sp.try_explore(.{ name: "publication_jobs", deadlock: false })
+    let sut = pj_new_sut()
+    sp.conform(found.space, mut sut, .{ name: "publication_jobs", mode: .HarvestAll })
+}
+
+test "native-publication-host-jobs-model-mutant-resume-preparing-done-is-caught" {
+    let sp = verify.spec<PjSpec, PjState, PjAct>(PjSpec { bug: true })
+    let found = sp.try_explore(.{ name: "publication_jobs_bug", deadlock: false })
+    let sut = pj_new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "publication_jobs_bug" })
+    verify.breaks("resume_marks_done", proof, .{}).assert_caught()
+}

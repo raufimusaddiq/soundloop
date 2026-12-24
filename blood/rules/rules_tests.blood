@@ -1,0 +1,421 @@
+namespace rules
+
+priv fn j(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn ok_str(r: Result<str, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg("unexpected error: ${e}")
+            ""
+        },
+    }
+}
+
+priv fn ok(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg("unexpected error: ${e}")
+            .Null
+        },
+    }
+}
+
+priv fn err_text(r: Result<std.json.Value, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            std.test.fail_msg("expected error")
+            ""
+        },
+    }
+}
+
+priv fn fld(v: std.json.Value, key: str) -> std.json.Value {
+    jget(v, key)
+}
+
+priv fn close(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+priv fn numf(v: std.json.Value, key: str) -> f64 {
+    match jget(v, key).as_f64() {
+        .Some(x) => x,
+        .None => -999999.0,
+    }
+}
+
+priv fn check_status(checks: std.json.Value, id: str) -> str {
+    for i in 0..checks.len() {
+        let c: std.json.Value = list_at(checks, i)
+        if jtext(fld(c.clone(), "id")) == id { return jtext(fld(c, "status")) }
+    }
+    ""
+}
+
+test "native-rubric-judge-and-intents" {
+    let book: std.json.Value = ok(rubric(.Null))
+    assert jget(book.clone(), "rules").len() == 54
+    let intents: std.json.Value = jget(book.clone(), "intents")
+    assert jget(intents.clone(), "values").len() == 5
+    assert jtext(fld(fld(intents.clone(), "aliases"), "breakdown")) == "reduction"
+    let impact: std.json.Value = ok(rubric(j("{\"tool\":\"impact\"}")))
+    assert jget(impact, "rules").len() == 12
+    assert err_text(rubric(j("{\"tool\":\"nope\"}"))) == "UNKNOWN_RULE_TOOL: No rules for tool nope"
+    assert err_text(rubric(j("{\"tool\":5}"))) == "INVALID_ARGUMENT: Invalid argument tool"
+
+    let warn: std.json.Value = ok(judge("review.dcOffset", j("0.005"), false, .Null))
+    assert jtext(fld(warn.clone(), "status")) == "warn"
+    assert close(numf(warn.clone(), "value"), 0.005, 1e-12)
+    assert close(numf(warn.clone(), "threshold"), 0.005, 1e-12)
+    assert jtext(fld(ok(judge("review.dcOffset", j("0.004"), false, .Null)), "status")) == "pass"
+    let unknown: std.json.Value = ok(judge("review.dcOffset", .Null, false, .Null))
+    assert jtext(fld(unknown.clone(), "status")) == "unknown"
+    assert fld(unknown.clone(), "value") is .Null
+    assert jtext(fld(ok(judge("impact.noBaseline", .Null, true, .Null)), "status")) == "warn"
+    let custom: std.json.Value = ok(judge("review.dcOffset", j("0.008"), false, j("0.01")))
+    assert jtext(fld(custom.clone(), "status")) == "pass"
+    assert close(numf(custom.clone(), "threshold"), 0.01, 1e-12)
+    assert jtext(fld(custom.clone(), "note")).starts_with("caller threshold 0.01 replaces default")
+    assert trigger_cmp("<", 1.0, 2.0)
+    assert triggers("|x|>=", -3.0, 3.0)
+    assert !triggers("|x|<", 1.5, 1.5)
+    let all: std.json.Value = j("[{\"status\":\"pass\"},{\"status\":\"warn\"}]")
+    assert all_warn(all) == "pass"
+    assert all_warn(j("[{\"status\":\"warn\"},{\"status\":\"unknown\"}]")) == "warn"
+    assert all_warn(j("[{\"status\":\"unknown\"}]")) == "unknown"
+
+    let .Ok(intent) = parse_intent(j("\" Breakdown \""), "x") else { assert false; return }
+    assert intent == "reduction"
+    let .Err(bad_intent) = parse_intent(j("\"nope\""), "sectionIntents[3]") else { assert false; return }
+    assert bad_intent.starts_with("BAD_INTENT: sectionIntents[3] must be one of")
+    let parsed: std.json.Value = ok(parse_section_intents(j("{\"21\":\"breakdown\",\"3\":\" Lift \",\"4\":\"CONTRAST\",\"5\":\"Reduction\",\"6\":\"sustain\",\"7\":\"RELEASE\"}")))
+    assert parsed.encode() == "{\"3\":\"lift\",\"4\":\"contrast\",\"5\":\"reduction\",\"6\":\"sustain\",\"7\":\"release\",\"21\":\"reduction\"}"
+    let arr: std.json.Value = ok(parse_section_intents(j("[{\"bar\":5,\"intent\":\"sustain\"},{\"bar\":3,\"intent\":\"breakdown\"},{\"bar\":\"02\",\"intent\":\"lift\"},{\"bar\":2.0,\"intent\":\"contrast\"}]")))
+    assert arr.encode() == "{\"2\":\"contrast\",\"3\":\"reduction\",\"5\":\"sustain\"}"
+    assert err_text(parse_section_intents(j("{\"1\":\"lift\"}"))) == "BAD_INTENT: sectionIntents bar \"1\" must be an integer >= 2 (a transition into that bar)"
+    assert err_text(parse_section_intents(j("{\"x\":\"lift\"}"))) == "BAD_INTENT: sectionIntents bar \"x\" must be an integer >= 2 (a transition into that bar)"
+    assert err_text(parse_section_intents(j("\"lift\""))) == "BAD_INTENT: sectionIntents must be an object like {\"21\":\"breakdown\"}"
+    let ev_warn: std.json.Value = ok(judge("review.dcOffset", j("0.005"), false, .Null))
+    assert warning_text(ev_warn) == "A channel mean departs from zero. (channelMean = 0.005 linear; rule channelMean |x|>= 0.005)"
+}
+
+test "native-section-expectation-precedence" {
+    let base: std.json.Value = j("{\"fromMs\":0,\"toMs\":2000,\"role\":\"chorus\",\"lufs\":-20,\"centroidHz\":220,\"fromBar\":5}")
+    let e1: std.json.Value = section_expectation(base.clone(), .Null, j("{}"))
+    assert jtext(fld(e1, "expect")) == "lift" && jtext(fld(e1, "source")) == "role"
+    let e2: std.json.Value = section_expectation(base.clone(), .Null, j("{\"intents\":{\"5\":\"sustain\"}}"))
+    assert jtext(fld(e2, "expect")) == "none" && jtext(fld(e2, "source")) == "intent"
+    let e3: std.json.Value = section_expectation(base.clone(), .Null, j("{\"intents\":{\"5\":\"breakdown\"}}"))
+    assert jtext(fld(e3, "expect")) == "setup" && jtext(fld(e3, "source")) == "intent"
+    let e4: std.json.Value = section_expectation(base.clone(), .Null, j("{\"noLiftBars\":[5]}"))
+    assert jtext(fld(e4, "expect")) == "none" && jtext(fld(e4, "source")) == "expectLift"
+    let intro: std.json.Value = j("{\"fromMs\":0,\"toMs\":2000,\"role\":\"intro\",\"lufs\":-20,\"centroidHz\":220,\"fromBar\":5}")
+    let e5: std.json.Value = section_expectation(intro.clone(), .Null, j("{\"noLiftBars\":[5]}"))
+    assert jtext(fld(e5, "expect")) == "setup" && jtext(fld(e5, "source")) == "expectLift"
+    let e6: std.json.Value = section_expectation(intro.clone(), .Null, j("{}"))
+    assert jtext(fld(e6, "expect")) == "setup" && jtext(fld(e6, "source")) == "role"
+    let up: std.json.Value = j("{\"role\":\"verse\",\"energyTarget\":0.9,\"fromBar\":5}")
+    let prev_down: std.json.Value = j("{\"role\":\"verse\",\"energyTarget\":0.4,\"fromBar\":1}")
+    let e7: std.json.Value = section_expectation(up.clone(), prev_down.clone(), j("{}"))
+    assert jtext(fld(e7, "expect")) == "lift" && jtext(fld(e7, "source")) == "energyTarget"
+    let down: std.json.Value = j("{\"role\":\"verse\",\"energyTarget\":0.2,\"fromBar\":5}")
+    let e8: std.json.Value = section_expectation(down, prev_down.clone(), j("{}"))
+    assert jtext(fld(e8, "expect")) == "setup" && jtext(fld(e8, "source")) == "energyTarget"
+    let custom: std.json.Value = j("{\"role\":\"hook\",\"fromBar\":5}")
+    let e9: std.json.Value = section_expectation(custom.clone(), .Null, j("{}"))
+    assert jtext(fld(e9, "expect")) == "none" && jtext(fld(e9, "source")) == "default"
+    let e10: std.json.Value = section_expectation(custom, .Null, j("{\"liftBars\":[5]}"))
+    assert jtext(fld(e10, "expect")) == "lift" && jtext(fld(e10, "source")) == "expectLift"
+    assert err_text(parse_section_bars(j("[0,5]"), 8)).starts_with("sectionBars must start at 1")
+    assert err_text(parse_section_bars(j("[1,1]"), 8)).starts_with("sectionBars must start at 1")
+    assert err_text(parse_section_bars(j("[{\"bar\":1,\"role\":\"Bad Role\"}]"), 8)).starts_with("sectionBars role must match")
+    assert ok(parse_section_bars(j("[1,{\"bar\":5,\"role\":\"hook\"}]"), 8)).encode() == "[{\"bar\":1},{\"bar\":5,\"role\":\"hook\"}]"
+    let score_q: std.json.Value = j("{\"sections\":[{\"role\":\"verse\",\"startBar\":1},{\"role\":\"breakdown\",\"startBar\":5,\"expectLift\":true},{\"role\":\"verse\",\"startBar\":9,\"energyTarget\":0.2},{\"role\":\"verse\",\"startBar\":13,\"energyTarget\":0.8}]}")
+    assert !is_quiet_section(score_q.clone(), 5, .None)
+    assert is_quiet_section(score_q.clone(), 9, .None) == false
+    assert is_quiet_section(score_q.clone(), 13, .None) == false
+    let quiet_q: std.json.Value = j("{\"sections\":[{\"role\":\"verse\",\"startBar\":1},{\"role\":\"intro\",\"startBar\":5},{\"role\":\"verse\",\"startBar\":9,\"energyTarget\":0.2},{\"role\":\"verse\",\"startBar\":13,\"energyTarget\":0.8}]}")
+    assert is_quiet_section(quiet_q.clone(), 5, .None)
+    assert !is_quiet_section(quiet_q, 9, .None)
+}
+
+priv fn synth_score() -> std.json.Value {
+    j("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+}
+
+
+
+priv fn dev_score(devices: std.json.Value, chains: std.json.Value) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("version", std.json.Value.from_i64(1))
+    o.push("bpm", std.json.Value.from_i64(120))
+    let pats: std.json.Value = j("[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":5,\"duration\":240,\"pitch\":60,\"velocity\":100}]}]")
+    o.push("patterns", pats)
+    let tracks: std.json.Value = j("[{\"id\":\"lead\",\"name\":\"Lead\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]")
+    o.push("tracks", tracks)
+    o.push("devices", devices)
+    o.push("chains", chains)
+    o.finish()
+}
+
+priv fn sig_status(score: std.json.Value, args: std.json.Value) -> str needs { std.test.Asserts } {
+    let out: std.json.Value = ok(critique(score, args))
+    let c: std.json.Value = list_at(out, 7)
+    "${jtext(fld(c.clone(), "id"))}:${jtext(fld(c, "status"))}"
+}
+
+test "native-critique-signature-sound-rules" {
+    let custom: std.json.Value = dev_score(
+        j("[{\"id\":\"d\",\"type\":\"dsl\",\"params\":{},\"source\":\"function voice(v,p,s,d){return 0.25*v.gate}\"}]"),
+        j("[{\"id\":\"c\",\"owner\":\"lead\",\"order\":[\"d\"]}]"))
+    assert sig_status(custom.clone(), .Null) == "signatureSound:pass"
+    let custom_ev: std.json.Value = list_at(ok(critique(custom, .Null)), 7)
+    assert jtext(fld(custom_ev, "evidence")).contains("dsl custom instrument source")
+
+    let stock: std.json.Value = dev_score(
+        j("[{\"id\":\"d\",\"type\":\"stock.filter\",\"params\":{\"cutoffHz\":1000}}]"),
+        j("[{\"id\":\"c\",\"owner\":\"lead\",\"order\":[\"d\"]}]"))
+    assert sig_status(stock.clone(), .Null) == "signatureSound:fail"
+    let tweaked: std.json.Value = dev_score(
+        j("[{\"id\":\"d\",\"type\":\"stock.filter\",\"params\":{\"cutoffHz\":200,\"q\":0.7,\"driveDb\":3}}]"),
+        j("[{\"id\":\"c\",\"owner\":\"lead\",\"order\":[\"d\"]}]"))
+    assert sig_status(tweaked.clone(), .Null) == "signatureSound:warn"
+    assert jtext(fld(list_at(ok(critique(tweaked, .Null)), 7), "evidence")).contains("cutoffHz=200")
+
+    let plugin_state: std.json.Value = dev_score(
+        j("[{\"id\":\"d\",\"type\":\"plugin\",\"plugin\":\"clap:x\",\"state\":\"abc\",\"params\":{}}]"),
+        j("[{\"id\":\"c\",\"owner\":\"lead\",\"order\":[\"d\"]}]"))
+    assert sig_status(plugin_state, .Null) == "signatureSound:pass"
+    let plugin_unknown: std.json.Value = dev_score(
+        j("[{\"id\":\"d\",\"type\":\"plugin\",\"plugin\":\"clap:x\",\"params\":{\"cutoff\":800}}]"),
+        j("[{\"id\":\"c\",\"owner\":\"lead\",\"order\":[\"d\"]}]"))
+    assert sig_status(plugin_unknown.clone(), .Null) == "signatureSound:unknown"
+    assert jtext(fld(list_at(ok(critique(plugin_unknown.clone(), j("{\"pluginDefaults\":{\"clap:x\":{\"cutoff\":5000}}}"))), 7), "status")) == "pass"
+    assert jtext(fld(list_at(ok(critique(plugin_unknown.clone(), j("{\"pluginDefaults\":{\"clap:x\":{\"cutoff\":800}}}"))), 7), "status")) == "fail"
+
+    let sampler: std.json.Value = dev_score(
+        j("[{\"id\":\"d\",\"type\":\"stock.sampler\",\"asset\":\"asset-hash\",\"params\":{}}]"),
+        j("[{\"id\":\"c\",\"owner\":\"lead\",\"order\":[\"d\"]}]"))
+    assert sig_status(sampler, .Null) == "signatureSound:pass"
+    let ms_gen: std.json.Value = dev_score(
+        j("[{\"id\":\"d\",\"type\":\"stock.multisampler\",\"sfz\":\"<region> sample=gen/key_60_mid.wav pitch_keycenter=60\",\"params\":{}}]"),
+        j("[{\"id\":\"c\",\"owner\":\"lead\",\"order\":[\"d\"]}]"))
+    assert sig_status(ms_gen, .Null) == "signatureSound:fail"
+    let ms_custom: std.json.Value = dev_score(
+        j("[{\"id\":\"d\",\"type\":\"stock.multisampler\",\"sfz\":\"<region> sample=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.wav\",\"params\":{}}]"),
+        j("[{\"id\":\"c\",\"owner\":\"lead\",\"order\":[\"d\"]}]"))
+    assert sig_status(ms_custom, .Null) == "signatureSound:pass"
+    let inert: std.json.Value = dev_score(
+        j("[{\"id\":\"d\",\"type\":\"dsl\",\"params\":{},\"source\":\"function voice(v,p,s,d){return 0.25*v.gate}\"}]"),
+        j("[{\"id\":\"c\",\"owner\":\"other\",\"order\":[\"d\"]}]"))
+    assert sig_status(inert, .Null) == "signatureSound:fail"
+    let no_dev: std.json.Value = dev_score(j("[]"), j("[]"))
+    assert sig_status(no_dev, .Null) == "signatureSound:fail"
+
+    let rhodes: str = catalog.patch_source("rhodes_tine") ?? ""
+    let src_obj: std.json.ObjectBuilder = std.json.object()
+    src_obj.push("id", .Str { value: "d" })
+    src_obj.push("type", .Str { value: "dsl" })
+    src_obj.push("params", j("{}"))
+    src_obj.push("source", .Str { value: rhodes.clone() })
+    let lib_defaults: std.json.Value = dev_score(.List { items: { let b: buf<std.json.Value> = std.buf.new<std.json.Value>(); b.push(src_obj.finish()); b } }, j("[{\"id\":\"c\",\"owner\":\"lead\",\"order\":[\"d\"]}]"))
+    let ld_ev: std.json.Value = list_at(ok(critique(lib_defaults.clone(), j("{\"defaults\":{}}"))), 7)
+    assert jtext(fld(ld_ev, "evidence")).contains("rhodes_tine at defaults")
+}
+
+priv fn make_wave(rate: u64, secs: f64, amp: Vec<f64>, wide: Vec<f64>, shapes: Vec<i64>) -> Vec<Vec<f32>> {
+    let n: u64 = rate * (secs / amp.len().to_f64()).to_u64()
+    let left: Vec<f32> = Vec.with_capacity(n * amp.len())
+    let right: Vec<f32> = Vec.with_capacity(n * amp.len())
+    for k in 0..amp.len() {
+        for i in 0..n {
+            let t: f64 = i.to_f64() / n.to_f64()
+            let shape: i64 = if k < shapes.len() { shapes[k] } else { 0 }
+            let env: f64 = if shape == 1 { 0.5 + 0.5 * t } else if shape == 2 { (1.0 - t) * (1.0 - t) * (1.0 - t) } else { 1.0 }
+            let a: f64 = amp[k] * env
+            let w: f64 = wide[k]
+            let x: f64 = a * std.f64.sin(2.0 * std.f64.PI * 220.0 * i.to_f64() / rate.to_f64())
+            let y: f64 = w * std.f64.sin(2.0 * std.f64.PI * 1700.0 * i.to_f64() / rate.to_f64())
+            left.push((x + y).to_f32())
+            right.push((x - y).to_f32())
+        }
+    }
+    let out: Vec<Vec<f32>> = Vec.new()
+    out.push(left)
+    out.push(right)
+    out
+}
+
+priv fn sections_json(roles: Vec<str>, lufs: Vec<f64>, cents: Vec<f64>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..roles.len() {
+        let o: std.json.ObjectBuilder = std.json.object()
+        o.push("fromMs", std.json.Value.from_i64(i.to_i64() * 2000))
+        o.push("toMs", std.json.Value.from_i64((i.to_i64() + 1) * 2000))
+        o.push("role", .Str { value: roles[i].clone() })
+        o.push("lufs", std.json.Value.from_f64(lufs[i]))
+        o.push("centroidHz", std.json.Value.from_f64(cents[i]))
+        o.push("fromBar", std.json.Value.from_i64(i.to_i64() * 4 + 1))
+        b.push(o.finish())
+    }
+    .List { items: b }
+}
+
+test "native-section-role-checks" {
+    let roles: Vec<str> = Vec.new()
+    roles.push("intro"); roles.push("verse"); roles.push("prechorus"); roles.push("chorus"); roles.push("outro")
+    let lufs: Vec<f64> = Vec.new()
+    lufs.push(-40.0); lufs.push(-20.0); lufs.push(-17.0); lufs.push(-10.0); lufs.push(-25.0)
+    let cents: Vec<f64> = Vec.new()
+    cents.push(400.0); cents.push(500.0); cents.push(600.0); cents.push(900.0); cents.push(500.0)
+    let amps: Vec<f64> = Vec.new()
+    amps.push(0.02); amps.push(0.2); amps.push(0.4); amps.push(0.5); amps.push(0.3)
+    let wides: Vec<f64> = Vec.new()
+    wides.push(0.0); wides.push(0.0); wides.push(0.0); wides.push(0.5); wides.push(0.0)
+    let shapes: Vec<i64> = Vec.new()
+    shapes.push(0); shapes.push(0); shapes.push(1); shapes.push(0); shapes.push(2)
+    let chans: Vec<Vec<f32>> = make_wave(8000u64, 10.0, amps.clone(), wides.clone(), shapes.clone())
+    let secs: std.json.Value = sections_json(roles.clone(), lufs.clone(), cents.clone())
+    let checks: std.json.Value = ok(critique_section_roles(chans.clone(), 8000.0, secs.clone(), j("{}")))
+    assert checks.len() == 4
+    assert check_status(checks.clone(), "section-intro-1") == "pass"
+    assert jtext(fld(list_at(checks.clone(), 0), "evidence")).contains("low energy not penalized")
+    assert check_status(checks.clone(), "section-prechorus-9") == "pass"
+    assert check_status(checks.clone(), "section-chorus-13") == "pass"
+    assert jtext(fld(list_at(checks.clone(), 2), "evidence")).contains("lift:")
+    assert check_status(checks.clone(), "section-outro-17") == "pass"
+    assert jtext(fld(jget(list_at(checks.clone(), 3), "context"), "exit")) == "decays to near silence"
+    assert check_status(checks.clone(), "section-verse-5") == ""
+
+    let flat_amps: Vec<f64> = Vec.new()
+    for i in 0..5 { flat_amps.push(0.2) }
+    let flat_wide: Vec<f64> = Vec.new()
+    for i in 0..5 { flat_wide.push(0.0) }
+    let flat_lufs: Vec<f64> = Vec.new()
+    for i in 0..5 { flat_lufs.push(-20.0) }
+    let flat_c: Vec<f64> = Vec.new()
+    for i in 0..5 { flat_c.push(500.0) }
+    let flat_shapes: Vec<i64> = Vec.new()
+    for i in 0..5 { flat_shapes.push(0) }
+    let flat_ch: Vec<Vec<f32>> = make_wave(8000u64, 10.0, flat_amps.clone(), flat_wide.clone(), flat_shapes.clone())
+    let flat_s: std.json.Value = sections_json(roles.clone(), flat_lufs, flat_c)
+    let flat: std.json.Value = ok(critique_section_roles(flat_ch.clone(), 8000.0, flat_s.clone(), j("{}")))
+    assert check_status(flat.clone(), "section-chorus-13") == "warn"
+    assert check_status(flat.clone(), "section-prechorus-9") == "warn"
+    assert check_status(flat.clone(), "section-intro-1") == "pass"
+    assert check_status(flat.clone(), "section-outro-17") == "pass"
+    let off: std.json.Value = ok(critique_section_roles(flat_ch.clone(), 8000.0, flat_s.clone(), j("{\"noLiftBars\":[13]}")))
+    assert check_status(off.clone(), "section-chorus-13") == "pass"
+    let sus: std.json.Value = ok(critique_section_roles(flat_ch.clone(), 8000.0, flat_s.clone(), j("{\"intents\":{\"13\":\"sustain\"}}")))
+    assert check_status(sus.clone(), "section-chorus-13") == "pass"
+    let red: std.json.Value = ok(critique_section_roles(flat_ch.clone(), 8000.0, flat_s.clone(), j("{\"intents\":{\"13\":\"reduction\"}}")))
+    assert check_status(red, "section-chorus-13") == "pass"
+    let loud_amps: Vec<f64> = Vec.new()
+    for i in 0..5 { loud_amps.push(0.99) }
+    let loud_ch: Vec<Vec<f32>> = make_wave(8000u64, 10.0, loud_amps, flat_wide.clone(), flat_shapes.clone())
+    let loud: std.json.Value = ok(critique_section_roles(loud_ch, 8000.0, flat_s.clone(), j("{}")))
+    assert check_status(loud, "section-outro-17") == "warn"
+}
+
+test "native-findings-score-reference-vocal" {
+    let checks: std.json.Value = j("[{\"id\":\"velocityVariation\",\"status\":\"warn\",\"evidence\":\"flat\",\"suggestion\":\"vary\",\"rules\":[{\"rule\":\"review.dcOffset\",\"status\":\"warn\"}]},{\"id\":\"section-chorus-13\",\"status\":\"fail\",\"evidence\":\"flat chorus\",\"suggestion\":\"lift\",\"context\":{\"expectation\":{\"expect\":\"lift\"}},\"rules\":[{\"rule\":\"section.liftLoudness\",\"status\":\"warn\"}]},{\"id\":\"ok\",\"status\":\"pass\",\"evidence\":\"\",\"suggestion\":\"\"}]")
+    let f: std.json.Value = ok(score_findings(checks))
+    assert f.len() == 2
+    assert jtext(fld(list_at(f.clone(), 0), "id")) == "score-velocityVariation"
+    assert jtext(fld(list_at(f.clone(), 1), "priority")) == "investigate"
+    assert jtext(fld(list_at(f.clone(), 0), "priority")) == "context"
+    let ranked: std.json.Value = ok(rank_findings_value(f))
+    assert jtext(fld(list_at(ranked.clone(), 0), "id")) == "score-section-chorus-13"
+    assert err_text(score_findings(.Null)).starts_with("INVALID_ARGUMENT")
+
+    let refv: std.json.Value = j("{\"tone\":{\"tiltDeltaDbPerOctave\":0.5,\"eqHints\":[{\"shape\":\"bell\",\"fromHz\":900,\"toHz\":1100,\"centerHz\":1000,\"measuredDeltaDb\":6,\"suggestedGainDb\":-4.5}]},\"dynamics\":{\"deltaPlrDb\":-4,\"mixPlrDb\":6,\"refPlrDb\":10,\"mixLufs\":-10,\"refLufs\":-10,\"deltaLraLu\":0},\"stereo\":{\"zones\":[{\"name\":\"sub\",\"loHz\":20,\"hiHz\":120,\"correlation\":0.2,\"refCorrelation\":0.95,\"sideToMidDb\":-8,\"deltaCorrelation\":-0.75,\"deltaSideToMidDb\":0},{\"name\":\"air\",\"loHz\":4000,\"hiHz\":16000,\"correlation\":0.5,\"refCorrelation\":0.5,\"sideToMidDb\":-6,\"deltaCorrelation\":0,\"deltaSideToMidDb\":7}]},\"arc\":{\"mixContrastDb\":10,\"refContrastDb\":6,\"deltaContrastDb\":4,\"envelopeCorrelation\":0.2}}")
+    let rf: std.json.Value = ok(reference_findings(refv))
+    assert rf.len() == 5
+    assert jtext(fld(list_at(rf.clone(), 0), "priority")) == "repair"
+    assert jtext(fld(list_at(rf.clone(), 0), "id")) == "reference-sub-width"
+    assert jtext(fld(list_at(rf.clone(), 1), "id")) == "reference-tone-900-1100"
+    assert jtext(fld(list_at(rf.clone(), 2), "id")) == "reference-plr"
+    assert jtext(fld(list_at(rf.clone(), 2), "priority")) == "investigate"
+    assert jtext(fld(list_at(rf.clone(), 3), "id")) == "reference-width-air"
+    assert jtext(fld(list_at(rf.clone(), 4), "id")) == "reference-arc"
+    let calm: std.json.Value = ok(reference_findings(j("{\"tone\":{\"eqHints\":[]},\"dynamics\":{\"deltaPlrDb\":0},\"stereo\":{\"zones\":[]},\"arc\":{\"deltaContrastDb\":0,\"envelopeCorrelation\":0.9}}")))
+    assert calm.len() == 0
+    assert err_text(reference_findings(.Null)).starts_with("INVALID_ARGUMENT")
+
+    let vocal: std.json.Value = j("{\"pitch\":{\"voicedRatio\":0.9,\"activeFrames\":100,\"driftCentsPerSecond\":1,\"stabilityCents\":3},\"sibilance\":{\"thresholdDb\":-10,\"peakIndexDb\":-5,\"eventCount\":1,\"events\":[{\"atMs\":100,\"peakHz\":7000}],\"suggestion\":{\"device\":\"stock.deesser\"}},\"intelligibility\":null}")
+    let vf: std.json.Value = ok(vocal_findings(vocal.clone()))
+    assert vf.len() == 1
+    assert jtext(fld(list_at(vf.clone(), 0), "id")) == "vocal-sibilance"
+    assert jtext(fld(list_at(vf.clone(), 0), "priority")) == "investigate"
+}
+
+priv fn plain_error(text: str) -> str {
+    if text.starts_with("ERROR: ") { text[7..text.len()].clone() } else { text.clone() }
+}
+
+test "native-critique-matches-recorded-legacy-checks" {
+    provide { std.sys.SystemFs } {
+        let cases = j(std.sys.Fs.read_text("../fixtures/blood/critique.json")?).get("cases")?
+        assert cases.len() == 9
+        let compared: u64 = 0
+        for i in 0..cases.len() {
+            let item = cases.at(i)?
+            let name = jtext(item.get("name")?)
+            let runs = item.get("runs")?
+            for k in 0..runs.len() {
+                let run = runs.at(k)?
+                let args = run.get("args")?
+                if args.get_view("maxRepeats").is_some() { continue }
+                compared += 1
+                match critique(item.get("score")?, args.clone()) {
+                    .Ok(actual) => {
+                        let expected = run.get("checks") ?? .Null
+                        std.test.assert_eq("$name ${args.encode()} count", actual.len(), expected.len())
+                        for n in 0..expected.len() {
+                            std.test.assert_eq("$name ${args.encode()} $n", (actual.at(n)?).encode(), (expected.at(n)?).encode())
+                        }
+                    },
+                    .Err(reason) => std.test.assert_eq("$name ${args.encode()} error", plain_error(reason), plain_error(jtext(run.get("error") ?? .Null))),
+                }
+            }
+        }
+        assert compared == 36
+    }
+}
+
+test "native-critique-repeat-limit-option" {
+    let score: std.json.Value = j("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":20,\"transpose\":0}]}]}")
+    assert check_status(ok(critique(score.clone(), .Null)), "repetition") == "fail"
+    assert check_status(ok(critique(score.clone(), j("{\"maxRepeats\":20}"))), "repetition") == "pass"
+    assert err_text(critique(score, j("{\"maxRepeats\":0}"))).starts_with("INVALID_ARGUMENT: maxRepeats")
+}
+
+priv fn kept_score(source: str, gain: u64) -> std.json.Value {
+    std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":1920,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":4,\"transpose\":0}]}],\"devices\":[{\"id\":\"d\",\"type\":\"dsl\",\"source\":${std.json.encode(source)},\"params\":{\"gain\":$gain}}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"d\"]}]}") ?? .Null
+}
+
+priv fn checks_text(result: Result<std.json.Value, str>) -> str {
+    match result {
+        .Ok(checks) => std.json.encode(checks),
+        .Err(why) => "refused $why",
+    }
+}
+
+test "native-critique-with-kept-instruments-matches-a-fresh-critique" {
+    let kept = rules.Kept.new()
+    let most = 0u64
+    for i in 0..150u64 {
+        let k = (i * 37) % 71
+        let source = if k % 9 == 0 { "function voice(v" } else if k % 5 == 0 { "const params = { gain: { default: $k, min: 0, max: 99 } }\nfunction process(l, r, p, s, d, ctx) { return [l * p.gain, r] }" } else { "const params = { gain: { default: $k, min: 0, max: 99 } }\nfunction voice(v, p, s, d, t) { return p.gain * v.vel }" }
+        let score = kept_score(source, i % 4)
+        assert checks_text(rules.critique_kept(score, .Null, mut kept)) == checks_text(rules.critique(score, .Null))
+        most = std.num.max<u64>(most, rules.Kept.len(kept))
+    }
+    assert most > 1 && most <= 64
+}

@@ -1,0 +1,111 @@
+namespace cataloghost
+
+pub fn handles(name: str) -> bool {
+    name == "engine" || name == "capabilities" || name == "lab" || name == "packages" || name == "install"
+}
+
+pub fn registry() -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env } {
+    let path = std.sys.Env.var("SOUNDLOOP_REGISTRY") ?? ""
+    if path.is_empty() { return .Ok(std.json.object().finish()) }
+    let data = try { std.sys.Fs.read_regular_bounded_nofollow(path, 8_388_608)? } catch {
+        std.sys.IoError { .. } => return .Err("INVALID_REGISTRY: Cannot read registry"),
+    }
+    let value = std.json.Value.parse_bytes(data.view_of()) ?? .Null
+    if !value.is_object() { return .Err("INVALID_REGISTRY: registry must be a JSON object") }
+    .Ok(value)
+}
+
+priv fn field(value: std.json.Value, key: str) -> str {
+    (value.get(key) ?? .Null).as_str() ?? ""
+}
+
+pub fn block_stats(blocks: cache.BlockCache) -> std.json.Value {
+    let counters = blocks.stats()
+    let out = std.json.object()
+    out.push("lifetime", .Str { value: "host" })
+    out.push("budget", std.json.Value.from_u64(blocks.budget().to_u64()))
+    out.push("blockHits", std.json.Value.from_u64(counters.block_hits))
+    out.push("blockMisses", std.json.Value.from_u64(counters.block_misses))
+    out.push("stateRestores", std.json.Value.from_u64(counters.state_restores))
+    out.push("stateFallbacks", std.json.Value.from_u64(counters.state_fallbacks))
+    out.push("unsupported", std.json.Value.from_u64(counters.unsupported))
+    out.push("bypasses", std.json.Value.from_u64(counters.bypasses))
+    out.push("evictions", std.json.Value.from_u64(counters.evictions))
+    out.push("hitFrames", std.json.Value.from_u64(counters.hit_frames))
+    out.push("residentBytes", std.json.Value.from_u64(counters.resident_bytes))
+    out.push("cachedBlocks", std.json.Value.from_u64(counters.cached_blocks))
+    out.push("cachedStates", std.json.Value.from_u64(counters.cached_states))
+    out.finish()
+}
+
+priv fn available(directory: str, hash: str) -> bool needs { std.sys.Fs } {
+    if !paths.valid_digest(hash) { return false }
+    let assets = std.path.join(directory, "assets")
+    try {
+        if !(std.sys.Fs.lstat(assets)?.kind is std.sys.FileKind.Dir) { return false }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(assets, hash), 134_217_728)?
+        identity.digest(data.view_of()) == hash
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn project(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    if args.get_view("session").is_none() {
+        if args.get_view("revision").is_some() { return .Err("revision requires a session") }
+        return .Ok(.Null)
+    }
+    let id = field(args, "session")
+    let head = store.head(home, id)?
+    let revision = (args.get("revision") ?? .Null).as_str() ?? head
+    if !paths.valid_digest(revision) { return .Err("BAD_REVISION: revision ${revision} is not a digest") }
+    let score = store.read(home, id, revision)?
+    let directory = paths.session_dir(std.path.join(home, "sessions"), id)?
+    let mappings: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let assets = score.get("assets") ?? .Null
+    if assets.is_array() {
+        for i in 0..assets.len() {
+            let asset = assets.at(i) ?? .Null
+            if field(asset.get("meta") ?? .Null, "role") != "sfz" { continue }
+            let hash = field(asset, "hash")
+            let mapping = std.json.object()
+            mapping.push("id", .Str { value: field(asset, "id") })
+            mapping.push("hash", .Str { value: hash.clone() })
+            mapping.push("available", .Bool { value: available(directory, hash) })
+            mappings.push(mapping.finish())
+        }
+    }
+    let out = std.json.object()
+    out.push("session", .Str { value: id })
+    out.push("revision", .Str { value: revision })
+    out.push("score", score)
+    out.push("mappings", .List { items: mappings })
+    .Ok(out.finish())
+}
+
+pub fn call(home: str, name: str, args: std.json.Value, plugins: std.json.Value, blocks: cache.BlockCache) -> Result<std.json.Value, str> needs { std.sys.Env, std.sys.Fs } {
+    if name == "engine" {
+        let result = std.json.object()
+        for tool in ["apply", "scan", "app"] {
+            let available = std.sys.which("uapmd-$tool", .BinaryOnly).is_some()
+            result.push(tool, .Bool { value: available })
+        }
+        return .Ok(result.finish())
+    }
+    if name == "lab" {
+        let availability = std.json.object()
+        availability.push("plugins", plugins)
+        availability.push("blockCache", block_stats(blocks))
+        return .Ok(discovery.lab(availability.finish()))
+    }
+    if name == "packages" { return samplesets.search(registry()?, field(args, "query")) }
+    if name == "install" {
+        return samplesets.install(home, registry()?, field(args, "id"), (args.get("version") ?? .Null).as_str())
+    }
+    if name == "capabilities" {
+        let context = project(home, args)?
+        let entries = samplesets.search(registry()?, "")?
+        return discovery.capabilities(args, context, plugins, entries, samplesets.installed(home)?)
+    }
+    .Err("UNKNOWN_COMMAND: Unknown command $name")
+}

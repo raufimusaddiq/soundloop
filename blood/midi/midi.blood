@@ -1,0 +1,916 @@
+namespace midi;
+
+pub const PPQ: u64 = 960
+pub const CONTROL_STEP: u64 = 60
+pub const MIDI_LINEAR_TEMPO_STEPS: u64 = 128
+pub const MIDI_MAX_TEMPO_EVENTS: u64 = 8192
+priv const MIDI_MAX_TRACKS: u64 = 16
+priv const MAX_TICK: u64 = 0x0fff_ffff
+
+@derive(Copy)
+priv struct TempoSeg {
+    at_tick: u64,
+    bpm: f64,
+    linear: bool,
+}
+
+@derive(Copy)
+priv struct MeterSeg {
+    at_tick: u64,
+    numerator: u64,
+    denominator: u64,
+}
+
+@derive(Copy)
+priv struct MeterRun {
+    at_tick: u64,
+    numerator: u64,
+    denominator: u64,
+    ticks_per_bar: u64,
+    start_bar: u64,
+}
+
+@derive(Copy)
+priv struct ExprBend {
+    offset: u64,
+    semitones: f64,
+}
+
+@derive(Copy)
+priv struct ExprVal {
+    offset: u64,
+    value: f64,
+}
+
+priv struct NoteExpr {
+    bend: Vec<ExprBend>,
+    pressure: Vec<ExprVal>,
+    brightness: Vec<ExprVal>,
+}
+
+priv struct ExpNote {
+    at: u64,
+    duration: u64,
+    pitch: u64,
+    velocity: u64,
+    detune_cents: f64,
+    has_bend_cents: bool,
+    is_ramp: bool,
+    expr: NoteExpr,
+}
+
+priv struct ExpTrack {
+    id: str,
+    name: str,
+    notes: Vec<ExpNote>,
+    allow_overlap: bool,
+}
+
+@derive(Copy)
+priv struct LanePoint {
+    tick: u64,
+    value: f64,
+}
+
+priv struct Lane {
+    target_kind: str,
+    target_id: str,
+    parameter: str,
+    unit: str,
+    curve: str,
+    points: Vec<LanePoint>,
+}
+
+@derive(Copy)
+priv struct RawEvent {
+    tick: u64,
+    status: u8,
+    a: u8,
+    b: u8,
+}
+
+priv struct CondEvent {
+    tick: u64,
+    order: u8,
+    bytes: Vec<u8>,
+}
+
+@derive(Copy)
+priv struct TempoEvent {
+    tick: u64,
+    us_per_quarter: u64,
+}
+
+priv fn get_opt(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn req_value(v: std.json.Value, key: str, label: str) -> Result<std.json.Value, str> {
+    match get_opt(v, key) {
+        .Some(x) => .Ok(x),
+        .None => .Err("Missing ${label}.${key}"),
+    }
+}
+
+priv fn req_str(v: std.json.Value, key: str, label: str) -> Result<str, str> {
+    let x = req_value(v, key, label)?
+    match x.as_str() {
+        .Some(s) => .Ok(s),
+        .None => .Err("${label}.${key} must be a string"),
+    }
+}
+
+priv fn req_f64(v: std.json.Value, key: str, label: str) -> Result<f64, str> {
+    let x = req_value(v, key, label)?
+    match x.as_f64() {
+        .Some(n) => .Ok(n),
+        .None => .Err("${label}.${key} must be a finite number"),
+    }
+}
+
+priv fn json_integer(v: std.json.Value, min: u64, max: u64) -> Option<u64> {
+    match v.as_f64() {
+        .Some(f) => {
+            if std.f64.trunc(f) != f { return .None }
+            if f < min.to_f64() || f > max.to_f64() { return .None }
+            .Some(f.to_u64())
+        },
+        .None => .None,
+    }
+}
+
+priv fn get_int(v: std.json.Value, key: str, min: u64, max: u64, label: str) -> Result<u64, str> {
+    match get_opt(v, key) {
+        .Some(x) => match json_integer(x, min, max) {
+            .Some(n) => .Ok(n),
+            .None => .Err("${label} must be an integer in ${min}..${max}"),
+        },
+        .None => .Err("${label} must be an integer in ${min}..${max}"),
+    }
+}
+
+priv fn json_f64_in(v: std.json.Value, key: str, min: f64, max: f64, label: str) -> Result<f64, str> {
+    let n = req_f64(v, key, label)?
+    if n < min || n > max { return .Err("${label}.${key} must be a number in ${min}..${max}") }
+    .Ok(n)
+}
+
+priv fn json_truthy(v: std.json.Value) -> bool {
+    if v.is_null() { return false }
+    if v.as_bool() is .Some(b) { return b }
+    if v.as_f64() is .Some(n) { return n != 0.0 }
+    if v.is_str() {
+        return match v.as_str_view() {
+            .Some(s) => s.len() > 0,
+            .None => false,
+        }
+    }
+    true
+}
+
+priv fn value_is_ramp(v: std.json.Value) -> bool {
+    v.get_view("from").is_some() || v.get_view("to").is_some() || v.get_view("ticks").is_some()
+}
+
+priv fn as_array(v: std.json.Value, label: str) -> Result<Vec<std.json.Value>, str> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(items[i].clone())
+            }
+            .Ok(out)
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => .Err("Expected ${label} array"),
+    }
+}
+
+priv fn as_object_field_list(v: std.json.Value, key: str, label: str) -> Result<Vec<std.json.Value>, str> {
+    let x = req_value(v, key, label)?
+    as_array(x, "${label}.${key}")
+}
+
+priv fn parse_curve_values(expr: std.json.Value, key: str, duration: u64) -> Result<Vec<ExprVal>, str> {
+    let out: Vec<ExprVal> = []
+    match get_opt(expr, key) {
+        .Some(raw) => {
+            if raw.is_null() { return .Ok(out) }
+            let arr = as_array(raw, "expression.${key}")?
+            if arr.len() > 256 { return .Err("expression.${key} must be an array of at most 256 points") }
+            let last: i64 = -1
+            for i in 0..arr.len() {
+                let pt = arr[i]
+                let off = get_int(pt, "offsetTick", 0, duration, "expression.${key} offsetTick")?
+                if off.to_i64() <= last { return .Err("expression.${key} offsetTick must increase") }
+                last = off.to_i64()
+                let min: f64 = if key == "bend" { -48.0 } else { 0.0 }
+                let max: f64 = if key == "bend" { 48.0 } else { 1.0 }
+                let field: str = if key == "bend" { "semitones" } else { "value" }
+                let val = json_f64_in(pt, field, min, max, "expression.${key}")?
+                out.push(ExprVal { offset: off, value: val })
+            }
+            .Ok(out)
+        },
+        .None => .Ok(out),
+    }
+}
+
+priv fn parse_bends(expr: std.json.Value, duration: u64) -> Result<Vec<ExprBend>, str> {
+    let out: Vec<ExprBend> = []
+    match get_opt(expr, "bend") {
+        .Some(raw) => {
+            if raw.is_null() { return .Ok(out) }
+            let arr = as_array(raw, "expression.bend")?
+            if arr.len() > 256 { return .Err("expression.bend must be an array of at most 256 points") }
+            let last: i64 = -1
+            for i in 0..arr.len() {
+                let pt = arr[i]
+                let off = get_int(pt, "offsetTick", 0, duration, "expression.bend offsetTick")?
+                if off.to_i64() <= last { return .Err("expression.bend offsetTick must increase") }
+                last = off.to_i64()
+                let val = json_f64_in(pt, "semitones", -48.0, 48.0, "expression.bend")?
+                out.push(ExprBend { offset: off, semitones: val })
+            }
+            .Ok(out)
+        },
+        .None => .Ok(out),
+    }
+}
+
+priv fn parse_note(v: std.json.Value, index: u64) -> Result<ExpNote, str> {
+    let label = "note ${index}"
+    let at = get_int(v, "at", 0, MAX_TICK, "${label} at")?
+    let duration = get_int(v, "duration", 1, MAX_TICK, "${label} duration")?
+    let pitch = get_int(v, "pitch", 0, 127, "${label} pitch")?
+    let velocity = get_int(v, "velocity", 1, 127, "${label} velocity")?
+    let detune: f64 = 0.0
+    match get_opt(v, "detuneCents") {
+        .Some(dv) => {
+            if !dv.is_null() {
+                detune = match dv.as_f64() {
+                    .Some(n) => n,
+                    .None => return .Err("${label} detuneCents must be a number"),
+                }
+                if detune < -1200.0 || detune > 1200.0 {
+                    return .Err("${label} detuneCents must be a number in -1200..1200")
+                }
+            }
+        },
+        .None => (),
+    }
+    let has_bend_cents = false
+    match get_opt(v, "bendCents") {
+        .Some(bc) => { has_bend_cents = json_truthy(bc) },
+        .None => (),
+    }
+    let is_ramp = false
+    let empty_expr = NoteExpr { bend: [], pressure: [], brightness: [] }
+    let expr = empty_expr
+    match get_opt(v, "expression") {
+        .Some(ev) => {
+            if !ev.is_null() {
+                if value_is_ramp(ev) {
+                    is_ramp = true
+                } else {
+                    expr = NoteExpr {
+                        bend: parse_bends(ev, duration)?,
+                        pressure: parse_curve_values(ev, "pressure", duration)?,
+                        brightness: parse_curve_values(ev, "brightness", duration)?,
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    .Ok(ExpNote {
+        at,
+        duration,
+        pitch,
+        velocity,
+        detune_cents: detune,
+        has_bend_cents,
+        is_ramp,
+        expr,
+    })
+}
+
+priv fn parse_tracks(expanded: std.json.Value) -> Result<Vec<ExpTrack>, str> {
+    let items = as_array(expanded, "expanded tracks")?
+    if items.len() > MIDI_MAX_TRACKS {
+        return .Err("MIDI_TRACK_LIMIT: MIDI export supports at most ${MIDI_MAX_TRACKS} tracks (one channel each); the score has ${items.len()}")
+    }
+    let tracks: Vec<ExpTrack> = []
+    for i in 0..items.len() {
+        let row = items[i]
+        let id = req_str(row, "id", "track ${i}")?
+        let name = req_str(row, "name", "track ${i}")?
+        let allow_overlap = match get_opt(row, "allowOverlap") {
+            .Some(v) => {
+                match v.as_bool() {
+                    .Some(b) => b,
+                    .None => return .Err("track ${i} allowOverlap must be a boolean"),
+                }
+            },
+            .None => false,
+        }
+        let note_rows = as_object_field_list(row, "notes", "track ${i}")?
+        let notes: Vec<ExpNote> = []
+        for j in 0..note_rows.len() {
+            notes.push(parse_note(note_rows[j], j)?)
+        }
+        tracks.push(ExpTrack { id, name, notes, allow_overlap })
+    }
+    .Ok(tracks)
+}
+
+priv fn parse_tempo_segments(score: std.json.Value) -> Result<Vec<TempoSeg>, str> {
+    let bpm = get_int(score, "bpm", 30, 300, "bpm")?
+    let map_rows: Vec<std.json.Value> = match get_opt(score, "tempoMap") {
+        .Some(v) => {
+            if v.is_null() { [] } else { as_array(v, "tempoMap")? }
+        },
+        .None => [],
+    }
+    if map_rows.len() > 1024 {
+        return .Err("tempoMap count must be an integer in 0..1024")
+    }
+    let map: Vec<TempoSeg> = []
+    let last: i64 = -1
+    for i in 0..map_rows.len() {
+        let row = map_rows[i]
+        let at_tick = get_int(row, "atTick", 0, MAX_TICK, "tempoMap atTick")?
+        if at_tick.to_i64() <= last { return .Err("tempoMap atTick must increase") }
+        last = at_tick.to_i64()
+        let point_bpm = get_int(row, "bpm", 30, 300, "tempoMap bpm")?
+        let linear = false
+        match get_opt(row, "curve") {
+            .Some(cv) => {
+                match cv.as_str() {
+                    .Some(s) => {
+                        if s == "linear" { linear = true }
+                        else if s != "step" {
+                            return .Err("tempoMap curve must be \"step\" or \"linear\", got ${std.json.encode(cv)}")
+                        }
+                    },
+                    .None => return .Err("tempoMap curve must be \"step\" or \"linear\", got ${std.json.encode(cv)}"),
+                }
+            },
+            .None => (),
+        }
+        map.push(TempoSeg { at_tick, bpm: point_bpm.to_f64(), linear })
+    }
+    if map.len() == 0 {
+        return .Ok([TempoSeg { at_tick: 0, bpm: bpm.to_f64(), linear: false }])
+    }
+    let out: Vec<TempoSeg> = []
+    if map[0].at_tick > 0 {
+        out.push(TempoSeg { at_tick: 0, bpm: bpm.to_f64(), linear: false })
+    }
+    for i in 0..map.len() {
+        out.push(map[i])
+    }
+    .Ok(out)
+}
+
+priv fn meter_den_power_of_two(d: u64) -> bool {
+    d == 1 || d == 2 || d == 4 || d == 8 || d == 16 || d == 32
+}
+
+priv fn meter_ticks_per_bar(numerator: u64, denominator: u64) -> f64 {
+    (numerator.to_f64() * 4.0 * 960.0) / denominator.to_f64()
+}
+
+priv fn meter_off_grid(index: u64, at_tick: u64, prev: MeterRun, whole: u64) -> str {
+    let before = prev.at_tick + whole * prev.ticks_per_bar
+    let after = before + prev.ticks_per_bar
+    let bar_before = prev.start_bar + whole
+    let bar_after = bar_before + 1
+    let duplicate = index > 0 && before == prev.at_tick
+    let nearest_after = after <= MAX_TICK && (duplicate || after - at_tick <= at_tick - before)
+    let nearest = if nearest_after { after } else { before }
+    let nearest_bar = if nearest_after { bar_after } else { bar_before }
+    let where_text: str = if prev.at_tick == 0 && index == 0 {
+        "the default 4/4 before the first point"
+    } else {
+        "the ${prev.numerator}/${prev.denominator} section that starts at tick ${prev.at_tick}"
+    }
+    let neighbour = if nearest_after { before } else { after }
+    "meterMap[${index}] atTick ${at_tick} is mid-bar: bar ${bar_before} of ${where_text} spans ticks ${before}..${after} (${prev.ticks_per_bar} ticks per bar). A meter change must start on a bar line; nearest valid atTick is ${nearest} (start of bar ${nearest_bar}); the neighbouring bar line is ${neighbour}"
+}
+
+priv fn build_meter_runs(map_rows: Vec<std.json.Value>) -> Result<Vec<MeterRun>, str> {
+    if map_rows.len() > 1024 {
+        return .Err("meterMap count must be an integer in 0..1024")
+    }
+    if map_rows.len() == 0 {
+        return .Ok([MeterRun { at_tick: 0, numerator: 4, denominator: 4, ticks_per_bar: 3840, start_bar: 1 }])
+    }
+    let first_at = get_int(map_rows[0], "atTick", 0, MAX_TICK, "meterMap atTick")?
+    let implicit = first_at > 0
+    let points: Vec<std.json.Value> = []
+    if implicit {
+        let o = std.json.object()
+        o.push("atTick", std.json.Value.from_u64(0))
+        o.push("numerator", std.json.Value.from_u64(4))
+        o.push("denominator", std.json.Value.from_u64(4))
+        points.push(o.finish())
+    }
+    for i in 0..map_rows.len() { points.push(map_rows[i].clone()) }
+    let lead: u64 = if implicit { 1 } else { 0 }
+    let runs: Vec<MeterRun> = []
+    let prev_index: i64 = -1
+    for i in 0..points.len() {
+        let p = points[i]
+        let at_tick = get_int(p, "atTick", 0, MAX_TICK, "meterMap atTick")?
+        let numerator = get_int(p, "numerator", 1, 32, "meterMap numerator")?
+        let denominator = get_int(p, "denominator", 1, 32, "meterMap denominator")?
+        if !meter_den_power_of_two(denominator) {
+            return .Err("meterMap denominator must be a power of two, got ${denominator}")
+        }
+        let tpb_f = meter_ticks_per_bar(numerator, denominator)
+        if std.f64.trunc(tpb_f) != tpb_f {
+            return .Err("meterMap bar length must be a whole number of ticks")
+        }
+        let ticks_per_bar = tpb_f.to_u64()
+        let start_bar: u64 = 1
+        if prev_index >= 0 {
+            let prev = runs[prev_index.to_u64()]
+            if at_tick <= prev.at_tick {
+                return .Err("meterMap atTick must increase")
+            }
+            let span = at_tick - prev.at_tick
+            let whole = span / prev.ticks_per_bar
+            if span % prev.ticks_per_bar != 0 {
+                let index = i - lead
+                return .Err("METER_NOT_ON_BAR_LINE: ${meter_off_grid(index, at_tick, prev, whole)}")
+            }
+            start_bar = prev.start_bar + whole
+        }
+        runs.push(MeterRun { at_tick, numerator, denominator, ticks_per_bar, start_bar })
+        prev_index = i.to_i64()
+    }
+    .Ok(runs)
+}
+
+priv fn build_meter_segments(score: std.json.Value) -> Result<Vec<MeterSeg>, str> {
+    let rows: Vec<std.json.Value> = match get_opt(score, "meterMap") {
+        .Some(v) => {
+            if v.is_null() { [] } else { as_array(v, "meterMap")? }
+        },
+        .None => [],
+    }
+    let runs = build_meter_runs(rows)?
+    let out: Vec<MeterSeg> = []
+    for i in 0..runs.len() {
+        let r = runs[i]
+        out.push(MeterSeg { at_tick: r.at_tick, numerator: r.numerator, denominator: r.denominator })
+    }
+    .Ok(out)
+}
+
+priv fn parse_lanes(score: std.json.Value) -> Result<Vec<Lane>, str> {
+    let rows: Vec<std.json.Value> = match get_opt(score, "automation") {
+        .Some(v) => {
+            if v.is_null() { [] } else { as_array(v, "automation")? }
+        },
+        .None => [],
+    }
+    let lanes: Vec<Lane> = []
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let kind: str = ""
+        let target_id: str = ""
+        let parameter: str = ""
+        match get_opt(row, "target") {
+            .Some(tv) => {
+                if !tv.is_null() {
+                    match get_opt(tv, "kind") {
+                        .Some(kv) => { kind = match kv.as_str() { .Some(s) => s, .None => "" } },
+                        .None => (),
+                    }
+                    match get_opt(tv, "id") {
+                        .Some(iv) => { target_id = match iv.as_str() { .Some(s) => s, .None => "" } },
+                        .None => (),
+                    }
+                    match get_opt(tv, "parameter") {
+                        .Some(pv) => { parameter = match pv.as_str() { .Some(s) => s, .None => "" } },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        let unit = match get_opt(row, "unit") {
+            .Some(uv) => match uv.as_str() { .Some(s) => s, .None => "" },
+            .None => "",
+        }
+        let curve = match get_opt(row, "curve") {
+            .Some(cv) => match cv.as_str() { .Some(s) => s, .None => "" },
+            .None => "",
+        }
+        let points: Vec<LanePoint> = []
+        let point_rows = as_object_field_list(row, "points", "automation")?
+        for j in 0..point_rows.len() {
+            let p = point_rows[j]
+            let tick = get_int(p, "tick", 0, MAX_TICK, "automation point tick")?
+            let value = req_f64(p, "value", "automation point")?
+            points.push(LanePoint { tick, value })
+        }
+        lanes.push(Lane { target_kind: kind, target_id, parameter, unit, curve, points })
+    }
+    .Ok(lanes)
+}
+
+priv fn score_tick_to_seconds(tick: u64, segs: Vec<TempoSeg>) -> f64 {
+    let seconds: f64 = 0.0
+    let sixty_over_ppq: f64 = 60.0 / 960.0
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        if i + 1 < segs.len() {
+            let next = segs[i + 1]
+            if tick > next.at_tick {
+                let len = (next.at_tick - seg.at_tick).to_f64()
+                if seg.linear && next.bpm != seg.bpm {
+                    seconds += sixty_over_ppq * (len / (next.bpm - seg.bpm)) * std.f64.ln(next.bpm / seg.bpm)
+                } else {
+                    seconds += sixty_over_ppq * (len / seg.bpm)
+                }
+                continue
+            }
+            let span = if tick > seg.at_tick { (tick - seg.at_tick).to_f64() } else { 0.0 }
+            if seg.linear && next.bpm != seg.bpm {
+                let seg_len = (next.at_tick - seg.at_tick).to_f64()
+                let bpm_at = seg.bpm + (next.bpm - seg.bpm) * (span / seg_len)
+                seconds += sixty_over_ppq * (seg_len / (next.bpm - seg.bpm)) * std.f64.ln(bpm_at / seg.bpm)
+            } else {
+                seconds += sixty_over_ppq * (span / seg.bpm)
+            }
+            return seconds
+        }
+        let span = if tick > seg.at_tick { (tick - seg.at_tick).to_f64() } else { 0.0 }
+        seconds += sixty_over_ppq * (span / seg.bpm)
+    }
+    seconds
+}
+
+priv fn clamp_tempo_us(seconds: f64, ticks: u64) -> u64 {
+    let raw = (seconds * 1000000.0 * 960.0) / ticks.to_f64()
+    let rounded = std.f64.round(raw)
+    let v: i64 = rounded.to_i64()
+    if v < 1 { v = 1 }
+    if v > 16777215 { v = 16777215 }
+    v.to_u64()
+}
+
+priv fn build_tempo_events(segs: Vec<TempoSeg>) -> Result<Vec<TempoEvent>, str> {
+    let out: Vec<TempoEvent> = []
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        let has_next = i + 1 < segs.len()
+        if !seg.linear || !has_next || segs[i + 1].bpm == seg.bpm {
+            let us = std.f64.round(60000000.0 / seg.bpm).to_u64()
+            out.push(TempoEvent { tick: seg.at_tick, us_per_quarter: us })
+            continue
+        }
+        let next = segs[i + 1]
+        let len = next.at_tick - seg.at_tick
+        let step = std.f64.ceil(len.to_f64() / 128.0).to_u64()
+        let t = seg.at_tick
+        while t < next.at_tick {
+            let end = std.num.min<u64>(next.at_tick, t + step)
+            let s_end = score_tick_to_seconds(end, segs)
+            let s_start = score_tick_to_seconds(t, segs)
+            let us = clamp_tempo_us(s_end - s_start, end - t)
+            out.push(TempoEvent { tick: t, us_per_quarter: us })
+            t += step
+        }
+    }
+    if out.len() > MIDI_MAX_TEMPO_EVENTS {
+        return .Err("MIDI_TEMPO_EVENTS: MIDI export would need ${out.len()} tempo events to approximate the linear tempo ramps (limit ${MIDI_MAX_TEMPO_EVENTS})")
+    }
+    .Ok(out)
+}
+
+priv fn vlq(value: u64) -> Vec<u8> {
+    let chunks: Vec<u8> = []
+    let v: u64 = value
+    chunks.push((v & 127).to_u8())
+    v >>= 7
+    while v > 0 {
+        chunks.push(((v & 127) | 128).to_u8())
+        v >>= 7
+    }
+    let out: Vec<u8> = []
+    let i = chunks.len()
+    while i > 0 {
+        i -= 1
+        out.push(chunks[i])
+    }
+    out
+}
+
+priv fn push_vlq(mut out: Vec<u8>, value: u64) {
+    let bytes = vlq(value)
+    for b in bytes { out.push(b) }
+}
+
+priv fn push_chunk(mut out: Vec<u8>, tag: str, data: Vec<u8>) {
+    let bytes = std.bytes.of_str(tag)
+    for b in bytes { out.push(b) }
+    let n = data.len().to_u32()
+    out.push(((n >> 24) & 255).to_u8())
+    out.push(((n >> 16) & 255).to_u8())
+    out.push(((n >> 8) & 255).to_u8())
+    out.push((n & 255).to_u8())
+    for b in data { out.push(b) }
+}
+
+priv fn bend14(semitones: f64) -> u64 {
+    let s = semitones
+    if s > 12.0 { s = 12.0 }
+    if s < -12.0 { s = -12.0 }
+    let raw = ((s + 12.0) * 16383.0) / 24.0
+    std.f64.round(raw).to_u64()
+}
+
+priv fn curve_u(curve: str, t: f64) -> f64 {
+    if curve == "scurve" {
+        t * t * (3.0 - 2.0 * t)
+    } else if curve == "exp" {
+        (std.f64.exp(4.0 * t) - 1.0) / (std.f64.exp(4.0) - 1.0)
+    } else if curve == "log" {
+        std.f64.log1p(15.0 * t) / std.f64.ln(16.0)
+    } else {
+        t
+    }
+}
+
+priv fn lane_at(lane: Lane, tick: u64) -> f64 {
+    let pts = lane.points
+    let k: u64 = 0
+    while k + 1 < pts.len() && pts[k + 1].tick <= tick { k += 1 }
+    let a = pts[k]
+    if k + 1 >= pts.len() || tick <= a.tick || lane.curve == "step" || lane.curve == "hold" {
+        return a.value
+    }
+    let b = pts[k + 1]
+    let t = (tick - a.tick).to_f64() / (b.tick - a.tick).to_f64()
+    a.value + (b.value - a.value) * curve_u(lane.curve, t)
+}
+
+priv fn note_bend_at(bends: Vec<ExprBend>, base: f64, off: u64) -> f64 {
+    if bends.len() == 0 { return base }
+    let k: u64 = 0
+    while k + 1 < bends.len() && bends[k + 1].offset <= off { k += 1 }
+    let a = bends[k]
+    if off < a.offset { return base }
+    if k + 1 < bends.len() {
+        let b = bends[k + 1]
+        if off < b.offset {
+            let t = (off - a.offset).to_f64() / (b.offset - a.offset).to_f64()
+            return base + (a.semitones + (b.semitones - a.semitones) * t)
+        }
+    }
+    base + a.semitones
+}
+
+priv fn push_bend_event(mut out: Vec<RawEvent>, tick: u64, channel: u8, value: u64) {
+    out.push(RawEvent {
+        tick,
+        status: 0xe0 | channel,
+        a: (value & 127).to_u8(),
+        b: ((value >> 7) & 127).to_u8(),
+    })
+}
+
+priv fn push_note_expression(mut out: Vec<RawEvent>, n: ExpNote, channel: u8) {
+    let base = n.detune_cents / 100.0
+    if n.expr.bend.len() > 0 || base != 0.0 {
+        let bends = n.expr.bend
+        let offs: Vec<u64> = []
+        offs.push(0)
+        for i in 0..bends.len() { offs.push(bends[i].offset) }
+        if bends.len() > 1 {
+            for i in 0..bends.len() - 1 {
+                let k = bends[i].offset + CONTROL_STEP
+                while k < bends[i + 1].offset {
+                    offs.push(k)
+                    k += CONTROL_STEP
+                }
+            }
+        }
+        offs.sort()
+        let prev: Option<u64> = .None
+        for i in 0..offs.len() {
+            let off = offs[i]
+            if prev is .Some(p) && p == off { continue }
+            prev = .Some(off)
+            let v = bend14(note_bend_at(bends, base, off))
+            push_bend_event(mut out, n.at + off, channel, v)
+        }
+        let center = bend14(0.0)
+        push_bend_event(mut out, n.at + n.duration, channel, center)
+    }
+    for i in 0..n.expr.brightness.len() {
+        let p = n.expr.brightness[i]
+        let q = std.f64.round(p.value * 127.0).to_u64()
+        out.push(RawEvent { tick: n.at + p.offset, status: 0xb0 | channel, a: 74, b: (q & 127).to_u8() })
+    }
+    for i in 0..n.expr.pressure.len() {
+        let p = n.expr.pressure[i]
+        let q = std.f64.round(p.value * 127.0).to_u64()
+        out.push(RawEvent { tick: n.at + p.offset, status: 0xd0 | channel, a: (q & 127).to_u8(), b: 0 })
+    }
+}
+
+priv fn push_control_events(mut out: Vec<RawEvent>, lane: Lane, channel: u8) {
+    let param = lane.parameter
+    let is_bend = param == "pitchBend"
+    let min: f64 = if is_bend { -12.0 } else { 0.0 }
+    let max: f64 = if is_bend { 12.0 } else { 127.0 }
+    let cc: u8 = if param == "cc1" { 1 } else if param == "cc11" { 11 } else { 64 }
+    let ticks: Vec<u64> = []
+    for i in 0..lane.points.len() {
+        let p = lane.points[i]
+        ticks.push(p.tick)
+        if i + 1 < lane.points.len() && lane.curve != "step" && lane.curve != "hold" {
+            let next = lane.points[i + 1]
+            let k = p.tick + CONTROL_STEP
+            while k < next.tick {
+                ticks.push(k)
+                k += CONTROL_STEP
+            }
+        }
+    }
+    ticks.sort()
+    let last_q: Option<u64> = .None
+    let first = true
+    let last_tick: u64 = 0
+    for i in 0..ticks.len() {
+        let tick = ticks[i]
+        if !first && tick == last_tick { continue }
+        first = false
+        last_tick = tick
+        let raw = lane_at(lane, tick)
+        let mapped = if lane.unit == "normalized" { min + raw * (max - min) } else { raw }
+        let v = mapped
+        if v > max { v = max }
+        if v < min { v = min }
+        let q: u64 = if is_bend { bend14(v) } else { std.f64.round(v).to_u64() }
+        if last_q is .Some(lq) && lq == q { continue }
+        last_q = .Some(q)
+        if is_bend {
+            push_bend_event(mut out, tick, channel, q)
+        } else {
+            out.push(RawEvent { tick, status: 0xb0 | channel, a: cc, b: (q & 127).to_u8() })
+        }
+    }
+}
+
+priv fn is_track_control(p: str) -> bool {
+    p == "cc1" || p == "cc11" || p == "cc64" || p == "pitchBend"
+}
+
+priv fn event_rank(status: u8) -> u8 {
+    let hi: u8 = status >> 4
+    if hi == 0x8 { 0 } else if hi == 0x9 { 2 } else { 1 }
+}
+
+priv fn compare_events(a: RawEvent, b: RawEvent) -> std.Ordering {
+    if a.tick < b.tick { return .Less }
+    if a.tick > b.tick { return .Greater }
+    let ra = event_rank(a.status)
+    let rb = event_rank(b.status)
+    if ra < rb { return .Less }
+    if ra > rb { return .Greater }
+    if a.status < b.status { return .Less }
+    if a.status > b.status { return .Greater }
+    .Equal
+}
+
+priv fn log2_denominator(d: u64) -> u8 {
+    if d == 1 { 0 } else if d == 2 { 1 } else if d == 4 { 2 } else if d == 8 { 3 } else if d == 16 { 4 } else { 5 }
+}
+
+priv fn build_midi_track(track: ExpTrack, channel: u8, lanes: Vec<Lane>) -> Result<Vec<u8>, str> {
+    let label = std.bytes.of_str(track.name)
+    let data: Vec<u8> = []
+    data.push(0)
+    data.push(0xff)
+    data.push(3)
+    push_vlq(mut data, label.len())
+    for b in label { data.push(b) }
+    let events: Vec<RawEvent> = []
+    let ends: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..track.notes.len() {
+        let n = track.notes[i]
+        let end_opt = ends.lookup(n.pitch)
+        if !track.allow_overlap && end_opt is .Some(e) && n.at < e {
+            return .Err("Overlapping pitch ${n.pitch} on ${track.name} at tick ${n.at}")
+        }
+        let note_end = n.at + n.duration
+        let prev_end = end_opt ?? 0
+        let new_end = if note_end > prev_end { note_end } else { prev_end }
+        ends.insert(n.pitch, new_end)
+        events.push(RawEvent { tick: n.at, status: 0x90 | channel, a: n.pitch.to_u8(), b: n.velocity.to_u8() })
+        events.push(RawEvent { tick: note_end, status: 0x80 | channel, a: n.pitch.to_u8(), b: 0 })
+        push_note_expression(mut events, n, channel)
+    }
+    for i in 0..lanes.len() {
+        let lane = lanes[i]
+        if lane.target_kind == "track" && lane.target_id == track.id && is_track_control(lane.parameter) && lane.points.len() > 0 {
+            push_control_events(mut events, lane, channel)
+        }
+    }
+    let has_bend: bool = for i in 0..events.len() {
+        if (events[i].status >> 4) == 0xe { break true }
+    } else { false }
+    if has_bend {
+        let cc_status: u8 = 0xb0 | channel
+        data.push(0); data.push(cc_status); data.push(101); data.push(0)
+        data.push(0); data.push(cc_status); data.push(100); data.push(0)
+        data.push(0); data.push(cc_status); data.push(6); data.push(12)
+        data.push(0); data.push(cc_status); data.push(38); data.push(0)
+    }
+    events.sort_by({ (a: RawEvent, b: RawEvent) -> std.Ordering => compare_events(a, b) })
+    let last: u64 = 0
+    for i in 0..events.len() {
+        let e = events[i]
+        push_vlq(mut data, e.tick - last)
+        data.push(e.status)
+        data.push(e.a)
+        if (e.status >> 4) != 0xd { data.push(e.b) }
+        last = e.tick
+    }
+    data.push(0)
+    data.push(0xff)
+    data.push(0x2f)
+    data.push(0)
+    let chunk: Vec<u8> = []
+    push_chunk(mut chunk, "MTrk", data)
+    .Ok(chunk)
+}
+
+pub fn encode(score: std.json.Value, expanded: std.json.Value) -> Result<Vec<u8>, str> {
+    let tracks = parse_tracks(expanded)?
+    for i in 0..tracks.len() {
+        let notes = tracks[i].notes
+        for j in 0..notes.len() {
+            if notes[j].has_bend_cents || notes[j].is_ramp {
+                return .Err("MIDI 1 export cannot preserve independent note ramps; bounce WAV or export a score copy without bendCents/expression ramps")
+            }
+        }
+    }
+    let segs = parse_tempo_segments(score)?
+    let meters = build_meter_segments(score)?
+    let lanes = parse_lanes(score)?
+    let tempo_events = build_tempo_events(segs)?
+    let out: Vec<u8> = []
+    let thd: Vec<u8> = []
+    thd.push(0); thd.push(1)
+    thd.push(0); thd.push((tracks.len() + 1).to_u8())
+    thd.push(3); thd.push(192)
+    push_chunk(mut out, "MThd", thd)
+    let cond: Vec<CondEvent> = []
+    for i in 0..tempo_events.len() {
+        let te = tempo_events[i]
+        let bytes: Vec<u8> = []
+        bytes.push(0xff); bytes.push(0x51); bytes.push(3)
+        bytes.push(((te.us_per_quarter >> 16) & 255).to_u8())
+        bytes.push(((te.us_per_quarter >> 8) & 255).to_u8())
+        bytes.push((te.us_per_quarter & 255).to_u8())
+        cond.push(CondEvent { tick: te.tick, order: 0, bytes })
+    }
+    for i in 0..meters.len() {
+        let m = meters[i]
+        let bytes: Vec<u8> = []
+        bytes.push(0xff); bytes.push(0x58); bytes.push(4)
+        bytes.push((m.numerator & 255).to_u8())
+        bytes.push(log2_denominator(m.denominator))
+        bytes.push(24); bytes.push(8)
+        cond.push(CondEvent { tick: m.at_tick, order: 1, bytes })
+    }
+    cond.sort_by({ (a: CondEvent, b: CondEvent) -> std.Ordering =>
+        if a.tick < b.tick { .Less }
+        else if a.tick > b.tick { .Greater }
+        else if a.order < b.order { .Less }
+        else if a.order > b.order { .Greater }
+        else { .Equal }
+    })
+    let conductor: Vec<u8> = []
+    let last: u64 = 0
+    for i in 0..cond.len() {
+        let e = cond[i]
+        push_vlq(mut conductor, e.tick - last)
+        for b in e.bytes { conductor.push(b) }
+        last = e.tick
+    }
+    conductor.push(0); conductor.push(0xff); conductor.push(0x2f); conductor.push(0)
+    push_chunk(mut out, "MTrk", conductor)
+    for i in 0..tracks.len() {
+        let ch = (i % 16).to_u8()
+        let chunk = build_midi_track(tracks[i], ch, lanes)?
+        for b in chunk { out.push(b) }
+    }
+    .Ok(out)
+}

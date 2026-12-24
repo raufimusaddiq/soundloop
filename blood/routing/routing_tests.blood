@@ -1,0 +1,538 @@
+namespace routing.tests
+
+priv struct Row { pub id: str, pub n: f64 }
+
+priv fn row_of(item: view std.json.Value) -> Row {
+    let n = match item.as_f64() { .Some(x) => x, .None => 0.0 }
+    Row { id: "a", n: n }
+}
+
+priv fn walk(n: u64, depth: u64) -> u64 {
+    if n == 0 { depth } else { walk(n - 1, depth + 1) }
+}
+
+priv fn parse_json(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn graph_ok(text: str) -> std.json.Value {
+    let score = parse_json(text)
+    match routing.graph(score) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            .Null
+        }
+    }
+}
+
+priv fn graph_err(text: str) -> str {
+    let score = parse_json(text)
+    match routing.graph(score) {
+        .Err(e) => e,
+        .Ok(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn str_field(v: view std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s.clone(),
+            .None => {
+                assert false
+                ""
+            }
+        },
+        .None => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn num_field(v: view std.json.Value, key: str) -> f64 {
+    match v.get_view(key) {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => n,
+            .None => {
+                assert false
+                0.0
+            }
+        },
+        .None => {
+            assert false
+            0.0
+        }
+    }
+}
+
+priv fn bool_field(v: view std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(x) => match x.as_bool() {
+            .Some(b) => b,
+            .None => {
+                assert false
+                false
+            }
+        },
+        .None => {
+            assert false
+            false
+        }
+    }
+}
+
+priv fn close_num(a: f64, b: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= 1e-9 } else { d <= 1e-9 }
+}
+
+priv fn item_by_id(g: view std.json.Value, list_key: str, id: str) -> std.json.Value {
+    match g.get_view(list_key) {
+        .Some(x) => match x {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let it = items.slice(i, i + 1)[0]
+                    if str_field(it, "id") == id { return it.clone() }
+                }
+                assert false
+                .Null
+            },
+            _ => {
+                assert false
+                .Null
+            }
+        },
+        .None => {
+            assert false
+            .Null
+        }
+    }
+}
+
+priv fn insert_of(g: view std.json.Value, node_id: str, device_id: str) -> std.json.Value {
+    let n = item_by_id(g, "nodes", node_id)
+    match n.get_view("inserts") {
+        .Some(x) => match x {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let it = items.slice(i, i + 1)[0]
+                    if str_field(it, "id") == device_id { return it.clone() }
+                }
+                assert false
+                .Null
+            },
+            _ => {
+                assert false
+                .Null
+            }
+        },
+        .None => {
+            assert false
+            .Null
+        }
+    }
+}
+
+priv fn edge_of(g: view std.json.Value, from: str, to: str, via: str) -> std.json.Value {
+    match g.get_view("edges") {
+        .Some(x) => match x {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let e = items.slice(i, i + 1)[0]
+                    if str_field(e, "from") == from && str_field(e, "to") == to && str_field(e, "via") == via {
+                        return e.clone()
+                    }
+                }
+                assert false
+                .Null
+            },
+            _ => {
+                assert false
+                .Null
+            }
+        },
+        .None => {
+            assert false
+            .Null
+        }
+    }
+}
+
+priv fn order_string(g: view std.json.Value) -> str {
+    match g.get_view("order") {
+        .Some(x) => match x {
+            .List { items } => {
+                let out: str = ""
+                for i in 0..items.len() {
+                    if i > 0 { out.push(",") }
+                    match items.slice(i, i + 1)[0].as_str() {
+                        .Some(s) => out.push(s),
+                        .None => {},
+                    }
+                }
+                out
+            },
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+test "native-probe" {
+    let v = std.json.Value.parse("[1,2]") catch { std.json.Bad { .. } => std.json.Value.Null }
+    let xs: Vec<Row> = []
+    match v.get_view("x") { _ => {} }
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.slice(i, i + 1)[0]
+                xs.push(row_of(item))
+            }
+        },
+        _ => {},
+    }
+    assert xs.len() == 2
+    assert xs[0].n == 1.0
+    assert walk(5, 0) == 5
+    let r = Row { id: "z", n: 1.0 }
+    r.n = 2.0
+    assert r.n == 2.0
+}
+
+test "native-routing-bus-return-send-solo-mute" {
+    let g = graph_ok(r####"{
+      "bpm":120,
+      "tracks":[
+        {"id":"kick","clips":[],"audioClips":[{"id":"a1","muted":false}],"output":"drums","solo":true},
+        {"id":"bass","clips":[],"audioClips":[{"id":"a2"}],"output":"drums"},
+        {"id":"muted","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}],"mute":true},
+        {"id":"pad","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}],"output":"verb","solo":true}
+      ],
+      "buses":[
+        {"id":"drums","output":"premaster","gainDb":-2.5,"pan":0.25},
+        {"id":"verb","output":"premaster"}
+      ],
+      "returns":[
+        {"id":"fx","output":"verb","gainDb":-6}
+      ],
+      "sends":[
+        {"id":"s1","from":"kick","to":"fx","tap":"postFader","gainDb":-3}
+      ]
+    }"####)
+    let kick = item_by_id(g, "nodes", "kick")
+    let bass = item_by_id(g, "nodes", "bass")
+    let muted = item_by_id(g, "nodes", "muted")
+    let pad = item_by_id(g, "nodes", "pad")
+    let drums = item_by_id(g, "nodes", "drums")
+    let verb = item_by_id(g, "nodes", "verb")
+    let fx = item_by_id(g, "nodes", "fx")
+    assert bool_field(kick, "live")
+    assert !bool_field(kick, "silent")
+    assert bool_field(bass, "silent")
+    assert !bool_field(bass, "live")
+    assert !bool_field(muted, "live")
+    assert bool_field(pad, "live")
+    assert bool_field(drums, "live")
+    assert bool_field(verb, "live")
+    assert bool_field(fx, "live")
+    assert close_num(num_field(drums, "gainDb"), -2.5)
+    assert close_num(num_field(drums, "pan"), 0.25)
+    assert close_num(num_field(fx, "gainDb"), -6.0)
+    assert bool_field(edge_of(g, "kick", "drums", "output"), "active")
+    assert !bool_field(edge_of(g, "bass", "drums", "output"), "active")
+    assert !bool_field(edge_of(g, "muted", "premaster", "output"), "active")
+    assert bool_field(edge_of(g, "pad", "verb", "output"), "active")
+    assert bool_field(edge_of(g, "drums", "premaster", "output"), "active")
+    assert bool_field(edge_of(g, "verb", "premaster", "output"), "active")
+    assert bool_field(edge_of(g, "fx", "verb", "output"), "active")
+    let send = edge_of(g, "kick", "fx", "send")
+    assert bool_field(send, "active")
+    assert str_field(send, "tap") == "postFader"
+    assert close_num(num_field(send, "gainDb"), -3.0)
+    assert str_field(send, "sendId") == "s1"
+    assert bool_field(edge_of(g, "premaster", "master", "output"), "active")
+    assert order_string(g) == "pad,muted,bass,kick,fx,verb,drums,premaster,master"
+}
+
+test "native-routing-active-sidechain-and-alignment" {
+    let g = graph_ok(r####"{
+      "bpm":120,
+      "tracks":[
+        {"id":"kick","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]},
+        {"id":"bass","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}
+      ],
+      "chains":[
+        {"id":"c1","owner":"bass","order":["lim","eq"]}
+      ],
+      "devices":[
+        {"id":"lim","type":"stock.limiter","params":{}},
+        {"id":"eq","type":"stock.eq","params":{"phaseMode":"linear"},"key":{"track":"kick","tap":"postFader"}}
+      ]
+    }"####)
+    let kick = item_by_id(g, "nodes", "kick")
+    let bass = item_by_id(g, "nodes", "bass")
+    let premaster = item_by_id(g, "nodes", "premaster")
+    let master = item_by_id(g, "nodes", "master")
+    let lim = insert_of(g, "bass", "lim")
+    let eq = insert_of(g, "bass", "eq")
+    assert close_num(num_field(lim, "latencyMs"), 4.0)
+    assert close_num(num_field(lim, "tailMs"), 0.0)
+    assert close_num(num_field(eq, "latencyMs"), 32.0)
+    assert close_num(num_field(eq, "tailMs"), 1024.0 * 1000.0 / 48000.0)
+    assert close_num(num_field(bass, "latencyMs"), 36.0)
+    assert close_num(num_field(bass, "tailMs"), 1024.0 * 1000.0 / 48000.0)
+    assert close_num(num_field(bass, "pathMs"), 36.0)
+    assert close_num(num_field(bass, "alignmentMs"), 0.0)
+    assert close_num(num_field(kick, "pathMs"), 0.0)
+    assert close_num(num_field(kick, "alignmentMs"), 36.0)
+    assert close_num(num_field(premaster, "pathMs"), 36.0)
+    assert close_num(num_field(premaster, "alignmentMs"), 0.0)
+    assert close_num(num_field(master, "pathMs"), 36.0)
+    assert close_num(num_field(master, "alignmentMs"), 0.0)
+    let sc = edge_of(g, "kick", "bass", "sidechain")
+    assert bool_field(sc, "active")
+    assert str_field(sc, "device") == "eq"
+    assert close_num(num_field(sc, "alignmentMs"), 4.0)
+    assert close_num(num_field(edge_of(g, "kick", "premaster", "output"), "alignmentMs"), 36.0)
+    assert close_num(num_field(edge_of(g, "bass", "premaster", "output"), "alignmentMs"), 0.0)
+    assert close_num(num_field(edge_of(g, "premaster", "master", "output"), "alignmentMs"), 0.0)
+    assert order_string(g) == "kick,bass,premaster,master"
+}
+
+test "native-routing-muted-sidechain-inactive" {
+    let g = graph_ok(r####"{
+      "bpm":120,
+      "tracks":[
+        {"id":"kick","clips":[],"audioClips":[{"muted":true}]},
+        {"id":"bass","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}
+      ],
+      "chains":[
+        {"id":"c1","owner":"bass","order":["eq"]}
+      ],
+      "devices":[
+        {"id":"eq","type":"stock.eq","params":{"phaseMode":"linear"},"key":{"track":"kick","tap":"postFader"}}
+      ]
+    }"####)
+    assert !bool_field(item_by_id(g, "nodes", "kick"), "live")
+    assert bool_field(item_by_id(g, "nodes", "bass"), "live")
+    assert !bool_field(edge_of(g, "kick", "bass", "sidechain"), "active")
+    assert close_num(num_field(edge_of(g, "kick", "bass", "sidechain"), "alignmentMs"), 0.0)
+    assert close_num(num_field(item_by_id(g, "nodes", "bass"), "pathMs"), 32.0)
+}
+
+test "native-routing-stock-latency-and-tail" {
+    let g = graph_ok(r####"{
+      "bpm":120,
+      "tracks":[
+        {"id":"t","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}
+      ],
+      "chains":[
+        {"id":"c1","owner":"t","order":[
+          "lim","eqmin","eqlin","sat2","sat4","satbool","conv","delay","rev",
+          "phaser","tape","tapeTone","tapeAuto","tapeNorm","delayAuto","synth","drum","sampler","multi"
+        ]}
+      ],
+      "devices":[
+        {"id":"lim","type":"stock.limiter","params":{}},
+        {"id":"eqmin","type":"stock.eq","params":{}},
+        {"id":"eqlin","type":"stock.eq","params":{"phaseMode":"linear"}},
+        {"id":"sat2","type":"stock.saturation","params":{"oversample":2}},
+        {"id":"sat4","type":"stock.saturation","params":{"oversample":4}},
+        {"id":"satbool","type":"stock.saturation","params":{"oversample":true}},
+        {"id":"conv","type":"stock.convolver","params":{}},
+        {"id":"delay","type":"stock.delay","params":{"time":250,"feedback":0.3}},
+        {"id":"rev","type":"stock.reverb","params":{}},
+        {"id":"phaser","type":"stock.phaser","params":{}},
+        {"id":"tape","type":"stock.tape","params":{"wowDepthMs":1,"flutterDepthMs":0.5,"toneHz":20000}},
+        {"id":"tapeTone","type":"stock.tape","params":{"wowDepthMs":1,"toneHz":1000}},
+        {"id":"tapeAuto","type":"stock.tape","params":{"wowDepthMs":0}},
+        {"id":"tapeNorm","type":"stock.tape","params":{"wowDepthMs":0}},
+        {"id":"delayAuto","type":"stock.delay","params":{"time":250,"feedback":0.3}},
+        {"id":"synth","type":"stock.synth","params":{"releaseS":0.5}},
+        {"id":"drum","type":"stock.drum","params":{}},
+        {"id":"sampler","type":"stock.sampler","params":{}},
+        {"id":"multi","type":"stock.multisampler","params":{}}
+      ],
+      "automation":[
+        {"id":"a1","device":"tapeAuto","parameter":"wowDepthMs","unit":"ms","curve":"linear","points":[{"tick":0,"value":10}]},
+        {"id":"a2","device":"tapeNorm","parameter":"wowDepthMs","unit":"normalized","curve":"linear","points":[{"tick":0,"value":0.5}]},
+        {"id":"a3","device":"delayAuto","parameter":"time","unit":"ms","curve":"linear","points":[{"tick":0,"value":500}]}
+      ]
+    }"####)
+    assert close_num(num_field(insert_of(g, "t", "lim"), "latencyMs"), 4.0)
+    assert close_num(num_field(insert_of(g, "t", "lim"), "tailMs"), 0.0)
+    assert close_num(num_field(insert_of(g, "t", "eqmin"), "latencyMs"), 0.0)
+    assert close_num(num_field(insert_of(g, "t", "eqmin"), "tailMs"), 0.0)
+    assert close_num(num_field(insert_of(g, "t", "eqlin"), "latencyMs"), 32.0)
+    assert close_num(num_field(insert_of(g, "t", "eqlin"), "tailMs"), 1024.0 * 1000.0 / 48000.0)
+    assert close_num(num_field(insert_of(g, "t", "sat2"), "latencyMs"), 0.5)
+    assert close_num(num_field(insert_of(g, "t", "sat4"), "latencyMs"), 0.75)
+    assert close_num(num_field(insert_of(g, "t", "satbool"), "latencyMs"), 0.5)
+    assert close_num(num_field(insert_of(g, "t", "conv"), "latencyMs"), 512.0 * 1000.0 / 48000.0)
+    assert close_num(num_field(insert_of(g, "t", "conv"), "tailMs"), 1810.0)
+    assert close_num(num_field(insert_of(g, "t", "delay"), "tailMs"), 1500.0)
+    assert close_num(num_field(insert_of(g, "t", "rev"), "tailMs"), 1520.0)
+    assert close_num(num_field(insert_of(g, "t", "phaser"), "tailMs"), 25.99809801016984)
+    assert close_num(num_field(insert_of(g, "t", "tape"), "latencyMs"), 3.5)
+    assert close_num(num_field(insert_of(g, "t", "tape"), "tailMs"), 1.5)
+    assert close_num(num_field(insert_of(g, "t", "tapeTone"), "latencyMs"), 3.0)
+    assert close_num(num_field(insert_of(g, "t", "tapeTone"), "tailMs"), 2.099403398319142)
+    assert close_num(num_field(insert_of(g, "t", "tapeAuto"), "latencyMs"), 12.0)
+    assert close_num(num_field(insert_of(g, "t", "tapeAuto"), "tailMs"), 10.0)
+    assert close_num(num_field(insert_of(g, "t", "tapeNorm"), "latencyMs"), 7.0)
+    assert close_num(num_field(insert_of(g, "t", "tapeNorm"), "tailMs"), 5.0)
+    assert close_num(num_field(insert_of(g, "t", "delayAuto"), "tailMs"), 3000.0)
+    assert close_num(num_field(insert_of(g, "t", "synth"), "tailMs"), 500.0)
+    assert close_num(num_field(insert_of(g, "t", "drum"), "tailMs"), 240.0)
+    assert close_num(num_field(insert_of(g, "t", "sampler"), "tailMs"), 200.0)
+    assert close_num(num_field(insert_of(g, "t", "multi"), "tailMs"), 1500.0)
+    let t = item_by_id(g, "nodes", "t")
+    assert close_num(num_field(t, "latencyMs"), 4.0 + 32.0 + 0.5 + 0.75 + 0.5 + 512.0 * 1000.0 / 48000.0 + 3.5 + 3.0 + 12.0 + 7.0)
+    assert routing.tape_latency_ms_of(parse_json(r####"{"wowDepthMs":1,"flutterDepthMs":0.5}"####)) == 3.5
+    assert routing.tape_latency_ms_of(parse_json(r####"{"driveDb":6}"####)) == 2.0
+    assert routing.tape_latency_ms_of(parse_json(r####"{}"####)) == 0.0
+}
+
+test "native-routing-options-plugin-and-ir" {
+    let score = parse_json(r####"{
+      "bpm":120,
+      "tracks":[
+        {"id":"t","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}
+      ],
+      "chains":[
+        {"id":"c1","owner":"t","order":["plug","conv"]}
+      ],
+      "devices":[
+        {"id":"plug","type":"plugin","plugin":"p1","params":{}},
+        {"id":"conv","type":"stock.convolver","params":{"preset":"warm_plate","decayTrimS":2,"preDelayMs":20}}
+      ]
+    }"####)
+    let opts = routing.Options.new()
+    opts.sample_rate = 44100.0
+    opts.plugins.push(routing.PluginEntry { id: "p1", latency_frames: 441.0, sidechain: false })
+    opts.ir_frames.push(routing.IrFrames { device: "conv", frames: 1000 })
+    let g = match routing.graph_with(score, opts) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+    assert close_num(num_field(insert_of(g, "t", "plug"), "latencyMs"), 10.0)
+    assert close_num(num_field(insert_of(g, "t", "plug"), "tailMs"), 0.0)
+    assert close_num(num_field(insert_of(g, "t", "conv"), "latencyMs"), 512.0 * 1000.0 / 44100.0)
+    assert close_num(num_field(insert_of(g, "t", "conv"), "tailMs"), 20.0 + 1000.0 * 1000.0 / 44100.0)
+    assert num_field(insert_of(g, "t", "plug"), "latencyMs") == 10.0
+}
+
+test "native-routing-cycles" {
+    let send_cycle = graph_err(r####"{
+      "bpm":120,
+      "tracks":[{"id":"a","clips":[]},{"id":"b","clips":[]}],
+      "sends":[
+        {"id":"s1","from":"a","to":"b","tap":"postFader","gainDb":0},
+        {"id":"s2","from":"b","to":"a","tap":"postFader","gainDb":0}
+      ]
+    }"####)
+    assert send_cycle == "routing cycle: a → b → a"
+    let sc_cycle = graph_err(r####"{
+      "bpm":120,
+      "tracks":[
+        {"id":"a","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]},
+        {"id":"b","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}],"output":"a"}
+      ],
+      "chains":[{"id":"c1","owner":"b","order":["eq"]}],
+      "devices":[{"id":"eq","type":"stock.eq","params":{},"key":{"track":"a","tap":"postFader"}}]
+    }"####)
+    assert sc_cycle == "routing cycle: a → b → a"
+}
+
+test "native-routing-validation-errors" {
+    assert graph_err(r####"{
+      "bpm":120,
+      "tracks":[{"id":"a","clips":[]}],
+      "chains":[{"id":"c1","owner":"a","order":[]},{"id":"c2","owner":"a","order":[]}]
+    }"####) == "duplicate chain owner: a"
+    assert graph_err(r####"{
+      "bpm":120,
+      "tracks":[{"id":"a","clips":[]},{"id":"b","clips":[]}],
+      "sends":[{"id":"s","from":"a","to":"a","tap":"postFader","gainDb":0}]
+    }"####) == "send s: self-loop"
+    assert graph_err(r####"{
+      "bpm":120,
+      "tracks":[{"id":"a","clips":[]}],
+      "buses":[{"id":"b","output":"a"}]
+    }"####) == "bus b output must be premaster or a bus: a"
+    assert graph_err(r####"{
+      "bpm":120,
+      "tracks":[{"id":"a","clips":[]}],
+      "chains":[{"id":"c1","owner":"a","order":["x"]}]
+    }"####) == "chain c1: missing device x"
+    assert graph_err(r####"{
+      "bpm":120,
+      "tracks":[{"id":"a","clips":[]}],
+      "devices":[{"id":"d","type":"stock.eq","params":{},"key":{"track":"a","tap":"postFader"}}]
+    }"####) == "keyed device d is not in any chain"
+}
+
+priv fn order_index(g: std.json.Value, id: str) -> u64 {
+    let order = g.get("order") ?? .Null
+    match order {
+        .List { items } => {
+            for i in 0..items.len() {
+                if (items.slice(i, i + 1u64)[0].as_str() ?? "") == id { return i }
+            }
+            999999u64
+        },
+        _ => 999999u64,
+    }
+}
+
+test "native-verify-routing-cycles-rejected" {
+    verify.property(name: "routing_cycles", seed: 401u64, trials: 32u64) { mut t =>
+        let n: u64 = 2u64 + std.Draw.draw<u8>(mut t).to_u64() % 4u64
+        let tracks: str = ""
+        for i in 0..n {
+            if i > 0u64 { tracks.push(",") }
+            let next: u64 = if i + 1u64 < n { i + 1u64 } else { 0u64 }
+            tracks.push("{\"id\":\"t${i}\",\"clips\":[],\"output\":\"t${next}\"}")
+        }
+        let text: str = "{\"bpm\":120,\"tracks\":[${tracks}]}"
+        match routing.graph(parse_json(text)) {
+            .Err(e) => e.starts_with("routing cycle:"),
+            .Ok(_) => false,
+        }
+    }
+}
+
+test "native-verify-routing-acyclic-order" {
+    verify.property(name: "routing_order", seed: 402u64, trials: 48u64) { mut t =>
+        let n: u64 = 2u64 + std.Draw.draw<u8>(mut t).to_u64() % 5u64
+        let tracks: str = ""
+        for i in 0..n {
+            if i > 0u64 { tracks.push(",") }
+            let output: str = if i + 1u64 < n { "t${i + 1u64}" } else { "premaster" }
+            tracks.push("{\"id\":\"t${i}\",\"clips\":[],\"output\":\"${output}\"}")
+        }
+        let text: str = "{\"bpm\":120,\"tracks\":[${tracks}]}"
+        let score_v = parse_json(text)
+        match routing.graph(score_v) {
+            .Ok(g) => {
+                let prev: u64 = 0u64
+                for i in 0..n {
+                    let id: str = "t${i}"
+                    let idx: u64 = order_index(g, id)
+                    if i > 0u64 && idx <= prev { return false }
+                    prev = idx
+                }
+                let master_idx: u64 = order_index(g, "master")
+                order_index(g, "premaster") < master_idx
+            },
+            .Err(_) => false,
+        }
+    }
+}

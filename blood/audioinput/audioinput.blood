@@ -1,0 +1,1146 @@
+namespace audioinput
+
+pub const MAX_FRAMES: u64 = 33_554_432
+pub const MAX_TOTAL_FRAMES: u64 = 67_108_864
+pub const MAX_CLIPS: u64 = 10_000
+pub const MAX_MARKERS: u64 = 4_096
+pub const MAX_TRACK_MARKERS: u64 = 65_536
+pub const MAX_ASSETS: u64 = 4_096
+pub const MAX_ASSET_BYTES: u64 = 268_435_456
+pub const MAX_CHANNELS: u64 = 16
+pub const MAX_SOURCE_FRAMES: u64 = 33_554_432
+pub const PPQ: u64 = 960
+pub const SRC_HALF: u64 = 16
+pub const SRC_PHASES: u64 = 2048
+
+priv const TICK_SCALE: u64 = timing.MAX_RATE / (timing.MIN_BPM * 16u64)
+
+pub struct AssetEntry {
+    pub key: str
+    pub bytes: Vec<u8>
+}
+
+pub struct AudioTrackStreamer {
+    pub start: u64
+    pub end: u64
+    priv rate: u64
+    priv plan: clips.AudioPlan
+    priv bodies: Vec<Body>
+}
+
+priv struct Body {
+    left: Vec<f32>
+    right: Vec<f32>
+}
+
+priv struct Pcm {
+    left: Vec<f32>
+    right: Vec<f32>
+    source_rate: u64
+}
+
+priv struct AssetAlias {
+    id: str
+    hash: str
+}
+
+priv struct RawWarp {
+    mode: clips.WarpMode
+    target_ticks: Option<i64>
+    pitch_st: Option<f64>
+    formant_preserve: Option<bool>
+    markers: Vec<clips.WarpMarker>
+}
+
+priv struct RawClip {
+    id: str
+    asset: str
+    anchor: clips.Anchor
+    source_start: Option<i64>
+    source_end: Option<i64>
+    gain_db: Option<f64>
+    fade_in: Option<i64>
+    fade_out: Option<i64>
+    fade_curve: Option<clips.FadeCurve>
+    reverse: bool
+    warp: Option<RawWarp>
+    lane: Option<i64>
+    muted: bool
+}
+
+priv struct ParsedTrack {
+    timing: timing.Timing
+    track_id: str
+    clips: Vec<RawClip>
+    aliases: Vec<AssetAlias>
+}
+
+@derive(Copy)
+priv struct WarpInfo {
+    mode: clips.WarpMode
+    pitch_st: f64
+    formant: bool
+}
+
+@derive(Copy)
+priv struct Unmuted {
+    entry: u64
+    warp: Option<WarpInfo>
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+priv fn opt_number(v: view std.json.Value, key: str, where: str) -> Result<Option<f64>, str> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => if std.f64.is_finite(n) {
+                .Ok(.Some(n))
+            } else {
+                .Err("${where}: ${key} must be a finite number")
+            },
+            .None => .Err("${where}: ${key} must be a number"),
+        },
+        .None => .Ok(.None),
+    }
+}
+
+priv fn opt_bool(v: view std.json.Value, key: str, where: str) -> Result<Option<bool>, str> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_bool() {
+            .Some(b) => .Ok(.Some(b)),
+            .None => .Err("${where}: ${key} must be a boolean"),
+        },
+        .None => .Ok(.None),
+    }
+}
+
+priv fn opt_int(v: view std.json.Value, key: str, min: u64, max: u64, where: str) -> Result<Option<u64>, str> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => {
+                if std.f64.is_finite(n) && std.f64.trunc(n) == n && n >= min.to_f64() && n <= max.to_f64() {
+                    .Ok(.Some(n.to_u64()))
+                } else {
+                    .Err("${where}: ${key} must be an integer in ${min}..${max}")
+                }
+            },
+            .None => .Err("${where}: ${key} must be an integer in ${min}..${max}"),
+        },
+        .None => .Ok(.None),
+    }
+}
+
+priv fn req_int(v: view std.json.Value, key: str, min: u64, max: u64, where: str) -> Result<u64, str> {
+    match opt_int(v, key, min, max, where)? {
+        .Some(n) => .Ok(n),
+        .None => .Err("${where}: missing ${key}"),
+    }
+}
+
+priv fn req_str(v: view std.json.Value, key: str, where: str) -> Result<str, str> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => .Ok(s),
+            .None => .Err("${where}: ${key} must be a string"),
+        },
+        .None => .Err("${where}: missing ${key}"),
+    }
+}
+
+priv fn parse_fade_curve(name: str, where: str) -> Result<clips.FadeCurve, str> {
+    if name == "linear" { return .Ok(clips.FadeCurve.Linear) }
+    if name == "equalPower" { return .Ok(clips.FadeCurve.EqualPower) }
+    if name == "exp" { return .Ok(clips.FadeCurve.Exp) }
+    .Err("${where}: fadeCurve must be linear, equalPower or exp")
+}
+
+priv fn parse_warp_mode(name: str, where: str) -> Result<clips.WarpMode, str> {
+    if name == "none" { return .Ok(clips.WarpMode.None) }
+    if name == "repitch" { return .Ok(clips.WarpMode.Repitch) }
+    if name == "beats" { return .Ok(clips.WarpMode.Beats) }
+    if name == "vocal" { return .Ok(clips.WarpMode.Vocal) }
+    if name == "poly" { return .Ok(clips.WarpMode.Poly) }
+    .Err("${where}: warp.mode must be one of none, repitch, beats, vocal, poly")
+}
+
+priv fn warp_mode_name(mode: clips.WarpMode) -> str {
+    match mode {
+        .None => "none",
+        .Repitch => "repitch",
+        .Beats => "beats",
+        .Vocal => "vocal",
+        .Poly => "poly",
+    }
+}
+
+priv fn parse_markers(w: view std.json.Value, where: str) -> Result<Vec<clips.WarpMarker>, str> {
+    let out: Vec<clips.WarpMarker> = Vec.new()
+    match w.get_view("warpMarkers") {
+        .None => return .Ok(out),
+        .Some(mv) => match mv {
+            .List { items } => {
+                if items.len() > MAX_MARKERS {
+                    return .Err("${where}: warp.warpMarkers must be an array of at most ${MAX_MARKERS} markers")
+                }
+                let last_src: f64 = -1.0
+                let last_beat: f64 = -1.0
+                for i in 0..items.len() {
+                    let item = items.slice(i, i + 1u64)[0u64]
+                    let mw = "${where} warp.warpMarkers[${i}]"
+                    let src = match opt_number(item, "sourceSec", mw)? {
+                        .Some(v) => v,
+                        .None => return .Err("${mw}: missing sourceSec"),
+                    }
+                    if src < 0.0 {
+                        return .Err("${where}: warpMarkers.sourceSec must be a number >= 0")
+                    }
+                    let beat = match opt_number(item, "beat", mw)? {
+                        .Some(v) => v,
+                        .None => return .Err("${mw}: missing beat"),
+                    }
+                    if beat < 0.0 {
+                        return .Err("${where}: warpMarkers.beat must be a number >= 0")
+                    }
+                    if src <= last_src || beat <= last_beat {
+                        return .Err("${where}: warpMarkers must strictly increase in sourceSec and beat")
+                    }
+                    last_src = src
+                    last_beat = beat
+                    out.push(clips.WarpMarker { source_sec: src, beat: beat })
+                }
+            },
+            _ => return .Err("${where}: warp.warpMarkers must be an array of at most ${MAX_MARKERS} markers"),
+        },
+    }
+    .Ok(out)
+}
+
+priv fn parse_warp(raw: view std.json.Value, where: str) -> Result<Option<RawWarp>, str> {
+    let wv = match raw.get_view("warp") {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    let mode_name = req_str(wv, "mode", "${where} warp")?
+    let mode = parse_warp_mode(mode_name, "${where} warp")?
+    let target: Option<i64> = match opt_int(wv, "targetTicks", 1u64, timing.MAX_TICK, "${where} warp")? {
+        .Some(v) => Option.Some(v.to_i64()),
+        .None => Option.None,
+    }
+    let pitch = opt_number(wv, "pitchSt", "${where} warp")?
+    match pitch {
+        .Some(p) => if p < -24.0 || p > 24.0 {
+            return .Err("${where}: warp.pitchSt must be a number in -24..24")
+        },
+        .None => {},
+    }
+    let formant = opt_bool(wv, "formantPreserve", "${where} warp")?
+    let markers = parse_markers(wv, where)?
+    let has_markers = markers.len() > 0u64
+    if mode == clips.WarpMode.None {
+        let p_nonzero = match pitch { .Some(p) => p != 0.0, .None => false }
+        if has_markers {
+            return .Err("${where}: warpMarkers need a warp mode; drop them for mode none")
+        }
+        if target is .Some(_) || p_nonzero {
+            return .Err("${where}: warp.mode none cannot stretch or pitch-shift; use repitch, beats, vocal or poly")
+        }
+    }
+    if mode == clips.WarpMode.Repitch {
+        let p_nonzero = match pitch { .Some(p) => p != 0.0, .None => false }
+        if target is .Some(_) && p_nonzero {
+            return .Err("${where}: repitch derives pitch from targetTicks; drop pitchSt or targetTicks")
+        }
+    }
+    .Ok(.Some(RawWarp {
+        mode: mode,
+        target_ticks: target,
+        pitch_st: pitch,
+        formant_preserve: formant,
+        markers: markers,
+    }))
+}
+
+priv fn parse_clip(raw: view std.json.Value, idx: u64, track_id: str) -> Result<RawClip, str> {
+    let where = "track ${track_id} audio clip ${idx}"
+    let id = req_str(raw, "id", where)?
+    if id.trim().is_empty() {
+        return .Err("${where}: id must be a non-empty string")
+    }
+    let cw = "track ${track_id} audio clip ${id}"
+    let asset = req_str(raw, "asset", cw)?
+    if asset.trim().is_empty() {
+        return .Err("${cw}: asset must be a non-empty string")
+    }
+    let av = match raw.get_view("anchor") {
+        .Some(v) => v,
+        .None => return .Err("${cw}: missing anchor"),
+    }
+    let has_tick = match av.get_view("tick") { .Some(_) => true, .None => false }
+    let has_frame = match av.get_view("frame") { .Some(_) => true, .None => false }
+    if has_tick == has_frame {
+        return .Err("${cw}: anchor needs exactly one of tick or frame")
+    }
+    let anchor = if has_tick {
+        let tick = req_int(av, "tick", 0u64, timing.MAX_TICK, "${cw} anchor")?
+        clips.Anchor.Tick { tick: tick.to_i64() }
+    } else {
+        let frame = req_int(av, "frame", 0u64, timing.MAX_SAFE_INTEGER, "${cw} anchor")?
+        clips.Anchor.Frame { frame: frame.to_i64() }
+    }
+    let source_start: Option<i64> = match opt_int(raw, "sourceStartFrame", 0u64, timing.MAX_SAFE_INTEGER, cw)? {
+        .Some(v) => Option.Some(v.to_i64()),
+        .None => Option.None,
+    }
+    let source_end: Option<i64> = match opt_int(raw, "sourceEndFrame", 1u64, timing.MAX_SAFE_INTEGER, cw)? {
+        .Some(v) => Option.Some(v.to_i64()),
+        .None => Option.None,
+    }
+    match source_end {
+        .Some(e) => {
+            let s = source_start ?? 0i64
+            if e <= s {
+                return .Err("${cw}: sourceEndFrame must be greater than sourceStartFrame")
+            }
+        },
+        .None => {},
+    }
+    let gain = opt_number(raw, "gainDb", cw)?
+    match gain {
+        .Some(g) => if g < -120.0 || g > 60.0 {
+            return .Err("${cw}: gainDb must be a number in -120..60")
+        },
+        .None => {},
+    }
+    let fade_in: Option<i64> = match opt_int(raw, "fadeInFrames", 0u64, timing.MAX_SAFE_INTEGER, cw)? {
+        .Some(v) => Option.Some(v.to_i64()),
+        .None => Option.None,
+    }
+    let fade_out: Option<i64> = match opt_int(raw, "fadeOutFrames", 0u64, timing.MAX_SAFE_INTEGER, cw)? {
+        .Some(v) => Option.Some(v.to_i64()),
+        .None => Option.None,
+    }
+    let fade_curve: Option<clips.FadeCurve> = match raw.get_view("fadeCurve") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => Option.Some(parse_fade_curve(s, cw)?),
+            .None => return .Err("${cw}: fadeCurve must be linear, equalPower or exp"),
+        },
+        .None => Option.None,
+    }
+    let reverse = opt_bool(raw, "reverse", cw)? ?? false
+    let muted = opt_bool(raw, "muted", cw)? ?? false
+    let lane: Option<i64> = match opt_int(raw, "lane", 0u64, 255u64, cw)? {
+        .Some(v) => Option.Some(v.to_i64()),
+        .None => Option.None,
+    }
+    let warp = parse_warp(raw, cw)?
+    .Ok(RawClip {
+        id: id,
+        asset: asset,
+        anchor: anchor,
+        source_start: source_start,
+        source_end: source_end,
+        gain_db: gain,
+        fade_in: fade_in,
+        fade_out: fade_out,
+        fade_curve: fade_curve,
+        reverse: reverse,
+        warp: warp,
+        lane: lane,
+        muted: muted,
+    })
+}
+
+priv fn parse_aliases(score: view std.json.Value) -> Vec<AssetAlias> {
+    let out: Vec<AssetAlias> = Vec.new()
+    match score.get_view("assets") {
+        .Some(av) => match av {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item = items.slice(i, i + 1u64)[0u64]
+                    let id = match item.get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    let hash = match item.get_view("hash") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    if id.len() > 0u64 || hash.len() > 0u64 {
+                        out.push(AssetAlias { id: id, hash: hash })
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn parse_track(track: view std.json.Value, score: std.json.Value) -> Result<ParsedTrack, str> {
+    let tm = timing.parse(score)?
+    let track_id = req_str(track, "id", "track")?
+    if track_id.trim().is_empty() {
+        return .Err("track.id must be a non-empty string")
+    }
+    let aliases = parse_aliases(score)
+    let clips_out: Vec<RawClip> = Vec.new()
+    match track.get_view("audioClips") {
+        .None => {},
+        .Some(av) => match av {
+            .List { items } => {
+                if items.len() > MAX_CLIPS {
+                    return .Err("track ${track_id}: audioClips must be an array of at most ${MAX_CLIPS} clips")
+                }
+                let ids: Vec<str> = Vec.new()
+                let marker_total: u64 = 0u64
+                for i in 0..items.len() {
+                    let item = items.slice(i, i + 1u64)[0u64]
+                    let clip = parse_clip(item, i, track_id)?
+                    let has = false
+                    for j in 0..ids.len() {
+                        if ids[j] == clip.id { has = true }
+                    }
+                    if has {
+                        return .Err("track ${track_id} audio clip ${clip.id}: id must be unique")
+                    }
+                    ids.push(clip.id.clone())
+                    match clip.warp {
+                        .Some(w) => {
+                            marker_total += w.markers.len()
+                            if marker_total > MAX_TRACK_MARKERS {
+                                return .Err("track ${track_id}: warp markers exceed ${MAX_TRACK_MARKERS}")
+                            }
+                        },
+                        .None => {},
+                    }
+                    clips_out.push(clip)
+                }
+            },
+            _ => return .Err("track ${track_id}: audioClips must be an array of at most ${MAX_CLIPS} clips"),
+        },
+    }
+    .Ok(ParsedTrack {
+        timing: tm,
+        track_id: track_id,
+        clips: clips_out,
+        aliases: aliases,
+    })
+}
+
+priv fn validate_rate(rate: u64) -> Result<(), str> {
+    timing.validate_rate(rate)
+}
+
+priv fn t2f_call(tm: timing.Timing, rate: u64, tick: i64) -> i64 {
+    timing.frame_at(tm, tick.to_u64(), rate).to_i64()
+}
+
+priv fn f2t_call(tm: timing.Timing, rate: u64, frame: i64) -> i64 {
+    if frame < 0i64 { return 0i64 }
+    let fu = frame.to_u64()
+    let max_frame = timing.MAX_TICK * TICK_SCALE
+    if fu > max_frame { return timing.MAX_TICK.to_i64() }
+    let tick = timing.tick_at(tm, fu, rate)
+    if tick > timing.MAX_TICK { timing.MAX_TICK.to_i64() } else { tick.to_i64() }
+}
+
+priv fn validate_window(from: u64, until: u64) -> Result<u64, str> {
+    if from > timing.MAX_SAFE_INTEGER {
+        return .Err("from frame must be an integer in 0..${timing.MAX_SAFE_INTEGER}")
+    }
+    if until > timing.MAX_SAFE_INTEGER {
+        return .Err("until frame must be an integer in 0..${timing.MAX_SAFE_INTEGER}")
+    }
+    if until < from {
+        return .Err("until frame ${until} must be at or after from frame ${from}")
+    }
+    let frames = until - from
+    if frames > MAX_FRAMES {
+        return .Err("layer window ${frames} frames exceeds maximum ${MAX_FRAMES}")
+    }
+    .Ok(frames)
+}
+
+priv fn find_entry(entries: [AssetEntry], key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn resolve_entry(entries: [AssetEntry], aliases: [AssetAlias], asset: str) -> Option<u64> {
+    match find_entry(entries, asset) {
+        .Some(i) => return .Some(i),
+        .None => {},
+    }
+    for ai in 0..aliases.len() {
+        let a = aliases[ai]
+        if a.id == asset || a.hash == asset {
+            match find_entry(entries, a.hash) {
+                .Some(i) => return .Some(i),
+                .None => {},
+            }
+            match find_entry(entries, a.id) {
+                .Some(i) => return .Some(i),
+                .None => {},
+            }
+        }
+    }
+    .None
+}
+
+priv fn blackman_harris(x: f64) -> f64 {
+    let t = std.f64.PI * (x + 1.0)
+    0.35875 - 0.48829 * std.f64.cos(t) + 0.14128 * std.f64.cos(2.0 * t) - 0.01168 * std.f64.cos(3.0 * t)
+}
+
+priv fn resample_table(from: u64, to: u64) -> Vec<f32> {
+    let ratio = to.to_f64() / from.to_f64()
+    let fc = min_f64(1.0, ratio) * 0.95
+    let stride = 2u64 * SRC_HALF
+    let table: Vec<f32> = Vec.with_capacity((SRC_PHASES + 1u64) * stride)
+    for p in 0..=(SRC_PHASES) {
+        let frac = p.to_f64() / SRC_PHASES.to_f64()
+        let row: Vec<f64> = Vec.filled(stride, 0.0)
+        let sum: f64 = 0.0
+        for k in 0..stride {
+            let d = k.to_f64() + 1.0 - SRC_HALF.to_f64() - frac
+            let a = std.f64.PI * fc * d
+            let raw = if std.f64.abs(d) < 1e-12 { 1.0 } else { std.f64.sin(a) / a }
+            let w = raw * fc * blackman_harris(d / SRC_HALF.to_f64())
+            row[k] = w
+            sum += w
+        }
+        for k in 0..stride {
+            table.push((row[k] / sum).to_f32())
+        }
+    }
+    table
+}
+
+priv fn resample_channel(x: [f32], from: u64, to: u64, table: [f32], frames: u64) -> Vec<f32> {
+    let stride = 2u64 * SRC_HALF
+    let out: Vec<f32> = Vec.with_capacity(frames)
+    for j in 0..frames {
+        let t = (j.to_f64() * from.to_f64()) / to.to_f64()
+        let i0 = std.f64.floor(t)
+        let frac = t - i0
+        let phase = js_round(frac * SRC_PHASES.to_f64())
+        let phase_u = if phase < 0.0 { 0u64 } else { phase.to_u64() }
+        let base = phase_u * stride
+        let i0i = i0.to_i64()
+        let s: f64 = 0.0
+        for k in 0..stride {
+            let idx = i0i + k.to_i64() + 1i64 - SRC_HALF.to_i64()
+            if idx >= 0i64 && idx < x.len().to_i64() {
+                s += x[idx.to_u64()].to_f64() * table[base + k].to_f64()
+            }
+        }
+        out.push(s.to_f32())
+    }
+    out
+}
+
+priv fn resample_pcm(left: [f32], right: [f32], from: u64, to: u64, where: str) -> Result<(Vec<f32>, Vec<f32>), str> {
+    let n = left.len()
+    if n > MAX_SOURCE_FRAMES {
+        return .Err("${where}: source audio exceeds ${MAX_SOURCE_FRAMES} frames")
+    }
+    if from == to {
+        if n > MAX_FRAMES {
+            return .Err("${where}: audio exceeds ${MAX_FRAMES} frames")
+        }
+        let l: Vec<f32> = Vec.with_capacity(n)
+        let r: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n {
+            l.push(left[i])
+            r.push(right[i])
+        }
+        return .Ok((l, r))
+    }
+    if from < 1u64 || from > 4_000_000u64 {
+        return .Err("${where}: unsupported source sample rate ${from}")
+    }
+    let ratio = to.to_f64() / from.to_f64()
+    if ratio < 0.1 || ratio > 10.0 {
+        return .Err("${where}: resample ratio outside 0.1..10")
+    }
+    let out_n_f = std.f64.floor(n.to_f64() * ratio)
+    if !std.f64.is_finite(out_n_f) || out_n_f < 0.0 || out_n_f > MAX_FRAMES.to_f64() {
+        return .Err("${where}: resampled audio exceeds ${MAX_FRAMES} frames")
+    }
+    let frames = out_n_f.to_u64()
+    if frames == 0u64 {
+        return .Ok((Vec.new(), Vec.new()))
+    }
+    let table = resample_table(from, to)
+    let l = resample_channel(left, from, to, table.view_of(), frames)
+    let r = resample_channel(right, from, to, table.view_of(), frames)
+    .Ok((l, r))
+}
+
+priv fn decode_base64(text: str, where: str) -> Result<Vec<u8>, str> {
+    let max_b64 = std.enc.base64_encoded_len(MAX_ASSET_BYTES, std.enc.Base64.Standard)
+    if text.len() > max_b64 {
+        return .Err("${where} exceeds ${MAX_ASSET_BYTES} bytes")
+    }
+    let raw: Vec<u8> = try {
+        std.enc.base64_decode_vec(text, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => return .Err("${where} is not valid base64")
+    }
+    if raw.len() > MAX_ASSET_BYTES {
+        return .Err("${where} exceeds ${MAX_ASSET_BYTES} bytes")
+    }
+    .Ok(raw)
+}
+
+priv fn decode_pcm(bytes: [u8], rate: u64, where: str) -> Result<Pcm, str> {
+    if bytes.len() > MAX_ASSET_BYTES {
+        return .Err("${where}: asset exceeds ${MAX_ASSET_BYTES} bytes")
+    }
+    if bytes.len() < 4u64 {
+        return .Err("${where}: unsupported audio container (expected WAV or FLAC)")
+    }
+    let b0 = bytes[0u64]
+    let b1 = bytes[1u64]
+    let b2 = bytes[2u64]
+    let b3 = bytes[3u64]
+    if b0 == 'R' && b1 == 'I' && b2 == 'F' && b3 == 'F' {
+        let info = wav.info(bytes)?
+        let ch = match info.get_view("channels") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+        let fr = match info.get_view("frames") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+        let sr = match info.get_view("sampleRate") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+        if ch < 1u64 || ch > MAX_CHANNELS {
+            return .Err("${where}: WAV channel count must be in 1..${MAX_CHANNELS}")
+        }
+        if sr < 1u64 {
+            return .Err("${where}: WAV sample rate must be positive")
+        }
+        if fr > MAX_SOURCE_FRAMES {
+            return .Err("${where}: source audio exceeds ${MAX_SOURCE_FRAMES} frames")
+        }
+        let audio = wav.decode(bytes)?
+        if audio.channels.len() < 1u64 {
+            return .Err("${where}: WAV channel count must be >= 1")
+        }
+        let right_idx = if audio.channels.len() >= 2u64 { 1u64 } else { 0u64 }
+        let (left, right) = resample_pcm(audio.channels[0u64].view_of(), audio.channels[right_idx].view_of(), sr, rate, where)?
+        return .Ok(Pcm { left: left, right: right, source_rate: sr })
+    }
+    if b0 == 'f' && b1 == 'L' && b2 == 'a' && b3 == 'C' {
+        let sr = flacdecode.sample_rate(bytes)?
+        let block = flacdecode.decode(bytes)?
+        let n = block.left.len()
+        if block.right.len() != n {
+            return .Err("${where}: FLAC channels have unequal length")
+        }
+        if n > MAX_SOURCE_FRAMES {
+            return .Err("${where}: source audio exceeds ${MAX_SOURCE_FRAMES} frames")
+        }
+        let (left, right) = resample_pcm(block.left.view_of(), block.right.view_of(), sr, rate, where)?
+        return .Ok(Pcm { left: left, right: right, source_rate: sr })
+    }
+    .Err("${where}: unsupported audio container (expected WAV or FLAC)")
+}
+
+priv fn decode_asset_value(v: view std.json.Value, key: str, where: str) -> Result<Vec<u8>, str> {
+    match v.as_str() {
+        .Some(text) => decode_base64(text, "asset ${key}"),
+        .None => .Err("${where}: asset ${key} must be a base64 string"),
+    }
+}
+
+priv fn resolve_json_asset(assets: view std.json.Value, aliases: [AssetAlias], key: str, where: str) -> Result<Option<Vec<u8>>, str> {
+    match assets.get_view(key) {
+        .Some(v) => return .Ok(.Some(decode_asset_value(v, key, where)?)),
+        .None => {},
+    }
+    for ai in 0..aliases.len() {
+        let a = aliases[ai]
+        if a.id == key || a.hash == key {
+            match assets.get_view(a.hash) {
+                .Some(v) => return .Ok(.Some(decode_asset_value(v, a.hash, where)?)),
+                .None => {},
+            }
+            match assets.get_view(a.id) {
+                .Some(v) => return .Ok(.Some(decode_asset_value(v, a.id, where)?)),
+                .None => {},
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn decode_json_assets(assets: std.json.Value, parsed: ParsedTrack) -> Result<Vec<AssetEntry>, str> {
+    let keys: Vec<str> = Vec.new()
+    for i in 0..parsed.clips.len() {
+        if parsed.clips[i].muted { continue }
+        let a = parsed.clips[i].asset
+        let seen = false
+        for j in 0..keys.len() {
+            if keys[j] == a { seen = true }
+        }
+        if !seen {
+            keys.push(a.clone())
+            if keys.len() > MAX_ASSETS {
+                return .Err("assets map has more than ${MAX_ASSETS} entries")
+            }
+        }
+    }
+    let out: Vec<AssetEntry> = Vec.new()
+    if keys.len() == 0u64 {
+        return .Ok(out)
+    }
+    match assets {
+        .Object { keys: akeys, values: avals } => {
+            let n = min_u64(akeys.len(), avals.len())
+            if n > MAX_ASSETS {
+                return .Err("assets map has more than ${MAX_ASSETS} entries")
+            }
+            for i in 0..n {
+                if akeys.get(i).is_empty() {
+                    return .Err("assets map keys must be non-empty")
+                }
+                match avals.get(i) {
+                    .Str { .. } => {},
+                    _ => return .Err("assets map values must be base64 strings"),
+                }
+            }
+        },
+        _ => return .Err("assets must be an object mapping asset ids/hashes to base64 strings"),
+    }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        match resolve_json_asset(assets, parsed.aliases.view_of(), key, "asset ${key}")? {
+            .Some(bytes) => out.push(AssetEntry { key: key.clone(), bytes: bytes }),
+            .None => {},
+        }
+    }
+    .Ok(out)
+}
+
+priv fn copy_f32_range(x: [f32], lo: u64, hi: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(hi - lo)
+    for i in lo..hi {
+        out.push(x[i])
+    }
+    out
+}
+
+priv fn break_ticks(tm: timing.Timing) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    let segs = timing.tempo_segments(tm)
+    if segs.len() < 2u64 {
+        return out
+    }
+    for i in 0..segs.len() {
+        out.push(segs[i].at_tick.to_i64())
+    }
+    let step: u64 = PPQ / 2u64
+    for i in 0..(segs.len() - 1u64) {
+        let seg = segs[i]
+        let next = segs[i + 1u64]
+        let linear = match seg.curve {
+            .Some(timing.TempoCurve.Linear) => true,
+            _ => false,
+        }
+        if linear && next.bpm != seg.bpm && next.at_tick > seg.at_tick {
+            let lo = seg.at_tick
+            let hi = next.at_tick
+            let first = ((lo + step - 1u64) / step) * step
+            let t: u64 = first
+            while t < hi {
+                out.push(t.to_i64())
+                t += step
+            }
+        }
+    }
+    out
+}
+
+pub fn assets_from_json(assets: std.json.Value) -> Result<Vec<AssetEntry>, str> {
+    let out: Vec<AssetEntry> = Vec.new()
+    match assets {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            if n > MAX_ASSETS {
+                return .Err("assets map has more than ${MAX_ASSETS} entries")
+            }
+            for i in 0..n {
+                let key = keys.get(i).clone()
+                if key.is_empty() {
+                    return .Err("assets map keys must be non-empty")
+                }
+                let bytes = match values.get(i) {
+                    .Str { value } => decode_base64(value, "asset ${key}")?,
+                    _ => return .Err("assets map values must be base64 strings"),
+                }
+                out.push(AssetEntry { key: key, bytes: bytes })
+            }
+        },
+        _ => return .Err("assets must be an object mapping asset ids/hashes to base64 strings"),
+    }
+    .Ok(out)
+}
+
+pub fn compile(track: std.json.Value, score: std.json.Value, rate: u64, assets: std.json.Value) -> Result<Option<AudioTrackStreamer>, str> {
+    validate_rate(rate)?
+    let parsed = parse_track(track, score)?
+    let entries = decode_json_assets(assets, parsed)?
+    compile_core(parsed, rate, entries.view_of())
+}
+
+pub fn compile_assets(track: std.json.Value, score: std.json.Value, rate: u64, assets: [AssetEntry]) -> Result<Option<AudioTrackStreamer>, str> {
+    validate_rate(rate)?
+    if assets.len() > MAX_ASSETS {
+        return .Err("assets map has more than ${MAX_ASSETS} entries")
+    }
+    for i in 0..assets.len() {
+        if assets[i].key.is_empty() {
+            return .Err("assets map keys must be non-empty")
+        }
+        if assets[i].bytes.len() > MAX_ASSET_BYTES {
+            return .Err("asset ${assets[i].key} exceeds ${MAX_ASSET_BYTES} bytes")
+        }
+    }
+    let parsed = parse_track(track, score)?
+    compile_core(parsed, rate, assets)
+}
+
+priv fn compile_core(parsed: ParsedTrack, rate: u64, assets: [AssetEntry]) -> Result<Option<AudioTrackStreamer>, str> {
+    let pcms: Vec<Pcm> = Vec.new()
+    let entry_pcm: Vec<i64> = Vec.new()
+    for _ in 0..assets.len() {
+        entry_pcm.push(-1i64)
+    }
+    let info_map: Map<str, clips.AudioSourceInfo> = Map.new()
+    let unmuted: Vec<Unmuted> = Vec.new()
+    let total_pcm_frames: u64 = 0u64
+    for ci in 0..parsed.clips.len() {
+        if parsed.clips[ci].muted { continue }
+        let entry = match resolve_entry(assets, parsed.aliases.view_of(), parsed.clips[ci].asset) {
+            .Some(i) => i,
+            .None => return .Err("Missing audio asset ${parsed.clips[ci].asset} for clip ${parsed.clips[ci].id} on track ${parsed.track_id}"),
+        }
+        let eidx = entry
+        let pi = entry_pcm[eidx]
+        if pi < 0i64 {
+            let where = "asset ${parsed.clips[ci].asset}"
+            let pcm = decode_pcm(assets[eidx].bytes.view_of(), rate, where)?
+            let fr = pcm.left.len()
+            if total_pcm_frames + fr > MAX_TOTAL_FRAMES {
+                return .Err("decoded audio exceeds ${MAX_TOTAL_FRAMES} frames")
+            }
+            total_pcm_frames += fr
+            pcms.push(pcm)
+            pi = (pcms.len() - 1u64).to_i64()
+            entry_pcm[eidx] = pi
+        }
+        let frames = pcms[pi.to_u64()].left.len()
+        let src_rate = pcms[pi.to_u64()].source_rate
+        info_map.insert(parsed.clips[ci].asset.clone(), clips.AudioSourceInfo { frames: frames.to_i64(), rate: src_rate.to_i64() })
+        let warp_info: Option<WarpInfo> = match parsed.clips[ci].warp {
+            .Some(w) => {
+                if w.mode == clips.WarpMode.None {
+                    Option.None
+                } else {
+                    let p = w.pitch_st ?? 0.0
+                    let formant = match w.formant_preserve {
+                        .Some(b) => b,
+                        .None => w.mode == clips.WarpMode.Vocal,
+                    }
+                    Option.Some(WarpInfo { mode: w.mode, pitch_st: p, formant: formant })
+                }
+            },
+            .None => Option.None,
+        }
+        unmuted.push(Unmuted { entry: entry, warp: warp_info })
+    }
+    if unmuted.len() == 0u64 {
+        return .Ok(.None)
+    }
+    let total_markers: u64 = 0u64
+    for ci in 0..parsed.clips.len() {
+        match parsed.clips[ci].warp {
+            .Some(w) => total_markers += w.markers.len(),
+            .None => {},
+        }
+    }
+    let marker_pool: Vec<clips.WarpMarker> = Vec.with_capacity(total_markers)
+    let marker_ranges: Vec<(u64, u64)> = Vec.new()
+    for ci in 0..parsed.clips.len() {
+        let start = marker_pool.len()
+        match parsed.clips[ci].warp {
+            .Some(w) => {
+                for k in 0..w.markers.len() {
+                    let m = w.markers[k]
+                    let huge = m.source_sec * rate.to_f64() >= MAX_FRAMES.to_f64()
+                    if huge {
+                        marker_pool.push(clips.WarpMarker { source_sec: 0.0, beat: 0.0 })
+                    } else {
+                        marker_pool.push(clips.WarpMarker { source_sec: m.source_sec, beat: m.beat })
+                    }
+                }
+            },
+            .None => {},
+        }
+        marker_ranges.push((start, marker_pool.len() - start))
+    }
+    let pool_view: [clips.WarpMarker] = marker_pool.view_of()
+    let clip_tmpl = clips.AudioClip { id: "", asset: "", anchor: clips.Anchor.Frame { frame: 0 } }
+    let clips_vec: Vec<clips.AudioClip> = Vec.filled(parsed.clips.len(), clip_tmpl)
+    for ci in 0..parsed.clips.len() {
+        let c = parsed.clips[ci]
+        let warp_opt: Option<clips.WarpSpec> = match c.warp {
+            .Some(w) => {
+                let range = marker_ranges[ci]
+                let marks: [clips.WarpMarker] = pool_view[range.0..(range.0 + range.1)]
+                Option.Some(clips.WarpSpec {
+                    mode: w.mode,
+                    target_ticks: w.target_ticks,
+                    pitch_st: w.pitch_st,
+                    formant_preserve: w.formant_preserve,
+                    warp_markers: marks,
+                })
+            },
+            .None => Option.None,
+        }
+        clips_vec[ci] = clips.AudioClip {
+            id: c.id.clone(),
+            asset: c.asset.clone(),
+            anchor: c.anchor,
+            source_start_frame: c.source_start,
+            source_end_frame: c.source_end,
+            gain_db: c.gain_db,
+            fade_in_frames: c.fade_in,
+            fade_out_frames: c.fade_out,
+            fade_curve: c.fade_curve,
+            reverse: c.reverse,
+            warp: warp_opt,
+            lane: c.lane,
+            muted: c.muted,
+        }
+    }
+    for ci in 0..clips_vec.len() {
+        if clips_vec[ci].muted { continue }
+        let cw = "audio clip ${clips_vec[ci].id}"
+        let info = match info_map.lookup(clips_vec[ci].asset) {
+            .Some(v) => v,
+            .None => return .Err("Missing audio asset ${clips_vec[ci].asset} for clip ${clips_vec[ci].id} on track ${parsed.track_id}"),
+        }
+        match clips_vec[ci].warp {
+            .Some(w) => {
+                if w.target_ticks is .Some(_) {
+                    let tick0: u64 = match clips_vec[ci].anchor {
+                        .Tick { tick } => tick.to_u64(),
+                        .Frame { frame } => {
+                            if frame < 0i64 || frame.to_u64() > timing.MAX_TICK * TICK_SCALE {
+                                return .Err("${cw}: warp target tick exceeds ${timing.MAX_TICK}")
+                            }
+                            timing.tick_at(parsed.timing, frame.to_u64(), rate)
+                        },
+                    }
+                    let target = match w.target_ticks { .Some(v) => v, .None => 0i64 }
+                    if tick0 > timing.MAX_TICK || target > timing.MAX_TICK.to_i64() - tick0.to_i64() {
+                        return .Err("${cw}: warp target tick exceeds ${timing.MAX_TICK}")
+                    }
+                }
+            },
+            .None => {},
+        }
+        let span = clips.clip_span(clips_vec[ci], rate.to_i64(), .Some(info), |tick: i64| -> i64 { t2f_call(parsed.timing, rate, tick) }, |frame: i64| -> i64 { f2t_call(parsed.timing, rate, frame) })?
+        if span.out_frames < 1i64 || span.out_frames > MAX_FRAMES.to_i64() {
+            return .Err("${cw}: output frames must be in 1..${MAX_FRAMES}")
+        }
+        match parsed.clips[ci].warp {
+            .Some(rw) => {
+                if rw.markers.len() > 0u64 {
+                    let in_len = span.src_to - span.src_from
+                    let tick0: u64 = match clips_vec[ci].anchor {
+                        .Tick { tick } => tick.to_u64(),
+                        .Frame { frame } => {
+                            if frame < 0i64 || frame.to_u64() > timing.MAX_TICK * TICK_SCALE {
+                                timing.MAX_TICK
+                            } else {
+                                timing.tick_at(parsed.timing, frame.to_u64(), rate)
+                            }
+                        },
+                    }
+                    for k in 0..rw.markers.len() {
+                        let m = rw.markers[k]
+                        let src_f = m.source_sec * rate.to_f64()
+                        if src_f <= 0.0 || src_f >= MAX_FRAMES.to_f64() { continue }
+                        let src_i = js_round(src_f)
+                        if src_i <= 0.0 || src_i >= in_len.to_f64() { continue }
+                        if tick0 > timing.MAX_TICK {
+                            return .Err("${cw}: warp marker tick exceeds ${timing.MAX_TICK}")
+                        }
+                        let bf = m.beat * PPQ.to_f64()
+                        if !std.f64.is_finite(bf) || bf > (timing.MAX_TICK.to_f64() - tick0.to_f64()) + 1.0 {
+                            return .Err("${cw}: warp marker tick exceeds ${timing.MAX_TICK}")
+                        }
+                        let beat_ticks = js_round(bf)
+                        if beat_ticks < 0.0 || tick0.to_f64() + beat_ticks > timing.MAX_TICK.to_f64() {
+                            return .Err("${cw}: warp marker tick exceeds ${timing.MAX_TICK}")
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    let breaks = break_ticks(parsed.timing)
+    let plan_opt = clips.plan_audio_track(parsed.track_id.clone(), clips_vec.view_of(), rate.to_i64(), |a: str| -> Option<clips.AudioSourceInfo> { match info_map.lookup(a) { .Some(v) => .Some(v), .None => .None } }, |tick: i64| -> i64 { t2f_call(parsed.timing, rate, tick) }, |frame: i64| -> i64 { f2t_call(parsed.timing, rate, frame) }, breaks.view_of(), 0i64)?
+    let plan = match plan_opt {
+        .Some(p) => p,
+        .None => return .Ok(.None),
+    }
+    if plan.placed.len() != unmuted.len() {
+        return .Err("audio plan placement count mismatch")
+    }
+    let bodies: Vec<Body> = Vec.with_capacity(plan.placed.len())
+    let total_out: u64 = 0u64
+    for pi in 0..plan.placed.len() {
+        let u = plan.placed[pi].order.to_u64()
+        if u >= unmuted.len() {
+            return .Err("audio plan placement order out of range")
+        }
+        let eidx = unmuted[u].entry
+        let pcm_idx = entry_pcm[eidx]
+        if pcm_idx < 0i64 {
+            return .Err("Missing audio asset for clip ${plan.placed[pi].id}")
+        }
+        let pc = pcms[pcm_idx.to_u64()]
+        let pcm_frames = pc.left.len().to_i64()
+        let sf = plan.placed[pi].src_from
+        let st = plan.placed[pi].src_to
+        if sf < 0i64 || st <= sf || st > pcm_frames {
+            return .Err("audio clip ${plan.placed[pi].id}: source range out of bounds")
+        }
+        let in_len = st - sf
+        let out_frames = plan.placed[pi].out_frames
+        if out_frames < 1i64 || out_frames > MAX_FRAMES.to_i64() {
+            return .Err("audio clip ${plan.placed[pi].id}: output frames must be in 1..${MAX_FRAMES}")
+        }
+        if total_out + out_frames.to_u64() > MAX_TOTAL_FRAMES {
+            return .Err("compiled audio exceeds ${MAX_TOTAL_FRAMES} frames")
+        }
+        total_out += out_frames.to_u64()
+        let pair: (Vec<f32>, Vec<f32>) = match unmuted[u].warp {
+            .Some(wi) => {
+                let input = signal.Block {
+                    left: copy_f32_range(pc.left.view_of(), sf.to_u64(), st.to_u64()),
+                    right: copy_f32_range(pc.right.view_of(), sf.to_u64(), st.to_u64()),
+                }
+                let knots: Vec<clips.Knot> = match plan.placed[pi].warp_map {
+                    .Some(v) => v.clone(),
+                    .None => Vec.new(),
+                }
+                let warped = match warping.warp(input, rate, warp_mode_name(wi.mode), out_frames.to_u64(), wi.pitch_st, wi.formant, knots) {
+                    .Ok(b) => b,
+                    .Err(e) => return .Err("audio clip ${plan.placed[pi].id}: ${e}"),
+                }
+                if warped.left.len() != out_frames.to_u64() || warped.right.len() != out_frames.to_u64() {
+                    return .Err("audio clip ${plan.placed[pi].id}: warp output length mismatch")
+                }
+                (warped.left, warped.right)
+            },
+            .None => {
+                if out_frames != in_len {
+                    return .Err("audio clip ${plan.placed[pi].id}: span length mismatch")
+                }
+                (copy_f32_range(pc.left.view_of(), sf.to_u64(), st.to_u64()), copy_f32_range(pc.right.view_of(), sf.to_u64(), st.to_u64()))
+            },
+        }
+        bodies.push(Body { left: pair.0, right: pair.1 })
+    }
+    if plan.start < 0i64 || plan.end < 0i64 {
+        return .Err("audio plan has negative frame bounds")
+    }
+    .Ok(.Some(AudioTrackStreamer {
+        start: plan.start.to_u64(),
+        end: plan.end.to_u64(),
+        rate: rate,
+        plan: plan,
+        bodies: bodies,
+    }))
+}
+
+pub fn AudioTrackStreamer.read(s: AudioTrackStreamer, from: u64, until: u64) -> Result<signal.Block, str> {
+    let frames = validate_window(from, until)?
+    let left: Vec<f32> = Vec.filled(frames, 0.0f32)
+    let right: Vec<f32> = Vec.filled(frames, 0.0f32)
+    if frames == 0u64 {
+        return .Ok(signal.Block { left: left, right: right })
+    }
+    if s.plan.placed.len() == 0u64 || s.bodies.len() == 0u64 {
+        return .Ok(signal.Block { left: left, right: right })
+    }
+    if until <= s.start || from >= s.end {
+        return .Ok(signal.Block { left: left, right: right })
+    }
+    let from_i = from.to_i64()
+    let until_i = until.to_i64()
+    for ri in 0..s.plan.render_order.len() {
+        let pi = s.plan.render_order[ri]
+        let p_start = s.plan.placed[pi].start
+        let p_end = s.plan.placed[pi].end
+        let lo = max_i64(p_start, from_i)
+        let hi = min_i64(p_end, until_i)
+        if hi <= lo {
+            continue
+        }
+        for f in lo..hi {
+            let src = clips.body_source_index(s.plan.placed[pi], f)
+            if src < 0i64 || src >= s.bodies[pi].left.len().to_i64() {
+                return .Err("audio clip ${s.plan.placed[pi].id}: source index out of range")
+            }
+            let e = clips.env_at(s.plan.placed[pi], f)
+            let oi = (f - from_i).to_u64()
+            let si = src.to_u64()
+            left[oi] = left[oi] + s.bodies[pi].left[si] * e
+            right[oi] = right[oi] + s.bodies[pi].right[si] * e
+        }
+    }
+    .Ok(signal.Block { left: left, right: right })
+}
+
+pub fn layer_audio(track: std.json.Value, score: std.json.Value, rate: u64, assets: std.json.Value, from: u64, until: u64) -> Result<signal.Block, str> {
+    validate_rate(rate)?
+    let frames = validate_window(from, until)?
+    let streamer = compile(track, score, rate, assets)?
+    match streamer {
+        .Some(s) => AudioTrackStreamer.read(s, from, until),
+        .None => .Ok(signal.silence(frames)),
+    }
+}
+
+pub fn layer_audio_assets(track: std.json.Value, score: std.json.Value, rate: u64, assets: [AssetEntry], from: u64, until: u64) -> Result<signal.Block, str> {
+    validate_rate(rate)?
+    let frames = validate_window(from, until)?
+    let streamer = compile_assets(track, score, rate, assets)?
+    match streamer {
+        .Some(s) => AudioTrackStreamer.read(s, from, until),
+        .None => .Ok(signal.silence(frames)),
+    }
+}

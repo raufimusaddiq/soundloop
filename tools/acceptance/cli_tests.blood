@@ -1,0 +1,618 @@
+namespace acceptance
+
+priv fn invocation(home: str, args: Vec<str>) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let program = std.sys.Env.var("SOUNDLOOP_BIN") ?? "../../artifacts/soundloop-blood"
+    let cmd = std.sys.command(std.sys.Fs.resolve(program)?)
+    cmd.cwd = home.clone()
+    cmd.env = .Some(["SOUNDLOOP_HOME=$home", "HOME=$home", "TMPDIR=$home", "PATH="])
+    cmd.timeout_ns = 15_000_000_000
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd
+}
+
+priv fn command(home: str, args: Vec<str>, stdin: str) -> std.sys.Output needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let child = std.sys.spawn_stdin(invocation(home, args)?)?
+    if !stdin.is_empty() {
+        try { child.write_all(stdin)? } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.PipeChild.abort(move child)
+                fail std.sys.io(kind, path)
+            }
+        }
+    }
+    std.sys.PipeChild.close(move child)?
+}
+
+priv fn run(home: str, args: Vec<str>) -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.json.Bad } {
+    let out = command(home, args, "")?
+    assert out.stderr == ""
+    assert out.status == std.sys.Exit.Code { code: 0 }
+    std.json.Value.parse(out.stdout)?
+}
+
+test "native-fresh-process-release-discovery" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let version = run(home, ["version", "--json"])?
+        assert version.get("name")?.as_str() == .Some("soundloop")
+        let catalog = run(home, ["describe"])?
+        let tools = catalog.get("tools")?
+        assert tools.len() > 0
+        let out = command(home, ["mcp"], "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")?
+        assert out.stderr == ""
+        assert out.status == std.sys.Exit.Code { code: 0 }
+        let frame = std.json.Value.parse(out.stdout)?
+        assert frame.get("id")?.as_u64() == .Some(1)
+        let entries = frame.get("result")?.get("tools")?
+        assert entries.len() == tools.len()
+        for i in 0..entries.len() {
+            let tool = entries.at(i)?
+            let name = tool.get("name")?.as_str() ?? ""
+            let cli = tools.get(name)?
+            assert cli.get("inputSchema")? == tool.get("inputSchema")?
+            assert cli.get("description")? == tool.get("description")?
+        }
+    }
+}
+
+test "native-two-scores-survive-process-restart-edit-retry-and-restore" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let projects = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/projects.json")?)?.get("projects")?
+        assert projects.len() == 2
+        for i in 0..projects.len() {
+            let p = projects.at(i)?
+            let created = run(home, ["create", p.get("source")?.as_str() ?? ""])?
+            let id = created.get("session")?
+            let rev = created.get("revision")?
+            assert rev == p.get("revision")?
+            let session = id.encode()
+            let read = run(home, ["read", "{\"session\":$session}"])?
+            assert read.get("revision")? == rev
+            let snap = run(home, ["snapshot", "{\"session\":$session,\"name\":\"original\"}"])?
+            assert snap.get("revision")? == rev
+            let args = p.get("mutation")?
+            let edit = "{\"session\":$session,\"base\":${rev.encode()},\"requestId\":${args.get("requestId")?.encode()},\"bpm\":107}"
+            let first = run(home, ["edit", edit.clone()])?
+            let replay = run(home, ["edit", edit])?
+            assert first.get("revision")? == p.get("next")?
+            assert replay.get("revision")? == p.get("replay")?
+            let undo = "{\"session\":$session,\"base\":${p.get("next")?.encode()},\"requestId\":\"undo\",\"name\":\"original\"}"
+            let restored = run(home, ["restore", undo])?
+            assert restored.get("revision")? == p.get("restored")?
+        }
+    }
+}
+
+test "native-cli-transcripts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cases = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/boundaries.json")?)?
+        let query = cases.get("request")?.as_str() ?? ""
+        std.sys.write_text(std.path.join(home, "query.json"), query)?
+        let rows = cases.get("cli")?
+        assert rows.len() == 11
+        for i in 0..rows.len() {
+            let row = rows.at(i)?
+            let args = row.get("args")?
+            let argv: Vec<str> = []
+            for j in 0..args.len() { argv.push(args.at(j)?.as_str() ?? "") }
+            let out = if argv.contains("--stdin") { command(home, argv, query)? } else { command(home, argv, "")? }
+            let expected = row.get("exitCode")?.as_u64() ?? 255
+            let stdout = row.get("stdout")?.as_str() ?? ""
+            let stderr = row.get("stderr")?.as_str() ?? ""
+            assert out.status == std.sys.Exit.Code { code: expected.to_u8() }
+            assert out.stdout == stdout
+            assert out.stderr == stderr
+        }
+    }
+}
+
+test "native-mcp-malformed-line-and-recovery" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/boundaries.json")?)?
+        let lines = data.get("rpc")?
+        let requests = ""
+        let expected: Vec<std.json.Value> = []
+        for i in 0..lines.len() {
+            let row = lines.at(i)?
+            let line = row.get("line")?.as_str() ?? ""
+            let response = row.get("response")?
+            let message = std.json.Value.parse(line) ?? .Null
+            let tool = (message.get("params") ?? .Null).get("name") ?? .Null
+            if tool.as_str() == .Some("list") { continue }
+            requests.push(line)
+            requests.push("\n")
+            if !response.is_null() { expected.push(move response) }
+        }
+        assert expected.len() >= 10
+        let output = command(home, ["mcp"], requests)?
+        assert output.status == std.sys.Exit.Code { code: 0 }
+        assert output.stderr == ""
+        let replies = output.stdout.trim().lines()
+        assert replies.len() == expected.len()
+        for i in 0..expected.len() {
+            let response = std.json.Value.parse(replies[i])?
+            assert response == expected[i]
+        }
+    }
+}
+
+priv fn with_session(request: std.json.Value, session: std.json.Value) -> str {
+    let fields = std.json.object()
+    fields.push("session", session)
+    if request is .Object { keys, values } {
+        for i in 0..keys.len() { fields.push(keys[i], values[i]) }
+    }
+    fields.finish().encode()
+}
+
+test "native-manifest-identity-and-rejected-writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/storage.json")?)?
+        let versions = fixture.get("versions")?
+        assert versions.len() == 6
+        let created = run(home, ["create", "return ${versions.at(0)?.get("request")?.encode()}"])?
+        let session = created.get("session")?
+        let id = session.as_str() ?? ""
+        assert !id.is_empty()
+        let manifest = std.path.join(home, "sessions/$id/project.json")
+        assert std.sys.Fs.read_text(manifest)? == (versions.at(0)?.get("manifest")?.as_str() ?? "")
+        for i in 1..versions.len() {
+            let row = versions.at(i)?
+            let op = row.get("op")?.as_str() ?? ""
+            let request = row.get("request")?
+            let args = if op == "snapshot" {
+                "{\"session\":${session.encode()},\"name\":${request.encode()}}"
+            } else { with_session(request, session) }
+            let result = run(home, [op, args])?
+            assert result.get("revision")? == row.get("revision")?
+            assert std.sys.Fs.read_text(manifest)? == (row.get("manifest")?.as_str() ?? "")
+        }
+        let before = std.sys.Fs.read_text(manifest)?
+        let rejected = fixture.get("rejected")?
+        assert rejected.len() == 10
+        for i in 0..rejected.len() {
+            let row = rejected.at(i)?
+            let args = with_session(row.get("input")?, session)
+            let out = command(home, ["edit", args], "")?
+            assert out.status == std.sys.Exit.Code { code: 1 }
+            assert out.stdout.is_empty()
+            let err = std.json.Value.parse(out.stderr)?
+            let name = row.get("name")?.as_str() ?? ""
+            let expected = if name == "badOrder" { "UNKNOWN_ARGUMENT" } else { row.get("error")?.get("code")?.as_str() ?? "" }
+            std.test.assert_eq(name, err.get("code")?.as_str() ?? "", expected)
+            assert std.sys.Fs.read_text(manifest)? == before
+        }
+    }
+}
+
+test "native-pinned-patch-identity" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/storage.json")?)?
+        let base = fixture.get("versions")?.at(0)?.get("request")?.encode()
+        let pins = fixture.get("pin")?
+        assert pins.len() == 3
+        for i in 0..pins.len() {
+            let pin = pins.at(i)?
+            let device = pin.get("device")?.encode()
+            let created = run(home, ["create", "const s = $base; s.devices = [$device]; return s"])?
+            assert created.get("revision")? == pin.get("created")?
+            let initial = run(home, ["create", "return $base"])?
+            let session = initial.get("session")?.encode()
+            let rev = initial.get("revision")?.encode()
+            let request = "{\"session\":$session,\"base\":$rev,\"requestId\":\"pin\",\"replace\":[{\"kind\":\"device\",${device[1..device.len()]}]}"
+            let edited = run(home, ["edit", request])?
+            assert edited.get("revision")? == pin.get("edited")?
+            let result = run(home, ["read", "{\"session\":$session}"])?
+            let committed = result.get("score")?.get("devices")?.at(0)?
+            assert committed.get_view("patch").is_none()
+            let code = committed.get("source")?.as_str() ?? ""
+            assert std.enc.hex_32(std.crypto.sha256(code)) == (pin.get("sourceHash")?.as_str() ?? "")
+        }
+    }
+}
+
+test "native-script-authority-retry-and-rejection" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let created = run(home, ["create"])?
+        let session = created.get("session")?.encode()
+        let base = created.get("revision")?.encode()
+        assert created.get("revision")?.as_str() == .Some("b59fb763f997739f9fbfb543b4276fb003d86584c7b007d6e9d468187c037309")
+        let request = "{\"session\":$session,\"base\":$base,\"requestId\":\"own\",\"source\":\"return {bpm:score.bpm+2,session:'alien',base:'bogus',requestId:'other'}\"}"
+        let first = run(home, ["script", request.clone()])?
+        assert first.get("revision")?.as_str() == .Some("6ae02567236a0dded19c084f482107b7e308fc95ea900b57decf44ec63545fc1")
+        let retry = run(home, ["script", request])?
+        assert first == retry
+        let next = first.get("revision")?.encode()
+        for source in ["return []", "return {typo:1}", "throw Error('abort')"] {
+            let bad = "{\"session\":$session,\"base\":$next,\"requestId\":\"bad\",\"source\":${std.json.encode(source)}}"
+            let failure = command(home, ["script", bad], "")?
+            assert failure.status == std.sys.Exit.Code { code: 1 }
+            assert failure.stdout.is_empty()
+            assert std.json.Value.parse(failure.stderr)?.get("message")?.as_str().is_some()
+        }
+        let head = run(home, ["read", "{\"session\":$session}"])?
+        assert head.get("revision")? == first.get("revision")?
+        assert head.get("score")?.get("bpm")?.as_u64() == .Some(130)
+        let listing = run(home, ["list"])?
+        assert listing.len() == 1
+        assert listing.at(0)?.encode() == session
+    }
+}
+
+priv fn check_audio_summary(name: str, bytes: [u8], expected: std.json.Value, channel: u64) needs { std.test.Asserts } fails { std.NotFound } {
+    let frames = (expected.get("frames") ?? .Null).as_u64() ?? 0u64
+    let want_ch = (expected.get("channels") ?? .Null).as_u64() ?? 0u64
+    assert bytes.len() == 44 + frames * 8
+    let peak: f64 = 0.0
+    let sum: f64 = 0.0
+    let base: u64 = 44u64 + channel * 4u64
+    for i in 0..frames {
+        let sample = std.f32.from_bits(std.bytes.load_u32_le(bytes, base + i * 8u64))
+        assert std.f32.is_finite(sample)
+        let v: f64 = sample.to_f64()
+        let av: f64 = if v < 0.0 { -v } else { v }
+        if av > peak { peak = av }
+        sum += v * v
+    }
+    let want_peak: f64 = (expected.get("peak")?.at(channel) ?? .Null).as_f64() ?? 0.0
+    let want_rms: f64 = (expected.get("rms")?.at(channel) ?? .Null).as_f64() ?? 0.0
+    let rms = std.f64.sqrt(sum / frames.to_f64())
+    if std.f64.abs(peak - want_peak) > 1e-6 || std.f64.abs(rms - want_rms) > 1e-6 {
+        std.test.fail_msg("$name ch=${channel} peak=${peak} want ${want_peak} rms=${rms} want ${want_rms}")
+    }
+    let spots = expected.get("spotFrames")?
+    let vals = expected.get("spot")?.at(channel) ?? .Null
+    for k in 0..spots.len() {
+        let idx: u64 = (spots.at(k) ?? .Null).as_u64() ?? 0u64
+        let got: f64 = std.f32.from_bits(std.bytes.load_u32_le(bytes, base + idx * 8u64)).to_f64()
+        let want: f64 = (vals.at(k) ?? .Null).as_f64() ?? 0.0
+        if std.f64.abs(got - want) > 1e-6 { std.test.fail_msg("$name ch=${channel} frame ${idx}: ${got} != ${want}") }
+    }
+    assert want_ch > channel
+}
+
+test "native-render-reference-stereo-seek-expression-automation-and-tap" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/render.json")?)?
+        let rows = data.get("rows")?
+        assert rows.len() == 10
+        let stereo = rows.at(5)?
+        let tap = rows.at(6)?
+        assert stereo.get("score")? == tap.get("score")?
+        assert stereo.get("ts")?.get("id")? != tap.get("ts")?.get("id")?
+        for i in 0..rows.len() {
+            let row = rows.at(i)?
+            let name = row.get("name")?.as_str() ?? ""
+            let created = run(home, ["create", "return ${row.get("score")?.encode()}"])?
+            let session = created.get("session")?
+            let revision = row.get("revision")?
+            assert created.get("revision")? == revision
+            let args = with_session(row.get("args")?, session)
+            let plan = run(home, ["plan", args.clone()])?
+            let expected = row.get("plan")?
+            for key in ["revision", "fromFrame", "untilFrame", "frames", "blockFrames", "sampleRate", "tap", "latencyFrames"] {
+                std.test.assert_eq("$name plan.$key", plan.get(key)?.encode(), expected.get(key)?.encode())
+            }
+            let bounce = run(home, ["bounce", "{\"verifyCache\":true,${args[1..args.len()]}"])?
+            let id = bounce.get("id")?.as_str() ?? ""
+            assert id.len() == 64
+            assert bounce.get("revision")? == revision && bounce.get("frames")? == plan.get("frames")?
+            let verified = bounce.get("verification")?
+            assert verified.get("identical")?.as_bool() == .Some(true)
+            assert verified.get("warmId")?.as_str() == .Some(id.clone()) && verified.get("coldId")?.as_str() == .Some(id.clone())
+            let s = session.as_str() ?? ""
+            let path = std.path.join(home, "sessions/$s/exports/$id.wav")
+            let wave = std.sys.Fs.read(path)?
+            assert std.enc.hex_32(std.crypto.sha256(wave.view_of())) == id
+            let frames = plan.get("frames")?.as_u64() ?? 0
+            assert wave.len() == 44 + frames * 8
+            assert std.bytes.load_u32_le(wave.view_of(), 24) == 48000
+            assert std.bytes.load_u16_le(wave.view_of(), 20) == 3
+            assert std.bytes.load_u16_le(wave.view_of(), 22) == 2
+            let ts = row.get("ts")?
+            let wasm = row.get("wasm")?
+            assert ts.get("actual")?.as_str() == .Some("ts")
+            assert wasm.get("actual")?.as_str() == .Some("wasm")
+            if wasm.get_view("audio").is_none() { assert ts.get("id")? == wasm.get("id")? }
+            if i >= 5 {
+                let spot = ts.get("audio")?.get("spot")?
+                assert spot.at(0)?.encode() != spot.at(1)?.encode()
+                assert frames > (plan.get("scoreEndFrame")?.as_u64() ?? frames)
+            }
+            if name == "insert-send-latency" { assert plan.get("latencyFrames")?.as_u64() == .Some(192) }
+            for ch in 0..2 { check_audio_summary(name, wave.view_of(), ts.get("audio") ?? .Null, ch)? }
+            if wasm.get_view("audio").is_some() {
+                for ch in 0..2 { check_audio_summary("$name wasm", wave.view_of(), wasm.get("audio") ?? .Null, ch)? }
+            }
+        }
+    }
+}
+
+test "native-adopt-and-portable-bundle-survive-restarts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(52u64)
+        let tag: [u8; 4] = ['R', 'I', 'F', 'F']
+        for x in tag { b.push_byte(x) }
+        b.push_u32_le(44u32)
+        let wave: [u8; 4] = ['W', 'A', 'V', 'E']
+        for x in wave { b.push_byte(x) }
+        let fmt: [u8; 4] = ['f', 'm', 't', ' ']
+        for x in fmt { b.push_byte(x) }
+        b.push_u32_le(16u32)
+        b.push_u16_le(1u16)
+        b.push_u16_le(2u16)
+        b.push_u32_le(44100u32)
+        b.push_u32_le(176400u32)
+        b.push_u16_le(4u16)
+        b.push_u16_le(16u16)
+        let data: [u8; 4] = ['d', 'a', 't', 'a']
+        for x in data { b.push_byte(x) }
+        b.push_u32_le(8u32)
+        for i in 0..2u64 {
+            let v: i16 = if i == 0u64 { 0i16 } else { 16384i16 }
+            b.push_u16_le(v.to_u16())
+            b.push_u16_le(if i == 0u64 { 16384i16.to_u16() } else { 0i16.to_u16() })
+        }
+        let bytes = b.into_vec()
+        let audio = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+        let initial = run(home, ["create"])?
+        let session = initial.get("session")?.as_str() ?? ""
+        let base = initial.get("revision")?.encode()
+        let path = std.path.join(home, "sessions/$session")
+        std.sys.Fs.make_dir_all("$path/exports")?
+        std.sys.Fs.write("$path/exports/$audio.wav", bytes)?
+        assert !std.sys.Fs.exists("$path/assets/$audio")?
+        let request = "{\"session\":\"$session\",\"base\":$base,\"requestId\":\"adopt-one\",\"audio\":\"$audio\"}"
+        let adopted = run(home, ["asset.adopt", request.clone()])?
+        assert adopted.get("asset")?.as_str() == .Some(audio.clone())
+        assert std.sys.Fs.read("$path/assets/$audio")? == bytes
+        assert run(home, ["asset.adopt", request])? == adopted
+        std.sys.Fs.remove("$path/exports/$audio.wav")?
+        let query = "{\"session\":\"$session\"}"
+        let samples = run(home, ["samples", query.clone()])?
+        assert samples.len() == 1
+        assert samples.at(0)?.get("id")?.as_str() == .Some(audio.clone())
+        let packed = run(home, ["pack", query])?
+        let file = std.path.join(path, packed.get("name")?.as_str() ?? "")
+        let exported = std.sys.Fs.read_text(file)?
+        assert packed.get("id")?.as_str() == .Some(std.enc.hex_32(std.crypto.sha256(exported)))
+        let imported = run(home, ["unpack", file])?
+        let copy = imported.get("session")?.as_str() ?? ""
+        assert copy != session
+        assert imported.get("revision")? == adopted.get("revision")?
+        assert std.sys.Fs.read("$home/sessions/$copy/assets/$audio")? == bytes
+        assert run(home, ["samples", "{\"session\":\"$copy\"}"])? == samples
+        let before = run(home, ["list"])?
+        let broken = exported.replace("UklGR", "XklGR")
+        assert broken != exported
+        std.sys.write_text("$home/broken.json", broken)?
+        let refused = command(home, ["unpack", "$home/broken.json"], "")?
+        assert refused.status == std.sys.Exit.Code { code: 1 }
+        assert run(home, ["list"])? == before
+    }
+}
+
+test "native-open-legacy-project-without-rewriting-manifest" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/storage.json")?)?
+        let bundle = fixture.get("goodBundle")?
+        let versions = fixture.get("versions")?
+        let manifest = versions.at(5)?.get("manifest")?.as_str() ?? ""
+        let project = std.path.join(home, "sessions/source")
+        for folder in ["objects", "revisions"] {
+            let target = std.path.join(project, folder)
+            std.sys.Fs.make_dir_all(target)?
+            let .Object { keys, values } = bundle.get(folder)? else { assert false; return }
+            for i in 0..keys.len() {
+                let value = values[i].as_str() ?? ""
+                assert std.enc.hex_32(std.crypto.sha256(value)) == keys[i]
+                let suffix = if folder == "revisions" { ".json" } else { "" }
+                std.sys.write_text("$target/${keys[i]}$suffix", value)?
+            }
+        }
+        std.sys.write_text("$project/project.json", manifest)?
+        assert run(home, ["list"])?.encode() == "[\"source\"]"
+        let head = run(home, ["read", "{\"session\":\"source\"}"])?
+        assert head.get("revision")? == bundle.get("head")?
+        let initial = run(home, ["read", "{\"session\":\"source\",\"snapshot\":\"original\"}"])?
+        assert initial.get("revision")? == versions.at(0)?.get("revision")?
+        assert initial.get("score")? == head.get("score")?
+        let next = versions.at(2)?.get("revision")?.encode()
+        let edited = run(home, ["read", "{\"session\":\"source\",\"revision\":$next}"])?
+        assert edited.get("score")?.get("bpm")?.as_u64() == .Some(107)
+        let transcript = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/boundaries.json")?)?.get("rpc")?.at(6)?
+        let packet = transcript.get("line")?.as_str() ?? ""
+        let reply = command(home, ["mcp"], "$packet\n")?
+        assert std.json.Value.parse(reply.stdout)? == transcript.get("response")?
+        assert std.sys.Fs.read_text("$project/project.json")? == manifest
+        let digest = bundle.get("head")?.as_str() ?? ""
+        let record = std.json.Value.parse(bundle.get("revisions")?.get(digest)?.as_str() ?? "")?
+        let object = record.get("score")?.as_str() ?? ""
+        std.sys.write_text("$project/objects/$object", "{}")?
+        let corrupted = command(home, ["read", "{\"session\":\"source\"}"], "")?
+        assert corrupted.status == std.sys.Exit.Code { code: 1 }
+        assert corrupted.stdout.is_empty()
+        assert std.sys.Fs.read_text("$project/project.json")? == manifest
+    }
+}
+
+test "native-release-entire-tool-catalog" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let catalog = run(home, ["describe"])?
+        let reference = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/discovery.json")?)?
+        let expected = reference.get("tools")?
+        let actual = catalog.get("tools")?
+        assert expected.len() == 82
+        assert actual.len() == expected.len()
+        assert actual.encode() == expected.encode()
+        let forms = catalog.get("local")?
+        assert forms.len() == 20
+        let descriptors = reference.get("descriptors")?
+        assert descriptors.len() == 22
+        for i in 0..descriptors.len() {
+            let descriptor = descriptors.at(i)?
+            let kind = descriptor.get("id")?.as_str() ?? ""
+            let tool = run(home, ["device", kind.clone()])?
+            std.test.assert_eq(kind, tool.encode(), descriptor.encode())
+        }
+    }
+}
+
+test "native-legacy-lock-ownership-and-recovery" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let initial = run(home, ["create"])?
+        let session = initial.get("session")?.as_str() ?? ""
+        let base = initial.get("revision")?.encode()
+        let lock = "$home/sessions/$session/.lock"
+        let manifest = "$home/sessions/$session/project.json"
+        let before = std.sys.Fs.read_text(manifest)?
+        let mutation = "{\"session\":\"$session\",\"base\":$base,\"requestId\":\"locked\",\"bpm\":107}"
+        let old = std.sys.FileTime.At { value: std.time.Timestamp { ns: 0 } }
+        let live = "${std.os.current_pid()}-0-1"
+        std.sys.write_text(lock, live)?
+        std.sys.Fs.set_times(lock, .Omit, old)?
+        let blocked = command(home, ["edit", mutation.clone()], "")?
+        assert blocked.status == std.sys.Exit.Code { code: 1 }
+        assert std.json.Value.parse(blocked.stderr)?.get("code")?.as_str() == .Some("LOCKED")
+        assert std.sys.Fs.read_text(lock)? == live
+        assert std.sys.Fs.read_text(manifest)? == before
+        std.sys.write_text(lock, "incomplete-owner")?
+        let held = command(home, ["edit", mutation.clone()], "")?
+        assert held.status == std.sys.Exit.Code { code: 1 }
+        assert std.json.Value.parse(held.stderr)?.get("code")?.as_str() == .Some("LOCKED")
+        assert std.sys.Fs.read_text(manifest)? == before
+        assert std.sys.Fs.read_text(lock)? == "incomplete-owner"
+        std.sys.Fs.set_times(lock, .Omit, old)?
+        let committed = run(home, ["edit", mutation])?
+        assert committed.get("revision")?.encode() != base
+        assert !std.sys.Fs.exists(lock)?
+        assert std.sys.Fs.read_text(manifest)? != before
+    }
+}
+
+priv fn packet(id: u64, name: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}\n"
+}
+
+test "native-mcp-script-retry-conflict-and-cli-reattach" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let initial = run(home, ["create"])?
+        let session = initial.get("session")?.encode()
+        let base = initial.get("revision")?.encode()
+        let query = "{\"session\":$session}"
+        let edit = "{\"session\":$session,\"base\":$base,\"requestId\":\"first\",\"source\":\"return {bpm:score.bpm+1}\"}"
+        let input = packet(1, "script", edit)
+        input.push(packet(2, "script", edit))
+        input.push(packet(3, "script", edit.replace("bpm+1", "bpm+2")))
+        input.push(packet(4, "read", query))
+        let out = command(home, ["mcp"], input)?
+        assert out.status == std.sys.Exit.Code { code: 0 }
+        assert out.stderr.is_empty()
+        let lines = out.stdout.trim().lines()
+        assert lines.len() == 4
+        let replies: Vec<std.json.Value> = []
+        for i in 0..lines.len() {
+            let packet = std.json.Value.parse(lines[i])?
+            assert packet.get("id")?.as_u64() == .Some(i + 1)
+            replies.push(packet.get("result")?)
+        }
+        assert replies[0] == replies[1]
+        assert replies[2].get("isError")?.as_bool() == .Some(true)
+        assert replies[2].encode().contains("CONFLICT")
+        let read = run(home, ["read", query])?
+        assert read.get("score")?.get("bpm")?.as_u64() == .Some(129)
+        assert replies[0].get("structuredContent")?.get("revision")? == read.get("revision")?
+        assert replies[3].get("structuredContent")? == read
+    }
+}
+
+test "native-generated-sample-sheet-and-dawproject" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let created = run(home, ["create"])?
+        let session = created.get("session")?.encode()
+        let base = created.get("revision")?.encode()
+        let source = "return [0,0.5,-0.5,0]"
+        let request = "{\"session\":$session,\"base\":$base,\"requestId\":\"g\",\"kind\":\"oneshot\",\"source\":${std.json.encode(source)}}"
+        let generated = run(home, ["generate", request.clone()])?
+        assert generated == run(home, ["generate", request])?
+        let audio = generated.get("asset")?
+        assert audio == generated.get("digest")?
+        assert generated.get("meta")?.get("sourceDigest")?.as_str() == .Some(std.enc.hex_32(std.crypto.sha256(source)))
+        let args = "{\"session\":$session,\"audio\":${audio.encode()}}"
+        let sheet = run(home, ["sheet", args.clone()])?
+        assert sheet.get("waveform")?.get("frames")?.as_u64() == .Some(4)
+        assert sheet.get("audio")? == audio
+        assert sheet.get("revision")? == generated.get("revision")?
+        let png = sheet.get("png")?
+        let raw = std.sys.run_bytes(invocation(home, ["sheet", args.clone(), "--stdout"])?, 8_388_608)?
+        assert raw.status == std.sys.Exit.Code { code: 0 }
+        assert raw.stderr.is_empty() && !raw.truncated && !raw.timed_out
+        assert raw.stdout.len() > 8 && raw.stdout[0] == 137
+        assert png.get("id")?.as_str() == .Some(std.enc.hex_32(std.crypto.sha256(raw.stdout.view_of())))
+        let requests = packet(1, "sheet", args)
+        requests.push(packet(2, "sheet", "{\"textOnly\":true,${args[1..args.len()]}"))
+        let output = command(home, ["mcp"], requests)?
+        assert output.stderr.is_empty() && output.status == std.sys.Exit.Code { code: 0 }
+        let lines = output.stdout.trim().lines()
+        assert lines.len() == 2
+        let full = std.json.Value.parse(lines[0])?.get("result")?
+        let text = std.json.Value.parse(lines[1])?.get("result")?
+        assert full.get("structuredContent")?.get("png")? == png
+        assert text.get("structuredContent")?.get("png")? == png
+        assert text.get("content")?.len() == 1
+        let image = full.get("content")?.at(1)?
+        assert image.get("type")?.as_str() == .Some("image")
+        assert image.get("mimeType")?.as_str() == .Some("image/png")
+        let decoded = std.enc.base64_decode_vec(image.get("data")?.as_str() ?? "", .Standard)?
+        assert decoded == raw.stdout
+        let result = run(home, ["dawproject", "{\"session\":$session,\"title\":\"Test & Track\"}"])?
+        assert result.get("verification")?.get("valid")?.as_bool() == .Some(true)
+        assert result.get("revision")? == generated.get("revision")?
+        let id = created.get("session")?.as_str() ?? ""
+        let path = std.path.join("$home/sessions/$id", result.get("name")?.as_str() ?? "")
+        let zip = std.sys.Fs.read(path)?
+        assert zip.len() > 4 && zip[0] == 80 && zip[1] == 75
+        assert std.enc.hex_32(std.crypto.sha256(zip.view_of())) == (result.get("id")?.as_str() ?? "")
+    }
+}

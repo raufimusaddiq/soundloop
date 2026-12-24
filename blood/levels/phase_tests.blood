@@ -1,0 +1,35 @@
+namespace levels
+
+test "native-phase-two-aligned-windows" {
+    let x: Vec<f32> = []
+    let y: Vec<f32> = []
+    for i in 0..1600 {
+        let t = i.to_f64() * 0.05
+        let value = (std.f64.sin(t) * 0.2).to_f32()
+        x.push(value)
+        y.push((-0.7 * value.to_f64() + 0.03 * std.f64.cos(t)).to_f32())
+    }
+    let .Ok(result) = phase([x], [y], 8000, 800) else { assert false; return }
+    let before = result.get("before")?
+    assert before.get("aDbfs")?.as_f64() == .Some(-17.44)
+    assert before.get("bDbfs")?.as_f64() == .Some(-20.39)
+    assert before.get("sumDbfs")?.as_f64() == .Some(-26.84)
+    assert before.get("correlation")?.as_f64() == .Some(-0.98)
+    assert before.get("interactionDb")?.as_f64() == .Some(-11.19)
+    let onset = result.get("onset")?
+    assert onset.get("interactionDb")?.as_f64() == .Some(-11.34)
+    assert onset.get("cancellation")?.as_bool() == .Some(true)
+}
+
+test "native-phase-ambiguous-windows-and-cancellation" {
+    let silence: Vec<f32> = Vec.filled(800, 0.0f32)
+    let pos: Vec<f32> = Vec.filled(800, 0.5f32)
+    let neg: Vec<f32> = Vec.filled(800, -0.5f32)
+    let .Ok(lack) = phase([silence], [pos.clone()], 8000, 0) else { assert false; return }
+    assert lack.get("before")?.is_null()
+    assert lack.get("onset")?.get("cancellation")?.is_null()
+    let .Ok(cancel) = phase([pos], [neg], 8000, 0) else { assert false; return }
+    assert cancel.get("onset")?.get("cancellation")?.as_bool() == .Some(true)
+    assert cancel.get("onset")?.get("sumDbfs")?.is_null()
+    assert cancel.get("onset")?.get("interactionDb")?.is_null()
+}

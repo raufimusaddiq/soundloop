@@ -5,34 +5,60 @@ and effects, mix, and export audio using **PsychoScript** through the CLI or
 MCP. Projects are editable and versioned. Analysis runs locally without an
 AI service, and text-only clients get the same measurements.
 
-## Quick start
+**Written in [Blood](https://github.com/anomalyco/blood).** The app, its audio engine and its
+CLAP and VST3 hosts are all Blood, compiled to native programs. PsychoScript
+runs on Blood too.
 
-From the repository root with [Bun](https://bun.sh) 1.4+:
+## Install
+
+Soundloop runs natively on **Linux x86-64**. The first native release is for
+Linux x86-64 only. **Windows and macOS users stay on
+[v0.1.0](https://github.com/raufimusaddiq/soundloop/releases/tag/v0.1.0) for
+now**; macOS arm64 is an unpublished, unverified candidate and native Windows is
+unverified.
+
+Unpack `soundloop-<version>-linux-x64.tar.gz` from a native release (the
+releases after v0.1.0) and keep `soundloop`, `clap-host` and `vst3-host`
+together. It needs an x86-64-v3 CPU and a glibc at least as new as the one it
+was built with. FFmpeg is optional, for `encode` and SF3 import.
+
+To build from source, install Git, Clang 16+ and the Blood toolchain named in
+`blood/workspace.blood`, then run:
 
 ```sh
-bun install
-bun run soundloop guide
-bun run soundloop guide design
-bun run soundloop guide instruments
-bun run soundloop workflow
-bun run soundloop describe
-bun run soundloop lab
-bun run soundloop help probe
+tools/blood-deps --fetch
+tools/build-blood
+export PATH="$PWD/artifacts:$PATH"
+alias soundloop=soundloop-blood
+```
+
+## Quick start
+
+```sh
+soundloop guide
+soundloop guide design
+soundloop guide instruments
+soundloop workflow
+soundloop describe
+soundloop lab
+soundloop help probe
+soundloop new examples/drop.js
 ```
 `describe` is the cold-start tool-capability map: it lists tools and input
 schemas (required fields and optional inputs such as `query?` and
 `session`), `music` helpers and local CLI commands. Start with `guide` and
 `guide instruments` instead of guessing names or assuming a library exists.
 
-Use `bun run soundloop <command>` or build `artifacts/soundloop` with
-`bun run build:cli`. For MCP, run `bun studio/cli.ts mcp` over stdio.
+Run `soundloop <command>`. For MCP, run `soundloop mcp` over stdio. There is
+no live playback: render audio and judge it from the files and measurements.
 Sessions live in `.soundloop/` by default, or under
 `$SOUNDLOOP_HOME`: sessions in `sessions/<id>`, digest assets in
 `sessions/<id>/assets/<sha256>`, exports in `sessions/<id>/exports/`, packages
 in `packages/`, plugin inventory in `plugins/inventory.json`, native hosts in
-`plugins-build/` and presets in `presets/`. Resolve an export with
-`bun run soundloop artifact-path SESSION ARTIFACT_ID`. MCP takes IDs and
-assets, not paths; local-only `new`, `import`, `unpack`, `monitor`,
+`plugins-build/` (only if the hosts are not next to the executable) and
+presets in `presets/`. Resolve an export with
+`soundloop artifact-path SESSION ARTIFACT_ID`. MCP takes IDs and
+assets, not paths; local-only `new`, `import`, `unpack`,
 `scan-plugins` and `artifact-path` accept paths.
 
 ## Design-first workflow
@@ -44,7 +70,7 @@ Every project authors or adapts at least one brief-specific `dsl` voice for
 its signature sound (usually the hook, low end or drums) and probes it across
 register and velocity before arranging. Start from this copyable starter and
 trim it to the brief (`lab` lists modeling primitives,
-[DSP primitives](studio/dsp/README.md) documents the syntax; return
+[DSP primitives](docs/dsp.md) documents the syntax; return
 `[left,right]` from `voice` for stereo):
 
 ```js
@@ -125,7 +151,7 @@ Replace the bracketed brief and paste this into an agent with CLI or MCP access.
 Produce one finished original track in Soundloop.
 Brief: [duration, style, mood, intended use, and any delivery constraints]
 
-Use Soundloop's MCP tools or `bun run soundloop` from the repo root.
+Use Soundloop's MCP tools or the `soundloop` command.
 Cold start with capabilities, guide design, guide instruments, workflow,
 describe and lab. Check tool schemas and capabilities before guessing. Design
 first: author or adapt at least one brief-specific dsl voice for the hook, low
@@ -158,7 +184,8 @@ or artifact ID, editable session and revision, and a short listening guide.
 ## Explore
 
 - [CLI and MCP reference](REFERENCE.md) · [Production workflow](REFERENCE.md#from-draft-to-checked-master)
-- [Instrument modeling](studio/dsp/README.md#modeling-and-space) · [Sound identity playbook](skills/soundloop/references/taste-and-sound-identity.md) · [Perceptual analysis](REFERENCE.md#perceptual-analysis)
+- [Instrument modeling](docs/dsp.md#modeling-and-space) · [Sound identity playbook](skills/soundloop/references/taste-and-sound-identity.md) · [Perceptual analysis](REFERENCE.md#perceptual-analysis)
 - [Rules, section intent and error recovery](REFERENCE.md#rules-section-intent-and-error-recovery)
 - [Agent skill and playbooks](skills/soundloop/SKILL.md) · [Development and tests](REFERENCE.md#develop-and-export-midi)
-- [Native dependencies and licenses](THIRD_PARTY.md)
+- [Example scores](examples/README.md)
+- [Dependencies and licenses](THIRD_PARTY.md)

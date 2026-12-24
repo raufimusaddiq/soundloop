@@ -1,0 +1,465 @@
+namespace filmexport;
+
+priv const CAP_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+priv const MAX_TRACKS: u64 = 128u64
+priv const SAMPLE_RATE: u64 = 48_000u64
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn str_val(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn u_val(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+priv fn i_val(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+priv fn quote(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+priv fn safe_stem_id(tap: str) -> bool {
+    let n: u64 = tap.len()
+    if n < 1u64 || n > 128u64 { return false }
+    let first: u8 = tap.byte(0u64)
+    let first_ok = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')
+    if !first_ok { return false }
+    for i in 1..n {
+        let b: u8 = tap.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn stem_id_for(tap: str, mut used: Set<str>) -> str {
+    if tap == "master" {
+        used.insert("master")
+        return "master"
+    }
+    let digest: str = identity.digest(tap)
+    let short: str = digest[0..24]
+    let base: str = "track-${short}"
+    let id: str = if safe_stem_id(tap) { tap.clone() } else { base.clone() }
+    let out: str = id.clone()
+    if used.contains(out) {
+        let candidate: str = base.clone()
+        let n: u64 = 1
+        while used.contains(candidate) {
+            candidate = "${base}-${n}"
+            n += 1
+        }
+        used.insert(candidate.clone())
+        return candidate
+    }
+    used.insert(out.clone())
+    out
+}
+
+priv fn parse_sections(score: std.json.Value, t: timing.Timing) -> Result<Vec<film.SectionStart>, str> {
+    let starts: Vec<film.SectionStart> = Vec.new()
+    match score.get_view("sections") {
+        .None => .Ok(starts),
+        .Some(sv) => match sv {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let sec: std.json.Value = items.get(i).clone()
+                    if !sec.is_object() {
+                        return .Err("filmManifest: section must be an object")
+                    }
+                    let start_bar: i64 = match field(sec, "startBar") {
+                        .Some(bv) => match bv.as_i64() {
+                            .Some(v) => v,
+                            .None => return .Err("bar must be an integer in 1..268435455"),
+                        },
+                        .None => return .Err("bar must be an integer in 1..268435455"),
+                    }
+                    if start_bar < 1 || start_bar > 268_435_455 {
+                        return .Err("bar must be an integer in 1..268435455")
+                    }
+                    let role: str = match field(sec, "role") {
+                        .Some(rv) => match rv.as_str() {
+                            .Some(v) => v,
+                            .None => return .Err("filmManifest: section role must be a string"),
+                        },
+                        .None => return .Err("filmManifest: section role must be a string"),
+                    }
+                    let id: Option<str> = match field(sec, "id") {
+                        .None => .None,
+                        .Some(v) => match v.as_str() {
+                            .Some(s) => .Some(s),
+                            .None => return .Err("filmManifest: section id must be a string"),
+                        },
+                    }
+                    let name: Option<str> = match field(sec, "name") {
+                        .None => .None,
+                        .Some(v) => match v.as_str() {
+                            .Some(s) => .Some(s),
+                            .None => return .Err("filmManifest: section name must be a string"),
+                        },
+                    }
+                    let bar_u: u64 = start_bar.to_u64()
+                    let tick: u64 = timing.bar_start(t, bar_u)
+                    let score_sample: u64 = match timing.bar_to_frame(t, bar_u, SAMPLE_RATE) {
+                        .Ok(v) => v,
+                        .Err(e) => return .Err(e),
+                    }
+                    starts.push(film.SectionStart {
+                        id, name, role, startBar: start_bar,
+                        tick: tick.to_i64(), scoreSample: score_sample.to_i64(),
+                    })
+                }
+                .Ok(starts)
+            }
+            _ => .Err("filmManifest: score sections must be an array"),
+        },
+    }
+}
+
+pub fn export_zip(
+    score: std.json.Value,
+    args: std.json.Value,
+    stems: Vec<wav.Audio>,
+    credits: std.json.Value = .Null,
+) -> Result<(Vec<u8>, std.json.Value), str> {
+    if !args.is_object() {
+        return .Err("filmManifest: args must be an object")
+    }
+    let allowed: [str; 5] = ["revision", "tracks", "roles", "fps", "startTimecode"]
+    match args {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let key: str = keys.get(i).clone()
+                let mut_ok = false
+                for j in 0..allowed.len() {
+                    if key == allowed[j] { mut_ok = true }
+                }
+                if !mut_ok {
+                    return .Err("filmManifest: unknown argument ${quote(key)}")
+                }
+            }
+        }
+        _ => return .Err("filmManifest: args must be an object"),
+    }
+    let revision: str = match field(args, "revision") {
+        .Some(rv) => match rv.as_str() {
+            .Some(s) => {
+                if s.trim().len() == 0 {
+                    return .Err("filmManifest: revision must be a non-empty string")
+                }
+                s
+            }
+            .None => return .Err("filmManifest: revision must be a non-empty string"),
+        },
+        .None => return .Err("filmManifest: revision must be a non-empty string"),
+    }
+
+    let track_ids: Set<str> = Set.new()
+    match score.get_view("tracks") {
+        .Some(tv) => match tv {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let row: std.json.Value = items.get(i).clone()
+                    match field(row, "id") {
+                        .Some(iv) => match iv.as_str() {
+                            .Some(id) => {
+                                track_ids.insert(id)
+                            }
+                            .None => {}
+                        },
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        },
+        .None => {}
+    }
+
+    let ids: Vec<str> = Vec.new()
+    match field(args, "tracks") {
+        .None => {
+            ids.push("master")
+        }
+        .Some(tv) => match tv {
+            .List { items } => {
+                if items.len() == 0 || items.len() > MAX_TRACKS {
+                    return .Err("film requires distinct track IDs, or omit tracks for the master")
+                }
+                let seen: Set<str> = Set.new()
+                for i in 0..items.len() {
+                    let item: std.json.Value = items.get(i).clone()
+                    let id: str = match item.as_str() {
+                        .Some(s) => {
+                            if s.trim().len() == 0 {
+                                return .Err("film requires distinct track IDs, or omit tracks for the master")
+                            }
+                            s
+                        }
+                        .None => return .Err("film requires distinct track IDs, or omit tracks for the master"),
+                    }
+                    if !seen.insert(id.clone()) {
+                        return .Err("film requires distinct track IDs, or omit tracks for the master")
+                    }
+                    if !track_ids.contains(id) {
+                        return .Err("film: unknown track ID ${quote(id)}")
+                    }
+                    ids.push(id)
+                }
+            }
+            _ => return .Err("film requires distinct track IDs, or omit tracks for the master"),
+        },
+    }
+    let master = ids.len() == 1 && ids[0] == "master"
+    if !master {
+        for i in 0..ids.len() {
+            if ids[i] == "master" {
+                return .Err("filmManifest: ids must be [\"master\"] or selected track IDs, not mixed")
+            }
+        }
+    }
+
+    let fps_in: str = match field(args, "fps") {
+        .None => film.DEFAULT_FPS
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => return .Err("args.fps must be a string"),
+        },
+    }
+    let rate: film.FilmRate = match film.parseRate(fps_in) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let fps: str = "${rate.num}/${rate.den}"
+    let tc_in: str = match field(args, "startTimecode") {
+        .None => film.DEFAULT_START_TIMECODE
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => return .Err("args.startTimecode must be a string"),
+        },
+    }
+    let start: film.ParsedTimecode = match film.parseTimecode(tc_in, fps) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let start_timecode: str = match film.formatTimecode(start.frames, fps, start.dropFrame) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let drop_frame: bool = start.dropFrame
+    let nominal_fps: i64 = start.nominalFps
+
+    let selected: Set<str> = Set.new()
+    for i in 0..ids.len() {
+        selected.insert(ids[i].clone())
+    }
+    let role_map: Map<str, str> = Map.new()
+    match field(args, "roles") {
+        .None => {}
+        .Some(rv) => match rv {
+            .Object { keys, values } => {
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let tap: str = keys.get(i).clone()
+                    if !selected.contains(tap.clone()) {
+                        return .Err("filmManifest: args.roles has unknown tap ID ${quote(tap)}")
+                    }
+                    let role: str = match values.get(i).as_str() {
+                        .Some(s) => {
+                            if s.trim().len() == 0 {
+                                return .Err("filmManifest: role for ${quote(tap)} must be a non-empty string")
+                            }
+                            s
+                        }
+                        .None => return .Err("filmManifest: role for ${quote(tap)} must be a non-empty string"),
+                    }
+                    role_map.insert(tap, role)
+                }
+            }
+            _ => return .Err("filmManifest: args.roles must be an object keyed by tap ID"),
+        },
+    }
+
+    if stems.len() == 0 {
+        return .Err("film needs nonempty audio up to 256 MiB; select fewer tracks or reduce maxSeconds")
+    }
+    if stems.len() != ids.len() {
+        return .Err("film: expected ${ids.len()} aligned stems, got ${stems.len()}")
+    }
+    for i in 0..stems.len() {
+        let stem: wav.Audio = stems[i]
+        if stem.rate != SAMPLE_RATE {
+            return .Err("film: stems must be 48000 Hz, got ${stem.rate}")
+        }
+        if stem.channels.len() != 2 {
+            return .Err("film: stems must be stereo")
+        }
+        let left_len: u64 = stem.channels[0].len()
+        let right_len: u64 = stem.channels[1].len()
+        if left_len != right_len {
+            return .Err("film: stem channel length mismatch")
+        }
+        if left_len == 0 {
+            return .Err("film needs nonempty audio up to 256 MiB; select fewer tracks or reduce maxSeconds")
+        }
+        if left_len != stems[0].channels[0].len() {
+            return .Err("film: stem ${ids[i]} length differs from the planned window")
+        }
+    }
+    let frames: u64 = stems[0].channels[0].len()
+    if frames > 9_007_199_254_740_991u64 {
+        return .Err("film needs nonempty audio up to 256 MiB; select fewer tracks or reduce maxSeconds")
+    }
+    if frames * ids.len() * 8u64 > CAP_BYTES {
+        return .Err("film needs nonempty audio up to 256 MiB; select fewer tracks or reduce maxSeconds")
+    }
+    let samples_i: i64 = frames.to_i64()
+    let picture_frames: i64 = match film.pictureFrames(samples_i, fps) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let placement: i64 = match film.frameToSample(start.frames, fps, SAMPLE_RATE.to_i64()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let end_timecode: str = match film.formatTimecode(start.frames + picture_frames, fps, drop_frame) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+
+    let built_data: Vec<Vec<u8>> = Vec.new()
+    let built_names: Vec<str> = Vec.new()
+    let built_digests: Vec<str> = Vec.new()
+    let used_stem_ids: Set<str> = Set.new()
+    let manifest_stems: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let manifest_files: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..ids.len() {
+        let tap: str = ids[i].clone()
+        let role: str = match role_map.lookup(tap.clone()) {
+            .Some(r) => r,
+            .None => "music"
+        }
+        let stem_id: str = stem_id_for(tap, mut used_stem_ids)
+        let audio: wav.Audio = wav.Audio {
+            rate: SAMPLE_RATE,
+            channels: stems[i].channels.clone(),
+        }
+        let wav_bytes: Vec<u8> = match wav.encode(audio, "float32") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let digest: str = identity.digest(wav_bytes.view_of())
+        let name: str = "sl-${i}-${digest}.wav"
+        built_data.push(wav_bytes)
+        built_names.push(name.clone())
+        built_digests.push(digest.clone())
+        let so: std.json.ObjectBuilder = std.json.object()
+        so.push("id", str_val(stem_id))
+        so.push("tap", str_val(tap))
+        so.push("role", str_val(role))
+        so.push("source", str_val(name))
+        so.push("filename", str_val(name))
+        so.push("at", i_val(placement))
+        so.push("sourceIn", u_val(0u64))
+        so.push("samples", u_val(frames))
+        so.push("pictureFrames", i_val(picture_frames))
+        so.push("timecode", str_val(start_timecode))
+        so.push("sha256", str_val(digest))
+        manifest_stems.push(so.finish())
+        manifest_files.push(str_val(name))
+    }
+
+    let timing_value: timing.Timing = match timing.parse(score) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let starts: Vec<film.SectionStart> = match parse_sections(score, timing_value) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let film_cues: Vec<film.FilmCue> = match film.filmCues(starts, samples_i, fps, start_timecode) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let cues_json: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let markers_json: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..film_cues.len() {
+        let cue: film.FilmCue = film_cues[i]
+        let co: std.json.ObjectBuilder = std.json.object()
+        co.push("id", str_val(cue.id))
+        co.push("name", str_val(cue.name))
+        co.push("role", str_val(cue.role))
+        co.push("startBar", i_val(cue.startBar))
+        co.push("tick", i_val(cue.tick))
+        co.push("sample", i_val(cue.sample))
+        co.push("frame", i_val(cue.frame))
+        co.push("timecode", str_val(cue.timecode))
+        let obj: std.json.Value = co.finish()
+        cues_json.push(obj.clone())
+        markers_json.push(obj)
+    }
+
+    let ro: std.json.ObjectBuilder = std.json.object()
+    let rate_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    rate_items.push(i_val(rate.num))
+    rate_items.push(i_val(rate.den))
+    ro.push("schema", str_val("soundloop.film/1"))
+    ro.push("revision", str_val(revision))
+    ro.push("fps", str_val(fps))
+    ro.push("rate", .List { items: rate_items })
+    ro.push("nominalFps", i_val(nominal_fps))
+    ro.push("dropFrame", .Bool { value: drop_frame })
+    ro.push("startTimecode", str_val(start_timecode))
+    ro.push("endTimecode", str_val(end_timecode))
+    ro.push("frames", i_val(picture_frames))
+    ro.push("sampleRate", u_val(SAMPLE_RATE))
+    ro.push("samples", u_val(frames))
+    ro.push("stems", .List { items: manifest_stems.clone() })
+    ro.push("files", .List { items: manifest_files.clone() })
+    ro.push("cues", .List { items: cues_json })
+    ro.push("markers", .List { items: markers_json })
+    ro.push("attributions", if credits.is_array() { credits.clone() } else { .List { items: std.buf.new<std.json.Value>() } })
+    let manifest: std.json.Value = ro.finish()
+
+    let compact: str = std.json.encode(manifest.clone())
+    let pretty: str = try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => return .Err("film: cues.json encoding failed")
+    }
+    let cues_text: str = "${pretty}\n"
+    let entries: Vec<nativezip.Entry> = Vec.new()
+    for i in 0..built_data.len() {
+        entries.push(nativezip.Entry {
+            name: built_names[i].clone(),
+            data: built_data[i].clone(),
+        })
+    }
+    entries.push(nativezip.Entry {
+        name: "cues.json",
+        data: std.bytes.of_str(cues_text),
+    })
+    let archive: Vec<u8> = match nativezip.encode(entries) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let so2: std.json.ObjectBuilder = std.json.object()
+    so2.push("revision", str_val(revision))
+    so2.push("size", u_val(archive.len()))
+    so2.push("stems", .List { items: manifest_stems.clone() })
+    so2.push("files", .List { items: manifest_files.clone() })
+    so2.push("frames", u_val(frames))
+    so2.push("sampleRate", u_val(SAMPLE_RATE))
+    so2.push("next", str_val("Extract the WAV stems and cues.json; place each stem and marker using the timeline metadata, filenames and sha256 digests."))
+    .Ok((archive, so2.finish()))
+}

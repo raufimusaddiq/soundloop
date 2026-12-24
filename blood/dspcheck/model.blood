@@ -1,0 +1,818 @@
+namespace dspcheck
+
+priv struct ParamInfo {
+    name: str,
+    min: f64,
+    max: f64,
+    default: f64,
+    unit: str,
+}
+
+priv struct StateInfo {
+    name: str,
+    initial: f64,
+}
+
+priv struct ArrayInfo {
+    name: str,
+    length: u64,
+    offset: u64,
+}
+
+priv struct DelayInfo {
+    name: str,
+    max: u64,
+}
+
+priv struct TableInfo {
+    name: str,
+    kind: str,
+    ref: str,
+    frames: u64,
+    length: u64,
+    resolved: bool,
+}
+
+priv struct HelperInfo {
+    name: str,
+    params: Vec<str>,
+    body: std.json.Value,
+    is_model: bool,
+}
+
+priv struct Specials {
+    v: str,
+    p: str,
+    s: str,
+    d: str,
+    ctx: str,
+    in_l: str,
+    in_r: str,
+    t: str,
+}
+
+priv struct LocalInfo {
+    name: str,
+    mutable: bool,
+    loop_counter: bool,
+}
+
+priv struct MemberRef {
+    kind: str,
+    prop: str,
+}
+
+priv struct LoopInfo {
+    var: str,
+    iterations: u64,
+}
+
+priv struct ObjEntry {
+    key: str,
+    key_node: std.json.Value,
+    value: std.json.Value,
+}
+
+priv struct RefInfo {
+    ok: bool,
+    kind: str,
+    name: str,
+    hash: str,
+    frames: u64,
+    length: u64,
+}
+
+priv struct MissingRes {
+    found: bool,
+    line: u64,
+    col: u64,
+    hint: str,
+}
+
+priv struct Checker {
+    mode: str,
+    params: Vec<ParamInfo>,
+    state: Vec<StateInfo>,
+    state_idx: Map<str,u64>,
+    arrays: Vec<ArrayInfo>,
+    param_idx: Map<str,u64>,
+    delays: Vec<DelayInfo>,
+    delay_idx: Map<str,u64>,
+    tables: Vec<TableInfo>,
+    table_idx: Map<str,u64>,
+    polyphony: u64,
+    mode_fn: std.json.Value,
+    mode_params: Vec<str>,
+    helpers: Vec<HelperInfo>,
+    helper_idx: Map<str,u64>,
+    stereo_voice: bool,
+    kind: str,
+    sp: Specials,
+    scope_starts: Vec<u64>,
+    locals: Vec<LocalInfo>,
+    ops: u64,
+    per_frame_ops: u64,
+    spawn_ops: u64,
+    memory_bytes: u64,
+}
+
+priv fn new_checker() -> Checker {
+    let params: Vec<ParamInfo> = Vec.new<ParamInfo>()
+    let state: Vec<StateInfo> = Vec.new<StateInfo>()
+    let arrays: Vec<ArrayInfo> = Vec.new<ArrayInfo>()
+    let delays: Vec<DelayInfo> = Vec.new<DelayInfo>()
+    let tables: Vec<TableInfo> = Vec.new<TableInfo>()
+    let mode_params: Vec<str> = Vec.new<str>()
+    let helpers: Vec<HelperInfo> = Vec.new<HelperInfo>()
+    let scope_starts: Vec<u64> = Vec.new<u64>()
+    let locals: Vec<LocalInfo> = Vec.new<LocalInfo>()
+    Checker {
+        mode: "",
+        params: move params,
+        state: move state,
+        state_idx: Map.new<str,u64>(),
+        arrays: move arrays,
+        param_idx: Map.new<str,u64>(),
+        delays: move delays,
+        delay_idx: Map.new<str,u64>(),
+        tables: move tables,
+        table_idx: Map.new<str,u64>(),
+        polyphony: 8,
+        mode_fn: std.json.Value.Null,
+        mode_params: move mode_params,
+        helpers: move helpers,
+        helper_idx: Map.new<str,u64>(),
+        stereo_voice: false,
+        kind: "",
+        sp: Specials { v: "", p: "", s: "", d: "", ctx: "", in_l: "", in_r: "", t: "" },
+        scope_starts: move scope_starts,
+        locals: move locals,
+        ops: 0,
+        per_frame_ops: 0,
+        spawn_ops: 0,
+        memory_bytes: 0,
+    }
+}
+
+priv fn is_in(xs: Vec<str>, key: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == key { return true }
+    }
+    false
+}
+
+priv fn object_entries(node: std.json.Value, what: str) -> Vec<ObjEntry> fails { DslError } {
+    if jtype(node) != "ObjectExpression" {
+        fail err_at(node, "${what} must be an object literal", "example: const ${what} = { ... }")
+    }
+    let out: Vec<ObjEntry> = Vec.new<ObjEntry>()
+    let seen: Set<str> = Set.new<str>()
+    let props = jlist(jf(node, "properties", NIL))
+    for i in 0..props.len() {
+        let prop = props[i]
+        if jtype(prop) != "Property" || jbool(jf(prop, "computed", NIL)) || jstr(jf(prop, "kind", NIL)) != "init" || jbool(jf(prop, "method", NIL)) || jbool(jf(prop, "shorthand", NIL)) {
+            fail err_at(prop, "${what} entries must be plain key: value pairs", "")
+        }
+        let key_node = jf(prop, "key", NIL)
+        let key: str = ""
+        if jtype(key_node) == "Identifier" {
+            key = jstr(jf(key_node, "name", NIL))
+        } else if jtype(key_node) == "Literal" {
+            match jf(key_node, "value", NIL) {
+                .Str { value } => { key = value.clone() },
+                _ => { key = "" },
+            }
+        }
+        if key.len() == 0 || !same_ident(key) {
+            fail err_at(key_node, "invalid key in ${what}", "use a valid identifier")
+        }
+        if seen.contains(key) {
+            fail err_at(key_node, "duplicate key \"${key}\" in ${what}", "each name must be unique")
+        }
+        seen.insert(key.clone())
+        out.push(ObjEntry { key: key.clone(), key_node: key_node.to_owned(), value: jf(prop, "value", NIL).to_owned() })
+    }
+    out
+}
+
+priv fn find_entry(entries: Vec<ObjEntry>, key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == key { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn align8_checked(n: u64) -> u64 fails { DslError } {
+    if n > MAX_MEMORY_BYTES {
+        fail mk_err(1, 1, "DSP memory layout (${n} bytes) exceeds the 16 MB limit", "reduce delay max samples, state, polyphony, or wavetable size")
+    }
+    let out: u64 = ((n + 7) / 8) * 8
+    if out > MAX_MEMORY_BYTES {
+        fail mk_err(1, 1, "DSP memory layout (${out} bytes) exceeds the 16 MB limit", "reduce delay max samples, state, polyphony, or wavetable size")
+    }
+    out
+}
+
+priv fn parse_ref_text(text: str) -> RefInfo {
+    if text.starts_with("builtin:") {
+        let nm: str = text[8..text.len()].clone()
+        if nm == "analog_morph" { return RefInfo { ok: true, kind: "builtin", name: nm.clone(), hash: "", frames: 16, length: 16 * FRAME_SAMPLES } }
+        if nm == "vocal_formant" { return RefInfo { ok: true, kind: "builtin", name: nm.clone(), hash: "", frames: 8, length: 8 * FRAME_SAMPLES } }
+        if nm == "glass_bell" { return RefInfo { ok: true, kind: "builtin", name: nm.clone(), hash: "", frames: 8, length: 8 * FRAME_SAMPLES } }
+        return RefInfo { ok: false, kind: "", name: "", hash: "", frames: 0, length: 0 }
+    }
+    let rest: str = text.clone()
+    if text.starts_with("asset:") {
+        rest = text[6..text.len()].clone()
+    }
+    if rest.len() != 64 {
+        return RefInfo { ok: false, kind: "", name: "", hash: "", frames: 0, length: 0 }
+    }
+    for i in 0..rest.len() {
+        let ch = rest.byte(i)
+        if !((ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 102)) {
+            return RefInfo { ok: false, kind: "", name: "", hash: "", frames: 0, length: 0 }
+        }
+    }
+    RefInfo { ok: true, kind: "asset", name: "", hash: rest.clone(), frames: 0, length: 0 }
+}
+
+priv fn check_shape_message(name: str, length: u64, frames: u64) -> str {
+    if frames < 1 || frames > MAX_TABLE_FRAMES {
+        return "table \"${name}\" frames must be an integer in 1..${MAX_TABLE_FRAMES}"
+    }
+    if length > MAX_TABLE_SAMPLES {
+        return "table \"${name}\" has ${length} samples, limit is ${MAX_TABLE_SAMPLES}"
+    }
+    if length % frames != 0 || length / frames < 2 {
+        let suffix: str = if frames == 1 { "" } else { "s" }
+        return "table \"${name}\" ${length} samples do not split into ${frames} frame${suffix} of at least 2"
+    }
+    ""
+}
+
+priv fn read_ref_node(key: str, node: std.json.Value, builtin_only: bool) -> RefInfo fails { DslError } {
+    if jtype(node) != "Literal" || !is_str_value(jf(node, "value", NIL)) {
+        fail err_at(node, "table \"${key}\" reference must be a string", "e.g. \"builtin:analog_morph\" or \"asset:<sha256>\"")
+    }
+    let raw: str = jstr(jf(node, "value", NIL))
+    let text: str = raw.clone()
+    if builtin_only && !text.contains(":") {
+        text = "builtin:${raw}"
+    }
+    let r = parse_ref_text(text)
+    if !r.ok {
+        let quoted = std.json.encode(raw.clone())
+        fail err_at(node, "table \"${key}\": ${quoted} is not a table reference", "use \"builtin:<analog_morph|vocal_formant|glass_bell>\" or \"asset:<64-hex sha256>\"")
+    }
+    r
+}
+
+priv fn read_table(mut c: Checker, e: ObjEntry) fails { DslError } {
+    let key = e.key.clone()
+    let v = e.value
+    let vt = jtype(v)
+    let kind: str = "slot"
+    let ref_txt: str = ""
+    let frames: u64 = 1
+    let length: u64 = 0
+    let resolved: bool = false
+    let inline_len: u64 = 0
+    let is_inline: bool = false
+    let frames_node: std.json.Value = std.json.Value.Null
+    if vt == "Literal" {
+        let r = read_ref_node(key, v, false)?
+        kind = r.kind.clone()
+        if kind == "builtin" {
+            ref_txt = "builtin:${r.name}"
+            frames = r.frames
+            length = r.length
+            resolved = true
+        } else {
+            ref_txt = "asset:${r.hash}"
+        }
+    } else if vt == "ArrayExpression" {
+        let elems = jlist(jf(v, "elements", NIL))
+        if elems.len() > MAX_INLINE_SAMPLES {
+            fail err_at(v, "table \"${key}\" has ${elems.len()} literal samples, limit is ${MAX_INLINE_SAMPLES}", "use an asset or built-in table for larger data")
+        }
+        for i in 0..elems.len() {
+            let _sample = const_num(elems[i], "table \"${key}\" sample")?
+        }
+        kind = "inline"
+        is_inline = true
+        inline_len = elems.len()
+        length = inline_len
+        resolved = true
+    } else if vt == "ObjectExpression" {
+        let fields = object_entries(v, "tables.${key}")?
+        for i in 0..fields.len() {
+            let fk = fields[i].key.clone()
+            if fk != "asset" && fk != "builtin" && fk != "data" && fk != "frames" {
+                fail err_at(fields[i].key_node, "unknown table field \"${fk}\"", "allowed fields: asset, builtin, data, frames")
+            }
+        }
+        let count: u64 = 0
+        if has_u64(find_entry(fields, "asset")) { count += 1 }
+        if has_u64(find_entry(fields, "builtin")) { count += 1 }
+        if has_u64(find_entry(fields, "data")) { count += 1 }
+        if count > 1 {
+            fail err_at(v, "table \"${key}\" takes one of asset, builtin or data", "")
+        }
+        let ia = find_entry(fields, "asset")
+        let ib = find_entry(fields, "builtin")
+        let idata = find_entry(fields, "data")
+        if has_u64(ia) {
+            let idx = or_u64(ia, 0)
+            let r = read_ref_node(key, fields[idx].value, false)?
+            kind = r.kind.clone()
+            if kind == "builtin" {
+                ref_txt = "builtin:${r.name}"
+                frames = r.frames
+                length = r.length
+                resolved = true
+            } else {
+                ref_txt = "asset:${r.hash}"
+            }
+        } else if has_u64(ib) {
+            let idx = or_u64(ib, 0)
+            let r = read_ref_node(key, fields[idx].value, true)?
+            kind = r.kind.clone()
+            if kind == "builtin" {
+                ref_txt = "builtin:${r.name}"
+                frames = r.frames
+                length = r.length
+                resolved = true
+            } else {
+                ref_txt = "asset:${r.hash}"
+            }
+        } else if has_u64(idata) {
+            let idx = or_u64(idata, 0)
+            let arr = fields[idx].value.clone()
+            if jtype(arr) != "ArrayExpression" {
+                fail err_at(arr, "table \"${key}\" data must be an array of numbers", "")
+            }
+            let elems = jlist(jf(arr, "elements", NIL))
+            if elems.len() > MAX_INLINE_SAMPLES {
+                fail err_at(arr, "table \"${key}\" has ${elems.len()} literal samples, limit is ${MAX_INLINE_SAMPLES}", "use an asset or built-in table for larger data")
+            }
+            for i in 0..elems.len() {
+                let _sample = const_num(elems[i], "table \"${key}\" sample")?
+            }
+            kind = "inline"
+            is_inline = true
+            inline_len = elems.len()
+            length = inline_len
+            resolved = true
+        }
+        let iframes = find_entry(fields, "frames")
+        if has_u64(iframes) {
+            let idx = or_u64(iframes, 0)
+            frames_node = fields[idx].value.clone()
+        }
+    } else {
+        fail err_at(v, "table \"${key}\" must be a reference string, a number array or an object", "example: wt: \"builtin:analog_morph\"")
+    }
+    if jtype(frames_node) != "" {
+        let n = const_num(frames_node, "table \"${key}\" frames")?
+        if n < 1.0 || n > MAX_TABLE_FRAMES.to_f64() || n.trunc() != n {
+            fail err_at(frames_node, "table \"${key}\" frames must be an integer in 1..${MAX_TABLE_FRAMES}", "")
+        }
+        let nu = n.to_u64()
+        if kind == "builtin" && nu != frames {
+            fail err_at(frames_node, "table \"${key}\" ${ref_txt} has ${frames} frames, not ${nu}", "")
+        }
+        frames = nu
+    }
+    if is_inline {
+        let msg = check_shape_message(key, inline_len, frames)
+        if msg.len() > 0 {
+            fail err_at(v, msg, "")
+        }
+    }
+    let idx = c.tables.len()
+    c.tables.push(TableInfo { name: key.clone(), kind: kind.clone(), ref: ref_txt.clone(), frames: frames, length: length, resolved: resolved })
+    c.table_idx.insert(key.clone(), idx)
+}
+
+priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError } {
+    let body = jlist(jf(program, "body", NIL))
+    let voice_node: std.json.Value = std.json.Value.Null
+    let process_node: std.json.Value = std.json.Value.Null
+    let has_voice: bool = false
+    let has_process: bool = false
+    let helper_nodes: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let saw_params: bool = false
+    let saw_state: bool = false
+    let saw_delays: bool = false
+    let saw_tables: bool = false
+    let saw_poly: bool = false
+    let top_names: Set<str> = Set.new<str>()
+    for i in 0..body.len() {
+        let st = body[i]
+        let stt = jtype(st)
+        if stt == "VariableDeclaration" {
+            if jstr(jf(st, "kind", NIL)) != "const" {
+                fail err_at(st, "top-level declarations must use const (params, state, delays, tables, polyphony)", "only local variables inside functions may use let")
+            }
+            let decls = jlist(jf(st, "declarations", NIL))
+            for j in 0..decls.len() {
+                let d = decls[j]
+                if jtype(jf(d, "id", NIL)) != "Identifier" {
+                    fail err_at(d, "top-level declaration must bind a name", "")
+                }
+                let id = jf(d, "id", NIL)
+                let name: str = jstr(jf(id, "name", NIL))
+                if top_names.contains(name) {
+                    fail err_at(id, "duplicate top-level declaration \"${name}\"", "")
+                }
+                top_names.insert(name.clone())
+                let init = jf(d, "init", NIL)
+                if jtype(init) == "" {
+                    fail err_at(d, "top-level const \"${name}\" needs a value", "")
+                }
+                if name == "params" {
+                    if saw_params { fail err_at(id, "params declared twice", "") }
+                    saw_params = true
+                    let entries = object_entries(init, "params")?
+                    for k in 0..entries.len() {
+                        let e = entries[k]
+                        if has_u64(c.param_idx.lookup(e.key)) {
+                            fail err_at(e.key_node, "duplicate param \"${e.key}\"", "")
+                        }
+                        let fields = object_entries(e.value, "params.${e.key}")?
+                        for fi in 0..fields.len() {
+                            let fk = fields[fi].key.clone()
+                            if fk != "default" && fk != "min" && fk != "max" && fk != "unit" {
+                                fail err_at(fields[fi].key_node, "unknown param field \"${fk}\"", "allowed fields: default, min, max, unit")
+                            }
+                        }
+                        let has_def: bool = false
+                        let has_min: bool = false
+                        let has_max: bool = false
+                        let def: f64 = 0.0
+                        let mn: f64 = 0.0
+                        let mx: f64 = 0.0
+                        let unit: str = ""
+                        for fi in 0..fields.len() {
+                            let fk = fields[fi].key.clone()
+                            if fk == "default" {
+                                has_def = true
+                                def = const_num(fields[fi].value, "param default")?
+                            } else if fk == "min" {
+                                has_min = true
+                                mn = const_num(fields[fi].value, "param min")?
+                            } else if fk == "max" {
+                                has_max = true
+                                mx = const_num(fields[fi].value, "param max")?
+                            } else if fk == "unit" {
+                                let u = fields[fi].value.clone()
+                                if jtype(u) != "Literal" || !is_str_value(jf(u, "value", NIL)) {
+                                    fail err_at(u, "param \"${e.key}\" unit must be a string", "")
+                                }
+                                unit = jstr(jf(u, "value", NIL))
+                            }
+                        }
+                        if !has_def || !has_min || !has_max {
+                            fail err_at(e.value, "param \"${e.key}\" needs default, min and max", "example: ${e.key}: { default: 0, min: 0, max: 1 }")
+                        }
+                        if !(mn <= mx) {
+                            fail err_at(e.value, "param \"${e.key}\" min ${num_text(mn)} exceeds max ${num_text(mx)}", "")
+                        }
+                        if !(def >= mn && def <= mx) {
+                            let idx = or_u64(find_entry(fields, "default"), 0)
+                            fail err_at(fields[idx].value, "param \"${e.key}\" default ${num_text(def)} is outside ${num_text(mn)}..${num_text(mx)}", "set default within min..max")
+                        }
+                        let pi = c.params.len()
+                        c.param_idx.insert(e.key.clone(), pi)
+                        c.params.push(ParamInfo { name: e.key.clone(), min: mn, max: mx, default: def, unit: unit.clone() })
+                    }
+                } else if name == "state" {
+                    if saw_state { fail err_at(id, "state declared twice", "") }
+                    saw_state = true
+                    let entries = object_entries(init, "state")?
+                    for k in 0..entries.len() {
+                        let e = entries[k]
+                        if has_u64(c.state_idx.lookup(e.key)) {
+                            fail err_at(e.key_node, "duplicate state \"${e.key}\"", "")
+                        }
+                        if jtype(e.value) == "ArrayExpression" {
+                            let elems = jlist(jf(e.value, "elements", NIL))
+                            if elems.len() == 0 || elems.len() > 256 {
+                                fail err_at(e.value, "state.${e.key} needs 1..256 finite numeric entries", "")
+                            }
+                            let offset = c.state.len() * 8
+                            c.arrays.push(ArrayInfo { name: e.key.clone(), length: elems.len(), offset: offset })
+                            for ei in 0..elems.len() {
+                                let nm = "${e.key}[${ei}]"
+                                let initial = const_num(elems[ei], nm)?
+                                if !std.f64.is_finite(initial) {
+                                    fail err_at(e.value, "state.${nm} must be finite", "")
+                                }
+                                c.state.push(StateInfo { name: nm.clone(), initial: initial })
+                            }
+                        } else {
+                            let initial = const_num(e.value, "state.${e.key} initial value")?
+                            if !std.f64.is_finite(initial) {
+                                fail err_at(e.value, "state \"${e.key}\" initial value must be finite", "")
+                            }
+                            let si = c.state.len()
+                            c.state_idx.insert(e.key.clone(), si)
+                            c.state.push(StateInfo { name: e.key.clone(), initial: initial })
+                        }
+                    }
+                } else if name == "delays" {
+                    if saw_delays { fail err_at(id, "delays declared twice", "") }
+                    saw_delays = true
+                    let entries = object_entries(init, "delays")?
+                    for k in 0..entries.len() {
+                        let e = entries[k]
+                        if has_u64(c.delay_idx.lookup(e.key)) {
+                            fail err_at(e.key_node, "duplicate delay \"${e.key}\"", "")
+                        }
+                        let mx = const_num(e.value, "delays.${e.key} max samples")?
+                        if !std.f64.is_finite(mx) || mx < 1.0 || mx.trunc() != mx || mx > MAX_SAFE_INT {
+                            fail err_at(e.value, "delay \"${e.key}\" max samples must be a positive safe integer", "use maxSamples such as 48000")
+                        }
+                        let mxu = mx.to_u64()
+                        if mxu > MAX_MEMORY_BYTES / 8 {
+                            fail err_at(e.value, "delay \"${e.key}\" (${mxu} samples) exceeds the 16 MB DSP memory budget", "reduce max samples; 16 MB holds at most 2,097,152 f64 samples")
+                        }
+                        let di = c.delays.len()
+                        c.delay_idx.insert(e.key.clone(), di)
+                        c.delays.push(DelayInfo { name: e.key.clone(), max: mxu })
+                    }
+                } else if name == "tables" {
+                    if saw_tables { fail err_at(id, "tables declared twice", "") }
+                    saw_tables = true
+                    let entries = object_entries(init, "tables")?
+                    for k in 0..entries.len() {
+                        read_table(mut c, entries[k])?
+                    }
+                } else if name == "polyphony" {
+                    if saw_poly { fail err_at(id, "polyphony declared twice", "") }
+                    saw_poly = true
+                    let n = const_num(init, "polyphony")?
+                    if n < 1.0 || n > MAX_VOICES.to_f64() || n.trunc() != n || !std.f64.is_finite(n) {
+                        fail err_at(init, "polyphony must be an integer in 1..${MAX_VOICES}", "compiled voices are capped at 32")
+                    }
+                    c.polyphony = n.to_u64()
+                } else {
+                    fail err_at(id, "unknown top-level const \"${name}\"", "allowed: params, state, delays, tables, polyphony; the DSP entry point is function voice or function process")
+                }
+            }
+        } else if stt == "FunctionDeclaration" {
+            if jbool(jf(st, "async", NIL)) || jbool(jf(st, "generator", NIL)) {
+                fail err_at(st, "async/generator functions are not allowed in DSP code", "")
+            }
+            let id = jf(st, "id", NIL)
+            if jtype(id) != "Identifier" {
+                fail err_at(id, "function name must be an identifier", "")
+            }
+            let name: str = jstr(jf(id, "name", NIL))
+            if !same_ident(name) {
+                fail err_at(id, "invalid function name \"${name}\"", "")
+            }
+            let params = jlist(jf(st, "params", NIL))
+            if params.len() > 8 {
+                fail err_at(st, "helper \"${name}\" has too many parameters", "helpers take at most 8 numeric arguments")
+            }
+            let pnames: Vec<str> = Vec.new<str>()
+            for pi in 0..params.len() {
+                let p = params[pi]
+                if jtype(p) != "Identifier" {
+                    fail err_at(p, "function parameters must be plain identifiers", "defaults, destructuring and rest are not allowed")
+                }
+                pnames.push(jstr(jf(p, "name", NIL)))
+            }
+            if name == "voice" || name == "process" {
+                let want: u64 = if name == "voice" { 4 } else { 6 }
+                if params.len() != want && params.len() != want + 1 {
+                    let h: str = if name == "voice" { "function voice(v, p, s, d) — add a fifth parameter t to read const tables" } else { "function process(inL, inR, p, s, d, ctx) — add a seventh parameter t to read const tables" }
+                    fail err_at(st, "${name} must take ${want} parameters", h)
+                }
+                if name == "voice" {
+                    if has_voice { fail err_at(id, "voice defined twice", "") }
+                    has_voice = true
+                    voice_node = st.to_owned()
+                } else {
+                    if has_process { fail err_at(id, "process defined twice", "") }
+                    has_process = true
+                    process_node = st.to_owned()
+                }
+                c.mode_params = move pnames
+            } else {
+                if (name == "params" || name == "state" || name == "delays" || name == "tables" || name == "polyphony" || name == "Math" || name == "voice" || name == "process") || is_builtin(name) || is_math_func(name) {
+                    fail err_at(id, "\"${name}\" is reserved and cannot be a helper function", "")
+                }
+                if has_u64(c.helper_idx.lookup(name)) {
+                    fail err_at(id, "helper \"${name}\" is defined twice", "")
+                }
+                let hi = c.helpers.len()
+                c.helper_idx.insert(name.clone(), hi)
+                c.helpers.push(HelperInfo { name: name.clone(), params: move pnames, body: jf(st, "body", NIL).to_owned(), is_model: false })
+                helper_nodes.push(st.to_owned())
+            }
+        } else {
+            fail err_at(st, "unsupported top-level statement (${stt})", "top-level allows only const params/state/delays/tables/polyphony and function declarations")
+        }
+    }
+    if has_voice && has_process {
+        fail err_at(process_node, "define either voice (instrument) or process (effect), not both", "")
+    }
+    if !has_voice && !has_process {
+        let last: std.json.Value = std.json.Value.Null
+        if body.len() > 0 { last = body[body.len() - 1].to_owned() }
+        fail err_at(last, "missing entry point", "define function voice(v, p, s, d) for an instrument or function process(inL, inR, p, s, d, ctx) for an effect")
+    }
+    c.mode = if has_voice { "instrument" } else { "effect" }
+    c.mode_fn = if has_voice { voice_node.clone() } else { process_node.clone() }
+    link_model_helpers(mut c, program)?
+    for i in 0..c.helpers.len() {
+        let ps = c.helpers[i].params.clone()
+        let dup: bool = false
+        for a in 0..ps.len() {
+            for b in a + 1..ps.len() {
+                if ps[a] == ps[b] { dup = true }
+            }
+        }
+        if dup {
+            let hn: std.json.Value = if i < helper_nodes.len() { helper_nodes[i] } else { c.mode_fn }
+            fail err_at(hn, "helper \"${c.helpers[i].name}\" has duplicate parameter names", "")
+        }
+    }
+}
+
+priv fn link_model_helpers(mut c: Checker, program: std.json.Value) fails { DslError } {
+    link_walk(mut c, program)?
+}
+
+priv fn link_walk(mut c: Checker, node: std.json.Value) fails { DslError } {
+    let t = jtype(node)
+    if t == "CallExpression" {
+        match node.get_view("callee") {
+            .Some(callee) => if jtype(callee) == "Identifier" {
+                let nm = jstr_field(callee, "name")
+                if is_model_helper(nm) && !has_u64(c.helper_idx.lookup(nm)) {
+                    let hi = c.helpers.len()
+                    c.helper_idx.insert(nm.clone(), hi)
+                    c.helpers.push(HelperInfo { name: nm.clone(), params: model_helper_params(nm), body: node.clone(), is_model: true })
+                }
+            },
+            .None => {},
+        }
+    }
+    match node {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if skipped_key(keys[i]) { continue }
+                match values[i] {
+                    .Object { .. } => link_walk(mut c, values[i])?,
+                    .List { items } => {
+                        for j in 0..items.len() {
+                            if jtype(items[j]) != "" { link_walk(mut c, items[j])? }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+priv fn resolve_table_shapes(mut c: Checker) {
+    for i in 0..c.tables.len() {
+        if !c.tables[i].resolved {
+            let fr = c.tables[i].frames
+            c.tables[i].length = fr * 8
+        }
+    }
+}
+
+priv fn contains_array(node: std.json.Value) -> bool {
+    if jtype(node) == "ArrayExpression" { return true }
+    match node {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if skipped_key(keys[i]) { continue }
+                match values[i] {
+                    .Object { .. } => {
+                        if contains_array(values[i]) { return true }
+                    },
+                    .List { items } => {
+                        for j in 0..items.len() {
+                            if contains_array(items[j]) { return true }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn has_stereo_return(node: std.json.Value) -> bool {
+    if jtype(node) == "ReturnStatement" {
+        match node.get_view("argument") {
+            .Some(arg) => if jtype(arg) != "" && contains_array(arg) { return true },
+            .None => {},
+        }
+    }
+    match node {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if skipped_key(keys[i]) { continue }
+                match values[i] {
+                    .Object { .. } => {
+                        if has_stereo_return(values[i]) { return true }
+                    },
+                    .List { items } => {
+                        for j in 0..items.len() {
+                            if has_stereo_return(items[j]) { return true }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn collect_helper_calls(c: Checker, node: std.json.Value, mut out: Vec<std.json.Value>) {
+    if jtype(node) == "CallExpression" {
+        match node.get_view("callee") {
+            .Some(callee) => if jtype(callee) == "Identifier" {
+                if has_u64(c.helper_idx.lookup(jstr_field(callee, "name"))) {
+                    out.push(node.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    match node {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if skipped_key(keys[i]) { continue }
+                match values[i] {
+                    .Object { .. } => collect_helper_calls(c, values[i], mut out),
+                    .List { items } => {
+                        for j in 0..items.len() {
+                            collect_helper_calls(c, items[j], mut out)
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+priv fn call_graph_visit(mut c: Checker, name: str, mut state: Map<str,u64>) fails { DslError } {
+    state.insert(name.clone(), 1)
+    let idx = or_u64(c.helper_idx.lookup(name), 0)
+    let body = c.helpers[idx].body.clone()
+    let calls: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if !c.helpers[idx].is_model {
+        collect_helper_calls(c, body, mut calls)
+    }
+    for i in 0..calls.len() {
+        let node = calls[i].clone()
+        let callee = jf(node, "callee", NIL)
+        let to = jstr(jf(callee, "name", NIL))
+        let st_to = or_u64(state.lookup(to), 0)
+        if st_to == 1 {
+            let msg: str = if to == name { "recursive call to helper \"${to}\"" } else { "cyclic helper call: ${name} -> ${to}" }
+            let names: Vec<str> = Vec.new<str>()
+            for h in 0..c.helpers.len() { names.push(c.helpers[h].name.clone()) }
+            let listed: str = if names.len() > 0 { join_names(names, ", ") } else { "helpers" }
+            fail err_at(node, msg, "recursion is not allowed in DSP code — helpers cannot call themselves directly or indirectly (${listed})")
+        }
+        if st_to != 2 {
+            call_graph_visit(mut c, to, mut state)?
+        }
+    }
+    state.insert(name.clone(), 2)
+}
+
+priv fn check_call_graph(mut c: Checker) fails { DslError } {
+    let state: Map<str,u64> = Map.new<str,u64>()
+    for i in 0..c.helpers.len() {
+        let nm = c.helpers[i].name.clone()
+        let st = or_u64(state.lookup(nm), 0)
+        if st == 0 {
+            call_graph_visit(mut c, nm, mut state)?
+        }
+    }
+}

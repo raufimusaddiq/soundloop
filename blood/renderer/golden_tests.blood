@@ -1,0 +1,68 @@
+namespace renderer
+
+priv fn golden_list_val(v: std.json.Value, i: u64) -> std.json.Value {
+    match v {
+        .List { items } => if i < items.len() { items.slice(i, i + 1u64)[0].clone() } else { .Null },
+        _ => .Null,
+    }
+}
+
+priv fn golden_list_num(v: std.json.Value, i: u64) -> f64 {
+    golden_list_val(v, i).as_f64() ?? 0.0
+}
+
+priv fn check_golden_summary(audio: wav.Audio, expected: std.json.Value, label: str) needs { std.test.Asserts } {
+    let want_frames: u64 = (expected.get("frames") ?? .Null).as_u64() ?? 0u64
+    let want_channels: u64 = (expected.get("channels") ?? .Null).as_u64() ?? 0u64
+    if audio.channels.len() != want_channels { std.test.fail_msg("${label}: channels") }
+    for ch in 0..audio.channels.len() {
+        let c = audio.channels[ch]
+        if c.len() != want_frames { std.test.fail_msg("${label}: frames") }
+        let mut_peak: f64 = 0.0
+        let mut_sum: f64 = 0.0
+        for i in 0..c.len() {
+            let v: f64 = c[i].to_f64()
+            let av: f64 = if v < 0.0 { -v } else { v }
+            if av > mut_peak { mut_peak = av }
+            mut_sum += v * v
+        }
+        let rms: f64 = std.f64.sqrt(mut_sum / c.len().to_f64())
+        let ep: f64 = golden_list_num(expected.get("peak") ?? .Null, ch)
+        let er: f64 = golden_list_num(expected.get("rms") ?? .Null, ch)
+        if std.f64.abs(mut_peak - ep) > 1e-6 { std.test.fail_msg("${label}: peak $ch ${mut_peak} != ${ep}") }
+        if std.f64.abs(rms - er) > 1e-6 { std.test.fail_msg("${label}: rms $ch ${rms} != ${er}") }
+        let frames = expected.get("spotFrames") ?? .Null
+        let spots = golden_list_val(expected.get("spot") ?? .Null, ch)
+        for k in 0..frames.len() {
+            let idx: u64 = golden_list_val(frames, k).as_u64() ?? 0u64
+            let want: f64 = golden_list_val(spots, k).as_f64() ?? 0.0
+            let got: f64 = c[idx].to_f64()
+            if std.f64.abs(got - want) > 1e-6 { std.test.fail_msg("${label}: ch $ch frame ${idx} ${got} != ${want}") }
+        }
+    }
+}
+
+test "native-render-samples-against-pinned-host" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs } {
+        let data = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/render.json")?)?
+        let rows = data.get("rows")?
+        assert rows.len() == 10
+        let errors: Vec<str> = []
+        for index in 0..rows.len() {
+            let row = rows.at(index)?
+            let name = row.get("name")?.as_str() ?? ""
+            let plan = row.get("plan")?
+            let result = render(row.get("score")?, plan, renderinputs.empty())
+            let audio = match result {
+                .Ok(output) => output,
+                .Err(reason) => { errors.push("$name: $reason"); continue },
+            }
+            assert audio.channels.len() == 2
+            assert audio.rate == 48000
+            check_golden_summary(audio, row.get("ts")?.get("audio") ?? .Null, name)
+        }
+        if !errors.is_empty() { for fault in errors { std.test.fail_msg(fault) } }
+    }
+    }
+}

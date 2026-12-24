@@ -1,0 +1,828 @@
+namespace dspvm
+
+priv const BLOCK: u64 = 128
+priv const F_AGE: u64 = 0
+priv const F_FREQ: u64 = 1
+priv const F_GATE: u64 = 2
+priv const F_BEND: u64 = 3
+priv const F_GAIN: u64 = 4
+priv const F_DUR: u64 = 5
+priv const F_RELEASE_AGE: u64 = 6
+priv const F_DUR_BEFORE: u64 = 7
+priv const F_COUNT: u64 = 8
+
+priv const STEP_PURE: u64 = 0
+priv const STEP_CLUSTER: u64 = 1
+priv const STEP_PHASE: u64 = 2
+priv const STEP_ACCUM: u64 = 3
+priv const STEP_ONEPOLE: u64 = 4
+priv const STEP_BODY: u64 = 5
+priv const STEP_LADDER: u64 = 6
+priv const STEP_SHIFT: u64 = 7
+priv const STEP_SVF: u64 = 8
+priv const STEP_TAP: u64 = 9
+priv const STEP_PUT: u64 = 10
+priv const STEP_INDEX: u64 = 11
+priv const STEP_LEAKY: u64 = 12
+
+@derive(Copy)
+priv struct Inst {
+    op: Cop,
+    d: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    aux: u64,
+    aux2: u64,
+    pred: u64,
+    first: u64,
+    count: u64,
+}
+
+@derive(Copy)
+priv struct Step {
+    kind: u64,
+    first: u64,
+    count: u64,
+    x: u64,
+    k: u64,
+}
+
+@derive(Copy)
+priv struct Pair {
+    a: u64,
+    b: u64,
+}
+
+priv struct Svf {
+    pl: u64,
+    pb: u64,
+    held_low: u64,
+    held_band: u64,
+    source: u64,
+    damp: u64,
+    divide: bool,
+    low_first: bool,
+    pull: u64,
+    t: u64,
+    hp: u64,
+    m1: u64,
+    band: u64,
+    m2: u64,
+    low: u64,
+    gain: u64,
+}
+
+@derive(Copy)
+priv struct TapRef {
+    line: u64,
+    at: u64,
+    pred: u64,
+    width: u64,
+}
+
+@derive(Copy)
+priv struct ConstSlot {
+    off: u64,
+    value: f64,
+}
+
+priv struct Plan {
+    ready: bool,
+    insts: Vec<Inst>,
+    steps: Vec<Step>,
+    args: Vec<u64>,
+    consts: Vec<ConstSlot>,
+    release: Vec<Pair>,
+    writes: Vec<Pair>,
+    svfs: Vec<Svf>,
+    taps: Vec<TapRef>,
+    lines: Vec<Pair>,
+    section: u64,
+    prelude: u64,
+    slots: u64,
+    left: u64,
+    right: u64,
+}
+
+priv fn no_plan() -> Plan {
+    Plan { ready: false, insts: [], steps: [], args: [], consts: [], release: [], writes: [], svfs: [], taps: [], lines: [], section: 0, prelude: 0, slots: 0, left: 0, right: 0 }
+}
+
+priv fn build_plan(functions: Vec<FunctionIr>, entry: u64, mode: Mode, state_count: u64, tables: u64, delays: Vec<DelaySpec>, params: Vec<ParamSpec>) -> Plan {
+    try { plan_program(functions, entry, mode, state_count, tables, delays, params)? } catch { Error { .. } => no_plan() }
+}
+
+priv fn is_effectful(op: Cop) -> bool {
+    match op {
+        .Noise | .White | .Pink | .Read | .Write | .Model | .Index | .Tap | .Put => true,
+        .Const | .Param | .Voice | .Ctx | .InL | .InR | .Prev | .Add | .Sub | .Mul | .Div | .Mod | .Pow | .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .Neg | .Not | .Select | .Math | .Fract | .Clamp | .Saw | .Square | .Tri | .Table | .Table2 | .Adsr | .ExpAdsr | .Pick => false,
+    }
+}
+
+priv fn resource_of(n: Node) -> u64 {
+    if n.op == Cop.Read || n.op == Cop.Write || n.op == Cop.Model { return n.aux2 + 1 }
+    if n.op == Cop.Noise || n.op == Cop.White || n.op == Cop.Pink { return 0 }
+    NONE
+}
+
+priv struct Echo {
+    cut: Vec<bool>,
+    width: Vec<u64>,
+    order: Vec<u64>,
+    near: Vec<bool>,
+}
+
+priv fn on_line(n: Node, echo: Echo) -> bool {
+    (n.op == Cop.Read || n.op == Cop.Write) && echo.cut[n.aux2]
+}
+
+priv fn echo_lines(g: Graph, live: Vec<bool>, delays: Vec<DelaySpec>, params: Vec<ParamSpec>) -> Echo {
+    let low = floors(g, params)
+    let lines = delays.len()
+    let cut: Vec<bool> = Vec.filled<bool>(lines, false)
+    let reads: Vec<bool> = Vec.filled<bool>(lines, false)
+    let blocked: Vec<bool> = Vec.filled<bool>(lines, false)
+    let near: Vec<bool> = Vec.filled<bool>(lines, false)
+    let width: Vec<u64> = Vec.filled<u64>(lines, 0)
+    let order: Vec<u64> = Vec.filled<u64>(g.nodes.len(), 0)
+    for i in 0..g.nodes.len() {
+        if !live[i] { continue }
+        let n = g.nodes[i]
+        if n.op == Cop.Model { blocked[n.aux2] = true }
+        if n.op == Cop.Read {
+            reads[n.aux2] = true
+            if width[n.aux2] > 0 { blocked[n.aux2] = true }
+            if low[g.args[n.first]] < MIN_ECHO { near[n.aux2] = true }
+        }
+        if n.op == Cop.Write {
+            if n.pred != NONE { blocked[n.aux2] = true }
+            order[i] = width[n.aux2]
+            width[n.aux2] += 1
+        }
+    }
+    for j in 0..lines { cut[j] = reads[j] && width[j] > 0 && !blocked[j] && delays[j].max_samples > 0 }
+    Echo { cut: cut, width: width, order: order, near: near }
+}
+
+priv const FAR: f64 = 1.0e300
+priv const MIN_ECHO: f64 = 64.0
+priv const SMALL_ECHO: u64 = 48
+
+priv fn bounded(x: f64, fallback: f64) -> f64 {
+    if x != x { return fallback }
+    std.f64.minimum(std.f64.maximum(x, -FAR), FAR)
+}
+
+priv fn floors(g: Graph, params: Vec<ParamSpec>) -> Vec<f64> {
+    let n = g.nodes.len()
+    let lo: Vec<f64> = Vec.filled<f64>(n, -FAR)
+    let hi: Vec<f64> = Vec.filled<f64>(n, FAR)
+    for i in 0..n {
+        let node = g.nodes[i]
+        let a: u64 = if node.count > 0 { g.args[node.first] } else { i }
+        let b: u64 = if node.count > 1 { g.args[node.first + 1] } else { a }
+        let c: u64 = if node.count > 2 { g.args[node.first + 2] } else { a }
+        let low = -FAR
+        let high = FAR
+        if node.op == Cop.Const {
+            low = node.imm
+            high = node.imm
+        } else if node.op == Cop.Param {
+            low = params[node.aux].min
+            high = params[node.aux].max
+        } else if node.op == Cop.Add {
+            low = lo[a] + lo[b]
+            high = hi[a] + hi[b]
+        } else if node.op == Cop.Sub {
+            low = lo[a] - hi[b]
+            high = hi[a] - lo[b]
+        } else if node.op == Cop.Neg {
+            low = -hi[a]
+            high = -lo[a]
+        } else if node.op == Cop.Mul || (node.op == Cop.Div && lo[b] > 0.0) {
+            let near = if node.op == Cop.Mul { lo[b] } else { 1.0 / hi[b] }
+            let far = if node.op == Cop.Mul { hi[b] } else { 1.0 / lo[b] }
+            let p = bounded(lo[a] * near, 0.0)
+            let q = bounded(lo[a] * far, 0.0)
+            let r = bounded(hi[a] * near, 0.0)
+            let s = bounded(hi[a] * far, 0.0)
+            low = std.f64.minimum(std.f64.minimum(p, q), std.f64.minimum(r, s))
+            high = std.f64.maximum(std.f64.maximum(p, q), std.f64.maximum(r, s))
+        } else if node.op == Cop.Fract {
+            low = 0.0
+            high = 1.0
+        } else if node.op == Cop.Math && (node.aux == MATH_SIN || node.aux == MATH_COS) {
+            low = -1.0
+            high = 1.0
+        } else if node.op == Cop.Select {
+            low = std.f64.minimum(lo[b], lo[c])
+            high = std.f64.maximum(hi[b], hi[c])
+        } else if node.op == Cop.Clamp {
+            low = std.f64.minimum(std.f64.maximum(lo[a], lo[b]), lo[c])
+            high = std.f64.minimum(std.f64.maximum(hi[a], hi[b]), hi[c])
+        }
+        lo[i] = bounded(low, -FAR)
+        hi[i] = bounded(high, FAR)
+    }
+    lo
+}
+
+priv fn link_edges(g: Graph, live: Vec<bool>, finals: Vec<u64>, delays: Vec<DelaySpec>, echo: Echo) -> Vec<Vec<u64>> {
+    let n = g.nodes.len()
+    let edges: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    for i in 0..n {
+        let e: Vec<u64> = []
+        if live[i] { value_deps(g, i, finals, mut e) }
+        edges.push(e)
+    }
+    let previous: Vec<u64> = Vec.filled<u64>(delays.len() + 1, NONE)
+    let reads: Vec<Vec<u64>> = []
+    for j in 0..delays.len() {
+        let none: Vec<u64> = []
+        reads.push(none)
+    }
+    for i in 0..n {
+        if !live[i] { continue }
+        let node = g.nodes[i]
+        if on_line(node, echo) {
+            if node.op == Cop.Read {
+                reads[node.aux2].push(i)
+            } else {
+                for r in reads[node.aux2] { edges[i].push(r) }
+            }
+            continue
+        }
+        let r = resource_of(node)
+        if r == NONE { continue }
+        let p = previous[r]
+        if p != NONE {
+            edges[i].push(p)
+            edges[p].push(i)
+        }
+        previous[r] = i
+    }
+    edges
+}
+
+priv fn tainted(g: Graph, edges: Vec<Vec<u64>>, echo: Echo, live: Vec<bool>) -> Vec<bool> {
+    let n = g.nodes.len()
+    let out: Vec<bool> = Vec.filled<bool>(n, false)
+    for i in 0..n {
+        if live[i] && g.nodes[i].op == Cop.Read && echo.cut[g.nodes[i].aux2] { out[i] = true }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..n {
+            if out[i] || !live[i] { continue }
+            for d in edges[i] {
+                if out[d] {
+                    out[i] = true
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn value_deps(g: Graph, id: u64, finals: Vec<u64>, mut out: Vec<u64>) {
+    out.clear()
+    let n = g.nodes[id]
+    for i in 0..n.count { out.push(g.args[n.first + i]) }
+    if n.pred != NONE { out.push(n.pred) }
+    if n.op == Cop.Prev && finals[n.aux] != id { out.push(finals[n.aux]) }
+}
+
+priv struct Components {
+    order: Vec<u64>,
+    starts: Vec<u64>,
+    of: Vec<u64>,
+}
+
+@derive(Copy)
+priv struct Visit {
+    node: u64,
+    next: u64,
+}
+
+priv fn components(edges: Vec<Vec<u64>>, live: Vec<bool>) -> Components {
+    let n = edges.len()
+    let index: Vec<u64> = Vec.filled<u64>(n, NONE)
+    let low: Vec<u64> = Vec.filled<u64>(n, 0)
+    let on: Vec<bool> = Vec.filled<bool>(n, false)
+    let stack: Vec<u64> = []
+    let order: Vec<u64> = []
+    let starts: Vec<u64> = []
+    let of: Vec<u64> = Vec.filled<u64>(n, NONE)
+    let counter: u64 = 0
+    let calls: Vec<Visit> = []
+    for root in 0..n {
+        if !live[root] || index[root] != NONE { continue }
+        calls.push(Visit { node: root, next: 0 })
+        index[root] = counter
+        low[root] = counter
+        counter += 1
+        stack.push(root)
+        on[root] = true
+        while calls.len() > 0 {
+            let top = calls.len() - 1
+            let v = calls[top].node
+            let k = calls[top].next
+            if k < edges[v].len() {
+                calls[top].next = k + 1
+                let w = edges[v][k]
+                if index[w] == NONE {
+                    index[w] = counter
+                    low[w] = counter
+                    counter += 1
+                    stack.push(w)
+                    on[w] = true
+                    calls.push(Visit { node: w, next: 0 })
+                } else if on[w] && index[w] < low[v] {
+                    low[v] = index[w]
+                }
+                continue
+            }
+            calls.truncate(top)
+            if top > 0 {
+                let parent = calls[top - 1].node
+                if low[v] < low[parent] { low[parent] = low[v] }
+            }
+            if low[v] == index[v] {
+                let group = starts.len()
+                starts.push(order.len())
+                while stack.len() > 0 {
+                    let w = stack[stack.len() - 1]
+                    stack.truncate(stack.len() - 1)
+                    on[w] = false
+                    of[w] = group
+                    order.push(w)
+                    if w == v { break }
+                }
+            }
+        }
+    }
+    starts.push(order.len())
+    Components { order: order, starts: starts, of: of }
+}
+
+priv fn batch_kind(g: Graph, comps: Components, c: u64, finals: Vec<u64>, delays: Vec<DelaySpec>) -> u64 {
+    let start = comps.starts[c]
+    let size = comps.starts[c + 1] - start
+    let first = comps.order[start]
+    let node = g.nodes[first]
+    if size == 1 {
+        if node.op == Cop.Prev { return if finals[node.aux] != first { 1 } else { 0 } }
+        if node.op == Cop.Model && node.pred == NONE && delays[node.aux2].max_samples >= 5 && (node.aux == MODEL_COUPLED_BODY || node.aux == MODEL_LADDER) { return 1 }
+        return if is_effectful(node.op) { 2 } else { 0 }
+    }
+    if size <= 4 {
+        for k in start..start + size {
+            if g.nodes[comps.order[k]].op == Cop.Prev { return 1 }
+        }
+    }
+    2
+}
+
+priv struct Schedule {
+    order: Vec<u64>,
+    starts: Vec<u64>,
+    kinds: Vec<u64>,
+    section: u64,
+}
+
+priv fn schedule(g: Graph, comps: Components, edges: Vec<Vec<u64>>, early: Vec<bool>, late: Vec<bool>, finals: Vec<u64>, delays: Vec<DelaySpec>) -> Schedule {
+    let groups = comps.starts.len() - 1
+    let kinds: Vec<u64> = []
+    for c in 0..groups { kinds.push(batch_kind(g, comps, c, finals, delays)) }
+    let level: Vec<u64> = Vec.filled<u64>(groups, 0)
+    let deepest: u64 = 0
+    for c in 0..groups {
+        for k in comps.starts[c]..comps.starts[c + 1] {
+            for d in edges[comps.order[k]] {
+                let from = comps.of[d]
+                if from == c { continue }
+                let need = level[from] + if kinds[from] == 2 { 1 } else { 0 }
+                if need > level[c] { level[c] = need }
+            }
+        }
+        if level[c] > deepest { deepest = level[c] }
+    }
+    let order: Vec<u64> = []
+    let starts: Vec<u64> = []
+    let out_kinds: Vec<u64> = []
+    for c in 0..groups {
+        if early[c] {
+            starts.push(order.len())
+            out_kinds.push(kinds[c])
+            order.push(c)
+        }
+    }
+    let section: u64 = 0
+    for pass in 0..2 {
+        if pass == 1 { section = starts.len() }
+        for depth in 0..deepest + 1 {
+            for c in 0..groups {
+                if !early[c] && late[c] == (pass == 1) && level[c] == depth && kinds[c] != 2 {
+                    starts.push(order.len())
+                    out_kinds.push(kinds[c])
+                    order.push(c)
+                }
+            }
+            let open = false
+            for c in 0..groups {
+                if !early[c] && late[c] == (pass == 1) && level[c] == depth && kinds[c] == 2 {
+                    if !open {
+                        starts.push(order.len())
+                        out_kinds.push(2)
+                        open = true
+                    }
+                    order.push(c)
+                }
+            }
+        }
+    }
+    starts.push(order.len())
+    Schedule { order: order, starts: starts, kinds: out_kinds, section: section }
+}
+
+priv fn plan_program(functions: Vec<FunctionIr>, entry: u64, mode: Mode, state_count: u64, tables: u64, delays: Vec<DelaySpec>, params: Vec<ParamSpec>) -> Plan fails { Error } {
+    let g = Graph { nodes: [], args: [], seen: Map.new(), steps: 0 }
+    let initial: Vec<u64> = []
+    for i in 0..state_count { initial.push(g_leaf(mut g, Cop.Prev, i)?) }
+    let inputs: Vec<u64> = []
+    let done = lower_function(functions, tables, delays, entry, inputs, initial, always(), mut g, 0)?
+    let finals = done.state.clone()
+    let n = g.nodes.len()
+    let live: Vec<bool> = Vec.filled<bool>(n, false)
+    let work: Vec<u64> = [done.left, done.right]
+    for i in 0..state_count {
+        if finals[i] != initial[i] { work.push(finals[i]) }
+    }
+    for i in 0..n {
+        let op = g.nodes[i].op
+        if is_effectful(op) && op != Cop.Read || op == Cop.Adsr || op == Cop.ExpAdsr {
+            if (op == Cop.Adsr || op == Cop.ExpAdsr) && mode == .Effect { fail refuse() }
+            work.push(i)
+        }
+    }
+    let deps: Vec<u64> = []
+    while work.len() > 0 {
+        let id = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+        if live[id] { continue }
+        live[id] = true
+        value_deps(g, id, finals, mut deps)
+        for d in deps {
+            if !live[d] { work.push(d) }
+        }
+    }
+    let echo = echo_lines(g, live, delays, params)
+    let edges = link_edges(g, live, finals, delays, echo)
+    let taint = tainted(g, edges, echo, live)
+    loop {
+        let dropped = false
+        for i in 0..n {
+            let node = g.nodes[i]
+            if !live[i] || node.op != Cop.Read || !echo.cut[node.aux2] { continue }
+            if taint[g.args[node.first]] || (node.pred != NONE && taint[node.pred]) {
+                echo.cut[node.aux2] = false
+                dropped = true
+            }
+        }
+        if !dropped {
+            let size: u64 = 0
+            for i in 0..n {
+                if taint[i] { size += 1 }
+            }
+            if size <= SMALL_ECHO { break }
+            for j in 0..delays.len() {
+                if echo.cut[j] && echo.near[j] {
+                    echo.cut[j] = false
+                    dropped = true
+                }
+            }
+            if !dropped { break }
+        }
+        edges = link_edges(g, live, finals, delays, echo)
+        taint = tainted(g, edges, echo, live)
+    }
+    let comps = components(edges, live)
+    let groups = comps.starts.len() - 1
+    let clustered: Vec<bool> = Vec.filled<bool>(groups, false)
+    for c in 0..groups {
+        let start = comps.starts[c]
+        let size = comps.starts[c + 1] - start
+        let first = comps.order[start]
+        let op = g.nodes[first].op
+        clustered[c] = size > 1 || is_effectful(op) || (op == Cop.Prev && finals[g.nodes[first].aux] != first)
+    }
+    let early: Vec<bool> = Vec.filled<bool>(groups, false)
+    for i in 0..n {
+        if !live[i] { continue }
+        let op = g.nodes[i].op
+        if op != Cop.Adsr && op != Cop.ExpAdsr { continue }
+        work.push(g.args[g.nodes[i].first + 3])
+        if g.nodes[i].pred != NONE { work.push(g.nodes[i].pred) }
+    }
+    while work.len() > 0 {
+        let id = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+        let c = comps.of[id]
+        if early[c] { continue }
+        let op = g.nodes[id].op
+        if clustered[c] || op == Cop.Adsr || op == Cop.ExpAdsr { fail refuse() }
+        early[c] = true
+        value_deps(g, id, finals, mut deps)
+        for d in deps { work.push(d) }
+    }
+    let late: Vec<bool> = Vec.filled<bool>(groups, false)
+    for i in 0..n {
+        if live[i] && taint[i] { late[comps.of[i]] = true }
+    }
+    for c in 0..groups {
+        if early[c] && late[c] { fail refuse() }
+    }
+    let plan_order = schedule(g, comps, edges, early, late, finals, delays)
+    let batches = plan_order.starts.len() - 1
+    let position: Vec<u64> = Vec.filled<u64>(groups, 0)
+    for s in 0..batches {
+        for k in plan_order.starts[s]..plan_order.starts[s + 1] { position[plan_order.order[k]] = s }
+    }
+    let end = batches
+    let last: Vec<u64> = Vec.filled<u64>(n, 0)
+    for i in 0..n {
+        if !live[i] { continue }
+        value_deps(g, i, finals, mut deps)
+        let at = position[comps.of[i]]
+        for d in deps {
+            if at > last[d] { last[d] = at }
+        }
+    }
+    last[done.left] = end
+    last[done.right] = end
+    for i in 0..state_count {
+        if finals[i] != initial[i] { last[finals[i]] = end }
+    }
+    for i in 0..n {
+        if !live[i] { continue }
+        let op = g.nodes[i].op
+        if op == Cop.Adsr || op == Cop.ExpAdsr {
+            last[g.args[g.nodes[i].first + 3]] = end
+            if g.nodes[i].pred != NONE { last[g.nodes[i].pred] = end }
+        }
+    }
+    let offset: Vec<u64> = Vec.filled<u64>(n, NONE)
+    let free: Vec<u64> = []
+    let slots: u64 = 0
+    let consts: Vec<ConstSlot> = []
+    for i in 0..n {
+        if live[i] && g.nodes[i].op == Cop.Const {
+            offset[i] = slots * BLOCK
+            consts.push(ConstSlot { off: offset[i], value: g.nodes[i].imm })
+            slots += 1
+        }
+    }
+    let released: Vec<bool> = Vec.filled<bool>(n, false)
+    for s in 0..batches {
+        for j in plan_order.starts[s]..plan_order.starts[s + 1] {
+            let c = plan_order.order[j]
+            for k in comps.starts[c]..comps.starts[c + 1] {
+                let id = comps.order[k]
+                if offset[id] != NONE { continue }
+                if free.len() > 0 {
+                    offset[id] = free[free.len() - 1]
+                    free.truncate(free.len() - 1)
+                } else {
+                    offset[id] = slots * BLOCK
+                    slots += 1
+                }
+            }
+        }
+        for j in plan_order.starts[s]..plan_order.starts[s + 1] {
+            let c = plan_order.order[j]
+            for k in comps.starts[c]..comps.starts[c + 1] {
+                let id = comps.order[k]
+                value_deps(g, id, finals, mut deps)
+                for d in deps {
+                    if last[d] == s && !released[d] && g.nodes[d].op != Cop.Const {
+                        released[d] = true
+                        free.push(offset[d])
+                    }
+                }
+                if last[id] < s && !released[id] && g.nodes[id].op != Cop.Const {
+                    released[id] = true
+                    free.push(offset[id])
+                }
+            }
+        }
+    }
+    let insts: Vec<Inst> = []
+    let steps: Vec<Step> = []
+    let args: Vec<u64> = []
+    let release: Vec<Pair> = []
+    let svfs: Vec<Svf> = []
+    let taps: Vec<TapRef> = []
+    let prelude: u64 = 0
+    let section: u64 = NONE
+    let prelude_groups: u64 = 0
+    for c in 0..groups { if early[c] { prelude_groups += 1 } }
+    for s in 0..batches {
+        if s == plan_order.section { section = steps.len() }
+        for j in plan_order.starts[s]..plan_order.starts[s + 1] {
+            let c = plan_order.order[j]
+            let members: Vec<u64> = []
+            for k in comps.starts[c]..comps.starts[c + 1] { members.push(comps.order[k]) }
+            members.sort()
+            let ordered: Vec<u64> = []
+            for id in members { if g.nodes[id].op == Cop.Prev { ordered.push(id) } }
+            for id in members { if g.nodes[id].op != Cop.Prev { ordered.push(id) } }
+            let first = insts.len()
+            for id in ordered {
+                let node = g.nodes[id]
+                if node.op == Cop.Const { continue }
+                let at = args.len()
+                for i in 0..node.count { args.push(offset[g.args[node.first + i]]) }
+                let a: u64 = if node.count > 0 { args[at] } else { 0 }
+                let b: u64 = if node.count > 1 { args[at + 1] } else { a }
+                let cc: u64 = if node.count > 2 { args[at + 2] } else { a }
+                if node.op == Cop.Prev {
+                    a = if finals[node.aux] == id { NONE } else { offset[finals[node.aux]] }
+                }
+                let op = node.op
+                let aux = node.aux
+                let guard: u64 = if node.pred == NONE { NONE } else { offset[node.pred] }
+                if on_line(node, echo) {
+                    aux = echo.width[node.aux2]
+                    if op == Cop.Read {
+                        op = Cop.Tap
+                        taps.push(TapRef { line: node.aux2, at: a, pred: guard, width: aux })
+                    } else {
+                        op = Cop.Put
+                        b = echo.order[id]
+                    }
+                }
+                insts.push(Inst { op: op, d: offset[id], a: a, b: b, c: cc, aux: aux, aux2: node.aux2, pred: guard, first: at, count: node.count })
+            }
+            let count = insts.len() - first
+            if count == 0 { continue }
+            let step = Step { kind: STEP_PURE, first: first, count: count, x: 0, k: 0 }
+            if clustered[c] {
+                step = shape_of(insts, first, count, mut svfs)
+                let head = insts[first]
+                if count == 1 {
+                    if head.op == Cop.Model && head.pred == NONE && delays[head.aux2].max_samples >= 5 {
+                        if head.aux == MODEL_COUPLED_BODY { step = Step { kind: STEP_BODY, first: first, count: 1, x: 0, k: 0 } }
+                        if head.aux == MODEL_LADDER { step = Step { kind: STEP_LADDER, first: first, count: 1, x: 0, k: 0 } }
+                    }
+                    if head.op == Cop.Tap { step = Step { kind: STEP_TAP, first: first, count: 1, x: 0, k: 0 } }
+                    if head.op == Cop.Put { step = Step { kind: STEP_PUT, first: first, count: 1, x: 0, k: 0 } }
+                    if head.op == Cop.Index { step = Step { kind: STEP_INDEX, first: first, count: 1, x: 0, k: 0 } }
+                }
+            }
+            steps.push(step)
+        }
+        if s < prelude_groups { prelude = steps.len() }
+    }
+    if section == NONE { section = steps.len() }
+    let lines: Vec<Pair> = []
+    for j in 0..delays.len() {
+        if echo.cut[j] { lines.push(Pair { a: j, b: echo.width[j] }) }
+    }
+    for i in 0..n {
+        if !live[i] { continue }
+        let node = g.nodes[i]
+        if node.op == Cop.Adsr || node.op == Cop.ExpAdsr {
+            release.push(Pair { a: if node.pred == NONE { NONE } else { offset[node.pred] }, b: offset[g.args[node.first + 3]] })
+        }
+    }
+    let writes: Vec<Pair> = []
+    for i in 0..state_count {
+        if finals[i] != initial[i] { writes.push(Pair { a: i, b: offset[finals[i]] }) }
+    }
+    Plan { ready: true, insts: insts, steps: steps, args: args, consts: consts, release: release, writes: writes, svfs: svfs, taps: taps, lines: lines, section: section, prelude: prelude, slots: slots, left: offset[done.left], right: offset[done.right] }
+}
+
+priv fn other_operand(i: Inst, known: u64) -> u64 {
+    if i.a == known && i.b != known { return i.b }
+    if i.b == known && i.a != known { return i.a }
+    NONE
+}
+
+priv fn outside(insts: Vec<Inst>, first: u64, count: u64, off: u64) -> bool {
+    for k in first..first + count {
+        if insts[k].d == off { return false }
+    }
+    true
+}
+
+priv fn slot_in(insts: Vec<Inst>, first: u64, count: u64, off: u64) -> u64 {
+    for k in first..first + count {
+        if insts[k].d == off { return k }
+    }
+    NONE
+}
+
+priv fn cascade_of(insts: Vec<Inst>, first: u64, count: u64) -> bool {
+    if count < 4 || (count - 1) % 3 != 0 { return false }
+    let p = insts[first]
+    let held = p.d
+    for i in 0..(count - 1) / 3 {
+        let s = insts[first + 1 + i * 3]
+        let m = insts[first + 2 + i * 3]
+        let r = insts[first + 3 + i * 3]
+        if s.op != Cop.Sub || s.b != held || m.op != Cop.Mul || r.op != Cop.Add { return false }
+        let k = other_operand(m, s.d)
+        if k == NONE || other_operand(r, held) != m.d { return false }
+        if !outside(insts, first, count, s.a) || !outside(insts, first, count, k) { return false }
+        held = r.d
+    }
+    p.a == held
+}
+
+priv fn svf_of(insts: Vec<Inst>, first: u64, count: u64, pl: Inst, pb: Inst) -> Option<Svf> {
+    let at_l = slot_in(insts, first, count, pl.a)
+    let at_b = slot_in(insts, first, count, pb.a)
+    if at_l == NONE || at_b == NONE { return .None }
+    let low = insts[at_l]
+    let band = insts[at_b]
+    if low.op != Cop.Add || band.op != Cop.Add { return .None }
+    let at_m2 = slot_in(insts, first, count, other_operand(low, pl.d))
+    let at_m1 = slot_in(insts, first, count, other_operand(band, pb.d))
+    if at_m2 == NONE || at_m1 == NONE || at_m1 == at_m2 { return .None }
+    let m2 = insts[at_m2]
+    let m1 = insts[at_m1]
+    if m1.op != Cop.Mul || m2.op != Cop.Mul { return .None }
+    let gain = other_operand(m2, band.d)
+    let low_first = false
+    if gain == NONE {
+        gain = other_operand(m2, pb.d)
+        low_first = true
+    }
+    if gain == NONE || !outside(insts, first, count, gain) { return .None }
+    let at_hp = slot_in(insts, first, count, other_operand(m1, gain))
+    if at_hp == NONE { return .None }
+    let hp = insts[at_hp]
+    if hp.op != Cop.Sub { return .None }
+    let at_t = slot_in(insts, first, count, hp.a)
+    let at_d = slot_in(insts, first, count, hp.b)
+    if at_t == NONE || at_d == NONE || at_t == at_d { return .None }
+    let t = insts[at_t]
+    let pull = insts[at_d]
+    if t.op != Cop.Sub || t.b != (if low_first { low.d } else { pl.d }) || !outside(insts, first, count, t.a) { return .None }
+    let divide = pull.op == Cop.Div
+    let damp: u64 = NONE
+    if divide {
+        if pull.a != pb.d { return .None }
+        damp = pull.b
+    } else {
+        if pull.op != Cop.Mul { return .None }
+        damp = other_operand(pull, pb.d)
+    }
+    if damp == NONE || !outside(insts, first, count, damp) { return .None }
+    .Some(Svf { pl: pl.aux, pb: pb.aux, held_low: pl.d, held_band: pb.d, source: t.a, damp: damp, divide: divide, low_first: low_first, pull: pull.d, t: t.d, hp: hp.d, m1: m1.d, band: band.d, m2: m2.d, low: low.d, gain: gain })
+}
+
+priv fn shape_of(insts: Vec<Inst>, first: u64, count: u64, mut svfs: Vec<Svf>) -> Step {
+    let generic = Step { kind: STEP_CLUSTER, first: first, count: count, x: 0, k: 0 }
+    let p = insts[first]
+    if p.op != Cop.Prev || p.a == NONE { return generic }
+    if count == 1 { return Step { kind: STEP_SHIFT, first: first, count: count, x: 0, k: 0 } }
+    let second = insts[first + 1]
+    if count == 2 && second.op == Cop.Add && p.a == second.d {
+        let x = other_operand(second, p.d)
+        if x != NONE && outside(insts, first, count, x) { return Step { kind: STEP_ACCUM, first: first, count: count, x: x, k: 0 } }
+    }
+    if count == 3 && second.op == Cop.Add {
+        let f = insts[first + 2]
+        let x = other_operand(second, p.d)
+        if f.op == Cop.Fract && f.a == second.d && p.a == f.d && x != NONE && outside(insts, first, count, x) {
+            return Step { kind: STEP_PHASE, first: first, count: count, x: x, k: 0 }
+        }
+    }
+    if count == 3 && second.op == Cop.Mul {
+        let sum = insts[first + 2]
+        let k = other_operand(second, p.d)
+        if sum.op == Cop.Add && k != NONE && p.a == sum.d {
+            let x = other_operand(sum, second.d)
+            if x != NONE && outside(insts, first, count, x) && outside(insts, first, count, k) {
+                return Step { kind: STEP_LEAKY, first: first, count: count, x: x, k: k }
+            }
+        }
+    }
+    if cascade_of(insts, first, count) { return Step { kind: STEP_ONEPOLE, first: first, count: count, x: 0, k: 0 } }
+    if count == 9 && second.op == Cop.Prev && second.a != NONE {
+        let found = svf_of(insts, first, count, p, second)
+        if found.is_none() {
+            found = svf_of(insts, first, count, second, p)
+        }
+        if found is .Some(f) {
+            svfs.push(f)
+            return Step { kind: STEP_SVF, first: first, count: count, x: svfs.len() - 1, k: 0 }
+        }
+    }
+    generic
+}

@@ -1,0 +1,267 @@
+namespace dspvm_tests
+
+test "native-dspvm-columns-match-reference-on-custom-fm-feedback" {
+    let source = """
+        const params = { fb: { default: 0.6, min: 0, max: 1 }, index: { default: 2.2, min: 0, max: 8 } }
+        const state = { p1: 0, p2: 0, p3: 0, y1: 0, y2: 0 }
+        function voice(v, p, s, d) {
+          const dt = v.freq / v.sr
+          s.p1 = fract(s.p1 + dt)
+          s.p2 = fract(s.p2 + dt * 2.0013)
+          s.p3 = fract(s.p3 + dt * 3.5)
+          const w = 2 * Math.PI
+          const env = expAdsr(v, 0.005, 0.4, 0.5, 0.3)
+          const m2 = Math.sin(w * s.p3) * p.index * env
+          const m1 = Math.sin(w * s.p2 + m2)
+          const y = Math.sin(w * s.p1 + p.index * m1 * env + p.fb * (s.y1 + s.y2) * 1.5)
+          s.y2 = s.y1
+          s.y1 = y
+          return y * env * v.vel * 0.3
+        }
+        
+        """
+    assert differ("fm_feedback", source, 7, 8, true) == ""
+    assert differ("fm_feedback again", source, 991, 8, true) == ""
+}
+
+test "native-dspvm-columns-match-reference-on-custom-comb-bank" {
+    let source = """
+        const params = { feedback: { default: 0.78, min: 0, max: 0.95 }, damp: { default: 0.35, min: 0, max: 0.95 }, mix: { default: 0.5, min: 0, max: 1 } }
+        const state = { l1: 0, l2: 0, l3: 0, l4: 0 }
+        const delays = { c1: 1700, c2: 1850, c3: 2000, c4: 2150 }
+        function process(inL, inR, p, s, d, ctx) {
+          const x = (inL + inR) * 0.25
+          const a = readDelay(d.c1, 1557)
+          const b = readDelay(d.c2, 1617)
+          const c = readDelay(d.c3, 1777)
+          const e = readDelay(d.c4, 1949)
+          s.l1 = a * (1 - p.damp) + s.l1 * p.damp
+          s.l2 = b * (1 - p.damp) + s.l2 * p.damp
+          s.l3 = c * (1 - p.damp) + s.l3 * p.damp
+          s.l4 = e * (1 - p.damp) + s.l4 * p.damp
+          writeDelay(d.c1, x + s.l1 * p.feedback)
+          writeDelay(d.c2, x + s.l2 * p.feedback)
+          writeDelay(d.c3, x + s.l3 * p.feedback)
+          writeDelay(d.c4, x + s.l4 * p.feedback)
+          const wetL = (a + c) * 0.5
+          const wetR = (b + e) * 0.5
+          return [inL * (1 - p.mix) + wetL * p.mix, inR * (1 - p.mix) + wetR * p.mix]
+        }
+        
+        """
+    assert differ("comb_bank", source, 7, 8, true) == ""
+    assert differ("comb_bank again", source, 991, 8, true) == ""
+}
+
+test "native-dspvm-columns-match-reference-on-custom-granular-delay" {
+    let source = """
+        const params = { size: { default: 2400, min: 200, max: 8000 }, spread: { default: 9000, min: 0, max: 20000 }, fb: { default: 0.35, min: 0, max: 0.9 }, mix: { default: 0.6, min: 0, max: 1 } }
+        const state = { ph: 0 }
+        const delays = { line: 48000 }
+        function process(inL, inR, p, s, d, ctx) {
+          s.ph = fract(s.ph + 1 / p.size)
+          let outL = 0
+          let outR = 0
+          for (let g = 0; g < 4; g++) {
+            const ph = fract(s.ph + g * 0.25)
+            const win = 0.5 - 0.5 * Math.cos(2 * Math.PI * ph)
+            const tap = readDelay(d.line, 600 + p.spread * g * 0.25 + (1 - ph) * p.size * 0.5)
+            outL += tap * win * (g % 2 === 0 ? 0.7 : 0.3)
+            outR += tap * win * (g % 2 === 0 ? 0.3 : 0.7)
+          }
+          writeDelay(d.line, (inL + inR) * 0.5 + (outL + outR) * 0.25 * p.fb)
+          return [inL * (1 - p.mix) + outL * p.mix, inR * (1 - p.mix) + outR * p.mix]
+        }
+        
+        """
+    assert differ("granular_delay", source, 7, 8, true) == ""
+    assert differ("granular_delay again", source, 991, 8, true) == ""
+}
+
+test "native-dspvm-columns-match-reference-on-custom-oversampled-drive" {
+    let source = """
+        const params = { drive: { default: 6, min: 1, max: 30 }, tone: { default: 0.3, min: 0.02, max: 1 }, mix: { default: 0.8, min: 0, max: 1 } }
+        const state = { prevL: 0, prevR: 0, aL: 0, bL: 0, aR: 0, bR: 0 }
+        function process(inL, inR, p, s, d, ctx) {
+          let outL = 0
+          let outR = 0
+          for (let i = 1; i <= 4; i++) {
+            const uL = s.prevL + (inL - s.prevL) * i * 0.25
+            const uR = s.prevR + (inR - s.prevR) * i * 0.25
+            s.aL += p.tone * (Math.tanh(uL * p.drive) - s.aL)
+            s.aR += p.tone * (Math.tanh(uR * p.drive) - s.aR)
+            s.bL += p.tone * (s.aL - s.bL)
+            s.bR += p.tone * (s.aR - s.bR)
+            outL += s.bL * 0.25
+            outR += s.bR * 0.25
+          }
+          s.prevL = inL
+          s.prevR = inR
+          return [inL * (1 - p.mix) + outL * p.mix, inR * (1 - p.mix) + outR * p.mix]
+        }
+        
+        """
+    assert differ("oversampled_drive", source, 7, 8, true) == ""
+    assert differ("oversampled_drive again", source, 991, 8, true) == ""
+}
+
+test "native-dspvm-columns-match-reference-on-custom-step-lfo" {
+    let source = """
+        const params = { rate: { default: 8, min: 0.5, max: 32 }, depth: { default: 3000, min: 0, max: 6000 } }
+        const state = { ph: 0, lfo: 0, step: 0, low: 0, band: 0, seq: [1, 0.25, 0.6, 0.1, 0.9, 0.4, 0.75, 0.2] }
+        function voice(v, p, s, d) {
+          s.lfo = s.lfo + p.rate / v.sr
+          if (s.lfo >= 1) {
+            s.lfo = s.lfo - 1
+            s.step = (s.step + 1) % 8
+          }
+          const dt = v.freq / v.sr
+          s.ph = fract(s.ph + dt)
+          const src = saw(s.ph, dt)
+          const cut = 200 + p.depth * s.seq[s.step]
+          const f = 2 * Math.sin(Math.PI * cut / v.sr)
+          const high = src - s.low - s.band * 0.3
+          s.band += f * high
+          s.low += f * s.band
+          return s.low * adsr(v, 0.01, 0.2, 0.7, 0.2) * v.vel * 0.3
+        }
+        
+        """
+    assert differ("step_lfo", source, 7, 8, true) == ""
+    assert differ("step_lfo again", source, 991, 8, true) == ""
+}
+
+test "native-dspvm-columns-match-reference-on-custom-phys-string" {
+    let source = """
+        const params = { damp: { default: 0.45, min: 0, max: 0.95 }, loss: { default: 0.995, min: 0.9, max: 0.9999 }, pick: { default: 0.18, min: 0.02, max: 0.5 } }
+        const state = { lp: 0, ap: 0, apIn: 0, n: 0 }
+        const delays = { line: 2400, body: 600 }
+        function voice(v, p, s, d) {
+          s.n = s.n + 1
+          const period = v.sr / v.freq
+          const burst = s.n < period ? noise() * v.vel : 0
+          const out = readDelay(d.line, period - 1.5)
+          const notch = readDelay(d.line, period * p.pick)
+          s.lp += (1 - p.damp) * (out - s.lp)
+          const ap = 0.3 * s.lp + s.apIn - 0.3 * s.ap
+          s.apIn = s.lp
+          s.ap = ap
+          writeDelay(d.line, burst + ap * p.loss)
+          writeDelay(d.body, out - notch * 0.3)
+          const body = readDelay(d.body, 211) * 0.4 + readDelay(d.body, 397) * 0.25
+          return (out + body) * expAdsr(v, 0.001, 1.5, 0.3, 0.4) * 0.4
+        }
+        
+        """
+    assert differ("phys_string", source, 7, 8, true) == ""
+    assert differ("phys_string again", source, 991, 8, true) == ""
+}
+
+priv fn echo_program(seed: u64) -> str {
+    let taps: Vec<str> = ["70 + p.g * 3", "64", "65.5", "200 + Math.sin(s.ph * 6.28) * 130", "64 + p.g * p.g * 40", "90 + (inL > 0 ? 40 : 0)", "3000", "1.5", "0", "1 + 8 * p.g", "64 + p.g * 1000000", "p.g * 40 + 0.25"]
+    let k = seed
+    let first = taps[roll(mut k, taps.len())].clone()
+    let second = taps[roll(mut k, taps.len())].clone()
+    let guard = if roll(mut k, 3) == 0 { "s.a > 0" } else { "1 > 0" }
+    let feed = if roll(mut k, 2) == 0 { "s.a * 0.7" } else { "b * 0.5 + s.a * 0.3" }
+    let twice = if roll(mut k, 3) == 0 { "writeDelay(d.one, a * 0.1)\n" } else { "" }
+    let late = if roll(mut k, 4) == 0 { "const c = readDelay(d.one, 90)\ns.b += c * 0.1\n" } else { "" }
+    let ring = if roll(mut k, 2) == 0 { "17" } else { "4000" }
+    "const params = { g: { default: 0.7, min: 0, max: 2 } }\nconst state = { a: 0, b: 0, ph: 0 }\nconst delays = { one: ${ring}, two: 4000 }\nfunction process(inL, inR, p, s, d, ctx) {\ns.ph = fract(s.ph + 0.001)\nlet a = 0\nif (${guard}) { a = readDelay(d.one, ${first}) }\nconst b = readDelay(d.two, ${second})\ns.a += 0.4 * (a + b * 0.5 + inL - s.a)\nwriteDelay(d.one, inL * 0.5 + ${feed})\n${twice}writeDelay(d.two, inR * 0.5 + a * 0.4 + noise() * 0.01)\n${late}return [s.a + b, s.b]\n}\n"
+}
+
+test "native-dspvm-columns-chunked-delays-match-reference" {
+    let report = ""
+    for i in 0..48 {
+        let source = echo_program(i * 7919 + 1)
+        let one = differ("echo $i", source, i + 3, 5, true)
+        if one != "" && report.len() < 3000 {
+            report.push(one)
+            report.push(source)
+        }
+    }
+    assert report == ""
+}
+
+priv fn recurrence_program(seed: u64, failing: bool) -> str {
+    let k = seed
+    let damp = if roll(mut k, 2) == 0 { "s.band / (1 + v.vel * 4)" } else { "s.band * 0.3" }
+    let leak = if roll(mut k, 2) == 0 { "s.a = x * 0.3 + s.a * (0.2 + 0.7 * s.seq[s.i])\ns.b = s.b * 0.9 + s.a\n" } else { "s.a = s.a * v.vel + x\n" }
+    let body = if roll(mut k, 2) == 0 {
+        "const high = x - s.low - ${damp}\ns.band += f * high\ns.low += f * s.band\n"
+    } else {
+        "s.low = s.low + f * s.band\nconst high = x - s.low - ${damp}\ns.band = s.band + f * high\n"
+    }
+    let index = ["s.i", "(s.i + 1) % 5", "Math.floor(v.age * 300) % 5", "s.i + (v.age > 0.02 ? 0.5 : 0)", "s.i + (v.age > 0.02 ? 9 : 0)"]
+    let choice = roll(mut k, 3)
+    let at = index[if failing { 3 + choice % 2 } else { choice }].clone()
+    let write = if roll(mut k, 2) == 0 { "if (x > 0) { s.seq[(s.i + 2) % 5] = x * 0.3 }\n" } else { "" }
+    let tail = if roll(mut k, 2) == 0 { leak } else { "for (let j = 0; j < 3; j++) { s.a += 0.2 * (x - s.a) }\ns.b += 0.1 * (s.a - s.b)\n" }
+    "const state = { low: 0, band: 0, a: 0, b: 0, ph: 0, i: 0, seq: [1, 0.5, 0.25, 0.75, 0.1] }\nfunction voice(v, p, s, d) {\ns.ph = fract(s.ph + v.freq / v.sr)\ns.i = (s.i + (s.ph < v.freq / v.sr ? 1 : 0)) % 5\nconst x = saw(s.ph, v.freq / v.sr) * s.seq[${at}]\n${write}const f = 0.05 + 0.1 * s.seq[s.i]\n${body}${tail}return (s.low + s.b) * adsr(v, 0.001, 0.002, 0.7, 0.02)\n}\n"
+}
+
+test "native-dspvm-columns-recurrences-and-state-arrays-match-reference" {
+    let report = ""
+    for i in 0..48 {
+        let source = recurrence_program(i * 7919 + 5, false)
+        let one = differ("recurrence $i", source, i + 9, 5, true)
+        if one != "" && report.len() < 3000 {
+            report.push(one)
+            report.push(source)
+        }
+    }
+    assert report == ""
+}
+
+test "native-dspvm-columns-state-index-errors-match-reference" {
+    let report = ""
+    for i in 0..16 {
+        let source = recurrence_program(i * 331 + 11, true)
+        let one = differ("index error $i", source, i + 2, 1, true)
+        if one != "" && report.len() < 3000 {
+            report.push(one)
+            report.push(source)
+        }
+    }
+    assert report == ""
+}
+
+priv fn rendered(seed: u64, reference: bool) -> str {
+    let source = if seed % 2 == 0 { echo_program(seed) } else { recurrence_program(seed, false) }
+    let prog = match dspvm.compile(source) {
+        .Ok(p) => p,
+        .Err(e) => return "compile ${dspvm.Error.text(e)}",
+    }
+    let inst = match dspvm.Program.instantiate(prog, .Null) {
+        .Ok(i) => i,
+        .Err(e) => return "instantiate ${dspvm.Error.text(e)}",
+    }
+    if reference { dspvm.Instance.use_reference(mut inst) }
+    let out = "columns ${dspvm.Instance.uses_columns(inst) || reference}"
+    let instrument = dspvm.Instance.mode(inst) == dspvm.Mode.Instrument
+    for block in 0..3 {
+        let left = signal(700, seed + block)
+        let right = signal(700, seed + block + 9)
+        let events: Vec<dspvm.Event> = if instrument && block == 0 { [dspvm.Event.note(3, 60.0, 100.0, 1500)] } else { [] }
+        match dspvm.Instance.process(mut inst, left, right, events) {
+            .Ok(a) => {
+                let mix: u64 = 0
+                for f in 0..a.left.len() {
+                    mix = (mix % 1099511627689) * 8191 + a.left[f].to_bits() % 1099511627689 + (a.right[f].to_bits() % 1048573) * 3
+                }
+                out.push(" $mix")
+            },
+            .Err(e) => out.push(" ${dspvm.Error.text(e)}"),
+        }
+    }
+    out
+}
+
+test "native-dspvm-columns-compare-with-reference" {
+    verify.compare<u64, str>(
+        verify.TrialOptions { seed: 11, trials: 40, name: "dspvm-columns" },
+        { (mut t: std.Tape) -> u64 => t.draw<u64>() % 1000000 },
+        { seed => rendered(seed, false) },
+        { seed => rendered(seed, true) },
+    )
+}

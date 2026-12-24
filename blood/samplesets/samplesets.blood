@@ -1,0 +1,996 @@
+namespace samplesets
+
+pub const MAX_ARTIFACT_BYTES: u64 = 268435456
+
+priv const OBJECTS: str = ".objects"
+priv const STAGING: str = ".staging"
+priv const ARTIFACT: str = "artifact"
+priv const MAX_ATTRIBUTION_UNITS: u64 = 1000
+
+pub struct FetchReply {
+    pub status: u64
+    pub location: Option<str>
+    pub content_length: Option<u64>
+    pub bytes: Vec<u8>
+}
+
+priv struct ResolvedVersion {
+    version: str
+    integrity: str
+    license: str
+    kind: str
+    attribution: Option<str>
+    platform: str
+    url: str
+}
+
+priv struct SearchEntry {
+    id: str
+    versions: std.json.Value
+}
+
+priv struct LockRecord {
+    id: str
+    version: str
+    hash: str
+}
+
+priv struct LockWant {
+    id: str
+    version: Option<str>
+    hash: Option<str>
+    raw: std.json.Value
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn valid_id(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let lower: bool = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if i == 0 {
+            if !lower { return false }
+        } else if !(lower || b == '.' || b == '_' || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_version(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let alnum: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if i == 0 {
+            if !alnum { return false }
+        } else if !(alnum || b == '.' || b == '_' || b == '+' || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_hex_64(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let hex: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !hex { return false }
+    }
+    true
+}
+
+priv fn valid_integrity(s: str) -> bool {
+    s.len() == 71u64 && s.starts_with("sha256-") && is_hex_64(s[7..s.len()])
+}
+
+priv fn is_code_license(x: str) -> bool {
+    for l: str in ["MIT", "ISC", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause"] {
+        if l == x { return true }
+    }
+    false
+}
+
+priv fn is_asset_license(x: str) -> bool {
+    if is_code_license(x) { return true }
+    for l: str in ["CC0-1.0", "CC-BY-4.0", "CC-BY-3.0", "Unlicense"] {
+        if l == x { return true }
+    }
+    false
+}
+
+priv fn is_kind(x: str) -> bool {
+    for k: str in ["code", "instrument-pack", "ir-pack", "sample-pack"] {
+        if k == x { return true }
+    }
+    false
+}
+
+priv fn host_platform() -> str {
+    match std.os.target() {
+        .Windows => "windows",
+        .MacOs => "macos",
+        _ => "linux",
+    }
+}
+
+priv fn validate_home(home: str) -> Result<(), str> {
+    if home.len() == 0 { return .Err("INVALID_HOME: home directory is required") }
+    if has_nul(home) { return .Err("INVALID_HOME: home directory contains NUL") }
+    .Ok(())
+}
+
+priv fn cache_dir(home: str) -> str {
+    std.path.join(home, "packages")
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> Option<str> {
+    let x: std.json.Value = v.get(key) ?? .Null
+    x.as_str()
+}
+
+priv fn quote(s: str) -> str {
+    let v: std.json.Value = .Str { value: s.clone() }
+    v.encode()
+}
+
+priv fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn hex_of(integrity: str) -> str {
+    integrity[7..integrity.len()].clone()
+}
+
+priv fn utf16_compare(a: str, b: str) -> i64 {
+    let ua: Vec<u16> = std.utf16.utf8_to_utf16(a)
+    let ub: Vec<u16> = std.utf16.utf8_to_utf16(b)
+    let n: u64 = std.num.min<u64>(ua.len(), ub.len())
+    for i in 0..n {
+        if ua[i] < ub[i] { return -1i64 }
+        if ua[i] > ub[i] { return 1i64 }
+    }
+    if ua.len() < ub.len() { -1i64 } else if ua.len() > ub.len() { 1i64 } else { 0i64 }
+}
+
+priv fn validate_url(id: str, url: str) -> Result<(), str> {
+    let parsed: std.url.Url = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { .. } => return .Err("INVALID_URL: invalid URL for ${id}"),
+    }
+    if parsed.scheme != "https" || parsed.host.len() == 0 {
+        return .Err("NON_HTTPS: non-https URL for ${id}")
+    }
+    .Ok(())
+}
+
+priv fn resolve(registry: std.json.Value, id: str, version: Option<str>) -> Result<ResolvedVersion, str> {
+    if !valid_id(id) {
+        return .Err("UNSAFE_ID: unsafe package ID: ${quote(id)}")
+    }
+    if !(registry is .Object { .. }) {
+        return .Err("INVALID_REGISTRY: registry must be a JSON object")
+    }
+    let platform: str = host_platform()
+    let entry: std.json.Value = registry.get(id) ?? .Null
+    if entry is .Null {
+        return .Err("ERROR: no ${platform} build for ${id}")
+    }
+    if !(entry is .List { .. }) {
+        return .Err("INVALID_REGISTRY: versions for ${id} must be an array")
+    }
+    let has_want: bool = version.is_some()
+    let want: str = match version {
+        .Some(s) => s,
+        .None => "",
+    }
+    let selected: std.json.Value = {
+        match entry {
+            .List { items } => {
+                let count: u64 = 0
+                let last_idx: u64 = 0
+                let found_idx: u64 = 0
+                let found: bool = false
+                let n: u64 = items.len()
+                for i in 0..n {
+                    let item: std.json.Value = items.get(i).clone()
+                    let p: str = match json_str(item, "platform") {
+                        .Some(x) => x,
+                        .None => "",
+                    }
+                    if p == "any" || p == platform {
+                        count += 1
+                        last_idx = i
+                        if has_want && !found {
+                            let iv: str = match json_str(item, "version") {
+                                .Some(x) => x,
+                                .None => "",
+                            }
+                            if iv == want {
+                                found = true
+                                found_idx = i
+                            }
+                        }
+                    }
+                }
+                if count == 0 {
+                    return .Err("ERROR: no ${platform} build for ${id}")
+                }
+                if has_want && !found {
+                    return .Err("UNKNOWN_VERSION: unknown version ${quote(want)} for ${id}")
+                }
+                let idx: u64 = if has_want { found_idx } else { last_idx }
+                items.get(idx).clone()
+            },
+            _ => return .Err("INVALID_REGISTRY: versions for ${id} must be an array"),
+        }
+    }
+    let v_opt: Option<str> = json_str(selected, "version")
+    let ver: str = match v_opt {
+        .Some(s) => s,
+        .None => return .Err("BAD_VERSION: missing version for ${id}"),
+    }
+    if !valid_version(ver) {
+        return .Err("UNSAFE_VERSION: unsafe version string: ${ver}")
+    }
+    let i_opt: Option<str> = json_str(selected, "integrity")
+    let integrity: str = match i_opt {
+        .Some(s) => s,
+        .None => return .Err("BAD_INTEGRITY: bad integrity for ${id}@${ver}"),
+    }
+    if !valid_integrity(integrity) {
+        return .Err("BAD_INTEGRITY: bad integrity for ${id}@${ver}")
+    }
+    let kind_v: std.json.Value = selected.get("kind") ?? .Null
+    let kind: str = match kind_v {
+        .Null => "code",
+        .Str { value } => value,
+        _ => return .Err("BAD_KIND: unknown package kind for ${id}"),
+    }
+    if !is_kind(kind) {
+        return .Err("BAD_KIND: unknown package kind for ${id}: ${kind}")
+    }
+    let lic_opt: Option<str> = json_str(selected, "license")
+    let license: str = match lic_opt {
+        .Some(s) => s,
+        .None => {
+            if kind == "code" {
+                return .Err("NON_PERMISSIVE_LICENSE: non-permissive license for ${id}: missing (code packages must be MIT/ISC/Apache-2.0/BSD)")
+            }
+            return .Err("UNSUPPORTED_LICENSE: unsupported asset license for ${id}: missing")
+        },
+    }
+    if kind == "code" {
+        if !is_code_license(license) {
+            return .Err("NON_PERMISSIVE_LICENSE: non-permissive license for ${id}: ${license} (code packages must be MIT/ISC/Apache-2.0/BSD)")
+        }
+    } else if !is_asset_license(license) {
+        return .Err("UNSUPPORTED_LICENSE: unsupported asset license for ${id}: ${license}")
+    }
+    let attribution: Option<str> = json_str(selected, "attribution")
+    if license.starts_with("CC-BY-") {
+        let ok_attr: bool = match attribution {
+            .Some(a) => std.text.trim(a).len() > 0 && std.utf16.utf8_to_utf16(a).len() <= MAX_ATTRIBUTION_UNITS,
+            .None => false,
+        }
+        if !ok_attr {
+            return .Err("CC_BY_ATTRIBUTION: ${license} pack ${id} requires attribution metadata")
+        }
+    }
+    let url_opt: Option<str> = json_str(selected, "url")
+    let url: str = match url_opt {
+        .Some(s) => s,
+        .None => return .Err("INVALID_URL: invalid URL for ${id}"),
+    }
+    validate_url(id, url)?
+    let platform_v: str = match json_str(selected, "platform") {
+        .Some(s) => s,
+        .None => platform,
+    }
+    .Ok(ResolvedVersion {
+        version: ver,
+        integrity: integrity,
+        license: license,
+        kind: kind,
+        attribution: attribution,
+        platform: platform_v,
+        url: url,
+    })
+}
+
+priv fn versions_match(v: std.json.Value, q: str) -> bool {
+    match v {
+        .List { items } => {
+            let n: u64 = items.len()
+            for i in 0..n {
+                let item: std.json.Value = items.get(i).clone()
+                if item is .Object { .. } {
+                    let sv: std.json.Value = item.get("summary") ?? .Null
+                    match sv {
+                        .Str { value } => {
+                            if std.text.lower(value).contains(q) { return true }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn search(registry: std.json.Value, query: str) -> Result<std.json.Value, str> {
+    if !(registry is .Object { .. }) {
+        return .Err("INVALID_REGISTRY: registry must be a JSON object")
+    }
+    let q: str = std.text.lower(std.text.trim(query))
+    let entries: Vec<SearchEntry> = Vec.new<SearchEntry>()
+    match registry {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let id: str = keys.get(i).clone()
+                let versions: std.json.Value = values.get(i).clone()
+                if !(versions is .List { .. }) {
+                    return .Err("INVALID_REGISTRY: versions for ${id} must be an array")
+                }
+                let matched: bool = if q.len() == 0 {
+                    true
+                } else {
+                    std.text.lower(id).contains(q) || versions_match(versions, q)
+                }
+                if matched {
+                    entries.push(SearchEntry { id: id, versions: versions })
+                }
+            }
+        },
+        _ => return .Err("INVALID_REGISTRY: registry must be a JSON object"),
+    }
+    entries.sort_by(|a: SearchEntry, b: SearchEntry| -> std.Ordering {
+        let c: i64 = utf16_compare(a.id, b.id)
+        if c < 0 { std.Ordering.Less } else if c > 0 { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for e in move entries {
+        let o: std.json.ObjectBuilder = std.json.object()
+        o.push("id", .Str { value: e.id })
+        o.push("versions", e.versions)
+        out.push(o.finish())
+    }
+    .Ok(.List { items: out })
+}
+
+priv fn lock_json(id: str, version: str, hash: str) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("id", .Str { value: id.clone() })
+    o.push("version", .Str { value: version.clone() })
+    o.push("hash", .Str { value: hash.clone() })
+    o.finish()
+}
+
+priv fn path_leaf(p: str) -> str {
+    let cut: u64 = 0
+    for i in 0..p.len() {
+        let b: u8 = p.byte(i)
+        if b == '/' || b == '\\' { cut = i + 1 }
+    }
+    p[cut..p.len()].clone()
+}
+
+priv fn lstat_opt(path: str) -> Result<Option<std.sys.Stat>, str> needs { std.sys.Fs } {
+    try {
+        .Ok(.Some(std.sys.Fs.lstat(path)?))
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound || kind is std.sys.IoKind.NotDir {
+                .Ok(.None)
+            } else {
+                .Err("IO_ERROR: package storage could not be inspected")
+            }
+        },
+    }
+}
+
+priv fn read_link_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_link(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn read_link_leaf(path: str) -> Option<str> needs { std.sys.Fs } {
+    match read_link_opt(path) {
+        .Some(t) => .Some(path_leaf(t)),
+        .None => .None,
+    }
+}
+
+priv fn read_file_bounded(path: str) -> Result<Option<Vec<u8>>, str> needs { std.sys.Fs } {
+    let st_opt: Result<Option<std.sys.Stat>, str> = lstat_opt(path)
+    let st: std.sys.Stat = match st_opt {
+        .Ok(.None) => return .Ok(.None),
+        .Err(_) => return .Err("IO_ERROR: package artifact could not be inspected"),
+        .Ok(.Some(s)) => s,
+    }
+    if !(st.kind is std.sys.FileKind.File) { return .Ok(.None) }
+    if st.len > MAX_ARTIFACT_BYTES {
+        return .Err("TOO_LARGE: package artifact exceeds the size limit")
+    }
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, MAX_ARTIFACT_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound || kind is std.sys.IoKind.NotDir {
+                return .Ok(.None)
+            }
+            return .Err("IO_ERROR: package artifact could not be read")
+        },
+    }
+    .Ok(.Some(bytes.into_vec()))
+}
+
+pub fn installed(home: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    validate_home(home)?
+    let cache: str = cache_dir(home)
+    let listing: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(cache)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound || kind is std.sys.IoKind.NotDir {
+                return .Ok(.List { items: std.buf.new<std.json.Value>() })
+            }
+            return .Err("IO_ERROR: package cache could not be listed")
+        },
+    }
+    let records: Vec<LockRecord> = Vec.new<LockRecord>()
+    for entry in listing {
+        let id: str = entry.name.clone()
+        if !valid_id(id) { continue }
+        if !(entry.kind is std.sys.FileKind.Dir) { continue }
+        let id_dir: str = std.path.join(cache, id)
+        let versions: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(id_dir)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for ve in versions {
+            let version: str = ve.name.clone()
+            if !valid_version(version) { continue }
+            let ptr: str = std.path.join(id_dir, version)
+            let st_opt: Result<Option<std.sys.Stat>, str> = lstat_opt(ptr)
+            let st: std.sys.Stat = match st_opt {
+                .Ok(.Some(s)) => s,
+                _ => continue,
+            }
+            if !(st.kind is std.sys.FileKind.Symlink) { continue }
+            let leaf_opt: Option<str> = read_link_leaf(ptr)
+            let hex: str = match leaf_opt {
+                .Some(h) => h,
+                .None => continue,
+            }
+            if !is_hex_64(hex) { continue }
+            let art_path: str = std.path.join(ptr, ARTIFACT)
+            let art_opt: Result<Option<std.sys.Stat>, str> = lstat_opt(art_path)
+            let art: std.sys.Stat = match art_opt {
+                .Ok(.Some(s)) => s,
+                _ => continue,
+            }
+            if !(art.kind is std.sys.FileKind.File) { continue }
+            records.push(LockRecord { id: id.clone(), version: version, hash: "sha256-${hex}" })
+        }
+    }
+    records.sort_by(|a: LockRecord, b: LockRecord| -> std.Ordering {
+        let c: i64 = utf16_compare(a.id, b.id)
+        if c < 0 { std.Ordering.Less }
+        else if c > 0 { std.Ordering.Greater }
+        else {
+            let d: i64 = utf16_compare(a.version, b.version)
+            if d < 0 { std.Ordering.Less } else if d > 0 { std.Ordering.Greater } else { std.Ordering.Equal }
+        }
+    })
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for r in move records {
+        out.push(lock_json(r.id, r.version, r.hash))
+    }
+    .Ok(.List { items: out })
+}
+
+priv fn ensure_dir(path: str, what: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("IO_ERROR: ${what}"),
+    }
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn remove_pointer_quiet(path: str) needs { std.sys.Fs } {
+    let st_opt: Result<Option<std.sys.Stat>, str> = lstat_opt(path)
+    match st_opt {
+        .Ok(.Some(st)) => {
+            if st.kind is std.sys.FileKind.Symlink {
+                let _ = try {
+                    std.sys.Fs.remove(path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+pub fn remove_link(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st_opt: Result<Option<std.sys.Stat>, str> = lstat_opt(path)
+    let st: std.sys.Stat = match st_opt {
+        .Ok(.None) => return .Ok(()),
+        .Err(_) => return .Err("IO_ERROR: package pointer could not be inspected"),
+        .Ok(.Some(s)) => s,
+    }
+    if !(st.kind is std.sys.FileKind.Symlink) {
+        return .Err("NOT_A_POINTER: refusing to remove a path that is not a package pointer")
+    }
+    try {
+        std.sys.Fs.remove(path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("IO_ERROR: package pointer could not be removed"),
+    }
+}
+
+priv fn make_unique_dir(base: str, prefix: str) -> Result<str, str> needs { std.sys.Fs } {
+    let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed(prefix)
+    let i: u64 = 0
+    while i < 64u64 {
+        let path: str = std.path.join(base, "${prefix}-${pid}-${nonce}-${i}")
+        let created: bool = try {
+            std.sys.Fs.create_dir_mode(path, 448u32)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.Exists { false }
+                else { return .Err("IO_ERROR: package staging directory could not be created") }
+            },
+        }
+        if created { return .Ok(path) }
+        i += 1
+    }
+    .Err("IO_ERROR: package staging directory could not be created")
+}
+
+priv fn make_unique_link(staging: str, target: str, prefix: str) -> Result<str, str> needs { std.sys.Fs } {
+    let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed(prefix)
+    let i: u64 = 0
+    while i < 64u64 {
+        let path: str = std.path.join(staging, "${prefix}-${pid}-${nonce}-${i}")
+        let created: bool = try {
+            std.sys.Fs.symlink(target, path)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.Exists { false }
+                else { return .Err("UNSUPPORTED: package pointer activation is unavailable on this platform") }
+            },
+        }
+        if created { return .Ok(path) }
+        i += 1
+    }
+    .Err("IO_ERROR: package staging link could not be created")
+}
+
+priv fn object_state(cache: str, hex: str) -> Result<Option<Vec<u8>>, str> needs { std.sys.Fs } {
+    let obj_dir: str = std.path.join(std.path.join(cache, OBJECTS), hex)
+    let st_opt: Result<Option<std.sys.Stat>, str> = lstat_opt(obj_dir)
+    let st: std.sys.Stat = match st_opt {
+        .Ok(.None) => return .Ok(.None),
+        .Err(_) => return .Err("IO_ERROR: package object could not be inspected"),
+        .Ok(.Some(s)) => s,
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        return .Err("CACHE_CORRUPT: package object is not a directory")
+    }
+    let art_path: str = std.path.join(obj_dir, ARTIFACT)
+    let bytes_opt: Result<Option<Vec<u8>>, str> = read_file_bounded(art_path)
+    let bytes: Vec<u8> = match bytes_opt {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => return .Err("CACHE_CORRUPT: package object is incomplete"),
+        .Err(e) => {
+            if e.starts_with("TOO_LARGE") {
+                return .Err("TOO_LARGE: package object exceeds the size limit")
+            }
+            return .Err("CACHE_CORRUPT: package object could not be read")
+        },
+    }
+    if sha256_hex(bytes.view_of()) != hex {
+        return .Err("CACHE_CORRUPT: package object digest mismatch")
+    }
+    .Ok(.Some(bytes))
+}
+
+priv fn cached_hit(cache: str, id: str, version: str, hex: str) -> bool needs { std.sys.Fs } {
+    let ptr: str = std.path.join(std.path.join(cache, id), version)
+    let st_opt: Result<Option<std.sys.Stat>, str> = lstat_opt(ptr)
+    let st: std.sys.Stat = match st_opt {
+        .Ok(.Some(s)) => s,
+        _ => return false,
+    }
+    if !(st.kind is std.sys.FileKind.Symlink) { return false }
+    let leaf_opt: Option<str> = read_link_leaf(ptr)
+    let leaf: str = match leaf_opt {
+        .Some(h) => h,
+        .None => return false,
+    }
+    if leaf != hex { return false }
+    let art_path: str = std.path.join(ptr, ARTIFACT)
+    let bytes_opt: Result<Option<Vec<u8>>, str> = read_file_bounded(art_path)
+    let bytes: Vec<u8> = match bytes_opt {
+        .Ok(.Some(b)) => b,
+        _ => return false,
+    }
+    sha256_hex(bytes.view_of()) == hex
+}
+
+priv fn activate(cache: str, id: str, version: str, hex: str) -> Result<(), str> needs { std.sys.Fs } {
+    if std.os.target() is .Windows {
+        return .Err("UNSUPPORTED: directory junction activation is unavailable on this platform")
+    }
+    let id_dir: str = std.path.join(cache, id)
+    let ptr: str = std.path.join(id_dir, version)
+    let st_opt: Result<Option<std.sys.Stat>, str> = lstat_opt(ptr)
+    match st_opt {
+        .Err(_) => return .Err("IO_ERROR: package pointer could not be inspected"),
+        .Ok(.Some(st)) => {
+            if !(st.kind is std.sys.FileKind.Symlink) {
+                return .Err("NOT_A_POINTER: refusing to replace ${id}@${version}: not a package pointer")
+            }
+        },
+        .Ok(.None) => {},
+    }
+    ensure_dir(id_dir, "package directory could not be created")?
+    let staging: str = std.path.join(cache, STAGING)
+    ensure_dir(staging, "package staging directory could not be created")?
+    let target: str = std.path.join("..", std.path.join(OBJECTS, hex))
+    let tmp: str = make_unique_link(staging, target, "lnk")?
+    let renamed: bool = try {
+        std.sys.Fs.rename(tmp, ptr)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !renamed {
+        remove_pointer_quiet(tmp)
+        return .Err("IO_ERROR: package pointer could not be activated")
+    }
+    .Ok(())
+}
+
+priv fn store_object(cache: str, hex: str, bytes: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    if sha256_hex(bytes.view_of()) != hex {
+        return .Err("DIGEST_MISMATCH: package bytes do not match the pinned digest")
+    }
+    let state: Result<Option<Vec<u8>>, str> = object_state(cache, hex)
+    match state {
+        .Ok(.Some(_)) => return .Ok(()),
+        .Err(e) => return .Err(e.clone()),
+        .Ok(.None) => {},
+    }
+    ensure_dir(std.path.join(cache, OBJECTS), "package object store could not be created")?
+    let staging: str = std.path.join(cache, STAGING)
+    ensure_dir(staging, "package staging directory could not be created")?
+    let stage: str = make_unique_dir(staging, "pkg")?
+    let art_path: str = std.path.join(stage, ARTIFACT)
+    let wrote: bool = try {
+        std.sys.Fs.write(art_path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        remove_tree_quiet(stage)
+        return .Err("IO_ERROR: package artifact could not be written")
+    }
+    let obj_dir: str = std.path.join(std.path.join(cache, OBJECTS), hex)
+    let renamed: bool = try {
+        std.sys.Fs.rename(stage, obj_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !renamed {
+        remove_tree_quiet(stage)
+        let check: Result<Option<Vec<u8>>, str> = object_state(cache, hex)
+        match check {
+            .Ok(.Some(_)) => return .Ok(()),
+            .Err(e) => return .Err(e.clone()),
+            .Ok(.None) => return .Err("IO_ERROR: package object could not be stored"),
+        }
+    }
+    .Ok(())
+}
+
+priv fn installed_json(cache: str, id: str, v: ResolvedVersion, from_cache: bool) -> std.json.Value {
+    let dir: str = std.path.join(std.path.join(cache, id), v.version)
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("id", .Str { value: id.clone() })
+    o.push("version", .Str { value: v.version.clone() })
+    o.push("hash", .Str { value: v.integrity.clone() })
+    o.push("license", .Str { value: v.license.clone() })
+    o.push("kind", .Str { value: v.kind.clone() })
+    match v.attribution {
+        .Some(a) => o.push("attribution", .Str { value: a.clone() }),
+        .None => {},
+    }
+    o.push("platform", .Str { value: v.platform.clone() })
+    o.push("dir", .Str { value: dir })
+    o.push("fromCache", .Bool { value: from_cache })
+    o.finish()
+}
+
+pub fn install(home: str, registry: std.json.Value, id: str, version: Option<str>) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    validate_home(home)?
+    let v: ResolvedVersion = resolve(registry, id, version)?
+    let cache: str = cache_dir(home)
+    let hex: str = hex_of(v.integrity)
+    if cached_hit(cache, id, v.version, hex) {
+        return .Ok(installed_json(cache, id, v, true))
+    }
+    let state: Result<Option<Vec<u8>>, str> = object_state(cache, hex)
+    match state {
+        .Ok(.Some(_)) => {
+            activate(cache, id, v.version, hex)?
+            return .Ok(installed_json(cache, id, v, true))
+        },
+        .Err(e) => return .Err(e.clone()),
+        .Ok(.None) => {},
+    }
+    .Err("OFFLINE: package download is unavailable: ${id}@${v.version}")
+}
+
+pub fn install_with(
+    home: str,
+    registry: std.json.Value,
+    id: str,
+    version: Option<str>,
+    fetch: |str| -> Result<FetchReply, str>,
+) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    validate_home(home)?
+    let v: ResolvedVersion = resolve(registry, id, version)?
+    let cache: str = cache_dir(home)
+    let hex: str = hex_of(v.integrity)
+    if cached_hit(cache, id, v.version, hex) {
+        return .Ok(installed_json(cache, id, v, true))
+    }
+    let state: Result<Option<Vec<u8>>, str> = object_state(cache, hex)
+    match state {
+        .Ok(.Some(_)) => {
+            activate(cache, id, v.version, hex)?
+            return .Ok(installed_json(cache, id, v, true))
+        },
+        .Err(e) => return .Err(e.clone()),
+        .Ok(.None) => {},
+    }
+    let url: str = v.url.clone()
+    let reply: FetchReply = match fetch(url) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if reply.location is .Some(_) || (reply.status >= 300u64 && reply.status < 400u64) {
+        return .Err("REDIRECT: package URL redirected: ${id}@${v.version}")
+    }
+    if reply.status < 200u64 || reply.status >= 300u64 {
+        return .Err("FETCH_FAILED: HTTP ${reply.status} for ${id}@${v.version}")
+    }
+    match reply.content_length {
+        .Some(n) => {
+            if n > MAX_ARTIFACT_BYTES {
+                return .Err("TOO_LARGE: package artifact exceeds ${MAX_ARTIFACT_BYTES} bytes: ${id}@${v.version}")
+            }
+        },
+        .None => {},
+    }
+    if reply.bytes.len() > MAX_ARTIFACT_BYTES {
+        return .Err("TOO_LARGE: package artifact exceeds ${MAX_ARTIFACT_BYTES} bytes: ${id}@${v.version}")
+    }
+    if sha256_hex(reply.bytes.view_of()) != hex {
+        return .Err("DIGEST_MISMATCH: digest mismatch for ${id}@${v.version}")
+    }
+    store_object(cache, hex, reply.bytes)?
+    activate(cache, id, v.version, hex)?
+    .Ok(installed_json(cache, id, v, false))
+}
+
+pub fn artifact_path(home: str, lock: std.json.Value) -> Option<str> {
+    let id = json_str(lock, "id") ?? ""
+    let version = json_str(lock, "version") ?? ""
+    if !valid_id(id) || !valid_version(version) { return .None }
+    .Some(std.path.join(std.path.join(std.path.join(cache_dir(home), id), version), ARTIFACT))
+}
+
+pub fn read(home: str, lock: std.json.Value) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    validate_home(home)?
+    let id_opt: Option<str> = json_str(lock, "id")
+    let version_opt: Option<str> = json_str(lock, "version")
+    let hash_opt: Option<str> = json_str(lock, "hash")
+    let id: str = match id_opt {
+        .Some(s) => s,
+        .None => return .Err("BAD_LOCK: bad package lock"),
+    }
+    let version: str = match version_opt {
+        .Some(s) => s,
+        .None => return .Err("BAD_LOCK: bad package lock"),
+    }
+    let hash: str = match hash_opt {
+        .Some(s) => s,
+        .None => return .Err("BAD_LOCK: bad package lock"),
+    }
+    if !valid_id(id) || !valid_version(version) || !valid_integrity(hash) {
+        return .Err("BAD_LOCK: bad package lock ${id}@${version}")
+    }
+    let cache: str = cache_dir(home)
+    let ptr: str = std.path.join(std.path.join(cache, id), version)
+    let art_path: str = std.path.join(ptr, ARTIFACT)
+    let bytes_opt: Result<Option<Vec<u8>>, str> = read_file_bounded(art_path)
+    let bytes: Vec<u8> = match bytes_opt {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => return .Err("NOT_INSTALLED: package ${id}@${version} is not installed"),
+        .Err(e) => {
+            if e.starts_with("TOO_LARGE") {
+                return .Err("TOO_LARGE: package artifact exceeds the size limit: ${id}@${version}")
+            }
+            return .Err("NOT_INSTALLED: package ${id}@${version} is not installed")
+        },
+    }
+    if sha256_hex(bytes.view_of()) != hex_of(hash) {
+        return .Err("DIGEST_MISMATCH: package ${id}@${version} does not match its pinned digest")
+    }
+    .Ok(bytes)
+}
+
+priv fn parse_want(raw: std.json.Value) -> Result<LockWant, str> {
+    if raw is .Str { .. } {
+        let id: str = match raw.as_str() {
+            .Some(s) => s,
+            .None => return .Err("INVALID_LOCKS: package lock entries need an id"),
+        }
+        return .Ok(LockWant { id: id, version: .None, hash: .None, raw: raw.clone() })
+    }
+    if !(raw is .Object { .. }) {
+        return .Err("INVALID_LOCKS: package lock entries need an id")
+    }
+    let id_opt: Option<str> = json_str(raw, "id")
+    let id: str = match id_opt {
+        .Some(s) => s,
+        .None => return .Err("INVALID_LOCKS: package lock entries need an id"),
+    }
+    let version_v: std.json.Value = raw.get("version") ?? .Null
+    let version: Option<str> = match version_v {
+        .Null => .None,
+        .Str { value } => .Some(value),
+        _ => return .Err("INVALID_LOCKS: package version must be a string"),
+    }
+    let hash_v: std.json.Value = raw.get("hash") ?? .Null
+    let hash: Option<str> = match hash_v {
+        .Null => .None,
+        .Str { value } => .Some(value),
+        _ => return .Err("INVALID_LOCKS: package hash must be a string"),
+    }
+    .Ok(LockWant { id: id, version: version, hash: hash, raw: raw.clone() })
+}
+
+pub fn ensure(home: str, registry: std.json.Value, locks: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    validate_home(home)?
+    if !(registry is .Object { .. }) {
+        return .Err("INVALID_REGISTRY: registry must be a JSON object")
+    }
+    if !(locks is .List { .. }) {
+        return .Err("INVALID_LOCKS: locks must be a JSON array")
+    }
+    let cache: str = cache_dir(home)
+    let missing: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match locks {
+        .List { items } => {
+            let n: u64 = items.len()
+            for i in 0..n {
+                let raw: std.json.Value = items.get(i).clone()
+                let want: LockWant = parse_want(raw.clone())?
+                let resolved: ResolvedVersion = match resolve(registry, want.id, want.version) {
+                    .Ok(v) => v,
+                    .Err(_) => {
+                        missing.push(raw)
+                        continue
+                    },
+                }
+                let hash_matches: bool = match want.hash {
+                    .Some(h) => h == resolved.integrity,
+                    .None => true,
+                }
+                if !hash_matches {
+                    missing.push(raw)
+                    continue
+                }
+                let hex: str = hex_of(resolved.integrity)
+                if cached_hit(cache, want.id, resolved.version, hex) { continue }
+                let state: Result<Option<Vec<u8>>, str> = object_state(cache, hex)
+                let activated: bool = match state {
+                    .Ok(.Some(_)) => match activate(cache, want.id, resolved.version, hex) {
+                        .Ok(_) => true,
+                        .Err(_) => false,
+                    },
+                    _ => false,
+                }
+                if !activated {
+                    missing.push(raw)
+                }
+            }
+        },
+        _ => return .Err("INVALID_LOCKS: locks must be a JSON array"),
+    }
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("ok", .Bool { value: missing.len() == 0 })
+    out.push("missing", .List { items: missing })
+    .Ok(out.finish())
+}
+
+pub fn attributions(registry: std.json.Value, locks: std.json.Value) -> Result<std.json.Value, str> {
+    if !(registry is .Object { .. }) {
+        return .Err("INVALID_REGISTRY: registry must be a JSON object")
+    }
+    if !(locks is .List { .. }) {
+        return .Err("INVALID_LOCKS: locks must be a JSON array")
+    }
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match locks {
+        .List { items } => {
+            let n: u64 = items.len()
+            for i in 0..n {
+                let lock: std.json.Value = items.get(i).clone()
+                let id_opt: Option<str> = json_str(lock, "id")
+                let id: str = match id_opt {
+                    .Some(s) => s,
+                    .None => continue,
+                }
+                let version: Option<str> = json_str(lock, "version")
+                let resolved: ResolvedVersion = match resolve(registry, id, version) {
+                    .Ok(v) => v,
+                    .Err(_) => continue,
+                }
+                if resolved.license.starts_with("CC-BY-") {
+                    match resolved.attribution {
+                        .Some(a) => {
+                            let o: std.json.ObjectBuilder = std.json.object()
+                            o.push("id", .Str { value: id.clone() })
+                            o.push("version", .Str { value: resolved.version })
+                            o.push("kind", .Str { value: resolved.kind })
+                            o.push("license", .Str { value: resolved.license })
+                            o.push("attribution", .Str { value: a })
+                            out.push(o.finish())
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+        _ => return .Err("INVALID_LOCKS: locks must be a JSON array"),
+    }
+    .Ok(.List { items: out })
+}

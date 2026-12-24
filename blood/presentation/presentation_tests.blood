@@ -1,0 +1,201 @@
+namespace presentation
+
+test "native-presentation-reopens-project-and-exports-verified-files" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let project = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/render.json")?)?.get("rows")?.at(5)?
+        let .Ok(revision) = store.create(home, "test", project.get("score")?) else { assert false; return }
+        let dir = "$home/sessions/test"
+        let args = std.json.Value.parse(r#"{"session":"test","title":"Music & sounds"}"#)?
+        let result = match dawproject(home, args) {
+            .Ok(data) => data,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert result.get("verification")?.get("valid")?.as_bool() == .Some(true)
+        let archive = std.sys.Fs.read(std.path.join(dir, text(result, "name")))?
+        assert text(result, "id") == identity.digest(archive.view_of())
+        let samples: Vec<f32> = Vec.filled(1000, 0.0f32)
+        let .Ok(encoded) = wav.encode(wav.Audio { rate: 48000, channels: [samples] }, "float32") else { assert false; return }
+        let .Ok(file) = libraries.publish(dir, encoded.view_of(), "wav") else { assert false; return }
+        let audio = text(file, "id")
+        let req = std.json.Value.parse("{\"session\":\"test\",\"audio\":\"$audio\"}")?
+        let png: Vec<u8> = []
+        let info = match sheet(home, req, mut png) {
+            .Ok(value) => value,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert text(info, "revision") == revision
+        assert info.get("waveform")?.get("frames")?.as_u64() == .Some(1000)
+        assert png.len() > 8 && png[0] == 137
+        assert text(info.get("png")?, "id") == identity.digest(png.view_of())
+        assert sheet(home, args, mut png).is_err()
+        assert png.is_empty()
+    }
+    }
+}
+
+priv fn u32be_test(b: [u8], o: u64) -> u32 {
+    (b[o].to_u32() << 24) | (b[o + 1u64].to_u32() << 16) | (b[o + 2u64].to_u32() << 8) | b[o + 3u64].to_u32()
+}
+
+priv fn png_pixels_sha256(png: [u8]) -> str {
+    let width: u64 = u32be_test(png, 16u64).to_u64()
+    let height: u64 = u32be_test(png, 20u64).to_u64()
+    let end: u64 = 41u64 + u32be_test(png, 33u64).to_u64()
+    let limit: u64 = height * (width * 4u64 + 1u64)
+    let raw: Vec<u8> = try {
+        std.compress.deflate.inflate_zlib(png[41u64..end], std.compress.deflate.Options { max_out: limit })?
+    } catch {
+        std.compress.deflate.Error.Malformed => { assert false; Vec.new() },
+        std.compress.deflate.Error.Truncated => { assert false; Vec.new() },
+        std.compress.deflate.Error.OutputTooLarge => { assert false; Vec.new() },
+        std.compress.deflate.Error.ChecksumMismatch => { assert false; Vec.new() },
+        std.compress.deflate.Error.BlockLimit => { assert false; Vec.new() },
+        std.compress.deflate.Error.UnsupportedDictionary => { assert false; Vec.new() },
+    }
+    let stride: u64 = width * 4u64 + 1u64
+    let rgba: Vec<u8> = Vec.with_capacity(height * width * 4u64)
+    for y in 0..height {
+        assert raw[y * stride] == 0u8
+        for x in 0..width * 4u64 { rgba.push(raw[y * stride + 1u64 + x]) }
+    }
+    std.enc.hex_32(std.crypto.sha256(rgba.view_of()))
+}
+
+test "native-presentation-sheet-sections-panel-and-legacy-pixels" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let project = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/render.json")?)?.get("rows")?.at(5)?
+        let .Ok(_revision) = store.create(home, "test", project.get("score")?) else { assert false; return }
+        let dir = "${home}/sessions/test"
+        let samples: Vec<f32> = Vec.filled(1000, 0.0f32)
+        let .Ok(encoded) = wav.encode(wav.Audio { rate: 48000, channels: [samples] }, "float32") else { assert false; return }
+        let .Ok(file) = libraries.publish(dir, encoded.view_of(), "wav") else { assert false; return }
+        let audio = text(file, "id")
+        let req = std.json.Value.parse("{\"session\":\"test\",\"audio\":\"${audio}\"}")?
+        let png: Vec<u8> = []
+        let info = match sheet(home, req, mut png) {
+            .Ok(value) => value,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let svg = std.sys.Fs.read_text(std.path.join(dir, text(info, "name")))?
+        assert svg.contains("aria-label=\"Waveform\"")
+        assert svg.contains("aria-label=\"Spectrogram / log Hz / relative peak\"")
+        assert svg.contains("aria-label=\"Sections\"")
+        assert svg.contains("aria-label=\"B1\"")
+        assert u32be_test(png.view_of(), 16u64) == 1440u32
+        assert u32be_test(png.view_of(), 20u64) == 1040u32
+        assert png_pixels_sha256(png.view_of()) == "57da485678a3ff8dd07a97a7a5e1796ed4f5d3b0407fbc21c9bda832786a26a9"
+    }
+}
+
+priv fn list_contains(v: std.json.Value, want: str) -> bool {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items.get(i).as_str() == .Some(want.clone()) { return true }
+            }
+            false
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => false,
+    }
+}
+
+priv fn abs_diff(a: f64, b: f64) -> f64 {
+    if a > b { a - b } else { b - a }
+}
+
+priv fn arr_get(v: std.json.Value, i: u64) -> std.json.Value {
+    match v {
+        .List { items } => items.get(i).clone(),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => .Null,
+    }
+}
+
+test "native-presentation-dawproject-stems-match-legacy" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fixture = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/safety.json")?)?.get("stems")?
+        let key = "{\"includeStems\": true, \"maxSeconds\": 0.1}"
+        let expected = fixture.get(key)?
+        let score = std.json.Value.parse(r#"
+{"version":1,"bpm":120,"patterns":[{"id":"p","length":480,"notes":[{"id":"n","at":0,"pitch":60,"duration":240,"velocity":100}]}],"tracks":[{"id":"lead","name":"Lead","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]},{"id":"pad","name":"Pad & <x>","gainDb":-6,"clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}]}
+"#)?
+        let .Ok(_rev) = store.create(home, "stems", score.clone()) else { assert false; return }
+        let dir = std.path.join(std.path.join(home, "sessions"), "stems")
+        let maxs = std.json.Value.parse("0.1")?
+        let stems = match render_stems(home, dir, score, .Some(maxs)) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert stems.len() == 2u64
+        for si in 0..stems.len() {
+            let s = stems[si]
+            assert s.frames == 4800u64 && s.sample_rate == 48000u64
+            let exp = expected.get("audio/${s.track_id}.wav")?
+            let decoded = match wav.decode(s.wav.view_of()) {
+                .Ok(a) => a,
+                .Err(e) => { std.test.fail_msg(e); return },
+            }
+            assert decoded.rate == 48000u64
+            assert decoded.channels.len() == 2u64
+            assert decoded.channels[0].len() == 4800u64
+            let spots = exp.get("spots")?
+            for pi in 0..spots.len() {
+                let spot = arr_get(spots, pi)
+                let frame = arr_get(spot, 0u64).as_u64() ?? 0u64
+                let el = arr_get(spot, 1u64).as_f64() ?? 0.0
+                let er = arr_get(spot, 2u64).as_f64() ?? 0.0
+                let al = decoded.channels[0][frame].to_f64()
+                let ar = decoded.channels[1][frame].to_f64()
+                if abs_diff(al, el) > 1e-6 {
+                    std.test.fail_msg("${s.track_id} frame ${frame} L ${al} != ${el}")
+                }
+                if abs_diff(ar, er) > 1e-6 {
+                    std.test.fail_msg("${s.track_id} frame ${frame} R ${ar} != ${er}")
+                }
+            }
+        }
+        let args = std.json.Value.parse("{\"session\":\"stems\",\"includeStems\":true,\"maxSeconds\":0.1}")?
+        let result = match dawproject(home, args) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert result.get("stems")?.as_u64() == .Some(2u64)
+        assert result.get("tracks")?.as_u64() == .Some(5u64)
+        assert result.get("clips")?.as_u64() == .Some(4u64)
+        assert result.get("verification")?.get("valid")?.as_bool() == .Some(true)
+        assert list_contains(result.get("entries")?, "audio/lead.wav")
+        assert list_contains(result.get("entries")?, "audio/pad.wav")
+        let file = std.path.join(dir, text(result, "name"))
+        let archive = std.sys.Fs.read(file)?
+        assert result.get("bytes")?.as_u64() == .Some(archive.len())
+        let ver = packaging.verify(archive.view_of())
+        assert ver.get("valid")?.as_bool() == .Some(true)
+        assert ver.get("stems")?.as_u64() == .Some(2u64)
+        let zero = dawproject(home, std.json.Value.parse("{\"session\":\"stems\",\"includeStems\":true,\"maxSeconds\":0}")?)
+        assert zero.is_err()
+        let zero_err = match zero { .Err(e) => e, .Ok(_) => "" }
+        assert zero_err == "maxSeconds must be a finite number > 0, got 0"
+        let string_err = match dawproject(home, std.json.Value.parse("{\"session\":\"stems\",\"includeStems\":true,\"maxSeconds\":\"x\"}")?) {
+            .Err(e) => e,
+            .Ok(_) => "",
+        }
+        assert string_err == "INVALID_ARGUMENT: Invalid argument maxSeconds"
+        let plain = match dawproject(home, std.json.Value.parse("{\"session\":\"stems\",\"includeStems\":false,\"maxSeconds\":0}")?) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert plain.get("stems")?.as_u64() == .Some(0u64)
+        assert plain.get("entries")?.len() == 2u64
+    }
+    }
+}

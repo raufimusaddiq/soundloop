@@ -1,0 +1,97 @@
+namespace publication
+
+priv fn must<T>(move result: Result<T, str>) -> T {
+    match result {
+        .Ok(value) => value
+        .Err(_) => assert false
+    }
+}
+
+priv layer Signal: Render {
+    fn run(_score: std.json.Value, _plan: std.json.Value, _args: std.json.Value, _pass: Pass, mut _stems: cache.StemCache) -> Result<Rendered, str> {
+        .Ok(Rendered { audio: wav.Audio { rate: 48000, channels: [[0.25, -0.5], [0.3, -0.1]] } })
+    }
+}
+
+priv layer Other: Render {
+    fn run(_score: std.json.Value, _plan: std.json.Value, _args: std.json.Value, _pass: Pass, mut _stems: cache.StemCache) -> Result<Rendered, str> {
+        assert _pass is .Bypass
+        .Ok(Rendered { audio: wav.Audio { rate: 48000, channels: [[0.25, -0.6], [0.3, -0.1]] } })
+    }
+}
+
+priv fn window(tap: str, end: u64) -> std.json.Value {
+    std.json.Value.parse("{\"tap\":\"$tap\",\"frames\":2,\"sampleRate\":48000,\"fromFrame\":0,\"untilFrame\":2,\"scoreEndFrame\":$end,\"tailFrames\":0}") ?? .Null
+}
+
+test "native-publication-withholds-divergent-cache-before-writing" {
+    provide { std.sys.MemFs } {
+        let host = Host.new()
+        let rev = identity.digest("r")
+        let args = std.json.Value.parse("{\"verifyCache\":true}")?
+        let plan = window("master", 2)
+        std.sys.Fs.make_dir_all("/project")?
+        let result = provide { Signal } { must(host.bounce("/project", rev, .Null, plan, args)) }
+        let id = text(result, "id")
+        let path = "/project/exports/$id.wav"
+        let wave = std.sys.Fs.read(path)?
+        assert identity.digest(wave.view_of()) == id
+        assert text(result, "next") == "Run preflight, then bounce again before delivery"
+        assert must(progress.read("/project", rev, .Some(id.clone()), "bounce")).is_some()
+        let next = provide { Signal } { must(host.bounce("/project", rev, .Null, plan, args)) }
+        assert next == result
+        std.sys.Fs.remove(path)?
+        let mismatch = provide { Other } { host.bounce("/project", rev, .Null, plan, args) }
+        let .Err(reason) = mismatch else { assert false; return }
+        assert reason.starts_with("RENDER_MISMATCH:")
+        assert std.sys.Fs.list("/project/exports")?.is_empty()
+    }
+}
+
+test "native-publication-separates-taps-and-partial-masters" {
+    provide { std.sys.MemFs, Signal } {
+        let host = Host.new()
+        let rev = identity.digest("r")
+        std.sys.Fs.make_dir_all("/project")?
+        let tap = must(host.bounce("/project", rev, .Null, window("lead", 2), .Null))
+        let id = text(tap, "id")
+        assert text(tap, "next") == "sheet"
+        assert must(progress.read("/project", rev, .None, "partialBounce")).is_none()
+        let partial = must(host.bounce("/project", rev, .Null, window("master", 3), .Null))
+        assert text(partial, "job") != text(tap, "job")
+        assert must(progress.read("/project", rev, .None, "partialBounce")).is_some()
+        assert must(progress.read("/project", rev, .Some(id), "bounce")).is_none()
+        must(progress.record("/project", rev, .None, "preflight", std.json.Value.parse("{\"blocked\":false}")?))
+        let format = std.json.Value.parse("{\"format\":\"pcm24\"}")?
+        let master = must(host.bounce("/project", rev, .Null, window("master", 2), format))
+        assert text(master, "next") == "review"
+        let .Some(marker) = must(progress.read("/project", rev, .Some(text(master, "id")), "bounce")) else { assert false; return }
+        assert text(marker, "format") == "pcm24"
+        assert marker.get("afterPreflight")?.as_bool() == .Some(true)
+    }
+}
+
+priv layer Fault: Render {
+    fn run(_score: std.json.Value, _plan: std.json.Value, _args: std.json.Value, _pass: Pass, mut _stems: cache.StemCache) -> Result<Rendered, str> {
+        .Ok(Rendered {
+            audio: wav.Audio { rate: 48000, channels: [[0.0, 0.0], [0.0, 0.0]] },
+            non_finite: [Finding { node: "lead", device: "gain", frame: 1 }],
+        })
+    }
+}
+
+test "native-publication-retains-contained-findings-on-reuse" {
+    provide { std.sys.MemFs, Fault } {
+        let host = Host.new()
+        let rev = identity.digest("r")
+        let plan = window("master", 2)
+        std.sys.Fs.make_dir_all("/project")?
+        assert host.bounce("/project", rev, .Null, plan, .Null).is_err()
+        let args = std.json.Value.parse("{\"onNonFinite\":\"contain\"}")?
+        let result = must(host.bounce("/project", rev, .Null, plan, args))
+        assert result.get("nonFinite")?.at(0)?.get("node")?.as_str() == .Some("lead")
+        assert result.get("nonFinite")?.at(0)?.get("device")?.as_str() == .Some("gain")
+        assert result.get("nonFinite")?.at(0)?.get("frame")?.as_u64() == .Some(1)
+        assert result == must(host.bounce("/project", rev, .Null, plan, args))
+    }
+}

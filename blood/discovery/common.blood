@@ -1,0 +1,79 @@
+namespace discovery
+
+priv fn sval(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn uval(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+priv fn bval(b: bool) -> std.json.Value {
+    .Bool { value: b }
+}
+
+priv fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    match jget(v, key) {
+        .Str { value } => value,
+        _ => "",
+    }
+}
+
+priv fn jtrim(v: std.json.Value, key: str) -> str {
+    jstr(v, key).trim()
+}
+
+priv fn jbool_or(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match jget(v, key) {
+        .Bool { value } => value,
+        _ => fallback,
+    }
+}
+
+priv fn jlist(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match jget(v, key) {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(items.get(i).clone())
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+priv fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(items.get(i).clone())
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+priv fn list_value(xs: Vec<std.json.Value>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..xs.len() {
+        items.push(xs.get_cloned(i) ?? .Null)
+    }
+    .List { items }
+}
+
+priv fn catalog_ok(r: Result<std.json.Value, str>) -> Result<std.json.Value, str> {
+    match r {
+        .Ok(v) => .Ok(v.clone()),
+        .Err(e) => .Err("CATALOG_ERROR: ${e}"),
+    }
+}

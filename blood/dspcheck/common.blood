@@ -1,0 +1,435 @@
+namespace dspcheck
+
+priv const MAX_SOURCE_BYTES: u64 = 32768
+priv const MAX_MEMORY_BYTES: u64 = 16777216
+priv const MAX_VOICES: u64 = 32
+priv const MAX_REPEAT: u64 = 64
+priv const MAX_BLOCK: u64 = 1024
+priv const MAX_EVENTS: u64 = 512
+priv const MAX_OPS: u64 = 250000
+priv const MAX_SAMPLE_OPS: u64 = 50000
+priv const MAX_TABLE_FRAMES: u64 = 1024
+priv const MAX_INLINE_SAMPLES: u64 = 8192
+priv const MAX_TABLE_SAMPLES: u64 = 2097152
+priv const FRAME_SAMPLES: u64 = 2048
+priv const PARAMS_OFFSET: u64 = 65600
+priv const VOICE_HEADER: u64 = 192
+priv const PINK_SLOTS: u64 = 7
+priv const VOICE_FRAME_OPS: u64 = 50
+priv const EVENT_FRAME_OPS: u64 = 8
+priv const EFFECT_FRAME_OPS: u64 = 8
+priv const SPAWN_BASE_OPS: u64 = 64
+priv const SPAWN_SCAN_PER_VOICE_OPS: u64 = 6
+priv const SPAWN_STATE_OP: u64 = 2
+priv const SPAWN_PINK_OPS: u64 = 2
+priv const SPAWN_DELAY_SETUP_OPS: u64 = 4
+priv const SPAWN_DELAY_CLEAR_OP: u64 = 1
+priv const MAX_SAFE_INT: f64 = 9007199254740991.0
+
+priv const NIL: std.json.Value = .Null
+
+priv fn jf(v: std.json.Value, key: str, nil: std.json.Value) -> view std.json.Value from { v, nil } {
+    match v.get_view(key) {
+        .Some(x) => x,
+        .None => nil,
+    }
+}
+
+priv struct DslError {
+    line: u64,
+    col: u64,
+    message: str,
+    hint: str,
+}
+
+priv fn mk_err(line: u64, col: u64, message: str, hint: str) -> DslError {
+    DslError { line: line, col: col, message: message.clone(), hint: hint.clone() }
+}
+
+priv fn jtype(v: std.json.Value) -> str {
+    jstr_field(v, "type")
+}
+
+priv fn jstr_field(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => jstr(x),
+        .None => "",
+    }
+}
+
+priv fn skipped_key(k: str) -> bool {
+    k == "loc" || k == "type" || k == "start" || k == "end"
+}
+
+priv fn jstr(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+priv fn jbool(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+priv fn jnum(v: std.json.Value) -> f64 {
+    match v {
+        .Number { value } => try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => 0.0 },
+        _ => 0.0,
+    }
+}
+
+priv fn jlist(v: std.json.Value) -> Vec<view std.json.Value> {
+    let out: Vec<view std.json.Value> = Vec.new<view std.json.Value>()
+    for i in 0..v.len() {
+        match v.at_view(i) {
+            .Some(item) => out.push(move item),
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn jloc_line(node: std.json.Value) -> u64 {
+    let loc = jf(node, "loc", NIL)
+    let start = jf(loc, "start", NIL)
+    let x = jf(start, "line", NIL)
+    match x {
+        .Number { .. } => jnum(x).to_u64(),
+        _ => 1,
+    }
+}
+
+priv fn jloc_col(node: std.json.Value) -> u64 {
+    let loc = jf(node, "loc", NIL)
+    let start = jf(loc, "start", NIL)
+    let x = jf(start, "column", NIL)
+    match x {
+        .Number { .. } => jnum(x).to_u64() + 1,
+        _ => 1,
+    }
+}
+
+priv fn err_at(node: std.json.Value, message: str, hint: str) -> DslError {
+    mk_err(jloc_line(node), jloc_col(node), message, hint)
+}
+
+priv fn err_line(node: std.json.Value) -> u64 {
+    jloc_line(node)
+}
+
+priv fn num_text(x: f64) -> str {
+    identity.canonical(std.json.Value.from_f64(x))
+}
+
+priv fn same_ident(name: str) -> bool {
+    if name.len() == 0 { return false }
+    let c0 = name.byte(0)
+    if !((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95 || c0 == 36) { return false }
+    let i: u64 = 1
+    while i < name.len() {
+        let c = name.byte(i)
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 36) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn levenshtein(a: str, b: str) -> u64 {
+    let nb: u64 = b.len()
+    let dp: Vec<u64> = Vec.new<u64>()
+    for j in 0..=nb {
+        dp.push(j)
+    }
+    for i in 1..=a.len() {
+        let prev: u64 = dp[0]
+        dp[0] = i
+        for j in 1..=nb {
+            let tmp: u64 = dp[j]
+            let sub: u64 = if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+            let best: u64 = dp[j] + 1
+            let left: u64 = dp[j - 1] + 1
+            if left < best { best = left }
+            let diag: u64 = prev + sub
+            if diag < best { best = diag }
+            dp[j] = best
+            prev = tmp
+        }
+    }
+    dp[nb]
+}
+
+priv fn lower_str(s: str) -> str { std.text.ascii_lower_str(s) }
+
+priv fn closest(name: str, options: Vec<str>) -> str {
+    let best: str = ""
+    let best_d: u64 = 999999
+    let any: bool = false
+    let lname = lower_str(name)
+    for i in 0..options.len() {
+        let o = options[i].clone()
+        let d = levenshtein(lname, lower_str(o))
+        let mx: u64 = if name.len() > o.len() { name.len() } else { o.len() }
+        let limit: u64 = mx / 2
+        let eff: u64 = if limit < 1 { 1 } else { limit }
+        if d <= eff && (!any || d < best_d) {
+            best_d = d
+            best = o.clone()
+            any = true
+        }
+    }
+    if any { best.clone() } else { "" }
+}
+
+priv fn vec_has(xs: Vec<str>, key: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == key { return true }
+    }
+    false
+}
+
+priv fn math_funcs() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("sin")
+    v.push("cos")
+    v.push("tan")
+    v.push("tanh")
+    v.push("exp")
+    v.push("log")
+    v.push("pow")
+    v.push("sqrt")
+    v.push("abs")
+    v.push("sign")
+    v.push("min")
+    v.push("max")
+    v.push("floor")
+    v.push("ceil")
+    v.push("round")
+    v
+}
+
+priv fn builtins() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("fract")
+    v.push("clamp")
+    v.push("saw")
+    v.push("square")
+    v.push("tri")
+    v.push("noise")
+    v.push("adsr")
+    v.push("expAdsr")
+    v.push("pinkNoise")
+    v.push("readDelay")
+    v.push("writeDelay")
+    v.push("readTable")
+    v.push("readTable2D")
+    v
+}
+
+priv fn model_helper_names() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("contactForce")
+    v.push("frictionMemory")
+    v.push("bridgeVelocity")
+    v.push("disperse")
+    v.push("stiffPartial")
+    v.push("tune")
+    v.push("bowForce")
+    v.push("reedFlow")
+    v.push("lipFlow")
+    v.push("slew")
+    v.push("dcBlock")
+    v.push("panL")
+    v.push("panR")
+    v
+}
+
+priv fn model_op_names() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("resonate")
+    v.push("waveguide")
+    v.push("reflect")
+    v.push("coupledBody")
+    v.push("svf")
+    v.push("ladder")
+    v.push("pinkNoise")
+    v.push("expAdsr")
+    v.push("readTable")
+    v.push("readTable2D")
+    v
+}
+
+priv fn is_math_func(name: str) -> bool {
+    return math_funcs().contains(name)
+}
+
+priv fn is_builtin(name: str) -> bool {
+    return builtins().contains(name)
+}
+
+priv fn is_model_helper(name: str) -> bool {
+    return model_helper_names().contains(name)
+}
+
+priv fn model_helper_params(name: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    if name == "contactForce" {
+        v.push("compression")
+        v.push("speed")
+        v.push("stiffness")
+        v.push("loss")
+    } else if name == "frictionMemory" {
+        v.push("previous")
+        v.push("slipSpeed")
+        v.push("travel")
+        v.push("sr")
+    } else if name == "bridgeVelocity" {
+        v.push("inA")
+        v.push("inB")
+        v.push("impedanceA")
+        v.push("impedanceB")
+    } else if name == "disperse" {
+        v.push("input")
+        v.push("previousInput")
+        v.push("previousOutput")
+        v.push("coefficient")
+    } else if name == "stiffPartial" {
+        v.push("hz")
+        v.push("partial")
+        v.push("stiffness")
+    } else if name == "tune" {
+        v.push("hz")
+        v.push("cents")
+    } else if name == "bowForce" {
+        v.push("relativeSpeed")
+        v.push("pressure")
+        v.push("grip")
+    } else if name == "reedFlow" {
+        v.push("delta")
+        v.push("opening")
+        v.push("stiffness")
+    } else if name == "lipFlow" {
+        v.push("delta")
+        v.push("aperture")
+    } else if name == "slew" {
+        v.push("previous")
+        v.push("target")
+        v.push("riseS")
+        v.push("fallS")
+        v.push("sr")
+    } else if name == "dcBlock" {
+        v.push("input")
+        v.push("previousInput")
+        v.push("previousOutput")
+        v.push("hz")
+        v.push("sr")
+    } else if name == "panL" {
+        v.push("position")
+    } else if name == "panR" {
+        v.push("position")
+    }
+    v
+}
+
+priv fn model_helper_cost(name: str) -> u64 {
+    if name == "contactForce" { return 26 }
+    if name == "frictionMemory" { return 36 }
+    if name == "bridgeVelocity" { return 27 }
+    if name == "disperse" { return 17 }
+    if name == "stiffPartial" { return 24 }
+    if name == "tune" { return 9 }
+    if name == "bowForce" { return 23 }
+    if name == "reedFlow" { return 28 }
+    if name == "lipFlow" { return 18 }
+    if name == "slew" { return 32 }
+    if name == "dcBlock" { return 30 }
+    if name == "panL" { return 14 }
+    if name == "panR" { return 14 }
+    0
+}
+
+priv fn model_op_cost(name: str) -> u64 {
+    if name == "resonate" { return 96 }
+    if name == "waveguide" { return 100 }
+    if name == "reflect" { return 36 }
+    if name == "coupledBody" { return 360 }
+    if name == "svf" { return 64 }
+    if name == "ladder" { return 80 }
+    if name == "pinkNoise" { return 48 }
+    if name == "expAdsr" { return 40 }
+    if name == "readTable" { return 124 }
+    if name == "readTable2D" { return 244 }
+    0
+}
+
+priv fn voice_fields() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("freq")
+    v.push("pitch")
+    v.push("bendCents")
+    v.push("expression")
+    v.push("gate")
+    v.push("vel")
+    v.push("age")
+    v.push("duration")
+    v.push("releaseAge")
+    v.push("voiceId")
+    v.push("sr")
+    v.push("bpm")
+    v.push("bend")
+    v.push("expr")
+    v.push("mod")
+    v.push("pressure")
+    v.push("bright")
+    v.push("sustain")
+    v.push("legato")
+    v.push("pan")
+    v
+}
+
+priv fn join_names(xs: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    for i in 0..xs.len() {
+        if i > 0 { out.push(sep) }
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn has_u64(o: Option<u64>) -> bool {
+    match o {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn or_u64(o: Option<u64>, dflt: u64) -> u64 {
+    match o {
+        .Some(v) => v,
+        .None => dflt,
+    }
+}
+
+priv fn has_f64(o: Option<f64>) -> bool {
+    match o {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn or_f64(o: Option<f64>, dflt: f64) -> f64 {
+    match o {
+        .Some(v) => v,
+        .None => dflt,
+    }
+}
+
+priv fn is_str_value(v: std.json.Value) -> bool {
+    match v {
+        .Str { .. } => true,
+        _ => false,
+    }
+}

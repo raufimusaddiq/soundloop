@@ -1,0 +1,287 @@
+namespace application
+
+priv fn builtin(name: str) -> bool {
+    match name {
+        "guide" | "schema" | "device" | "workflow" | "rules" | "patch" | "patches" => true,
+        _ => false,
+    }
+}
+
+priv struct Studio {
+    blocks: cache.BlockCache
+    jobs: publication.Host
+    kept: rules.Kept
+    image: Vec<u8>
+    audio: Vec<u8>
+    transport: transporthost.Session
+}
+
+priv fn new_runtime() -> Studio {
+    Studio { blocks: cache.BlockCache.default(), jobs: publication.Host.new(), kept: rules.Kept.new(), image: [], audio: [], transport: transporthost.Session.new() }
+}
+
+priv fn renders(name: str) -> bool {
+    match name { "plan" | "bounce" | "phase" => true, _ => false }
+}
+
+priv fn accepts(name: str) -> bool {
+    name == "scan-plugins" || name == "soundfont-list" || name == "soundfont-import" || builtin(name) || renders(name) || name == "dsl" || pluginhost.handles(name) || perceptionhost.handles(name) || deliverhost.handles(name) || judgehost.handles(name) || transporthost.handles(name) || freezehost.handles(name) || name == "sheet" || name == "dawproject" || presets.handles(name) || name == "encode" || cataloghost.handles(name) || sessions.handles(name) || notation.handles(name) || mediahost.handles(name)
+}
+
+priv fn dispatch(home: str, name: str, args: std.json.Value, mut runtime: Studio) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.tasks.Tasks, plugrun.Plugins } {
+    runtime.image.clear()
+    runtime.audio.clear()
+    if name == "sheet" || name == "dawproject" {
+        let result = if name == "sheet" {
+            presentation.sheet(home, args, mut runtime.image)
+        } else { presentation.dawproject(home, args) }
+        return match result {
+            .Ok(value) => .Ok(value),
+            .Err(reason) => .Err(errors.project(reason, "")),
+        }
+    }
+    if name == "scan-plugins" {
+        return match scanhost.call(home, args, true) {
+            .Ok(value) => .Ok(value),
+            .Err(error) => {
+                let code: str = (error.get("code") ?? .Null).as_str() ?? ""
+                let message: str = (error.get("message") ?? .Null).as_str() ?? ""
+                if code.len() == 0u64 || code == "PLUGIN_ROOT_NOT_FOUND" || code == "PLUGIN_ROOT_NOT_DIRECTORY" {
+                    .Err(errors.public_error("ERROR", message, "", .Null))
+                } else {
+                    .Err(error)
+                }
+            },
+        }
+    }
+    if name == "soundfont-list" {
+        return match soundfont_list(args) {
+            .Ok(value) => .Ok(value),
+            .Err(reason) => .Err(errors.project(reason, "")),
+        }
+    }
+    if name == "soundfont-import" {
+        return match soundfont_import(home, args) {
+            .Ok(value) => .Ok(value),
+            .Err(reason) => .Err(errors.project(reason, "")),
+        }
+    }
+    if renders(name) {
+        return match renderhost.call_parallel(mut runtime.jobs, home, name, args, runtime.blocks) {
+            .Ok(value) => .Ok(value),
+            .Err(reason) => .Err(errors.project(reason, "")),
+        }
+    }
+    if name == "dsl" {
+        return match dspcheck.check(args) {
+            .Ok(value) => .Ok(value),
+            .Err(reason) => .Err(errors.project(reason, "")),
+        }
+    }
+    if transporthost.handles(name) {
+        return match transporthost.call(mut runtime.transport, home, name, args) {
+            .Ok(value) => .Ok(value),
+            .Err(reason) => .Err(errors.project(reason, "")),
+        }
+    }
+    if freezehost.handles(name) {
+        return match freezehost.call(mut runtime.jobs, home, name, args) {
+            .Ok(value) => .Ok(value),
+            .Err(reason) => .Err(errors.project(reason, current_head(home, args, reason))),
+        }
+    }
+    if judgehost.handles(name) {
+        return match judgehost.call_kept(home, name, args, mut runtime.kept) {
+            .Ok(value) => .Ok(value),
+            .Err(reason) => .Err(errors.project(reason, "")),
+        }
+    }
+    if deliverhost.handles(name) {
+        return match deliverhost.call(mut runtime.jobs, home, name, args) {
+            .Ok(value) => .Ok(value),
+            .Err(reason) => .Err(errors.project(reason, current_head(home, args, reason))),
+        }
+    }
+    if pluginhost.handles(name) {
+        return match pluginhost.call_value(home, name, args) {
+            .Ok(value) => .Ok(value),
+            .Err(error) => .Err(error),
+        }
+    }
+    if perceptionhost.handles(name) {
+        return match perceptionhost.call(home, name, args) {
+            .Ok(value) => .Ok(value),
+            .Err(reason) => .Err(errors.project(reason, "")),
+        }
+    }
+    if cataloghost.handles(name) {
+        return match cataloghost.call(home, name, args, .Null, runtime.blocks) {
+            .Ok(value) => .Ok(value),
+            .Err(reason) => .Err(errors.project(reason, "")),
+        }
+    }
+    if presets.handles(name) { return presets.call(home, name, args) }
+    if sessions.handles(name) { return sessions.call_memo(home, name, args, mut runtime.jobs.dsl) }
+    if notation.handles(name) {
+        let outcome = notation.call(home, name, args)
+        if name == "close" && outcome.is_ok() {
+            let id: str = (args.get("session") ?? .Null).as_str() ?? ""
+            transporthost.close(mut runtime.transport, id)
+        }
+        return outcome
+    }
+    if name == "encode" { return encodehost.call(home, args) }
+    if mediahost.handles(name) { return mediahost.call(home, name, args) }
+    if builtin(name) {
+        return match catalog.query(name, args) {
+            .Ok(value) => .Ok(value),
+            .Err(reason) => .Err(errors.project(reason, "")),
+        }
+    }
+    .Err(errors.project("UNKNOWN_COMMAND: Unknown command $name", ""))
+}
+
+priv fn current_head(home: str, args: std.json.Value, reason: str) -> str needs { std.sys.Fs } {
+    if !reason.starts_with("STALE_REVISION:") && !reason.starts_with("CONFLICT:") { return "" }
+    match store.head(home, (args.get("session") ?? .Null).as_str() ?? "") {
+        .Ok(revision) => revision,
+        .Err(_) => "",
+    }
+}
+
+priv fn recover(home: str, name: str, args: std.json.Value, error: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    if !recovery.needs_score(error) { return recovery.enrich(error, name, args, .Null) }
+    let session = (args.get("session") ?? .Null).as_str() ?? ""
+    let head: str = match store.head(home, session) {
+        .Ok(revision) => revision,
+        .Err(_) => return error.clone(),
+    }
+    let revision = (args.get("revision") ?? .Null).as_str() ?? head
+    match store.read(home, session, revision) {
+        .Ok(score) => recovery.enrich(error, name, args, score),
+        .Err(_) => error.clone(),
+    }
+}
+
+priv fn add_root(mut roots: Vec<errors.Root>, path: str, label: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    roots.push(errors.root(path, label))
+    let real = std.sys.Fs.resolve(path) ?? ""
+    if !real.is_empty() && real != path { roots.push(errors.root(real, label)) }
+}
+
+priv fn safe_error(move error: std.json.Value, home: str, cwd: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let roots: Vec<errors.Root> = []
+    add_root(mut roots, home, "<home>")
+    add_root(mut roots, cwd, "<repo>")
+    add_root(mut roots, std.sys.temp_dir(), "<tmp>")
+    errors.scrub_owned(error, roots)
+}
+
+priv fn media_path(home: str, args: std.json.Value, rel: str) -> Option<str> {
+    let session: str = (args.get("session") ?? .Null).as_str() ?? ""
+    if session.len() == 0u64 || rel.len() == 0u64 || rel.contains("..") { return .None }
+    let dir: str = std.path.join(std.path.join(std.path.join(home, "sessions"), session), rel)
+    .Some(dir)
+}
+
+priv fn attach_media(home: str, name: str, args: std.json.Value, value: view std.json.Value, mut runtime: Studio) needs { std.sys.Fs } {
+    if name == "review" {
+        let rel: str = ""
+        match value.get_view("sheet") {
+            .Some(sheet) => match sheet.get_view("png") {
+                .Some(png) => match png.get_view("name") {
+                    .Some(n) => match n.as_str() { .Some(t) => rel = t, .None => {} },
+                    .None => {},
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+        match media_path(home, args, rel) {
+            .Some(path) => try {
+                let bytes: Vec<u8> = std.sys.Fs.read(path)?
+                runtime.image.clear()
+                runtime.image.push_bytes(bytes.view_of())
+            } catch { std.sys.IoError { .. } => { runtime.image.clear(); runtime.audio.clear() } },
+            .None => {},
+        }
+    } else if name == "audition" || name == "probe" || name == "contribution" {
+        let rel: str = ""
+        match value.get_view("name") {
+            .Some(n) => match n.as_str() { .Some(t) => rel = t, .None => {} },
+            .None => {},
+        }
+        match media_path(home, args, rel) {
+            .Some(path) => try {
+                let bytes: Vec<u8> = std.sys.Fs.read(path)?
+                runtime.audio.clear()
+                runtime.audio.push_bytes(bytes.view_of())
+            } catch { std.sys.IoError { .. } => { runtime.audio.clear(); runtime.image.clear() } },
+            .None => {},
+        }
+    }
+}
+
+priv fn root(cwd: str, configured: str) -> str {
+    let raw = if configured.is_empty() { ".soundloop" } else { configured.clone() }
+    if std.path.OsPath.from_str(raw).is_absolute() { return std.path.normalize(raw) }
+    std.path.normalize(std.path.join(cwd, raw))
+}
+
+priv layer Operations: entry.Operations needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, plugrun.Plugins } {
+    let state: std.sync.Shared<std.sync.Mutex<Studio>> = std.sync.Shared.new_mutex<Studio>(new_runtime())
+    fn attachment() -> entry.Attachment {
+        state.with_mutex(|mut current: Studio| -> entry.Attachment {
+            if !current.audio.is_empty() {
+                return .Audio { bytes: std.mem.replace<Vec<u8>>(mut current.audio, []) }
+            }
+            if current.image.is_empty() { return .None }
+            .Image { bytes: std.mem.replace<Vec<u8>>(mut current.image, []) }
+        })
+    }
+    fn enabled(name: str) -> bool { accepts(name) }
+    fn home() -> str { root(std.sys.Fs.resolve(".") ?? "", std.sys.Env.var("SOUNDLOOP_HOME") ?? "") }
+    fn call(name: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> {
+        let cwd = std.sys.Fs.resolve(".") ?? ""
+        if cwd.is_empty() { return .Err(errors.project("IO_ERROR: Cannot resolve the current directory", "")) }
+        let home = root(cwd, std.sys.Env.var("SOUNDLOOP_HOME") ?? "")
+        let argv = std.os.args()
+        let serving = argv.len() > 0 && argv[0] == "mcp"
+        let outcome = state.with_mutex(|mut current: Studio| -> Result<std.json.Value, std.json.Value> {
+            if !serving { current.jobs.stems = cache.StemCache.new(0) }
+            match dispatch(home, name, args.clone(), mut current) {
+                .Ok(result) => {
+                    attach_media(home, name, args.clone(), result, mut current)
+                    .Ok(result)
+                },
+                .Err(error) => .Err(error),
+            }
+        })
+        match outcome {
+            .Ok(result) => .Ok(safe_error(move result, home, cwd)),
+            .Err(error) => if name == "soundfont-list" {
+                .Err(error)
+            } else {
+                .Err(safe_error(recover(home, name, args, error), home, cwd))
+            },
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live } {
+        let argv = std.os.args()
+        if argv.len() == 1 && argv[0] == "--build-info" {
+            try { std.sys.Stdio.write_out("{\"engine\":\"blood\",\"toolchain\":\"0.0.22\"}\n")? } catch {
+                std.sys.IoError { .. } => return 1,
+            }
+            return 0
+        }
+        provide { std.tasks.PoolTasks } {
+            provide { plugrun.Live } {
+                provide { Operations } { entry.run() }
+            }
+        }
+    }
+}

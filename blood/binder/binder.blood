@@ -1,0 +1,213 @@
+namespace binder;
+
+priv fn name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn bare_name(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        if !name_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn find_member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            loop (i: u64 = n) {
+                if i == 0 { break .None }
+                else if keys.get(i - 1).clone() == key { break .Some(values.get(i - 1).clone()) }
+                else { continue(i - 1) }
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn pinned_object(device: std.json.Value, source: str) -> std.json.Value {
+    let ks: buf<str> = std.buf.new<str>()
+    let vs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let wrote: bool = false
+    match device {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k != "patch" {
+                    ks.push(k.clone())
+                    if k == "source" {
+                        vs.push(.Str { value: source.clone() })
+                        wrote = true
+                    } else {
+                        vs.push(values.get(i).clone())
+                    }
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    if !wrote {
+        ks.push("source")
+        vs.push(.Str { value: source.clone() })
+    }
+    .Object { keys: move ks, values: move vs }
+}
+
+priv fn device_is_dsl(device: std.json.Value) -> bool {
+    match find_member(device, "type") {
+        .Some(t) => (t.as_str() ?? "") == "dsl",
+        .None => false,
+    }
+}
+
+priv fn pin_device(device: std.json.Value) -> std.json.Value {
+    if !device_is_dsl(device) { return device.clone() }
+    match find_member(device, "patch") {
+        .Some(pv) => {
+            let name: str = pv.as_str() ?? ""
+            match catalog.patch_source(name) {
+                .Some(src) => return pinned_object(device, src),
+                .None => return device.clone(),
+            }
+        },
+        .None => {}
+    }
+    let src: str = match find_member(device, "source") {
+        .Some(sv) => sv.as_str() ?? "",
+        .None => return device.clone(),
+    }
+    if src.len() == 0 { return device.clone() }
+    let resolved: Option<str> = if src.starts_with("patch:") {
+        let rest: str = src[6..src.len()].clone()
+        catalog.patch_source(rest)
+    } else if bare_name(src) {
+        catalog.patch_source(src)
+    } else {
+        .None
+    }
+    match resolved {
+        .Some(text) => pinned_object(device, text),
+        .None => device.clone(),
+    }
+}
+
+priv fn replace_member(v: std.json.Value, key: str, new_value: std.json.Value) -> std.json.Value {
+    let ks: buf<str> = std.buf.new<str>()
+    let vs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let wrote: bool = false
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k == key {
+                    if !wrote {
+                        ks.push(k)
+                        vs.push(new_value.clone())
+                        wrote = true
+                    }
+                } else {
+                    ks.push(k)
+                    vs.push(values.get(i).clone())
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    if !wrote {
+        ks.push(key.clone())
+        vs.push(new_value.clone())
+    }
+    .Object { keys: move ks, values: move vs }
+}
+
+priv fn is_device_entity(item: std.json.Value) -> bool {
+    match find_member(item, "kind") {
+        .Some(k) => (k.as_str() ?? "") == "device",
+        .None => false,
+    }
+}
+
+pub fn pin_score(value: std.json.Value) -> Result<std.json.Value, str> {
+    match value {
+        .Object { .. } => {}
+        _ => return .Err("INVALID_SCORE: expected score object"),
+    }
+    let devices: std.json.Value = match find_member(value, "devices") {
+        .Some(d) => d,
+        .None => return .Ok(value.clone()),
+    }
+    match devices {
+        .List { items } => {
+            let out_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                out_items.push(pin_device(items.get(i).clone()))
+            }
+            let mapped: std.json.Value = .List { items: move out_items }
+            .Ok(replace_member(value, "devices", mapped))
+        },
+        _ => .Err("INVALID_SCORE: devices must be an array"),
+    }
+}
+
+pub fn pin_edit(value: std.json.Value) -> Result<std.json.Value, str> {
+    match value {
+        .Object { .. } => {}
+        _ => return .Err("INVALID_EDIT: expected edit object"),
+    }
+    let replace: std.json.Value = match find_member(value, "replace") {
+        .Some(r) => r,
+        .None => return .Ok(value.clone()),
+    }
+    match replace {
+        .List { items } => {
+            let out_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                let item: std.json.Value = items.get(i).clone()
+                if is_device_entity(item) {
+                    out_items.push(pin_device(item))
+                } else {
+                    out_items.push(item.clone())
+                }
+            }
+            let mapped: std.json.Value = .List { items: move out_items }
+            .Ok(replace_member(value, "replace", mapped))
+        },
+        _ => .Err("INVALID_EDIT: replace must be an array"),
+    }
+}
+
+pub fn request_payload(args: std.json.Value) -> std.json.Value {
+    match args {
+        .Object { .. } => {}
+        _ => return .Null,
+    }
+    let snapshot: Option<std.json.Value> = find_member(args, "snapshot")
+    let name: Option<std.json.Value> = find_member(args, "name")
+    if snapshot.is_some() || name.is_some() {
+        let out: std.json.ObjectBuilder = std.json.object()
+        match find_member(args, "base") {
+            .Some(base) => out.push("base", base),
+            .None => {}
+        }
+        match snapshot {
+            .Some(s) => out.push("snapshot", s),
+            .None => match name {
+                .Some(n) => out.push("snapshot", n),
+                .None => {}
+            },
+        }
+        return out.finish()
+    }
+    let fields: [str] = ["base", "replace", "remove", "bpm", "tempoMap", "meterMap", "sections", "unset", "order"]
+    let out: std.json.ObjectBuilder = std.json.object()
+    for field in fields {
+        match find_member(args, field) {
+            .Some(v) => out.push(field, v),
+            .None => {}
+        }
+    }
+    out.finish()
+}

@@ -1,0 +1,94 @@
+namespace signal
+
+pub struct Block {
+    pub left: Vec<f32>
+    pub right: Vec<f32>
+}
+
+pub fn silence(frames: u64) -> Block {
+    Block { left: [0.0f32 for _ in 0..frames], right: [0.0f32 for _ in 0..frames] }
+}
+
+pub fn frames(block: Block) -> u64 {
+    let n = block.left.len()
+    assert block.right.len() == n
+    n
+}
+
+pub struct Note {
+    pub offset: u64
+    pub pitch: u8
+    pub velocity: u8
+    pub duration: u64
+    pub legato: bool = false
+    pub detune: f64 = 0.0
+    pub pan: f64 = 0.0
+    pub articulation: str = ""
+    pub expression: std.json.Value = .Null
+    pub bend: std.json.Value = .Null
+}
+
+pub struct Automation {
+    pub offset: u64
+    pub parameter: str
+    pub value: f64
+}
+
+pub struct NoteControl {
+    pub offset: u64
+    pub kind: str
+    pub pitch: u8
+    pub value: f64
+}
+
+pub struct Context {
+    pub frame: u64 = 0
+    pub bpm: f64 = 120.0
+    pub bpm_end: f64 = 120.0
+    pub notes: Vec<Note> = []
+    pub controls: Vec<NoteControl> = []
+    pub events: Vec<Automation> = []
+    pub sidechain: Option<Block> = .None
+}
+
+pub fn number(params: std.json.Value, key: str, fallback: f64) -> f64 {
+    let .Some(v) = params.get_view(key) else { return fallback }
+    v.as_f64() ?? fallback
+}
+
+pub fn flag(params: std.json.Value, key: str, fallback: bool) -> bool {
+    let .Some(v) = params.get_view(key) else { return fallback }
+    v.as_bool() ?? fallback
+}
+
+pub fn text(params: std.json.Value, key: str, fallback: str) -> str {
+    let .Some(v) = params.get_view(key) else { return fallback.clone() }
+    v.as_str() ?? fallback.clone()
+}
+
+pub fn db(value: f64) -> f64 { std.f64.pow(10.0, value / 20.0) }
+
+@derive(Copy)
+pub struct ChannelFault {
+    pub frame: u64,
+    pub left: bool,
+}
+
+pub fn first_fault(block: Block) -> Option<ChannelFault> {
+    for i in 0..frames(block) {
+        if !std.f32.is_finite(block.left[i]) {
+            return .Some(ChannelFault { frame: i, left: true })
+        }
+        if !std.f32.is_finite(block.right[i]) {
+            return .Some(ChannelFault { frame: i, left: false })
+        }
+    }
+    .None
+}
+
+pub fn first_invalid(block: Block) -> Option<u64> {
+    match first_fault(block) {
+        .Some(f) => .Some(f.frame),
+        .None => .None,
+    }
+}

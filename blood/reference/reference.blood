@@ -1,0 +1,2608 @@
+namespace reference
+
+priv const POINTS: u64 = 16
+priv const SR_MIN_LISTEN: u64 = 8000
+priv const SR_MAX_LISTEN: u64 = 192000
+priv const BAND_EDGES: [f64; 4] = [60.0, 250.0, 2000.0, 6000.0]
+
+priv fn sval(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn nval(x: f64) -> std.json.Value {
+    if !std.f64.is_finite(x) { return .Null }
+    if x == 0.0 { return std.json.Value.from_u64(0) }
+    if x == std.f64.floor(x) && abs_f64(x) < 9007199254740992.0 {
+        if x > 0.0 { return std.json.Value.from_u64(x.to_u64()) }
+        return std.json.Value.from_i64(x.to_i64())
+    }
+    std.json.Value.from_f64(x)
+}
+
+priv fn uval(x: u64) -> std.json.Value {
+    std.json.Value.from_u64(x)
+}
+
+priv fn bval(x: bool) -> std.json.Value {
+    .Bool { value: x }
+}
+
+priv fn oval(x: Option<f64>) -> std.json.Value {
+    match x {
+        .Some(v) => nval(v),
+        .None => .Null,
+    }
+}
+
+priv fn osval(x: Option<str>) -> std.json.Value {
+    match x {
+        .Some(v) => sval(v),
+        .None => .Null,
+    }
+}
+
+priv fn str_list(xs: Vec<str>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..xs.len() { items.push(sval(xs[i])) }
+    .List { items }
+}
+
+priv fn num_list(xs: Vec<f64>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..xs.len() { items.push(nval(xs[i])) }
+    .List { items }
+}
+
+priv fn u64_list(xs: Vec<u64>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..xs.len() { items.push(uval(xs[i])) }
+    .List { items }
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn fmin(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn fmax(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn clampf(x: f64, lo: f64, hi: f64) -> f64 {
+    fmin(fmax(x, lo), hi)
+}
+
+priv fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+priv fn fixed_round(x: f64, digits: u64) -> f64 {
+    if x == 0.0 { return 0.0 }
+    if !std.f64.is_finite(x) { return x }
+    let s = std.text.fmt_f64_fixed(x, digits)
+    std.num.parse_f64(s) ?? x
+}
+
+priv fn r2(x: f64) -> f64 {
+    fixed_round(x, 2u64)
+}
+
+priv fn mr2(x: f64) -> f64 {
+    if x == 0.0 { return 0.0 }
+    if !std.f64.is_finite(x) { return x }
+    js_round(x * 100.0) / 100.0
+}
+
+priv fn r3(x: f64) -> f64 {
+    if x == 0.0 { return 0.0 }
+    if !std.f64.is_finite(x) { return x }
+    js_round(x * 1000.0) / 1000.0
+}
+
+priv fn r4(x: f64) -> f64 {
+    fixed_round(x, 4u64)
+}
+
+priv fn r5(x: f64) -> f64 {
+    fixed_round(x, 5u64)
+}
+
+priv fn num_str(x: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    s
+}
+
+priv fn num_or_na(x: Option<f64>) -> str {
+    match x {
+        .Some(v) => num_str(v),
+        .None => "n/a",
+    }
+}
+
+priv fn db_power(power: f64, floor_db: f64) -> f64 {
+    if power > 0.0 { fmax(floor_db, 10.0 * std.f64.log10(power)) } else { floor_db }
+}
+
+priv fn power_db2(power: f64) -> Option<f64> {
+    if power > 0.0 { .Some(r2(10.0 * std.f64.log10(power))) } else { .None }
+}
+
+priv fn diff_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => .Some(r2(x - y)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn has_field(v: std.json.Value, key: str) -> bool {
+    match v {
+        .Object { keys: ks, values: vs } => {
+            let count = std.num.min(ks.len(), vs.len())
+            for i in 0..count {
+                if ks[i] == key { return true }
+            }
+            false
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => false,
+    }
+}
+
+priv fn args_check_object(args: std.json.Value) -> bool {
+    (args is .Null) || (args is .Object)
+}
+
+priv fn value_repr(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => "\"${value}\"",
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .List { .. } | .Object { .. } => v.encode(),
+    }
+}
+
+priv fn check_finite_samples(audio: wav.Audio) -> Option<str> {
+    for ci in 0..audio.channels.len() {
+        let c: [f32] = audio.channels[ci]
+        for i in 0..c.len() {
+            if !std.f32.is_finite(c[i]) { return .Some("audio samples must be finite") }
+        }
+    }
+    .None
+}
+
+priv fn channel_len(audio: wav.Audio) -> Result<u64, str> {
+    if audio.channels.len() == 0 { return .Err("Expected nonempty mix and reference audio") }
+    let n = audio.channels[0].len()
+    for ci in 1..audio.channels.len() {
+        if audio.channels[ci].len() != n { return .Err("channels must have equal length") }
+    }
+    if n == 0 { return .Err("Expected nonempty mix and reference audio") }
+    .Ok(n)
+}
+
+priv struct RuleSpec {
+    id: str
+    tools: Vec<str>
+    metric: str
+    unit: str
+    comparison: str
+    threshold: Option<f64>
+    minimum_prominence_db: Option<f64>
+    minimum_signal_dbfs: Option<f64>
+    minimum_relative_db: Option<f64>
+    reason: str
+    check: str
+}
+
+priv fn rule_spec(id: str) -> RuleSpec {
+    let key = id.clone()
+    if key == "translation.cancelled" {
+        return RuleSpec { id: id.clone(), tools: ["translation", "review"], metric: "rmsDbfs", unit: "RMS dBFS", comparison: "<", threshold: .None,
+            minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "The playback profile cancels the signal to digital silence.", check: "Check polarity and mid/side processing." }
+    }
+    if key == "translation.monoTone" {
+        return RuleSpec { id: id.clone(), tools: ["mix", "master", "translation", "review"], metric: "sustainedToneDbfs", unit: "RMS dBFS", comparison: ">=", threshold: .Some(-20.0),
+            minimum_prominence_db: .Some(12.0), minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "A sustained narrow peak exceeds the level and local prominence thresholds. A solo can do this intentionally.",
+            check: "Compare the named frequency and window at matched level. Check source dynamics and doubling before changing the master." }
+    }
+    if key == "translation.loss" {
+        return RuleSpec { id: id.clone(), tools: ["translation", "review"], metric: "levelChangeDb", unit: "dB", comparison: "<", threshold: .Some(-6.0),
+            minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "Unmatched RMS falls by more than the threshold under this playback profile.",
+            check: "Compare the foreground with audition on the same profile; loss outside the playback band can be intentional." }
+    }
+    if key == "translation.monoBass" {
+        return RuleSpec { id: id.clone(), tools: ["translation", "review"], metric: "monoBassLossDb", unit: "dB", comparison: "<", threshold: .Some(-6.0),
+            minimum_prominence_db: .None, minimum_signal_dbfs: .Some(-60.0), minimum_relative_db: .Some(-30.0),
+            reason: "Below 120 Hz, mono fold-down falls by more than the threshold while original bass exceeds the level gate; broadband RMS can still pass.",
+            check: "Check polarity and stereo processing below 120 Hz; sum bass and kick to mono and compare phase." }
+    }
+    if key == "reference.toneBand" {
+        return RuleSpec { id: id.clone(), tools: ["reference", "review"], metric: "tone.bands.smoothedDeltaDb", unit: "dB", comparison: "|x|>=", threshold: .Some(2.5),
+            minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "A run of 1/3-octave bands differs from the reference by at least the threshold (level-normalized, 3-tap smoothed); reported as an EQ hint.",
+            check: "Find the source layers in that range with mix.bandLeaders before equalizing; keep the difference if it is the intent of this mix." }
+    }
+    if key == "reference.toneBandStrong" {
+        return RuleSpec { id: id.clone(), tools: ["reference", "review"], metric: "eqHint.measuredDeltaDb", unit: "dB", comparison: "|x|>=", threshold: .Some(5.0),
+            minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "The mean band difference of an EQ hint is large; the finding is raised from context to investigate.",
+            check: "Audition the range against the reference at matched loudness." }
+    }
+    if key == "reference.plr" {
+        return RuleSpec { id: id.clone(), tools: ["reference", "review"], metric: "dynamics.deltaPlrDb", unit: "dB", comparison: "|x|>=", threshold: .Some(1.5),
+            minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "Peak-to-loudness ratio (true peak - integrated LUFS) differs from the reference by at least the threshold.",
+            check: "Compare limiter and bus-compressor gain reduction, and transients, before changing loudness." }
+    }
+    if key == "reference.plrDense" {
+        return RuleSpec { id: id.clone(), tools: ["reference", "review"], metric: "dynamics.deltaPlrDb", unit: "dB", comparison: "<=", threshold: .Some(-3.0),
+            minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "The mix is markedly denser (lower PLR) than the reference; the finding is raised to investigate.",
+            check: "Check limiter gain reduction and transient loss with master and transients." }
+    }
+    if key == "reference.subCorrelation" {
+        return RuleSpec { id: id.clone(), tools: ["reference", "review"], metric: "stereo.zones.sub.correlation", unit: "-1..1", comparison: "<", threshold: .Some(0.85),
+            minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "Below 120 Hz the channels are not strongly correlated (one of two width conditions).",
+            check: "Check mono translation of bass and kick." }
+    }
+    if key == "reference.subSideToMid" {
+        return RuleSpec { id: id.clone(), tools: ["reference", "review"], metric: "stereo.zones.sub.sideToMidDb", unit: "dB", comparison: ">", threshold: .Some(-12.0),
+            minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "Below 120 Hz side energy is within the threshold of mid energy (one of two width conditions).",
+            check: "Check for stereo widening, chorus or panned low parts." }
+    }
+    if key == "reference.subWiderThanRef" {
+        return RuleSpec { id: id.clone(), tools: ["reference", "review"], metric: "stereo.zones.sub.deltaCorrelation", unit: "-1..1", comparison: "<", threshold: .Some(-0.1),
+            minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "Below 120 Hz the mix correlation is lower than the reference by more than the threshold. Required together with a width condition.",
+            check: "Compare the sub range of both files in mono." }
+    }
+    if key == "reference.subOutOfPhase" {
+        return RuleSpec { id: id.clone(), tools: ["reference", "review"], metric: "stereo.zones.sub.correlation", unit: "-1..1", comparison: "<", threshold: .Some(0.5),
+            minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "Sub correlation is low enough that mono playback can cancel bass; a triggered sub-width finding is raised to repair.",
+            check: "Sum the sub range to mono and check polarity with phase." }
+    }
+    if key == "reference.zoneWidth" {
+        return RuleSpec { id: id.clone(), tools: ["reference", "review"], metric: "stereo.zones.deltaSideToMidDb", unit: "dB", comparison: "|x|>=", threshold: .Some(6.0),
+            minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "Side/mid ratio in a zone above 120 Hz differs from the reference by at least the threshold.",
+            check: "Compare pan pairs, wideners and the room return in this range by ear." }
+    }
+    if key == "reference.arcContrast" {
+        return RuleSpec { id: id.clone(), tools: ["reference", "review"], metric: "arc.deltaContrastDb", unit: "dB", comparison: "|x|>=", threshold: .Some(3.0),
+            minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "The spread of the 16-point short-term loudness arc differs from the reference by at least the threshold.",
+            check: "Compare section energy with fingerprint; a different arc is a structural choice, not an error." }
+    }
+    if key == "reference.arcShape" {
+        return RuleSpec { id: id.clone(), tools: ["reference", "review"], metric: "arc.envelopeCorrelation", unit: "-1..1", comparison: "<", threshold: .Some(0.3),
+            minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "The normalized-time loudness envelopes of mix and reference are weakly correlated.",
+            check: "Different forms produce different arcs; compare only if the forms are meant to match." }
+    }
+    RuleSpec { id: id.clone(), tools: Vec.new(), metric: "", unit: "", comparison: "<", threshold: .None,
+        minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None, reason: "", check: "" }
+}
+
+priv fn triggers(spec: RuleSpec, value: f64) -> bool {
+    let t = spec.threshold ?? 0.0
+    if spec.comparison == "<" { return value < t }
+    if spec.comparison == "<=" { return value <= t }
+    if spec.comparison == ">" { return value > t }
+    if spec.comparison == ">=" { return value >= t }
+    if spec.comparison == "|x|<" { return abs_f64(value) < t }
+    if spec.comparison == "|x|>=" { return abs_f64(value) >= t }
+    false
+}
+
+priv fn judge(id: str, value_in: Option<f64>, null_triggers: bool) -> std.json.Value {
+    judge_inner(id, value_in, null_triggers, Option.None)
+}
+
+priv fn judge_inner(id: str, value_in: Option<f64>, null_triggers: bool, note: Option<str>) -> std.json.Value {
+    let spec = rule_spec(id)
+    let value: Option<f64> = match value_in {
+        .Some(v) => if std.f64.is_finite(v) { .Some(v) } else { .None },
+        .None => .None,
+    }
+    let status: str = match value {
+        .None => if null_triggers { "warn" } else { "unknown" },
+        .Some(v) => if triggers(spec, v) { "warn" } else { "pass" },
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("rule", sval(spec.id))
+    o.push("metric", sval(spec.metric))
+    match value {
+        .Some(v) => {
+            let rounded = r3(v)
+            o.push("value", nval(rounded))
+        },
+        .None => o.push("value", std.json.Value.Null),
+    }
+    o.push("comparison", sval(spec.comparison))
+    match spec.threshold {
+        .Some(t) => o.push("threshold", nval(t)),
+        .None => {
+            o.push("threshold", std.json.Value.Null)
+            o.push("condition", sval("no measurable signal"))
+        },
+    }
+    o.push("unit", sval(spec.unit))
+    o.push("status", sval(status))
+    o.push("reason", sval(spec.reason))
+    o.push("check", sval(spec.check))
+    match note {
+        .Some(n) => o.push("note", sval(n)),
+        .None => (),
+    }
+    o.finish()
+}
+
+priv fn judge_note(id: str, value: Option<f64>, note: str) -> std.json.Value {
+    judge_inner(id, value, false, Option.Some(note.clone()))
+}
+
+priv fn rule_json(spec: RuleSpec) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("id", sval(spec.id))
+    o.push("tools", str_list(spec.tools))
+    o.push("metric", sval(spec.metric))
+    o.push("unit", sval(spec.unit))
+    o.push("comparison", sval(spec.comparison))
+    match spec.threshold {
+        .Some(t) => o.push("threshold", nval(t)),
+        .None => {
+            o.push("threshold", std.json.Value.Null)
+            o.push("condition", sval("no measurable signal"))
+        },
+    }
+    match spec.minimum_prominence_db {
+        .Some(v) => o.push("minimumProminenceDb", nval(v)),
+        .None => (),
+    }
+    match spec.minimum_signal_dbfs {
+        .Some(v) => o.push("minimumSignalDbfs", nval(v)),
+        .None => (),
+    }
+    match spec.minimum_relative_db {
+        .Some(v) => o.push("minimumRelativeDb", nval(v)),
+        .None => (),
+    }
+    o.push("reason", sval(spec.reason))
+    o.push("check", sval(spec.check))
+    o.finish()
+}
+
+priv fn rules_list(ids: Vec<str>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..ids.len() { items.push(rule_json(rule_spec(ids[i]))) }
+    .List { items }
+}
+
+priv fn reference_rule_ids() -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity(11)
+    v.push("reference.toneBand")
+    v.push("reference.toneBandStrong")
+    v.push("reference.plr")
+    v.push("reference.plrDense")
+    v.push("reference.subCorrelation")
+    v.push("reference.subSideToMid")
+    v.push("reference.subWiderThanRef")
+    v.push("reference.subOutOfPhase")
+    v.push("reference.zoneWidth")
+    v.push("reference.arcContrast")
+    v.push("reference.arcShape")
+    v
+}
+
+priv fn translation_rule_ids() -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity(4)
+    v.push("translation.cancelled")
+    v.push("translation.monoTone")
+    v.push("translation.loss")
+    v.push("translation.monoBass")
+    v
+}
+
+priv fn status_warn(evidence: std.json.Value) -> bool {
+    (evidence.get("status") ?? std.json.Value.Null).as_str() == .Some("warn")
+}
+
+priv fn prepared(block: signal.Block, win: u64) -> Option<spectral.Stft> {
+    if spectral.check(block).is_err() { return .None }
+    spectral.Stft.new(win).ok()
+}
+
+priv fn magnitudes_at(block: signal.Block, start: i64, win: u64, fast: Option<spectral.Stft>) -> Result<Vec<f64>, str> {
+    if start >= 0 {
+        if fast is .Some(stft) {
+            let at = start.to_u64()
+            if at <= block.left.len() { return .Ok(stft.frame(block, at)) }
+        }
+        return spectral.magnitudes(block, start.to_u64(), win)
+    }
+    let n = block.left.len()
+    let left: Vec<f32> = Vec.filled(win, 0.0f32)
+    let right: Vec<f32> = Vec.filled(win, 0.0f32)
+    for j in 0..win {
+        let src = start + j.to_i64()
+        if src >= 0 && src.to_u64() < n {
+            let si = src.to_u64()
+            left[j] = block.left[si]
+            right[j] = block.right[si]
+        }
+    }
+    spectral.magnitudes(signal.Block { left, right }, 0, win)
+}
+
+priv fn third_center(i: u64) -> f64 {
+    let hz = 1000.0 * std.f64.pow(2.0, (i.to_f64() - 15.0) / 3.0)
+    r2(hz)
+}
+
+priv fn third_lo(i: u64) -> f64 {
+    let hz = 1000.0 * std.f64.pow(2.0, (i.to_f64() - 15.0) / 3.0)
+    hz * std.f64.pow(2.0, -1.0 / 6.0)
+}
+
+priv fn third_hi(i: u64) -> f64 {
+    let hz = 1000.0 * std.f64.pow(2.0, (i.to_f64() - 15.0) / 3.0)
+    hz * std.f64.pow(2.0, 1.0 / 6.0)
+}
+
+priv fn frame_starts(n: u64, win: u64, max_count: u64) -> Vec<i64> {
+    let raw = n.to_f64() / (win.to_f64() / 2.0)
+    let ceilv = std.f64.ceil(raw).to_u64()
+    let count = std.num.max<u64>(1, std.num.min(max_count, ceilv))
+    let out: Vec<i64> = Vec.with_capacity(count)
+    for i in 0..count {
+        if count == 1 {
+            let s: i64 = if n >= win { 0 } else { n.to_i64() - win.to_i64() }
+            out.push(s)
+        } else {
+            let v = js_round(i.to_f64() * (n.to_f64() - win.to_f64()) / (count - 1).to_f64())
+            out.push(v.to_i64())
+        }
+    }
+    out
+}
+priv fn sorted_pick(bands: Vec<Band>, upper: bool, limit: u64) -> std.json.Value {
+    let chosen: Vec<u64> = Vec.with_capacity(limit)
+    for i in 0..bands.len() {
+        match bands[i].smoothed_db {
+            .Some(v) => {
+                let want = if upper { v >= 1.5 } else { v <= -1.5 }
+                if !want { continue }
+                let pos = chosen.len()
+                for c in 0..chosen.len() {
+                    let cv = bands[chosen[c]].smoothed_db ?? 0.0
+                    let before = if upper { cv < v } else { cv > v }
+                    if before && pos == chosen.len() { pos = c }
+                }
+                if pos == chosen.len() { chosen.push(i) } else { let _ = chosen.insert(pos, i) ?? () }
+                if chosen.len() > limit { let _ = chosen.pop() ?? 0u64 }
+            },
+            .None => (),
+        }
+    }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for c in 0..chosen.len() {
+        let b = bands[chosen[c]]
+        let o: std.json.ObjectBuilder = std.json.object()
+        o.push("centerHz", nval(b.center_hz))
+        o.push("deltaDb", oval(b.smoothed_db))
+        items.push(o.finish())
+    }
+    .List { items }
+}
+
+priv fn eq_hints(bands: Vec<Band>) -> Vec<Hint> {
+    let out: Vec<Hint> = Vec.with_capacity(8)
+    let spec = rule_spec("reference.toneBand")
+    let i = 0
+    while i < bands.len() {
+        let d = match bands[i].smoothed_db {
+            .Some(v) => v,
+            .None => { i += 1; continue }
+        }
+        if !triggers(spec, d) { i += 1; continue }
+        let j = i
+        while j + 1 < bands.len() {
+            match bands[j + 1].smoothed_db {
+                .Some(nv) => {
+                    if (if nv > 0.0 { true } else { false }) != (if d > 0.0 { true } else { false }) { break }
+                    if !triggers(spec, nv) { break }
+                    j += 1
+                },
+                .None => break,
+            }
+        }
+        let sum = 0.0
+        let count = 0u64
+        for x in i..=j {
+            match bands[x].smoothed_db {
+                .Some(v) => { sum += v; count += 1 },
+                .None => (),
+            }
+        }
+        let mean = if count > 0 { sum / count.to_f64() } else { 0.0 }
+        let from_hz = js_round(bands[i].lo_hz)
+        let to_hz = js_round(bands[j].hi_hz)
+        let center_hz = js_round(std.f64.sqrt(from_hz * to_hz))
+        let shape: str = if i == 0 { "low-shelf" } else if j == bands.len() - 1 { "high-shelf" } else { "bell" }
+        let q: Option<f64> = if shape == "bell" {
+            .Some(r2(clampf(std.f64.sqrt(from_hz * to_hz) / (to_hz - from_hz), 0.4, 8.0)))
+        } else { .None }
+        let measured = r2(mean)
+        let gain = clampf(js_round(-mean * 0.75 * 2.0) / 2.0, -6.0, 6.0)
+        out.push(Hint { shape, from_hz, to_hz, center_hz, q, measured, gain })
+        i = j + 1
+    }
+    out
+}
+
+priv fn hint_value(h: Hint) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("shape", sval(h.shape))
+    o.push("fromHz", nval(h.from_hz))
+    o.push("toHz", nval(h.to_hz))
+    o.push("centerHz", nval(h.center_hz))
+    match h.q {
+        .Some(v) => o.push("q", nval(v)),
+        .None => (),
+    }
+    o.push("measuredDeltaDb", nval(h.measured))
+    o.push("suggestedGainDb", nval(h.gain))
+    o.push("note", sval("Gain applies to the mix: positive delta means the mix has more energy than the reference here."))
+    o.finish()
+}
+
+priv struct ErbBin {
+    index: i64
+    fraction: f64
+}
+
+priv fn erb(hz: f64) -> f64 {
+    21.4 * std.f64.log10(1.0 + 0.00437 * hz)
+}
+
+priv fn hz_from_erb(rate: f64) -> f64 {
+    (std.f64.pow(10.0, rate / 21.4) - 1.0) / 0.00437
+}
+
+priv fn hearing_center(block: signal.Block, sr: u64, ch_count: u64) -> Option<f64> {
+    let win: u64 = 2048
+    let hop: u64 = 1024
+    let n = block.left.len()
+    if n == 0 { return .None }
+    let sr_f = sr.to_f64()
+    let max_hz = fmin(20000.0, sr_f / 2.0)
+    let centers_count = std.f64.ceil(erb(max_hz)).to_u64() + 1
+    let centers: Vec<f64> = Vec.with_capacity(centers_count)
+    for i in 0..centers_count { centers.push(fmin(max_hz, hz_from_erb(i.to_f64()))) }
+    let bins: Vec<ErbBin> = Vec.with_capacity(win / 2 + 1)
+    for i in 0..=win / 2 {
+        let f = i.to_f64() * sr_f / win.to_f64()
+        let x = erb(f)
+        if f < 20.0 || f > max_hz {
+            bins.push(ErbBin { index: -1, fraction: 0.0 })
+        } else {
+            let idx = std.f64.floor(x)
+            bins.push(ErbBin { index: idx.to_i64(), fraction: x - idx })
+        }
+    }
+    let threshold = 1e-8 * win.to_f64() * win.to_f64() * 0.1875 * ch_count.to_f64()
+    let center_sum = 0.0
+    let frames = 0u64
+    let at: i64 = 0
+    let n_i = n.to_i64()
+    let fast = prepared(block, win)
+    while at < n_i {
+        let mag = match magnitudes_at(block, at - hop.to_i64(), win, fast) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        let bands: Vec<f64> = Vec.filled(centers.len(), 0.0)
+        for k in 0..mag.len() {
+            let b = bins[k]
+            if b.index < 0 { continue }
+            let power = mag[k] * mag[k]
+            let high = power * b.fraction
+            let ii = b.index.to_u64()
+            if ii < bands.len() { bands[ii] += power - high }
+            if high != 0.0 && ii + 1 < bands.len() { bands[ii + 1] += high }
+        }
+        let energy = 0.0
+        for i in 0..bands.len() { energy += bands[i] }
+        if energy < threshold { at += hop.to_i64(); continue }
+        let sum = 0.0
+        let mean = 0.0
+        for i in 0..bands.len() {
+            let v = if bands[i] < energy * 1e-6 { 0.0 } else { std.f64.pow(bands[i], 0.23) }
+            bands[i] = v
+            sum += v
+            mean += i.to_f64() * v
+        }
+        if sum > 0.0 {
+            mean /= sum
+            center_sum += mean
+            frames += 1
+        }
+        at += hop.to_i64()
+    }
+    if frames == 0 { .None } else { .Some(r4(center_sum / frames.to_f64())) }
+}
+
+priv struct BandMeter {
+    sr: f64
+    buf_l: Vec<f32>
+    buf_r: Vec<f32>
+    cursor: u64
+    bins: Vec<f64>
+    powers: Vec<f64>
+    energy: f64
+    frames: u64
+    done: bool
+}
+
+priv fn band_meter_new(sr: u64) -> BandMeter {
+    let bins: Vec<f64> = Vec.with_capacity(4)
+    for i in 0..4 {
+        if BAND_EDGES[i] < sr.to_f64() / 2.0 { bins.push(BAND_EDGES[i]) }
+    }
+    BandMeter {
+        sr: sr.to_f64(),
+        buf_l: Vec.filled(4096, 0.0f32),
+        buf_r: Vec.filled(4096, 0.0f32),
+        cursor: 2048,
+        bins,
+        powers: Vec.filled(bins.len() + 1, 0.0),
+        energy: 0.0,
+        frames: 0,
+        done: false,
+    }
+}
+
+priv fn band_meter_frame(mut m: BandMeter) -> Result<(), str> {
+    let block = signal.Block { left: m.buf_l.clone(), right: m.buf_r.clone() }
+    let mag = match spectral.magnitudes(block, 0, 4096) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let band = 0u64
+    for k in 0..mag.len() {
+        while band < m.bins.len() && (k.to_f64() * m.sr / 4096.0) >= m.bins[band] { band += 1 }
+        let mult = if k == 0 || k == mag.len() - 1 { 1.0 } else { 2.0 }
+        m.powers[band] += mag[k] * mag[k] * mult
+    }
+    for j in 0..2048u64 {
+        m.buf_l[j] = m.buf_l[j + 2048]
+        m.buf_r[j] = m.buf_r[j + 2048]
+    }
+    m.cursor = 2048
+    .Ok(())
+}
+
+priv fn band_meter_push(mut m: BandMeter, left: [f32], right: [f32]) -> Result<(), str> {
+    if m.done { return .Err("Band meter already finished") }
+    let len = left.len()
+    let i = 0u64
+    while i < len {
+        let remain = 4096 - m.cursor
+        let n = std.num.min<u64>(remain, len - i)
+        for j in 0..n {
+            let lv = left[i + j]
+            let rv = right[i + j]
+            m.buf_l[m.cursor + j] = lv
+            m.buf_r[m.cursor + j] = rv
+            m.energy += lv.to_f64() * lv.to_f64()
+            m.energy += rv.to_f64() * rv.to_f64()
+        }
+        m.frames += n
+        i += n
+        m.cursor += n
+        if m.cursor == 4096 {
+            match band_meter_frame(mut m) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn band_meter_finish(mut m: BandMeter) -> Vec<BandPoint> {
+    if !m.done {
+        let partial = m.cursor > 2048
+        for j in 0..4096u64 {
+            if j >= m.cursor { m.buf_l[j] = 0.0f32; m.buf_r[j] = 0.0f32 }
+        }
+        match band_meter_frame(mut m) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        if partial {
+            for j in 2048..4096u64 { m.buf_l[j] = 0.0f32; m.buf_r[j] = 0.0f32 }
+            match band_meter_frame(mut m) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        }
+        m.done = true
+    }
+    let total = 0.0
+    for i in 0..m.powers.len() { total += m.powers[i] }
+    let out: Vec<BandPoint> = Vec.with_capacity(m.powers.len())
+    for i in 0..m.powers.len() {
+        let lo = if i == 0 { 0.0 } else { m.bins[i - 1] }
+        let hi = if i < m.bins.len() { m.bins[i] } else { m.sr / 2.0 }
+        if total > 0.0 {
+            let p = m.powers[i]
+            let share = r5(p / total)
+            let denom = (2.0 * m.frames.to_f64())
+            let rp = m.energy / denom * p / total
+            let rms: Option<f64> = if rp > 0.0 { .Some(r2(10.0 * std.f64.log10(rp))) } else { .None }
+            out.push(BandPoint { lo_hz: lo, hi_hz: hi, share: .Some(share), rms_dbfs: rms })
+        } else {
+            out.push(BandPoint { lo_hz: lo, hi_hz: hi, share: .None, rms_dbfs: .None })
+        }
+    }
+    out
+}
+
+priv fn third_octaves(block: signal.Block, sr: u64) -> Result<Vec<Option<f64>>, str> {
+    let n = block.left.len()
+    let win: u64 = if sr >= 32000 { 16384 } else { 8192 }
+    let bin = sr.to_f64() / win.to_f64()
+    let avg: Vec<f64> = Vec.filled(win / 2 + 1, 0.0)
+    let starts = frame_starts(n, win, 240)
+    let fast = prepared(block, win)
+    for s in starts {
+        let mag = match magnitudes_at(block, s, win, fast) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        for k in 0..avg.len() { avg[k] += mag[k] * mag[k] }
+    }
+    let power: Vec<f64> = Vec.filled(28, 0.0)
+    for i in 0..28u64 {
+        let lo = third_lo(i)
+        let hi = third_hi(i)
+        if hi > sr.to_f64() / 2.0 { continue }
+        let sum = 0.0
+        let k0 = std.num.max<u64>(1, std.f64.floor(lo / bin).to_u64())
+        let k1 = std.f64.ceil(hi / bin).to_u64()
+        let k = k0
+        while k <= k1 && k < avg.len() {
+            let hi_edge = fmin(hi, (k.to_f64() + 0.5) * bin)
+            let lo_edge = fmax(lo, (k.to_f64() - 0.5) * bin)
+            let frac = fmax(0.0, hi_edge - lo_edge)
+            sum += avg[k] * frac / bin
+            k += 1
+        }
+        power[i] = sum
+    }
+    let total = 0.0
+    for i in 0..28 { total += power[i] }
+    let out: Vec<Option<f64>> = Vec.with_capacity(28)
+    for i in 0..28 {
+        if power[i] > total * 1e-9 {
+            out.push(.Some(r2(db_power(power[i] / total, -120.0))))
+        } else {
+            out.push(.None)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn stereo_zones(left_in: [f32], right_in: [f32], sr: u64) -> Vec<Zone> {
+    let n = left_in.len()
+    let mid: Vec<f32> = Vec.filled(n, 0.0f32)
+    let side: Vec<f32> = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        let lv = left_in[i].to_f64()
+        let rv = right_in[i].to_f64()
+        mid[i] = ((lv + rv) / 2.0).to_f32()
+        side[i] = ((lv - rv) / 2.0).to_f32()
+    }
+    let zeros: Vec<f32> = Vec.filled(n, 0.0f32)
+    let bm = signal.Block { left: mid.clone(), right: zeros.clone() }
+    let bs = signal.Block { left: side.clone(), right: zeros.clone() }
+    let bl = signal.Block { left: left_in.to_vec(), right: zeros.clone() }
+    let br = signal.Block { left: right_in.to_vec(), right: zeros.clone() }
+    let win: u64 = if sr >= 32000 { 8192 } else { 4096 }
+    let bin = sr.to_f64() / win.to_f64()
+    let acc_m: Vec<f64> = Vec.filled(4, 0.0)
+    let acc_s: Vec<f64> = Vec.filled(4, 0.0)
+    let acc_l: Vec<f64> = Vec.filled(4, 0.0)
+    let acc_r: Vec<f64> = Vec.filled(4, 0.0)
+    let starts = frame_starts(n, win, 96)
+    let fm = prepared(bm, win)
+    let fs = prepared(bs, win)
+    let fl = prepared(bl, win)
+    let fr = prepared(br, win)
+    for start in starts {
+        let pm = match magnitudes_at(bm, start, win, fm) { .Ok(v) => v, .Err(_) => Vec.filled(win / 2 + 1, 0.0) }
+        let ps = match magnitudes_at(bs, start, win, fs) { .Ok(v) => v, .Err(_) => Vec.filled(win / 2 + 1, 0.0) }
+        let pl = match magnitudes_at(bl, start, win, fl) { .Ok(v) => v, .Err(_) => Vec.filled(win / 2 + 1, 0.0) }
+        let pr = match magnitudes_at(br, start, win, fr) { .Ok(v) => v, .Err(_) => Vec.filled(win / 2 + 1, 0.0) }
+        for z in 0..4u64 {
+            let lo = zone_lo(z)
+            let hi = zone_hi(z)
+            let k0 = std.num.max<u64>(1, std.f64.ceil(lo / bin).to_u64())
+            let k = k0
+            while k.to_f64() * bin < hi && k < pm.len() {
+                acc_m[z] += pm[k] * pm[k]
+                acc_s[z] += ps[k] * ps[k]
+                acc_l[z] += pl[k] * pl[k]
+                acc_r[z] += pr[k] * pr[k]
+                k += 1
+            }
+        }
+    }
+    let out: Vec<Zone> = Vec.with_capacity(4)
+    for z in 0..4u64 {
+        let lo = zone_lo(z)
+        let hi = zone_hi(z)
+        let m = acc_m[z]; let s = acc_s[z]; let l = acc_l[z]; let r = acc_r[z]
+        let energy = l + r
+        let corr: Option<f64> = if energy > 0.0 {
+            let prod = l * r
+            let den = if prod > 0.0 { std.f64.sqrt(prod) } else { 1.0 }
+            .Some(r2(clampf((m - s) / den, -1.0, 1.0)))
+        } else { .None }
+        let side_db: Option<f64> = if energy > 0.0 {
+            if m > 0.0 { .Some(r2(db_power(s / m, -100.0))) } else if s > 0.0 { .Some(r2(std.f64.INFINITY)) } else { .Some(r2(db_power(0.0, -100.0))) }
+        } else { .None }
+        out.push(Zone { name: zone_name(z).clone(), lo_hz: lo, hi_hz: hi, correlation: corr, side_to_mid_db: side_db })
+    }
+    out
+}
+
+priv fn zone_name(z: u64) -> str {
+    if z == 0 { "sub" } else if z == 1 { "lowMid" } else if z == 2 { "presence" } else { "air" }
+}
+
+priv fn zone_lo(z: u64) -> f64 {
+    if z == 0 { 20.0 } else if z == 1 { 120.0 } else if z == 2 { 500.0 } else { 4000.0 }
+}
+
+priv fn zone_hi(z: u64) -> f64 {
+    if z == 0 { 120.0 } else if z == 1 { 500.0 } else if z == 2 { 4000.0 } else { 16000.0 }
+}
+
+priv fn loudness_series(block: signal.Block, sr: u64, channels: u64) -> Result<(Vec<HPoint>, Option<f64>), str> {
+    let n = block.left.len()
+    let win = std.num.min<u64>(3 * sr, n >> 2)
+    let hop = std.num.max<u64>(1, win / 3)
+    let points: Vec<HPoint> = Vec.with_capacity(64)
+    let empty: [f32] = []
+    if win.to_f64() >= 0.4 * sr.to_f64() {
+        let s = 0u64
+        while s + win <= n {
+            let l = block.left[s..s + win]
+            let lufs = if channels == 2 {
+                levels.lufs(l, block.right[s..s + win], sr)
+            } else {
+                levels.lufs(l, empty, sr)
+            }
+            match lufs {
+                .Some(v) => points.push(HPoint { at_ms: js_round((s.to_f64() + win.to_f64() / 2.0) * 1000.0 / sr.to_f64()), lufs: v }),
+                .None => (),
+            }
+            s += hop
+        }
+    }
+    let lra = if channels == 2 {
+        levels.lra_or_null(block.left, block.right, sr)
+    } else {
+        levels.lra_or_null(block.left, empty, sr)
+    }
+    .Ok((points, lra))
+}
+
+priv fn resample(points: [HPoint], ms: f64) -> Option<Vec<f64>> {
+    if points.len() < 2 { return .None }
+    let out: Vec<f64> = Vec.with_capacity(POINTS)
+    for i in 0..POINTS {
+        let t = (i.to_f64() + 0.5) * ms / POINTS.to_f64()
+        let found_idx: Option<u64> = .None
+        for x in 0..points.len() {
+            if points[x].at_ms >= t { found_idx = .Some(x); break }
+        }
+        match found_idx {
+            .None => out.push(points[points.len() - 1].lufs),
+            .Some(0) => out.push(points[0].lufs),
+            .Some(j) => {
+                let a = points[j - 1]
+                let b = points[j]
+                let den = fmax(1.0, b.at_ms - a.at_ms)
+                out.push(r2(a.lufs + (b.lufs - a.lufs) * (t - a.at_ms) / den))
+            },
+        }
+    }
+    .Some(out)
+}
+
+priv fn pearson(a: [f64], b: [f64]) -> Option<f64> {
+    if a.len() == 0 || a.len() != b.len() { return .None }
+    let ma = 0.0
+    let mb = 0.0
+    for i in 0..a.len() { ma += a[i]; mb += b[i] }
+    ma /= a.len().to_f64()
+    mb /= b.len().to_f64()
+    let xy = 0.0
+    let xx = 0.0
+    let yy = 0.0
+    for i in 0..a.len() {
+        let da = a[i] - ma
+        let db = b[i] - mb
+        xy += da * db
+        xx += da * da
+        yy += db * db
+    }
+    if xx < 1e-9 || yy < 1e-9 {
+        if xx < 1e-9 && yy < 1e-9 { return .Some(1.0) }
+        return .None
+    }
+    .Some(r2(xy / std.f64.sqrt(xx * yy)))
+}
+
+priv fn spread(env: Option<Vec<f64>>) -> Option<f64> {
+    match env {
+        .Some(xs) => {
+            let mn = xs[0]
+            let mx = xs[0]
+            for i in 1..xs.len() {
+                if xs[i] < mn { mn = xs[i] }
+                if xs[i] > mx { mx = xs[i] }
+            }
+            .Some(r2(mx - mn))
+        },
+        .None => .None,
+    }
+}
+priv struct Band {
+    center_hz: f64
+    lo_hz: f64
+    hi_hz: f64
+    mix_db: Option<f64>
+    ref_db: Option<f64>
+    delta_db: Option<f64>
+    smoothed_db: Option<f64>
+}
+
+priv struct Zone {
+    name: str
+    lo_hz: f64
+    hi_hz: f64
+    correlation: Option<f64>
+    side_to_mid_db: Option<f64>
+}
+
+priv struct HPoint {
+    at_ms: f64
+    lufs: f64
+}
+
+priv struct Hint {
+    shape: str
+    from_hz: f64
+    to_hz: f64
+    center_hz: f64
+    q: Option<f64>
+    measured: f64
+    gain: f64
+}
+
+priv struct BandPoint {
+    lo_hz: f64
+    hi_hz: f64
+    share: Option<f64>
+    rms_dbfs: Option<f64>
+}
+
+priv struct Section {
+    from_ms: f64
+    to_ms: f64
+    lufs: Option<f64>
+    role: Option<str>
+}
+
+priv struct CompareArgs {
+    summary_only: bool
+    sections: Vec<Section>
+}
+
+priv fn parse_compare_args(args: std.json.Value, audio_rate: u64) -> Result<CompareArgs, str> {
+    if !args_check_object(args) { return .Err("options must be an object") }
+    if has_field(args, "sampleRate") {
+        let rv = args.get("sampleRate") ?? std.json.Value.Null
+        match rv.as_f64() {
+            .Some(v) => {
+                if !(v > 0.0) || v != audio_rate.to_f64() {
+                    return .Err("sampleRate must be a finite number > 0 matching audio rate, got ${value_repr(rv)}")
+                }
+            },
+            .None => return .Err("sampleRate must be a finite number > 0 matching audio rate, got ${value_repr(rv)}"),
+        }
+    }
+    if !args_check_object(args) { return .Err("options must be an object") }
+    let summary = false
+    if has_field(args, "summaryOnly") {
+        let sv = args.get("summaryOnly") ?? std.json.Value.Null
+        match sv.as_bool() {
+            .Some(v) => summary = v,
+            .None => return .Err("summaryOnly must be a boolean, got ${value_repr(sv)}"),
+        }
+    }
+    let sections: Vec<Section> = Vec.with_capacity(16)
+    if has_field(args, "sections") {
+        let sv = args.get("sections") ?? std.json.Value.Null
+        if !(sv is .Null) {
+            let items = match sv {
+                .List { items } => items,
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {
+                    return .Err("sections must be an array, got ${value_repr(sv)}")
+                },
+            }
+            for i in 0..items.len() {
+                let item = items.get(i).clone()
+                if !(item is .Object) { return .Err("sections[${i}] must be an object, got ${value_repr(item)}") }
+                let from_v = item.get("fromMs") ?? std.json.Value.Null
+                let from_ms = match from_v.as_f64() {
+                    .Some(v) => v,
+                    .None => return .Err("sections[${i}].fromMs must be a finite number, got ${value_repr(from_v)}"),
+                }
+                let to_ms = 0.0
+                if has_field(item, "toMs") {
+                    let tv = item.get("toMs") ?? std.json.Value.Null
+                    match tv.as_f64() {
+                        .Some(v) => to_ms = v,
+                        .None => return .Err("sections[${i}].toMs must be a finite number, got ${value_repr(tv)}"),
+                    }
+                }
+                let lufs: Option<f64> = .None
+                if has_field(item, "lufs") {
+                    let lv = item.get("lufs") ?? std.json.Value.Null
+                    match lv {
+                        .Null => lufs = .None,
+                        .Number { .. } => match lv.as_f64() {
+                            .Some(v) => lufs = .Some(v),
+                            .None => return .Err("sections[${i}].lufs must be a finite number or null, got ${value_repr(lv)}"),
+                        },
+                        .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => {
+                            return .Err("sections[${i}].lufs must be a finite number or null, got ${value_repr(lv)}")
+                        },
+                    }
+                }
+                let role: Option<str> = .None
+                if has_field(item, "role") {
+                    let rv = item.get("role") ?? std.json.Value.Null
+                    match rv {
+                        .Null => role = .None,
+                        .Str { value } => role = .Some(value.clone()),
+                        .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+                            return .Err("sections[${i}].role must be a string or null, got ${value_repr(rv)}")
+                        },
+                    }
+                }
+                sections.push(Section { from_ms, to_ms, lufs, role })
+            }
+        }
+    }
+    .Ok(CompareArgs { summary_only: summary, sections })
+}
+
+priv struct Dynamics {
+    mix_lufs: Option<f64>
+    ref_lufs: Option<f64>
+    loudness_offset: Option<f64>
+    mix_tp: Option<f64>
+    ref_tp: Option<f64>
+    mix_plr: Option<f64>
+    ref_plr: Option<f64>
+    delta_plr: Option<f64>
+    mix_lra: Option<f64>
+    ref_lra: Option<f64>
+    delta_lra: Option<f64>
+    mix_crest: Option<f64>
+    ref_crest: Option<f64>
+    delta_crest: Option<f64>
+}
+
+priv struct SectionChoice {
+    role: Option<str>
+    from_ms: f64
+    lufs: f64
+}
+
+priv struct MixSections {
+    loudest: SectionChoice
+    quietest: SectionChoice
+    delta_db: f64
+}
+
+priv struct ArcData {
+    mix_contrast: Option<f64>
+    ref_contrast: Option<f64>
+    delta_contrast: Option<f64>
+    envelope_corr: Option<f64>
+    mix_sections: Option<MixSections>
+    mix_env: Option<Vec<f64>>
+    ref_env: Option<Vec<f64>>
+}
+
+priv fn plr_of(lufs: Option<f64>, tp: Option<f64>) -> Option<f64> {
+    match lufs {
+        .Some(l) => match tp {
+            .Some(t) => .Some(r2(t - l)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn zone_value(a: Zone, b: Zone) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("name", sval(a.name))
+    o.push("loHz", nval(a.lo_hz))
+    o.push("hiHz", nval(a.hi_hz))
+    o.push("correlation", oval(a.correlation))
+    o.push("sideToMidDb", oval(a.side_to_mid_db))
+    o.push("refCorrelation", oval(b.correlation))
+    o.push("refSideToMidDb", oval(b.side_to_mid_db))
+    o.push("deltaCorrelation", oval(diff_opt(a.correlation, b.correlation)))
+    o.push("deltaSideToMidDb", oval(diff_opt(a.side_to_mid_db, b.side_to_mid_db)))
+    o.finish()
+}
+
+priv fn section_choice_value(s: SectionChoice) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("role", osval(s.role))
+    o.push("fromMs", nval(s.from_ms))
+    o.push("lufs", nval(s.lufs))
+    o.finish()
+}
+
+priv fn arc_value(a: ArcData, summary: bool, for_evidence: bool) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("points", uval(POINTS))
+    o.push("mixContrastDb", oval(a.mix_contrast))
+    o.push("refContrastDb", oval(a.ref_contrast))
+    o.push("deltaContrastDb", oval(a.delta_contrast))
+    o.push("envelopeCorrelation", oval(a.envelope_corr))
+    match a.mix_sections {
+        .Some(ms) => {
+            let mo: std.json.ObjectBuilder = std.json.object()
+            mo.push("loudest", section_choice_value(ms.loudest))
+            mo.push("quietest", section_choice_value(ms.quietest))
+            mo.push("deltaDb", nval(ms.delta_db))
+            o.push("mixSections", mo.finish())
+        },
+        .None => (),
+    }
+    if !summary && !for_evidence {
+        o.push("mixLufs", match a.mix_env { .Some(xs) => num_list(xs), .None => .Null })
+        o.push("refLufs", match a.ref_env { .Some(xs) => num_list(xs), .None => .Null })
+    }
+    o.finish()
+}
+
+priv fn finding_value(id: str, priority: str, observation: str, evidence: std.json.Value, investigate: str, next_tools: Vec<str>, rules: std.json.Value) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("id", sval(id))
+    o.push("priority", sval(priority))
+    o.push("observation", sval(observation))
+    o.push("evidence", evidence)
+    o.push("investigate", sval(investigate))
+    o.push("nextTools", str_list(next_tools))
+    o.push("rules", rules)
+    o.finish()
+}
+
+priv fn evidence2(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(a.clone())
+    items.push(b.clone())
+    .List { items }
+}
+
+priv fn evidence1(a: std.json.Value) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(a.clone())
+    .List { items }
+}
+
+priv fn evidence4(a: std.json.Value, b: std.json.Value, c: std.json.Value, d: std.json.Value) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(a.clone())
+    items.push(b.clone())
+    items.push(c.clone())
+    items.push(d.clone())
+    .List { items }
+}
+
+priv fn tools3(a: str, b: str, c: str) -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity(3)
+    v.push(a.clone()); v.push(b.clone()); v.push(c.clone())
+    v
+}
+
+priv fn tools2(a: str, b: str) -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity(2)
+    v.push(a.clone()); v.push(b.clone())
+    v
+}
+
+priv fn build_reference_findings(hints: Vec<Hint>, tilt: Option<f64>, dynamics: Dynamics, zones_a: Vec<Zone>, zones_b: Vec<Zone>, arc: ArcData) -> std.json.Value {
+    let repair: Vec<std.json.Value> = Vec.with_capacity(4)
+    let investigate: Vec<std.json.Value> = Vec.with_capacity(8)
+    let context: Vec<std.json.Value> = Vec.with_capacity(16)
+    for hi in 0..hints.len() {
+        let h = hints[hi]
+        let strong = judge("reference.toneBandStrong", .Some(h.measured), false)
+        let weak = judge("reference.toneBand", .Some(h.measured), false)
+        let prio = if status_warn(strong) { "investigate" } else { "context" }
+        let more = if h.measured > 0.0 { "more" } else { "less" }
+        let obs = "Mix has ${num_str(abs_f64(h.measured))} dB ${more} energy than the reference at ${num_str(h.from_hz)}-${num_str(h.to_hz)} Hz (level-normalized)."
+        let ev: std.json.ObjectBuilder = std.json.object()
+        ev.push("hint", hint_value(h))
+        ev.push("tiltDeltaDbPerOctave", oval(tilt))
+        let inv = "Try a ${h.shape} near ${num_str(h.center_hz)} Hz of about ${num_str(h.gain)} dB on the mix, or find the source layers in that range with mix.bandLeaders. Keep it if the difference is the intent of this mix."
+        let id = "reference-tone-${num_str(h.from_hz)}-${num_str(h.to_hz)}"
+        let rlist = evidence2(weak, strong)
+        let fv = finding_value(id, prio, obs, ev.finish(), inv, tools3("mix", "masking", "contribution"), rlist)
+        if prio == "investigate" { investigate.push(fv) } else { context.push(fv) }
+    }
+    let plr = judge("reference.plr", dynamics.delta_plr, false)
+    if status_warn(plr) {
+        match dynamics.delta_plr {
+            .Some(delta) => {
+                let dense = judge("reference.plrDense", .Some(delta), false)
+                let prio = if status_warn(dense) { "investigate" } else { "context" }
+                let direction = if delta < 0.0 { "lower (denser, more limited)" } else { "higher (more dynamic)" }
+                let obs = "Peak-to-loudness ratio is ${num_str(abs_f64(delta))} dB ${direction} than the reference."
+                let ev: std.json.ObjectBuilder = std.json.object()
+                ev.push("mixPlrDb", oval(dynamics.mix_plr))
+                ev.push("refPlrDb", oval(dynamics.ref_plr))
+                ev.push("deltaPlrDb", oval(dynamics.delta_plr))
+                ev.push("mixLufs", oval(dynamics.mix_lufs))
+                ev.push("refLufs", oval(dynamics.ref_lufs))
+                ev.push("deltaLraLu", oval(dynamics.delta_lra))
+                let inv = if delta < 0.0 {
+                    "Check limiter and bus-compressor gain reduction before raising loudness further; compare transients with transients."
+                } else {
+                    "A higher PLR leaves loudness headroom; confirm the target loudness before adding limiting."
+                }
+                let rlist = evidence2(plr, dense)
+                let fv = finding_value("reference-plr", prio, obs, ev.finish(), inv, tools3("master", "transients", "verify"), rlist)
+                if prio == "investigate" { investigate.push(fv) } else { context.push(fv) }
+            },
+            .None => (),
+        }
+    }
+    if zones_a.len() >= 1 && zones_b.len() >= 1 {
+        let sub = zones_a[0]
+        let ref_sub = zones_b[0]
+        let corr = judge("reference.subCorrelation", sub.correlation, false)
+        let side = judge("reference.subSideToMid", sub.side_to_mid_db, false)
+        let delta_corr = diff_opt(sub.correlation, ref_sub.correlation)
+        let wider = judge("reference.subWiderThanRef", delta_corr, false)
+        if (status_warn(corr) || status_warn(side)) && status_warn(wider) {
+            let phase = judge("reference.subOutOfPhase", sub.correlation, false)
+            let prio = if status_warn(phase) { "repair" } else { "investigate" }
+            let obs = "Below 120 Hz the mix is wider than the reference (correlation ${js_opt_str(sub.correlation)} vs ${js_opt_str(ref_sub.correlation)}, side/mid ${js_opt_str(sub.side_to_mid_db)} dB)."
+            let ev: std.json.ObjectBuilder = std.json.object()
+            ev.push("zone", zone_value(sub, ref_sub))
+            ev.push("condition", sval("(subCorrelation or subSideToMid) and subWiderThanRef"))
+            let inv = "Sum the sub range to mono (bass and kick above all) and check the mono translation. Wide low frequencies cost headroom and cancel on mono playback."
+            let rlist = evidence4(corr, side, wider, phase)
+            let fv = finding_value("reference-sub-width", prio, obs, ev.finish(), inv, tools3("phase", "translation", "contribution"), rlist)
+            if prio == "repair" { repair.push(fv) } else { investigate.push(fv) }
+        }
+    }
+    let zi = 1u64
+    while zi < zones_a.len() && zi < zones_b.len() {
+        let z = zones_a[zi]
+        let rz = zones_b[zi]
+        let delta_side = diff_opt(z.side_to_mid_db, rz.side_to_mid_db)
+        let width = judge("reference.zoneWidth", delta_side, false)
+        if status_warn(width) {
+            match delta_side {
+                .Some(delta) => {
+                    let wider_txt = if delta > 0.0 { "wider" } else { "narrower" }
+                    let obs = "${z.name} (${num_str(z.lo_hz)}-${num_str(z.hi_hz)} Hz) is ${num_str(abs_f64(delta))} dB ${wider_txt} than the reference (side/mid)."
+                    let ev: std.json.ObjectBuilder = std.json.object()
+                    ev.push("zone", zone_value(z, rz))
+                    let inv = "Compare pan pairs, widening effects and the room return in this range against the reference by ear."
+                    let id = "reference-width-${z.name}"
+                    let rlist = evidence1(width)
+                    context.push(finding_value(id, "context", obs, ev.finish(), inv, tools2("contribution", "translation"), rlist))
+                },
+                .None => (),
+            }
+        }
+        zi += 1
+    }
+    let contrast = judge("reference.arcContrast", arc.delta_contrast, false)
+    let shape = judge("reference.arcShape", arc.envelope_corr, false)
+    if status_warn(contrast) || status_warn(shape) {
+        let obs = "Loudness arc differs from the reference (contrast ${num_or_na(arc.mix_contrast)} vs ${num_or_na(arc.ref_contrast)} dB, envelope correlation ${num_or_na(arc.envelope_corr)})."
+        let ev: std.json.ObjectBuilder = std.json.object()
+        ev.push("arc", arc_value(arc, true, true))
+        let inv = "Compare section energy (fingerprint) between the two forms; a different arc is a structural choice, not an error."
+        let rlist = evidence2(contrast, shape)
+        context.push(finding_value("reference-arc", "context", obs, ev.finish(), inv, tools2("fingerprint", "impact"), rlist))
+    }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..repair.len() { items.push(repair[i].clone()) }
+    for i in 0..investigate.len() { items.push(investigate[i].clone()) }
+    for i in 0..context.len() { items.push(context[i].clone()) }
+    .List { items }
+}
+
+priv fn js_opt_str(v: Option<f64>) -> str {
+    match v {
+        .Some(x) => num_str(x),
+        .None => "null",
+    }
+}
+
+priv fn tilt_of(bands: Vec<Band>) -> Option<f64> {
+    let xs: Vec<f64> = Vec.with_capacity(28)
+    let ys: Vec<f64> = Vec.with_capacity(28)
+    for i in 0..bands.len() {
+        match bands[i].smoothed_db {
+            .Some(_) => match bands[i].delta_db {
+                .Some(v) => {
+                    xs.push(std.f64.log2(bands[i].center_hz))
+                    ys.push(v)
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    if xs.len() == 0 { return .None }
+    let mx = 0.0
+    let my = 0.0
+    for i in 0..xs.len() { mx += xs[i]; my += ys[i] }
+    mx /= xs.len().to_f64()
+    my /= xs.len().to_f64()
+    let sxx = 0.0
+    let sxy = 0.0
+    for i in 0..xs.len() {
+        let dx = xs[i] - mx
+        sxx += dx * dx
+        sxy += dx * (ys[i] - my)
+    }
+    if sxx == 0.0 { .None } else { .Some(r2(sxy / sxx)) }
+}
+
+priv fn pick_sections(sections: Vec<Section>) -> Option<MixSections> {
+    let has: Vec<u64> = Vec.with_capacity(sections.len())
+    for i in 0..sections.len() {
+        match sections[i].lufs {
+            .Some(_) => has.push(i),
+            .None => (),
+        }
+    }
+    if has.len() == 0 { return .None }
+    let loud_i = has[0]
+    let quiet_i = has[0]
+    let loud_l = sections[has[0]].lufs ?? -1e300
+    let quiet_l = sections[has[0]].lufs ?? 1e300
+    for k in 0..has.len() {
+        let idx = has[k]
+        let l = sections[idx].lufs ?? 0.0
+        if l > loud_l { loud_l = l; loud_i = idx }
+        if l < quiet_l { quiet_l = l; quiet_i = idx }
+    }
+    let loud = SectionChoice { role: sections[loud_i].role.clone(), from_ms: sections[loud_i].from_ms, lufs: loud_l }
+    let quiet = SectionChoice { role: sections[quiet_i].role.clone(), from_ms: sections[quiet_i].from_ms, lufs: quiet_l }
+    .Some(MixSections { loudest: loud, quietest: quiet, delta_db: r2(loud_l - quiet_l) })
+}
+
+priv fn dynamics_value(d: Dynamics) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("mixLufs", oval(d.mix_lufs))
+    o.push("refLufs", oval(d.ref_lufs))
+    o.push("loudnessOffsetDb", oval(d.loudness_offset))
+    o.push("mixTruePeakDbtp", oval(d.mix_tp))
+    o.push("refTruePeakDbtp", oval(d.ref_tp))
+    o.push("mixPlrDb", oval(d.mix_plr))
+    o.push("refPlrDb", oval(d.ref_plr))
+    o.push("deltaPlrDb", oval(d.delta_plr))
+    o.push("mixLraLu", oval(d.mix_lra))
+    o.push("refLraLu", oval(d.ref_lra))
+    o.push("deltaLraLu", oval(d.delta_lra))
+    o.push("mixCrestDb", oval(d.mix_crest))
+    o.push("refCrestDb", oval(d.ref_crest))
+    o.push("deltaCrestDb", oval(d.delta_crest))
+    o.finish()
+}
+
+priv fn band_value(b: Band) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("centerHz", nval(b.center_hz))
+    o.push("loHz", nval(b.lo_hz))
+    o.push("hiHz", nval(b.hi_hz))
+    o.push("mixDb", oval(b.mix_db))
+    o.push("refDb", oval(b.ref_db))
+    o.push("deltaDb", oval(b.delta_db))
+    o.push("smoothedDeltaDb", oval(b.smoothed_db))
+    o.finish()
+}
+
+pub fn compare(audio: wav.Audio, other: wav.Audio, args: std.json.Value) -> Result<std.json.Value, str> {
+    let opts = match parse_compare_args(args, audio.rate) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let sr = audio.rate
+    if sr == 0 { return .Err("sampleRate must be > 0") }
+    if audio.rate != other.rate { return .Err("Reference comparison requires matching sample rates") }
+    if audio.channels.len() > 2 || other.channels.len() > 2 { return .Err("Reference comparison requires mono or stereo audio") }
+    match check_finite_samples(audio) { .Some(e) => return .Err(e), .None => () }
+    match check_finite_samples(other) { .Some(e) => return .Err(e), .None => () }
+    let n_mix = match channel_len(audio) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let n_ref = match channel_len(other) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let mix_ch = audio.channels.len()
+    let ref_ch = other.channels.len()
+    let mix_right: Vec<f32> = if mix_ch == 2 { audio.channels[1].clone() } else { Vec.filled(n_mix, 0.0f32) }
+    let ref_right: Vec<f32> = if ref_ch == 2 { other.channels[1].clone() } else { Vec.filled(n_ref, 0.0f32) }
+    let mix_block = signal.Block { left: audio.channels[0].clone(), right: mix_right.clone() }
+    let ref_block = signal.Block { left: other.channels[0].clone(), right: ref_right.clone() }
+    let mix_db = match third_octaves(mix_block, sr) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let ref_db = match third_octaves(ref_block, sr) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let raw: Vec<Option<f64>> = Vec.with_capacity(28)
+    for i in 0..28 {
+        match mix_db[i] {
+            .Some(mv) => match ref_db[i] {
+                .Some(rv) => raw.push(.Some(r2(mv - rv))),
+                .None => raw.push(.None),
+            },
+            .None => raw.push(.None),
+        }
+    }
+    let bands: Vec<Band> = Vec.with_capacity(28)
+    for i in 0..28 {
+        let smooth: Option<f64> = match raw[i] {
+            .Some(_) => {
+                let sum = 0.0
+                let w = 0.0
+                for oi in 0..3u64 {
+                    let off: i64 = oi.to_i64() - 1
+                    let wgt = if oi == 0 { 0.25 } else if oi == 1 { 0.5 } else { 0.25 }
+                    let idx = i.to_i64() + off
+                    if idx >= 0 && idx.to_u64() < raw.len() {
+                        match raw[idx.to_u64()] {
+                            .Some(v) => { sum += v * wgt; w += wgt },
+                            .None => (),
+                        }
+                    }
+                }
+                if w > 0.0 { .Some(r2(sum / w)) } else { .None }
+            },
+            .None => .None,
+        }
+        let lo = third_lo(i)
+        let hi = third_hi(i)
+        bands.push(Band { center_hz: third_center(i), lo_hz: r2(lo), hi_hz: r2(hi), mix_db: mix_db[i], ref_db: ref_db[i], delta_db: raw[i], smoothed_db: smooth })
+    }
+    let hints = eq_hints(bands.clone())
+    let over = sorted_pick(bands.clone(), true, 3)
+    let under = sorted_pick(bands.clone(), false, 3)
+    let tilt = tilt_of(bands.clone())
+
+    let coarse_mix_l: [f32] = if mix_ch == 1 { audio.channels[0] } else { audio.channels[0] }
+    let coarse_mix_r: [f32] = if mix_ch == 1 { audio.channels[0] } else { audio.channels[1] }
+    let coarse_ref_l: [f32] = if ref_ch == 1 { other.channels[0] } else { other.channels[0] }
+    let coarse_ref_r: [f32] = if ref_ch == 1 { other.channels[0] } else { other.channels[1] }
+    let mm = band_meter_new(sr)
+    match band_meter_push(mut mm, coarse_mix_l, coarse_mix_r) { .Ok(_) => (), .Err(e) => return .Err(e) }
+    let mix_coarse = band_meter_finish(mut mm)
+    let rm = band_meter_new(sr)
+    match band_meter_push(mut rm, coarse_ref_l, coarse_ref_r) { .Ok(_) => (), .Err(e) => return .Err(e) }
+    let ref_coarse = band_meter_finish(mut rm)
+
+    let empty: [f32] = []
+    let mix_lufs = if mix_ch == 2 { levels.lufs(audio.channels[0], audio.channels[1], sr) } else { levels.lufs(audio.channels[0], empty, sr) }
+    let ref_lufs = if ref_ch == 2 { levels.lufs(other.channels[0], other.channels[1], sr) } else { levels.lufs(other.channels[0], empty, sr) }
+    let mix_tp = if mix_ch == 2 { levels.true_peak_dbtp(audio.channels[0], audio.channels[1]) } else { levels.true_peak_dbtp(audio.channels[0], empty) }
+    let ref_tp = if ref_ch == 2 { levels.true_peak_dbtp(other.channels[0], other.channels[1]) } else { levels.true_peak_dbtp(other.channels[0], empty) }
+    let mix_crest = if mix_ch == 2 { levels.crest_db(audio.channels[0], audio.channels[1]) } else { levels.crest_db(audio.channels[0], empty) }
+    let ref_crest = if ref_ch == 2 { levels.crest_db(other.channels[0], other.channels[1]) } else { levels.crest_db(other.channels[0], empty) }
+    let mix_loud = match loudness_series(mix_block, sr, mix_ch) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let ref_loud = match loudness_series(ref_block, sr, ref_ch) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let mix_plr = plr_of(mix_lufs, mix_tp)
+    let ref_plr = plr_of(ref_lufs, ref_tp)
+    let dynamics = Dynamics {
+        mix_lufs, ref_lufs,
+        loudness_offset: diff_opt(mix_lufs, ref_lufs),
+        mix_tp, ref_tp, mix_plr, ref_plr,
+        delta_plr: diff_opt(mix_plr, ref_plr),
+        mix_lra: mix_loud.1, ref_lra: ref_loud.1,
+        delta_lra: diff_opt(mix_loud.1, ref_loud.1),
+        mix_crest, ref_crest,
+        delta_crest: diff_opt(mix_crest, ref_crest),
+    }
+
+    let mix_left_ch: [f32] = if mix_ch == 1 { audio.channels[0] } else { audio.channels[0] }
+    let mix_right_ch: [f32] = if mix_ch == 1 { audio.channels[0] } else { audio.channels[1] }
+    let ref_left_ch: [f32] = if ref_ch == 1 { other.channels[0] } else { other.channels[0] }
+    let ref_right_ch: [f32] = if ref_ch == 1 { other.channels[0] } else { other.channels[1] }
+    let zones_a = stereo_zones(mix_left_ch, mix_right_ch, sr)
+    let zones_b = stereo_zones(ref_left_ch, ref_right_ch, sr)
+
+    let mix_ms = n_mix.to_f64() * 1000.0 / sr.to_f64()
+    let ref_ms = n_ref.to_f64() * 1000.0 / sr.to_f64()
+    let mix_env = resample(mix_loud.0, mix_ms)
+    let ref_env = resample(ref_loud.0, ref_ms)
+    let mix_contrast = spread(mix_env)
+    let ref_contrast = spread(ref_env)
+    let env_corr: Option<f64> = match mix_env {
+        .Some(a) => match ref_env {
+            .Some(b) => pearson(a, b),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let arc = ArcData {
+        mix_contrast, ref_contrast,
+        delta_contrast: diff_opt(mix_contrast, ref_contrast),
+        envelope_corr: env_corr,
+        mix_sections: pick_sections(opts.sections),
+        mix_env, ref_env,
+    }
+
+    let mix_tm = hearing_center(mix_block, sr, mix_ch)
+    let ref_tm = hearing_center(ref_block, sr, ref_ch)
+
+    let findings = build_reference_findings(hints.clone(), tilt, dynamics, zones_a.clone(), zones_b.clone(), arc)
+
+    let tone: std.json.ObjectBuilder = std.json.object()
+    tone.push("tiltDeltaDbPerOctave", oval(tilt))
+    tone.push("overRepresented", over)
+    tone.push("underRepresented", under)
+    let hint_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..hints.len() { hint_items.push(hint_value(hints[i])) }
+    tone.push("eqHints", .List { items: hint_items })
+    let coarse_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..mix_coarse.len() {
+        if i >= ref_coarse.len() { break }
+        let a = mix_coarse[i]
+        let b = ref_coarse[i]
+        let co: std.json.ObjectBuilder = std.json.object()
+        co.push("loHz", nval(a.lo_hz))
+        co.push("hiHz", nval(a.hi_hz))
+        co.push("mixRmsDbfs", oval(a.rms_dbfs))
+        co.push("refRmsDbfs", oval(b.rms_dbfs))
+        let delta_db: Option<f64> = match a.share {
+            .Some(sa) => if sa != 0.0 {
+                match b.share {
+                    .Some(sb) => if sb != 0.0 { .Some(r2(10.0 * std.f64.log10(sa / sb))) } else { .None },
+                    .None => .None,
+                }
+            } else { .None },
+            .None => .None,
+        }
+        co.push("deltaDb", oval(delta_db))
+        coarse_items.push(co.finish())
+    }
+    tone.push("coarseBands", .List { items: coarse_items })
+    if !opts.summary_only {
+        let band_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 0..bands.len() { band_items.push(band_value(bands[i])) }
+        tone.push("bands", .List { items: band_items })
+    }
+
+    let zone_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..zones_a.len() {
+        if i < zones_b.len() { zone_items.push(zone_value(zones_a[i], zones_b[i])) }
+    }
+    let stereo_o: std.json.ObjectBuilder = std.json.object()
+    stereo_o.push("zones", .List { items: zone_items })
+    let sub_o: std.json.ObjectBuilder = std.json.object()
+    sub_o.push("mixCorrelation", oval(if zones_a.len() > 0 { zones_a[0].correlation } else { .None }))
+    sub_o.push("refCorrelation", oval(if zones_b.len() > 0 { zones_b[0].correlation } else { .None }))
+    stereo_o.push("subMono", sub_o.finish())
+
+    let timbre_o: std.json.ObjectBuilder = std.json.object()
+    timbre_o.push("mixCenterErb", oval(mix_tm))
+    timbre_o.push("refCenterErb", oval(ref_tm))
+    timbre_o.push("deltaErb", oval(diff_opt(mix_tm, ref_tm)))
+
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("kind", sval("estimate"))
+    out.push("sampleRate", uval(sr))
+    let dur_o: std.json.ObjectBuilder = std.json.object()
+    dur_o.push("mix", uval(js_round(n_mix.to_f64() * 1000.0 / sr.to_f64()).to_u64()))
+    dur_o.push("reference", uval(js_round(n_ref.to_f64() * 1000.0 / sr.to_f64()).to_u64()))
+    out.push("durationMs", dur_o.finish())
+    out.push("tone", tone.finish())
+    out.push("dynamics", dynamics_value(dynamics))
+    out.push("stereo", stereo_o.finish())
+    out.push("arc", arc_value(arc, opts.summary_only, false))
+    out.push("timbre", timbre_o.finish())
+    out.push("method", sval("Mix minus reference. Tone: long-term Hann power in 28 ISO 1/3-octave bands (31.5 Hz-16 kHz), each spectrum normalized to its own total power (loudness-independent), 3-tap smoothed for hints. PLR = true peak - integrated LUFS. LRA = EBU Tech 3342 p95-p10 of gated 3 s short-term loudness (100 ms hop). Stereo: per-zone correlation Re(LR*)/sqrt(PL*PR) and side/mid dB. Arc: 16-point normalized-time short-term loudness. Relative cues only; a reference is a comparison, not a target."))
+    out.push("findings", findings)
+    out.push("rules", rules_list(reference_rule_ids()))
+    .Ok(out.finish())
+}
+
+priv fn filter_ch(c: [f32], sr: u64, hz: f64, high: bool) -> Vec<f32> {
+    let w = 2.0 * std.f64.PI * hz / sr.to_f64()
+    let cw = std.f64.cos(w)
+    let alpha = std.f64.sin(w) / std.f64.sqrt(2.0)
+    let b = (1.0 + (if high { cw } else { -cw })) / (2.0 * (1.0 + alpha))
+    let a1 = -2.0 * cw / (1.0 + alpha)
+    let a2 = (1.0 - alpha) / (1.0 + alpha)
+    let out: Vec<f32> = Vec.with_capacity(c.len())
+    let x1 = 0.0
+    let x2 = 0.0
+    let y1 = 0.0
+    let y2 = 0.0
+    for i in 0..c.len() {
+        let x = c[i].to_f64()
+        let mid = if high { -2.0 * x1 } else { 2.0 * x1 }
+        let y = b * (x + mid + x2) - a1 * y1 - a2 * y2
+        x2 = x1
+        x1 = x
+        y2 = y1
+        y1 = y
+        out.push(y.to_f32())
+    }
+    out
+}
+
+priv struct LowPassStep {
+    b: f64
+    a1: f64
+    a2: f64
+    x1: f64
+    x2: f64
+    y1: f64
+    y2: f64
+}
+
+priv fn lowpass_step_new(sr: u64, hz: f64, q: f64) -> LowPassStep {
+    let w = 2.0 * std.f64.PI * hz / sr.to_f64()
+    let cw = std.f64.cos(w)
+    let alpha = std.f64.sin(w) / (2.0 * q)
+    let b = (1.0 - cw) / (2.0 * (1.0 + alpha))
+    let a1 = -2.0 * cw / (1.0 + alpha)
+    let a2 = (1.0 - alpha) / (1.0 + alpha)
+    LowPassStep { b, a1, a2, x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0 }
+}
+
+priv fn LowPassStep.apply(mut s: LowPassStep, x: f64) -> f64 {
+    let y = s.b * (x + 2.0 * s.x1 + s.x2) - s.a1 * s.y1 - s.a2 * s.y2
+    s.x2 = s.x1
+    s.x1 = x
+    s.y2 = s.y1
+    s.y1 = y
+    y
+}
+
+priv struct BassFilter {
+    s0: LowPassStep
+    s1: LowPassStep
+    s2: LowPassStep
+    s3: LowPassStep
+}
+
+priv fn bass_filter_new(sr: u64, hz: f64) -> BassFilter {
+    let pi = std.f64.PI
+    let q0 = 0.5 / std.f64.cos(pi / 16.0)
+    let q1 = 0.5 / std.f64.cos(3.0 * pi / 16.0)
+    let q2 = 0.5 / std.f64.cos(5.0 * pi / 16.0)
+    let q3 = 0.5 / std.f64.cos(7.0 * pi / 16.0)
+    BassFilter {
+        s0: lowpass_step_new(sr, hz, q0),
+        s1: lowpass_step_new(sr, hz, q1),
+        s2: lowpass_step_new(sr, hz, q2),
+        s3: lowpass_step_new(sr, hz, q3),
+    }
+}
+
+priv fn bass_apply(mut f: BassFilter, v: f64) -> f64 {
+    let a = f.s0.apply(v)
+    let b = f.s1.apply(a)
+    let c = f.s2.apply(b)
+    f.s3.apply(c)
+}
+
+priv struct ProfileSpec {
+    name: str
+    mono: bool
+    hp_hz: f64
+    lp_hz: f64
+}
+
+priv fn profile_spec(name: str) -> Option<ProfileSpec> {
+    if name == "original" { return .Some(ProfileSpec { name: "original", mono: false, hp_hz: 0.0, lp_hz: 0.0 }) }
+    if name == "mono" { return .Some(ProfileSpec { name: "mono", mono: true, hp_hz: 0.0, lp_hz: 0.0 }) }
+    if name == "phone" { return .Some(ProfileSpec { name: "phone", mono: true, hp_hz: 250.0, lp_hz: 8000.0 }) }
+    if name == "laptop" { return .Some(ProfileSpec { name: "laptop", mono: false, hp_hz: 150.0, lp_hz: 12000.0 }) }
+    if name == "bassLight" { return .Some(ProfileSpec { name: "bassLight", mono: false, hp_hz: 100.0, lp_hz: 0.0 }) }
+    .None
+}
+
+priv fn all_profiles() -> Vec<ProfileSpec> {
+    let v: Vec<ProfileSpec> = Vec.with_capacity(5)
+    v.push(ProfileSpec { name: "original", mono: false, hp_hz: 0.0, lp_hz: 0.0 })
+    v.push(ProfileSpec { name: "mono", mono: true, hp_hz: 0.0, lp_hz: 0.0 })
+    v.push(ProfileSpec { name: "phone", mono: true, hp_hz: 250.0, lp_hz: 8000.0 })
+    v.push(ProfileSpec { name: "laptop", mono: false, hp_hz: 150.0, lp_hz: 12000.0 })
+    v.push(ProfileSpec { name: "bassLight", mono: false, hp_hz: 100.0, lp_hz: 0.0 })
+    v
+}
+
+priv struct ListenWindow {
+    signal: Vec<Vec<f32>>
+    offset: u64
+    start: u64
+}
+
+priv fn listen_window(chans: Vec<Vec<f32>>, sr: u64, from_frame: u64, until_frame: u64, profile: str) -> Result<ListenWindow, str> {
+    let spec = match profile_spec(profile) {
+        .Some(s) => s,
+        .None => return .Err("BAD_PROFILE: Unknown profile ${profile}; expected original, mono, phone, laptop, bassLight"),
+    }
+    if chans.len() < 1 || chans.len() > 2 || sr < SR_MIN_LISTEN || sr > SR_MAX_LISTEN {
+        return .Err("Listening checks require mono or stereo at 8-192 kHz")
+    }
+    let n = chans[0].len()
+    for ci in 1..chans.len() {
+        if chans[ci].len() != n { return .Err("Listening checks require equal channel lengths") }
+    }
+    if from_frame >= until_frame || until_frame > n {
+        return .Err("Requested bars must fit the WAV; use a full, timeline-aligned bounce")
+    }
+    if until_frame - from_frame > sr * 32 {
+        return .Err("Select at most 32 seconds per check")
+    }
+    let lead = js_round(sr.to_f64() / 5.0).to_u64()
+    let start = if from_frame > lead { from_frame - lead } else { 0 }
+    let signal: Vec<Vec<f32>> = Vec.with_capacity(chans.len())
+    for ci in 0..chans.len() {
+        let c: [f32] = chans[ci]
+        signal.push(c[start..until_frame].to_vec())
+    }
+    if spec.mono && chans.len() == 2 {
+        let l: [f32] = signal[0]
+        let r: [f32] = signal[1]
+        let sum: Vec<f32> = Vec.with_capacity(l.len())
+        for i in 0..l.len() { sum.push(((l[i].to_f64() + r[i].to_f64()) / 2.0).to_f32()) }
+        let one: Vec<Vec<f32>> = Vec.with_capacity(1)
+        one.push(sum)
+        signal = one
+    }
+    if spec.hp_hz != 0.0 {
+        for ci in 0..signal.len() { signal[ci] = filter_ch(signal[ci], sr, spec.hp_hz, true) }
+    }
+    if spec.lp_hz != 0.0 && spec.lp_hz < sr.to_f64() / 2.0 {
+        for ci in 0..signal.len() { signal[ci] = filter_ch(signal[ci], sr, spec.lp_hz, false) }
+    }
+    .Ok(ListenWindow { signal, offset: from_frame - start, start })
+}
+
+priv fn rms_level(ch: Vec<Vec<f32>>, start: u64, end: u64) -> Option<f64> {
+    if ch.len() == 0 { return .None }
+    let n = ch[0].len()
+    if start >= end || end > n { return .None }
+    let power = 0.0
+    for ci in 0..ch.len() {
+        let c: [f32] = ch[ci]
+        for i in start..end {
+            let v = c[i].to_f64()
+            power += v * v
+        }
+    }
+    let mean = power / ((end - start) * ch.len()).to_f64()
+    if mean > 0.0 { .Some(mr2(10.0 * std.f64.log10(mean))) } else { .None }
+}
+
+priv fn delta_level(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => .Some(mr2(y - x)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv struct TranslationArgs {
+    from_frame: u64
+    until_frame: u64
+    detailed: bool
+}
+
+priv fn parse_translation_args(args: std.json.Value, n: u64) -> Result<TranslationArgs, str> {
+    if !args_check_object(args) { return .Err("options must be an object") }
+    let from_frame = 0u64
+    let until_frame = n
+    if has_field(args, "fromFrame") {
+        let fv = args.get("fromFrame") ?? std.json.Value.Null
+        match fv.as_f64() {
+            .Some(v) => {
+                if v < 0.0 || std.f64.floor(v) != v || v > 9007199254740991.0 {
+                    return .Err("fromFrame must be a nonnegative integer, got ${value_repr(fv)}")
+                }
+                from_frame = v.to_u64()
+            },
+            .None => return .Err("fromFrame must be a nonnegative integer, got ${value_repr(fv)}"),
+        }
+    }
+    if has_field(args, "untilFrame") {
+        let uv = args.get("untilFrame") ?? std.json.Value.Null
+        match uv.as_f64() {
+            .Some(v) => {
+                if v < 0.0 || std.f64.floor(v) != v || v > 9007199254740991.0 {
+                    return .Err("untilFrame must be a nonnegative integer, got ${value_repr(uv)}")
+                }
+                until_frame = v.to_u64()
+            },
+            .None => return .Err("untilFrame must be a nonnegative integer, got ${value_repr(uv)}"),
+        }
+    }
+    let detailed = false
+    if has_field(args, "detailed") {
+        let dv = args.get("detailed") ?? std.json.Value.Null
+        match dv.as_bool() {
+            .Some(v) => detailed = v,
+            .None => return .Err("detailed must be a boolean, got ${value_repr(dv)}"),
+        }
+    }
+    .Ok(TranslationArgs { from_frame, until_frame, detailed })
+}
+
+priv struct ToneBand {
+    lo_hz: f64
+    hi_hz: f64
+    bin_lo: u64
+    bin_hi: u64
+    power: f64
+    bin: u64
+    start: u64
+    prominence_db: f64
+    bins: Vec<u64>
+}
+
+priv struct SinglePeak {
+    power: f64
+    bin: u64
+    start: u64
+    prominent: bool
+}
+
+priv struct MonoToneMeter {
+    sr: u64
+    origin: u64
+    n: u64
+    history: u64
+    samples: Vec<f32>
+    used: u64
+    frames: u64
+    energy: f64
+    count: u64
+    bands: Vec<ToneBand>
+    path: Vec<u64>
+    pitch: Vec<Vec<f64>>
+    contrast: Vec<Vec<f64>>
+    powers: Vec<Vec<f64>>
+    cumulative: Vec<f64>
+    single: SinglePeak
+    stft: Option<spectral.Stft>
+}
+
+priv fn mono_tone_new(sr: u64, origin: u64) -> MonoToneMeter {
+    let sr_f = sr.to_f64()
+    let ratio = sr_f * 4096.0 / 48000.0
+    let exponent = js_round(std.f64.log2(ratio))
+    let n = std.f64.pow(2.0, exponent).to_u64()
+    let history = 1u64 + std.f64.ceil(0.120 * sr_f / (n.to_f64() / 2.0)).to_u64()
+    let bins_count = n / 2 + 1
+    let path: Vec<u64> = Vec.filled(history, 0u64)
+    let samples: Vec<f32> = Vec.filled(n, 0.0f32)
+    let powers: Vec<Vec<f64>> = Vec.with_capacity(history)
+    let pitch: Vec<Vec<f64>> = Vec.with_capacity(history)
+    let contrast: Vec<Vec<f64>> = Vec.with_capacity(history)
+    for i in 0..history {
+        powers.push(Vec.filled(bins_count, 0.0))
+        pitch.push(Vec.filled(bins_count, 0.0))
+        contrast.push(Vec.filled(bins_count, 0.0))
+    }
+    let cumulative: Vec<f64> = Vec.filled(n / 2 + 2, 0.0)
+    let edges: [f64; 5] = [400.0, 900.0, 1600.0, 4000.0, 6000.0]
+    let bands: Vec<ToneBand> = Vec.with_capacity(4)
+    let i = 1u64
+    while i < 5 {
+        if !(edges[i - 1] < sr_f / 2.0) { break }
+        let lo_hz = edges[i - 1]
+        let hi_hz = fmin(edges[i], sr_f / 2.0)
+        let bin_lo = std.f64.ceil(lo_hz * n.to_f64() / sr_f).to_u64()
+        let bin_hi = std.num.min<u64>(n / 2 - 1, std.f64.ceil(hi_hz * n.to_f64() / sr_f).to_u64())
+        bands.push(ToneBand { lo_hz, hi_hz, bin_lo, bin_hi, power: 0.0, bin: 0, start: 0, prominence_db: 0.0, bins: Vec.new() })
+        i += 1
+    }
+    MonoToneMeter {
+        sr, origin, n, history, samples, used: 0, frames: 0, energy: 0.0, count: 0,
+        bands, path, pitch, contrast, powers, cumulative,
+        single: SinglePeak { power: 0.0, bin: 0, start: 0, prominent: false },
+        stft: spectral.Stft.new(n).ok(),
+    }
+}
+
+priv fn tone_power_to_db(power: f64, n: f64) -> f64 {
+    10.0 * std.f64.log10(2.0 * power / (n * (3.0 * (n - 1.0) / 8.0)))
+}
+
+priv fn tone_floor_power(n: f64) -> f64 {
+    1e-10 * n * (3.0 * (n - 1.0) / 8.0) / 2.0
+}
+
+priv fn pitch_tolerance() -> f64 {
+    std.f64.pow(2.0, 50.0 / 1200.0) - 1.0
+}
+
+priv fn total_drift() -> f64 {
+    std.f64.pow(2.0, 100.0 / 1200.0) - 1.0
+}
+
+priv fn prominence_ratio() -> f64 {
+    std.f64.pow(10.0, 12.0 / 10.0)
+}
+
+priv fn contrast_ratio(cumulative: [f64], k: u64, power: f64) -> f64 {
+    let third = std.f64.pow(2.0, 1.0 / 3.0)
+    let lo = std.f64.floor(k.to_f64() / third).to_u64()
+    let hi = std.num.min<u64>(cumulative.len() - 1, std.f64.ceil(k.to_f64() * third).to_u64() + 1)
+    if hi >= cumulative.len() || lo >= cumulative.len() { return 1e12 }
+    let background = cumulative[hi] - cumulative[lo] - power
+    if background <= 0.0 { return 1e12 }
+    let ratio = power * ((hi - lo).to_f64() - 3.0) / (3.0 * background)
+    fmin(1e12, ratio)
+}
+
+priv fn mono_tone_push(mut meter: MonoToneMeter, left: [f32], right: [f32], stereo: bool) {
+    let n = meter.n
+    let history = meter.history
+    let nf = n.to_f64()
+    let zeros: Vec<f32> = Vec.filled(n, 0.0f32)
+    meter.count += left.len()
+    let count = left.len()
+    for i in 0..count {
+        let lv = left[i].to_f64()
+        let rv = if stereo { right[i].to_f64() } else { lv }
+        let x = (lv + rv) / 2.0
+        meter.energy += x * x
+        meter.samples[meter.used] = x.to_f32()
+        meter.used += 1
+        if meter.used < n { continue }
+        let block = signal.Block { left: meter.samples.clone(), right: zeros.clone() }
+        let quick = meter.stft is .Some(_) && spectral.check(block).is_ok()
+        let mag = if quick {
+            let .Some(stft) = meter.stft else { continue }
+            stft.frame(block, 0)
+        } else {
+            match spectral.magnitudes(block, 0, n) {
+                .Ok(v) => v,
+                .Err(_) => { meter.used = n / 2; continue },
+            }
+        }
+        let window_max = 0.0
+        for k in 1..mag.len() {
+            let p = mag[k] * mag[k]
+            meter.cumulative[k + 1] = meter.cumulative[k] + p
+            if p > window_max { window_max = p }
+        }
+        let min_floor = fmax(tone_floor_power(nf), window_max * 1e-6)
+        let row_idx = meter.frames % history
+        let p_ratio = prominence_ratio()
+        let p_tol = pitch_tolerance()
+        let p_drift = total_drift()
+        let band_count = meter.bands.len()
+        for bi in 0..band_count {
+            let bin_lo = meter.bands[bi].bin_lo
+            let bin_hi = meter.bands[bi].bin_hi
+            let end = std.num.min<u64>(mag.len() - 2, bin_hi)
+            let mut_k = bin_lo
+            while mut_k < end {
+                let k = mut_k
+                if !(mag[k] > mag[k - 1] && mag[k] >= mag[k + 1]) {
+                    meter.powers[row_idx][k] = 0.0
+                    mut_k += 1
+                    continue
+                }
+                let power = mag[k - 1] * mag[k - 1] + mag[k] * mag[k] + mag[k + 1] * mag[k + 1]
+                let ratio = if power > min_floor { contrast_ratio(meter.cumulative, k, power) } else { 0.0 }
+                if power > min_floor && power > meter.single.power {
+                    meter.single.power = power
+                    meter.single.bin = k
+                    meter.single.start = meter.origin + meter.frames * (n / 2)
+                    meter.single.prominent = ratio >= p_ratio
+                }
+                if ratio < p_ratio {
+                    meter.powers[row_idx][k] = 0.0
+                    mut_k += 1
+                    continue
+                }
+                let kf = k.to_f64()
+                let pitch_val = kf + 2.0 * (mag[k + 1] - mag[k - 1]) / (mag[k - 1] + 2.0 * mag[k] + mag[k + 1])
+                meter.pitch[row_idx][k] = pitch_val
+                meter.powers[row_idx][k] = power
+                meter.contrast[row_idx][k] = ratio
+                if power <= meter.bands[bi].power {
+                    mut_k += 1
+                    continue
+                }
+                let floor_p = power
+                let min_ratio = ratio
+                meter.path[history - 1] = k
+                let prev = k
+                let lowest = k
+                let highest = k
+                let persisted = true
+                let w = 1u64
+                while w < history {
+                    if meter.frames < w { persisted = false; break }
+                    let prev_row = (meter.frames - w) % history
+                    let tol_raw = std.f64.ceil(prev.to_f64() * p_tol).to_u64()
+                    let tol = if tol_raw < 1 { 1u64 } else { tol_raw }
+                    let lo0 = if prev > tol { prev - tol } else { 0u64 }
+                    let lo = std.num.max<u64>(meter.bands[0].bin_lo, lo0)
+                    let hi_cap = if meter.bands[band_count - 1].bin_hi > 0 { meter.bands[band_count - 1].bin_hi - 1 } else { 0u64 }
+                    let hi = std.num.min<u64>(hi_cap, prev + tol)
+                    let best_bin: i64 = -1
+                    let best_power = 0.0
+                    let b = lo
+                    while b <= hi {
+                        if meter.powers[prev_row][b] > best_power {
+                            best_power = meter.powers[prev_row][b]
+                            best_bin = b.to_i64()
+                        }
+                        b += 1
+                    }
+                    if best_bin < 0 { persisted = false; break }
+                    let bb = best_bin.to_u64()
+                    if bb < lowest { lowest = bb }
+                    if bb > highest { highest = bb }
+                    let drift_limit = std.f64.ceil(lowest.to_f64() * p_drift).to_u64()
+                    if highest - lowest > drift_limit { persisted = false; break }
+                    if best_power < floor_p { floor_p = best_power }
+                    let cval = meter.contrast[prev_row][bb]
+                    if cval < min_ratio { min_ratio = cval }
+                    meter.path[history - w - 1] = bb
+                    prev = bb
+                    w += 1
+                }
+                if !persisted || !(floor_p > meter.bands[bi].power) {
+                    mut_k += 1
+                    continue
+                }
+                let first_idx = meter.path[0]
+                let first = meter.pitch[(meter.frames + 1) % history][first_idx]
+                if first <= 0.0 || pitch_val <= 0.0 {
+                    mut_k += 1
+                    continue
+                }
+                if abs_f64(std.f64.log2(pitch_val / first)) * 1200.0 > 65.0 {
+                    mut_k += 1
+                    continue
+                }
+                meter.bands[bi].power = floor_p
+                meter.bands[bi].bin = k
+                meter.bands[bi].bins = meter.path.clone()
+                meter.bands[bi].start = meter.origin + (meter.frames + 1 - history) * (n / 2)
+                meter.bands[bi].prominence_db = 10.0 * std.f64.log10(min_ratio)
+                mut_k += 1
+            }
+        }
+        meter.frames += 1
+        for j in 0..(n / 2) { meter.samples[j] = meter.samples[j + n / 2] }
+        meter.used = n / 2
+    }
+}
+
+priv struct TonePeak {
+    from_frame: u64
+    until_frame: u64
+    at_ms: f64
+    lo_hz: f64
+    hi_hz: f64
+    hz: f64
+    rms_dbfs: f64
+    relative_db: Option<f64>
+    prominence_db: f64
+    bins: Vec<u64>
+}
+
+priv struct ToneCandidate {
+    from_frame: u64
+    until_frame: u64
+    hz: f64
+    at_ms: f64
+    rms_dbfs: Option<f64>
+}
+
+priv struct ToneReport {
+    peaks: Vec<TonePeak>
+    evidence: std.json.Value
+    intermittent: Option<ToneCandidate>
+    masked: Option<ToneCandidate>
+    window_frames: u64
+    span_frames: u64
+    sample_rate: u64
+    windows: u64
+    input: str
+}
+
+priv fn mono_tone_report(meter: MonoToneMeter, input: str) -> ToneReport {
+    let n = meter.n
+    let nf = n.to_f64()
+    let span = n + (meter.history - 1) * (n / 2)
+    let programme: Option<f64> = if meter.energy > 0.0 { .Some(10.0 * std.f64.log10(meter.energy / meter.count.to_f64())) } else { .None }
+    let order: Vec<u64> = Vec.with_capacity(meter.bands.len())
+    for bi in 0..meter.bands.len() {
+        if meter.bands[bi].power > 0.0 {
+            let v = r2(tone_power_to_db(meter.bands[bi].power, nf))
+            let pos = order.len()
+            let insert_at = pos
+            let c = 0u64
+            while c < order.len() {
+                let cv = r2(tone_power_to_db(meter.bands[order[c]].power, nf))
+                if cv < v { insert_at = c; break }
+                c += 1
+            }
+            if insert_at == order.len() { order.push(bi) } else { let _ = order.insert(insert_at, bi) ?? () }
+        }
+    }
+    let peaks: Vec<TonePeak> = Vec.with_capacity(order.len())
+    for oi in 0..order.len() {
+        let band = meter.bands[order[oi]]
+        let pdb = tone_power_to_db(band.power, nf)
+        let rel: Option<f64> = match programme {
+            .Some(p) => .Some(r2(pdb - p)),
+            .None => .None,
+        }
+        peaks.push(TonePeak {
+            from_frame: band.start,
+            until_frame: band.start + span,
+            at_ms: r2(band.start.to_f64() * 1000.0 / meter.sr.to_f64()),
+            lo_hz: band.lo_hz,
+            hi_hz: band.hi_hz,
+            hz: r2(band.bin.to_f64() * meter.sr.to_f64() / nf),
+            rms_dbfs: r2(pdb),
+            relative_db: rel,
+            prominence_db: r2(band.prominence_db),
+            bins: band.bins,
+        })
+    }
+    let first_rms: Option<f64> = if peaks.len() > 0 { .Some(peaks[0].rms_dbfs) } else { .None }
+    let evidence_orig = judge("translation.monoTone", first_rms, false)
+    let single = meter.single
+    let single_db = if single.power > 0.0 { tone_power_to_db(single.power, nf) } else { -1e300 }
+    let uncertain = !status_warn(evidence_orig) && single.power > 0.0 && single_db >= -20.0
+    let mut_evidence = evidence_orig
+    let intermittent: Option<ToneCandidate> = .None
+    let masked: Option<ToneCandidate> = .None
+    if uncertain {
+        let hz = r2(single.bin.to_f64() * meter.sr.to_f64() / nf)
+        let at_ms = r2(single.start.to_f64() * 1000.0 / meter.sr.to_f64())
+        let rms: Option<f64> = if single.power > 0.0 { .Some(r2(tone_power_to_db(single.power, nf))) } else { .None }
+        let cand = ToneCandidate { from_frame: single.start, until_frame: single.start + n, hz, at_ms, rms_dbfs: rms }
+        let reason = if single.prominent { "Intermittent narrow peak" } else { "Loud peak below the local prominence threshold" }
+        let note = "${reason} near ${num_str(hz)} Hz at ${num_str(at_ms)} ms."
+        mut_evidence = judge_note("translation.monoTone", Option.None, note)
+        if single.prominent { intermittent = .Some(cand) } else { masked = .Some(cand) }
+    }
+    ToneReport {
+        peaks, evidence: mut_evidence, intermittent, masked,
+        window_frames: n, span_frames: span, sample_rate: meter.sr, windows: meter.frames, input: input.clone(),
+    }
+}
+
+priv fn tone_peak_value(p: TonePeak) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("fromFrame", uval(p.from_frame))
+    o.push("untilFrame", uval(p.until_frame))
+    o.push("atMs", nval(p.at_ms))
+    o.push("loHz", nval(p.lo_hz))
+    o.push("hiHz", nval(p.hi_hz))
+    o.push("hz", nval(p.hz))
+    o.push("rmsDbfs", nval(p.rms_dbfs))
+    o.push("relativeToRmsDb", oval(p.relative_db))
+    o.push("prominenceDb", nval(p.prominence_db))
+    o.push("bins", u64_list(p.bins))
+    o.finish()
+}
+
+priv fn tone_candidate_value(c: ToneCandidate) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("fromFrame", uval(c.from_frame))
+    o.push("untilFrame", uval(c.until_frame))
+    o.push("hz", nval(c.hz))
+    o.push("atMs", nval(c.at_ms))
+    o.push("rmsDbfs", oval(c.rms_dbfs))
+    o.finish()
+}
+
+priv fn tone_report_value(r: ToneReport, channels: Option<std.json.Value>) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..r.peaks.len() { items.push(tone_peak_value(r.peaks[i])) }
+    o.push("peaks", .List { items })
+    o.push("evidence", r.evidence)
+    match r.intermittent {
+        .Some(c) => o.push("intermittent", tone_candidate_value(c)),
+        .None => (),
+    }
+    match r.masked {
+        .Some(c) => o.push("maskedPeak", tone_candidate_value(c)),
+        .None => (),
+    }
+    o.push("windowFrames", uval(r.window_frames))
+    o.push("spanFrames", uval(r.span_frames))
+    o.push("sampleRate", uval(r.sample_rate))
+    o.push("windows", uval(r.windows))
+    o.push("input", sval(r.input))
+    match channels {
+        .Some(ch) => o.push("channels", ch),
+        .None => (),
+    }
+    o.finish()
+}
+
+priv fn channel_reports_value(left: ToneReport, right: ToneReport) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("left", tone_report_value(left, Option.None))
+    o.push("right", tone_report_value(right, Option.None))
+    o.finish()
+}
+
+priv struct MonoBass {
+    low_pass_hz: f64
+    original_dbfs: Option<f64>
+    mono_dbfs: Option<f64>
+    loss_db: Option<f64>
+    cancelled: bool
+    minimum_bass_dbfs: f64
+    evidence: std.json.Value
+}
+
+priv fn mono_bass_value(m: MonoBass) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("lowPassHz", nval(m.low_pass_hz))
+    o.push("originalDbfs", oval(m.original_dbfs))
+    o.push("monoDbfs", oval(m.mono_dbfs))
+    o.push("lossDb", oval(m.loss_db))
+    o.push("cancelled", bval(m.cancelled))
+    o.push("minimumBassDbfs", nval(m.minimum_bass_dbfs))
+    o.push("evidence", m.evidence)
+    o.finish()
+}
+
+priv fn compute_mono_bass(chans: Vec<Vec<f32>>, sr: u64, from_frame: u64, until_frame: u64, original_level: Option<f64>) -> MonoBass {
+    let low_pass_hz = 120.0
+    let min_signal = -60.0
+    if chans.len() != 2 {
+        let ev = judge_note("translation.monoBass", Option.None, "Requires stereo input for a mono fold-down measurement.")
+        return MonoBass { low_pass_hz, original_dbfs: Option.None, mono_dbfs: Option.None, loss_db: Option.None,
+            cancelled: false, minimum_bass_dbfs: min_signal, evidence: ev }
+    }
+    let l: [f32] = chans[0]
+    let r: [f32] = chans[1]
+    let frames = until_frame - from_frame
+    let lead = js_round(sr.to_f64() / 5.0).to_u64()
+    let warm_start = if from_frame > lead { from_frame - lead } else { 0 }
+    let lf = bass_filter_new(sr, low_pass_hz)
+    let rf = bass_filter_new(sr, low_pass_hz)
+    for i in warm_start..from_frame {
+        let lv = l[i].to_f64()
+        let rv = r[i].to_f64()
+        let _ = bass_apply(mut lf, lv)
+        let _ = bass_apply(mut rf, rv)
+    }
+    let original_power = 0.0
+    let mono_power = 0.0
+    let at = from_frame
+    while at < until_frame {
+        let end = std.num.min<u64>(at + sr * 8, until_frame)
+        for i in at..end {
+            let lv = l[i].to_f64()
+            let rv = r[i].to_f64()
+            let fl = bass_apply(mut lf, lv)
+            let fr = bass_apply(mut rf, rv)
+            let fm = (fl + fr) / 2.0
+            original_power += fl * fl + fr * fr
+            mono_power += fm * fm
+        }
+        at += sr * 8
+    }
+    let original_mean = original_power / (2.0 * frames.to_f64())
+    let mono_mean = mono_power / frames.to_f64()
+    let original_dbfs: Option<f64> = if original_power > 0.0 { .Some(mr2(10.0 * std.f64.log10(original_mean))) } else { .None }
+    let mono_dbfs: Option<f64> = if mono_power > 0.0 { .Some(mr2(10.0 * std.f64.log10(mono_mean))) } else { .None }
+    let raw_loss: Option<f64> = if original_power > 0.0 && mono_power > 0.0 {
+        .Some(10.0 * std.f64.log10(2.0 * mono_power / original_power))
+    } else { .None }
+    let loss_db: Option<f64> = match raw_loss {
+        .Some(v) => .Some(mr2(v)),
+        .None => .None,
+    }
+    let gate = match original_level {
+        .Some(v) => fmax(min_signal, v - 30.0),
+        .None => min_signal,
+    }
+    let audible = original_mean >= std.f64.pow(10.0, gate / 10.0)
+    let cancelled = audible && mono_dbfs is .None
+    let evidence: std.json.Value = if !audible {
+        let bass_desc = match original_dbfs {
+            .Some(v) => "is ${num_str(v)} dBFS RMS",
+            .None => "is silent",
+        }
+        let note = "Original bass ${bass_desc}, below the ${num_str(gate)} dBFS level gate."
+        judge_inner("translation.monoBass", Option.None, false, Option.Some(note))
+    } else if cancelled {
+        let od = original_dbfs ?? 0.0
+        let note = "Original bass is ${num_str(od)} dBFS RMS, but mono bass cancels below the reporting floor."
+        judge_inner("translation.monoBass", Option.None, true, Option.Some(note))
+    } else {
+        judge("translation.monoBass", raw_loss, false)
+    }
+    MonoBass { low_pass_hz, original_dbfs, mono_dbfs, loss_db, cancelled, minimum_bass_dbfs: gate, evidence }
+}
+
+priv struct ProfileResult {
+    name: str
+    mono: bool
+    hp_hz: f64
+    lp_hz: f64
+    rms_dbfs: Option<f64>
+    level_change: Option<f64>
+    warning: Option<str>
+    evidence: std.json.Value
+    detailed: bool
+    sample_peak_dbfs: Option<f64>
+    sample_peak_frame: Option<u64>
+    true_peak_dbtp: Option<f64>
+    crest_db: Option<f64>
+    mono_tones: Option<std.json.Value>
+    mono_bass: Option<MonoBass>
+}
+
+priv fn profile_result_value(r: ProfileResult) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("name", sval(r.name))
+    o.push("mono", bval(r.mono))
+    o.push("highPassHz", nval(r.hp_hz))
+    o.push("lowPassHz", nval(r.lp_hz))
+    o.push("rmsDbfs", oval(r.rms_dbfs))
+    o.push("levelChangeDb", oval(r.level_change))
+    o.push("warning", osval(r.warning))
+    o.push("evidence", r.evidence)
+    if r.detailed {
+        o.push("samplePeakDbfs", oval(r.sample_peak_dbfs))
+        o.push("samplePeakFrame", match r.sample_peak_frame { .Some(v) => uval(v), .None => .Null })
+        o.push("truePeakDbtp", oval(r.true_peak_dbtp))
+        o.push("crestDb", oval(r.crest_db))
+    }
+    match r.mono_tones {
+        .Some(v) => o.push("monoTones", v),
+        .None => (),
+    }
+    match r.mono_bass {
+        .Some(v) => o.push("monoBass", mono_bass_value(v)),
+        .None => (),
+    }
+    o.finish()
+}
+
+pub fn translation(audio: wav.Audio, args: std.json.Value) -> Result<std.json.Value, str> {
+    let ch_count = audio.channels.len()
+    let sr = audio.rate
+    if ch_count < 1 || ch_count > 2 || sr < SR_MIN_LISTEN || sr > SR_MAX_LISTEN {
+        return .Err("Listening checks require mono or stereo at 8-192 kHz")
+    }
+    match check_finite_samples(audio) { .Some(e) => return .Err(e), .None => () }
+    let n = audio.channels[0].len()
+    for ci in 1..ch_count {
+        if audio.channels[ci].len() != n { return .Err("Listening checks require equal channel lengths") }
+    }
+    let opts = match parse_translation_args(args, n) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let from = opts.from_frame
+    let until = opts.until_frame
+    if from >= until { return .Err("Expected a nonempty playback range") }
+    if until > n { return .Err("Requested bars must fit the WAV; use a full, timeline-aligned bounce") }
+    let detailed = opts.detailed
+    let original_level = rms_level(audio.channels, from, until)
+    let profiles = all_profiles()
+    let results: Vec<ProfileResult> = Vec.with_capacity(profiles.len())
+    let mono_report: Option<ToneReport> = Option.None
+    let original_channels: Option<std.json.Value> = Option.None
+    for pi in 0..profiles.len() {
+        let pname = profiles[pi].name.clone()
+        let pmono = profiles[pi].mono
+        let php = profiles[pi].hp_hz
+        let plp = profiles[pi].lp_hz
+        let stereo = detailed && !pmono && ch_count == 2
+        let avg_needed = pname == "mono" || (detailed && pname != "original")
+        let meter_count = if pmono { 1u64 } else { ch_count }
+        let meters: Vec<levels.TruePeakMeter> = Vec.with_capacity(if detailed { meter_count } else { 0 })
+        if detailed {
+            for mi in 0..meter_count { meters.push(levels.TruePeakMeter.new()) }
+        }
+        let avg_meter = mono_tone_new(sr, from)
+        let left_meter = mono_tone_new(sr, from)
+        let right_meter = mono_tone_new(sr, from)
+        let sum = 0.0
+        let sample_peak = 0.0
+        let peak_frame: Option<u64> = Option.None
+        let at = from
+        while at < until {
+            let end = std.num.min<u64>(at + sr * 8, until)
+            let win = match listen_window(audio.channels, sr, at, end, pname) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let block: Vec<Vec<f32>> = Vec.with_capacity(win.signal.len())
+            for ci in 0..win.signal.len() {
+                let c: [f32] = win.signal[ci]
+                block.push(c[win.offset..].to_vec())
+            }
+            let b0: [f32] = block[0]
+            let b1: [f32] = if block.len() > 1 { block[1] } else { block[0] }
+            let two = block.len() > 1
+            if avg_needed { mono_tone_push(mut avg_meter, b0, b1, two) }
+            if stereo {
+                mono_tone_push(mut left_meter, b0, b0, false)
+                mono_tone_push(mut right_meter, b1, b1, false)
+            }
+            if !detailed {
+                for ci in 0..block.len() {
+                    let c: [f32] = block[ci]
+                    for i in 0..c.len() {
+                        let v = c[i].to_f64()
+                        sum += v * v
+                    }
+                }
+            } else {
+                for ci in 0..block.len() {
+                    let c: [f32] = block[ci]
+                    let _ = try { meters[ci].push(c)? } catch { levels.MeterError.Finished => return .Err("True peak meter already finished") }
+                    for i in 0..c.len() {
+                        let v = c[i].to_f64()
+                        sum += v * v
+                        let av = abs_f64(v)
+                        if av > sample_peak {
+                            sample_peak = av
+                            peak_frame = .Some(at + i)
+                        }
+                    }
+                }
+            }
+            at += sr * 8
+        }
+        let denom_channels = if pmono { 1.0 } else { ch_count.to_f64() }
+        let mean_power = sum / (until - from).to_f64() / denom_channels
+        let level: Option<f64> = if mean_power > 0.0 { .Some(mr2(10.0 * std.f64.log10(mean_power))) } else { .None }
+        let level_change = delta_level(original_level, level)
+        let cancelled = original_level is .Some && level is .None
+        let evidence = if cancelled {
+            judge("translation.cancelled", Option.None, true)
+        } else {
+            judge("translation.loss", level_change, false)
+        }
+        let warning: Option<str> = if cancelled {
+            .Some("Signal cancelled")
+        } else if status_warn(evidence) {
+            if pname == "mono" { .Some("Large mono loss; check stereo cancellation") }
+            else { .Some("Large filtered loss; compare transients and bass harmonics on this profile") }
+        } else { .None }
+        let sample_peak_dbfs: Option<f64> = if detailed && sample_peak > 0.0 {
+            .Some(mr2(10.0 * std.f64.log10(sample_peak * sample_peak)))
+        } else { .None }
+        let true_peak: Option<f64> = if detailed {
+            let max_amp = 0.0
+            for mi in 0..meters.len() {
+                let amp = meters[mi].finish()
+                if amp > max_amp { max_amp = amp }
+            }
+            if max_amp > 0.0 { .Some(mr2(10.0 * std.f64.log10(max_amp * max_amp))) } else { .None }
+        } else { .None }
+        let crest: Option<f64> = if detailed { delta_level(level, sample_peak_dbfs) } else { Option.None }
+        let mono_tones_val: Option<std.json.Value> = Option.None
+        if pname == "mono" {
+            let rep = mono_tone_report(avg_meter, "Mono average")
+            mono_tones_val = Option.Some(tone_report_value(rep.clone(), Option.None))
+            mono_report = Option.Some(rep)
+        } else if detailed && pname != "original" {
+            let avg_rep = mono_tone_report(avg_meter, "Mono average")
+            if stereo {
+                let left_v = tone_report_value(mono_tone_report(left_meter, "Left channel"), Option.None)
+                let right_v = tone_report_value(mono_tone_report(right_meter, "Right channel"), Option.None)
+                let ch_o: std.json.ObjectBuilder = std.json.object()
+                ch_o.push("left", left_v)
+                ch_o.push("right", right_v)
+                mono_tones_val = Option.Some(tone_report_value(avg_rep, Option.Some(ch_o.finish())))
+            } else {
+                mono_tones_val = Option.Some(tone_report_value(avg_rep, Option.None))
+            }
+        }
+        if pname == "original" && stereo {
+            let left_v = tone_report_value(mono_tone_report(left_meter, "Left channel"), Option.None)
+            let right_v = tone_report_value(mono_tone_report(right_meter, "Right channel"), Option.None)
+            let ch_o: std.json.ObjectBuilder = std.json.object()
+            ch_o.push("left", left_v)
+            ch_o.push("right", right_v)
+            original_channels = Option.Some(ch_o.finish())
+        }
+        results.push(ProfileResult {
+            name: pname, mono: pmono, hp_hz: php, lp_hz: plp,
+            rms_dbfs: level, level_change, warning, evidence, detailed,
+            sample_peak_dbfs, sample_peak_frame: peak_frame, true_peak_dbtp: true_peak, crest_db: crest,
+            mono_tones: mono_tones_val, mono_bass: Option.None,
+        })
+    }
+    let mono_bass = compute_mono_bass(audio.channels, sr, from, until, original_level)
+    let mut_oi: i64 = -1
+    let mut_mi: i64 = -1
+    for i in 0..results.len() {
+        if results[i].name == "original" { mut_oi = i.to_i64() }
+        if results[i].name == "mono" { mut_mi = i.to_i64() }
+    }
+    if mut_oi >= 0 {
+        let oi = mut_oi.to_u64()
+        match mono_report {
+            .Some(rep) => {
+                match original_channels {
+                    .Some(ch) => results[oi].mono_tones = Option.Some(tone_report_value(rep, Option.Some(ch))),
+                    .None => results[oi].mono_tones = Option.Some(tone_report_value(rep, Option.None)),
+                }
+            },
+            .None => (),
+        }
+    }
+    if mut_mi >= 0 {
+        let mi = mut_mi.to_u64()
+        results[mi].mono_bass = Option.Some(mono_bass.clone())
+        if status_warn(mono_bass.evidence) {
+            let bass_warning = "Mono bass loss below 120 Hz; check polarity and stereo processing"
+            match results[mi].warning {
+                .Some(w) => results[mi].warning = Option.Some("${w}. ${bass_warning}"),
+                .None => results[mi].warning = Option.Some(bass_warning.clone()),
+            }
+        }
+    }
+    let prof_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..results.len() { prof_items.push(profile_result_value(results[i])) }
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("fromFrame", uval(from))
+    out.push("untilFrame", uval(until))
+    out.push("profiles", .List { items: prof_items })
+    out.push("monoBass", mono_bass_value(mono_bass))
+    out.push("method", sval("Unmatched RMS; approximate playback filters, not hardware measurements; mono bass compares the <120 Hz band separately from broadband RMS"))
+    out.push("monoToneMethod", sval("Strongest persistent local FFT peak per register, minimum three-bin RMS across half-overlapped Hann windows covering at least 120 ms between first and last centers, tracked across windows within ±50 cents (rounded up to bins, 100 cents maximum total drift rounded up, 65 cents maximum net movement using interpolated peaks), with a leakage floor and minimum prominence over equal bandwidth in the surrounding ±1/3 octave. A loud single window or a loud peak below the prominence gate without a sustained warning is inconclusive. A listening cue, not a speaker distortion or safety prediction."))
+    out.push("rules", rules_list(translation_rule_ids()))
+    .Ok(out.finish())
+}

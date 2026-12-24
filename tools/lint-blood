@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+mkdir -p artifacts
+(cd tools/no-comments && blood build --dev -o ../../artifacts/no-comments)
+
+git ls-files -z --cached --others --exclude-standard -- '*.blood' ':(exclude,top)blood/pkg/**' |
+  while IFS= read -r -d '' file; do
+    if [[ -L "$file" ]]; then
+      printf '%s: refusing to lint a symlink\n' "$file" >&2
+      exit 1
+    fi
+    if [[ -f "$file" ]]; then printf '%s\0' "$file"; fi
+  done | xargs -0 ./artifacts/no-comments

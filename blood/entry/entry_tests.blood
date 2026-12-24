@@ -1,0 +1,515 @@
+namespace entry.tests
+
+priv const REQ_S1: str = r####"{"session":"s1"}"####
+priv const REQ_S2: str = r####"{"session":"s2"}"####
+priv const REQ_SHEET: str = r####"{"session":"s1","audio":"w1"}"####
+priv const REQ_LEAK: str = r####"{"session":"leak"}"####
+priv const REQ_REASON: str = r####"{"session":"reason"}"####
+priv const DIGEST: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn parse_raw(text: str) -> std.json.Value {
+    let out: std.json.Value = .Null
+    try {
+        out = std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => { out = .Null }
+    }
+    out
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn at(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) ?? .Null
+}
+
+priv fn sfield(v: std.json.Value, key: str) -> str {
+    field(v, key).as_str() ?? ""
+}
+
+priv fn has_name(names: Vec<str>, name: str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == name { return true }
+    }
+    false
+}
+
+priv layer TestOps(home_path: str, names: Vec<str>, kind: u8): entry.Operations {
+    fn call(name: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> {
+        if name == "list" {
+            return .Ok(parse_raw(r####"["source"]"####))
+        }
+        if name == "soundfont-list" && sfield(args, "path").starts_with("/secret/home/") {
+            return .Err(errors.public_error("ENOENT", "ENOENT: no such file or directory, stat '${sfield(args, "path")}'", "", .Null))
+        }
+        if name == "read" {
+            let session: str = sfield(args, "session")
+            if session == "../invalid" {
+                return .Err(errors.project(r####"BAD_ID: session id must be one path-safe word, got "../invalid""####, ""))
+            }
+            if session == "absent" {
+                return .Err(errors.project("UNKNOWN_SESSION: no session absent", ""))
+            }
+            if session == "leak" {
+                return .Err(errors.public_error("ERROR", "open /secret/home/sessions/leak failed", "", .Null))
+            }
+            if session == "reason" {
+                return .Err(.Str { value: "CUSTOM_CODE: bad thing" })
+            }
+            return .Ok(args.clone())
+        }
+        if name == "dsl" {
+            return .Ok(parse_raw(r####"{"ok":false,"error":{"line":1,"col":1,"message":"unsupported top-level statement (BlockStatement)","hint":"top-level allows only const params/state/delays/tables/polyphony and function declarations"}}"####))
+        }
+        if name == "artifact-path" {
+            return .Ok(.Str { value: sfield(args, "artifact") })
+        }
+        .Ok(args.clone())
+    }
+    fn enabled(name: str) -> bool {
+        has_name(names, name)
+    }
+    fn home() -> str {
+        home_path.clone()
+    }
+    fn attachment() -> entry.Attachment {
+        if kind == 1u8 {
+            let bytes: Vec<u8> = [1u8, 2u8, 3u8]
+            return entry.Attachment.Audio { bytes }
+        }
+        if kind == 2u8 {
+            let bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8]
+            return entry.Attachment.Image { bytes }
+        }
+        entry.Attachment.None
+    }
+}
+
+priv fn run_cli(args: Vec<str>, stdin_text: str) -> (u8, str, str) needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Env.TestControl, std.sys.Stdio.CaptureControl } {
+    std.sys.Env.Test.clear_args()
+    for i in 0..args.len() {
+        std.sys.Env.Test.push_arg(args[i].clone())
+    }
+    if stdin_text.len() > 0u64 {
+        std.sys.Stdio.Capture.feed_text(stdin_text)
+    }
+    let code: u8 = entry.run()
+    let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+    let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    (code, out, err)
+}
+
+priv fn load_boundaries() -> std.json.Value needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text("../fixtures/blood/boundaries.json") ?? ""
+    parse_raw(text)
+}
+
+priv fn str_vec_len(items: Vec<str>) -> u64 {
+    items.len()
+}
+
+test "native-cli-boundaries-fixture" {
+    provide { std.sys.SystemFs } {
+        let cases: std.json.Value = load_boundaries()
+        assert cases.is_object()
+        let query: str = sfield(cases, "request")
+        let enabled: Vec<str> = ["device", "read", "dsl"]
+        provide { TestOps("", enabled, 0u8), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.write_text("/query.json", query)?
+            let _ = std.sys.write_text("query.json", query) ?? ()
+            let rows: std.json.Value = field(cases, "cli")
+            assert rows.len() == 11u64
+            for i in 0..rows.len() {
+                let row: std.json.Value = at(rows, i)
+                let args_val: std.json.Value = field(row, "args")
+                let argv2: Vec<str> = Vec.new<str>()
+                for j in 0..args_val.len() {
+                    argv2.push(at(args_val, j).as_str() ?? "")
+                }
+                let stdin_text: str = ""
+                if argv2.contains("--stdin") {
+                    stdin_text = query.clone()
+                }
+                let (code, out, err) = run_cli(argv2, stdin_text)
+                let expected_code: u64 = field(row, "exitCode").as_u64() ?? 255u64
+                assert code == expected_code.to_u8()
+                assert out == sfield(row, "stdout")
+                assert err == sfield(row, "stderr")
+            }
+        }
+    }
+}
+
+test "native-mcp-boundaries-fixture" {
+    provide { std.sys.SystemFs } {
+        let cases: std.json.Value = load_boundaries()
+        let rows: std.json.Value = field(cases, "rpc")
+        assert rows.len() == 13u64
+        let enabled: Vec<str> = ["device", "list", "read", "plugins.scan", "plan"]
+        provide { TestOps("", enabled, 0u8), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+            let request_text: str = ""
+            let expected: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            for i in 0..rows.len() {
+                let row: std.json.Value = at(rows, i)
+                request_text.push(sfield(row, "line"))
+                request_text.push("\n")
+                let response: std.json.Value = field(row, "response")
+                if !response.is_null() {
+                    expected.push(response)
+                }
+            }
+            let (code, out, err) = run_cli(["mcp"], request_text)
+            assert code == 0u8
+            assert err == ""
+            let replies: Vec<str> = out.trim().lines()
+            assert replies.len() == expected.len()
+            for i in 0..expected.len() {
+                assert replies[i] == expected[i].encode()
+            }
+        }
+    }
+}
+
+test "native-mcp-persistent-blank-and-partial-lines" {
+    provide { TestOps("", ["read", "list"], 0u8), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let input: str = std.text.concat("\n   \n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"session\":\"s1\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}")
+        let (code, out, err) = run_cli(["mcp"], input)
+        assert code == 0u8
+        assert err == ""
+        let lines: Vec<str> = out.trim().lines()
+        assert lines.len() == 3u64
+        assert field(parse_raw(lines[0]), "id").as_u64() == .Some(1u64)
+        assert field(parse_raw(lines[1]), "id").as_u64() == .Some(2u64)
+        assert field(parse_raw(lines[2]), "id").as_u64() == .Some(3u64)
+        assert sfield(field(parse_raw(lines[0]), "result"), "structuredContent") == ""
+        assert parse_raw(lines[0]).encode().contains("\"session\":\"s1\"")
+    }
+}
+
+test "native-mcp-oversized-line-disposal" {
+    provide { TestOps("", ["list"], 0u8), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let huge: str = std.text.repeat("x", protocol.MAX_LINE_BYTES + 3u64)
+        let input: str = std.text.concat("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n", huge)
+        let input2: str = std.text.concat(input, "\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+        let (code, out, err) = run_cli(["mcp"], input2)
+        assert code == 0u8
+        assert err == ""
+        let lines: Vec<str> = out.trim().lines()
+        assert lines.len() == 3u64
+        assert lines[0] == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+        assert lines[1] == "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Request line exceeds 8388608 bytes\"}}"
+        assert lines[2] == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+    }
+}
+
+test "native-cli-input-forms-and-validation" {
+    provide { TestOps("", ["read", "device", "capabilities"], 0u8), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.write_text("/req.json", r####"{"session":"s2"}"####)?
+        let inline: (u8, str, str) = run_cli(["read", r####"{"session":"s1"}"####], "")
+        assert inline.0 == 0u8 && inline.1 == "{\"session\":\"s1\"}\n" && inline.2 == ""
+        let bare: (u8, str, str) = run_cli(["read", "s1"], "")
+        assert bare.0 == 0u8 && bare.1 == "{\"session\":\"s1\"}\n" && bare.2 == ""
+        let at_file: (u8, str, str) = run_cli(["read", "@/req.json"], "")
+        assert at_file.0 == 0u8 && at_file.1 == "{\"session\":\"s2\"}\n" && at_file.2 == ""
+        let file_flag: (u8, str, str) = run_cli(["read", "--file", "/req.json"], "")
+        assert file_flag.0 == 0u8 && file_flag.1 == "{\"session\":\"s2\"}\n" && file_flag.2 == ""
+        let dash: (u8, str, str) = run_cli(["read", "-"], r####"{"session":"s3"}"####)
+        assert dash.0 == 0u8 && dash.1 == "{\"session\":\"s3\"}\n" && dash.2 == ""
+        let stdin_flag: (u8, str, str) = run_cli(["read", "--stdin"], r####"{"session":"s4"}"####)
+        assert stdin_flag.0 == 0u8 && stdin_flag.1 == "{\"session\":\"s4\"}\n" && stdin_flag.2 == ""
+        let empty: (u8, str, str) = run_cli(["read", "   "], "")
+        assert empty.0 == 1u8 && empty.1 == "" && empty.2 == "{\"code\":\"USAGE\",\"message\":\"Empty JSON request\"}\n"
+        let bad: (u8, str, str) = run_cli(["read", "{bad"], "")
+        assert bad.0 == 1u8 && bad.1 == ""
+        let bad_obj: std.json.Value = parse_raw(bad.2.trim())
+        assert sfield(bad_obj, "code") == "BAD_JSON"
+        assert sfield(bad_obj, "actual") == "{bad"
+        assert sfield(bad_obj, "expected") == "JSON object"
+        assert field(bad_obj, "suggestions").len() == 2u64
+        let missing: (u8, str, str) = run_cli(["read", "@/missing.json"], "")
+        assert missing.0 == 1u8 && missing.2 == "{\"code\":\"USAGE\",\"message\":\"File not found: /missing.json\",\"entity\":{\"kind\":\"file\",\"id\":\"/missing.json\"}}\n"
+        let missing_flag: (u8, str, str) = run_cli(["read", "--file"], "")
+        assert missing_flag.0 == 1u8 && missing_flag.2 == "{\"code\":\"USAGE\",\"message\":\"Expected --file <request.json>\"}\n"
+        let unexpected: (u8, str, str) = run_cli(["read", "s1", "extra"], "")
+        assert unexpected.0 == 1u8 && unexpected.2 == "{\"code\":\"USAGE\",\"message\":\"Unexpected argument extra\"}\n"
+        let unknown: (u8, str, str) = run_cli(["nope"], "")
+        assert unknown.0 == 1u8 && unknown.1 == ""
+        let unk: std.json.Value = parse_raw(unknown.2.trim())
+        assert sfield(unk, "code") == "USAGE"
+        assert sfield(unk, "message") == "Unknown command nope. Run soundloop help"
+        assert field(unk, "entity").encode() == "{\"kind\":\"command\",\"id\":\"nope\"}"
+        let cap: (u8, str, str) = run_cli(["capabilities", "plugin"], "")
+        assert cap.0 == 0u8
+        assert sfield(parse_raw(cap.1.trim()), "query") == "plugin"
+    }
+}
+
+test "native-cli-filtering-describe-help" {
+    provide { TestOps("", ["device", "read"], 0u8), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let desc_run: (u8, str, str) = run_cli([], "")
+        assert desc_run.0 == 0u8 && desc_run.2 == ""
+        let desc: std.json.Value = parse_raw(desc_run.1.trim())
+        let tools: std.json.Value = field(desc, "tools")
+        assert tools.encode().len() > 0u64
+        assert field(tools, "read").is_object()
+        assert field(tools, "device").is_object()
+        assert field(tools, "create").is_null()
+        let local: std.json.Value = field(desc, "local")
+        for i in 0..local.len() {
+            let line: str = at(local, i).as_str() ?? ""
+            assert !line.starts_with("guide ")
+            assert !line.starts_with("sheet ")
+            assert !line.starts_with("review ")
+            assert !line.starts_with("probe ")
+        }
+        let has_version: bool = local.encode().contains("version [--json]")
+        assert has_version
+        assert !local.encode().contains("new <score.js")
+        let help_run: (u8, str, str) = run_cli(["help"], "")
+        assert help_run.0 == 0u8 && help_run.2 == ""
+        assert help_run.1.contains("Session tools:\n  read, device")
+        assert !help_run.1.contains("capabilities, guide")
+        assert help_run.1.contains("Local commands:")
+        let help_read: (u8, str, str) = run_cli(["help", "read"], "")
+        assert help_read.0 == 0u8
+        let schema: std.json.Value = parse_raw(help_read.1.trim())
+        assert field(schema, "inputSchema").is_object()
+        let help_local: (u8, str, str) = run_cli(["help", "new"], "")
+        assert help_local.0 == 1u8
+        assert help_local.2 == "{\"code\":\"USAGE\",\"message\":\"Unknown command new. Run soundloop help\"}\n"
+        let help_unknown: (u8, str, str) = run_cli(["help", "nope"], "")
+        assert help_unknown.0 == 1u8
+        assert help_unknown.2 == "{\"code\":\"USAGE\",\"message\":\"Unknown command nope. Run soundloop help\"}\n"
+        let disabled: (u8, str, str) = run_cli(["list"], "")
+        assert disabled.0 == 1u8
+        let dis: std.json.Value = parse_raw(disabled.2.trim())
+        assert sfield(dis, "code") == "USAGE"
+        assert sfield(dis, "message") == "Unknown command list. Run soundloop help"
+    }
+}
+
+test "native-cli-local-operations-and-inputs" {
+    provide { TestOps("", ["create"], 0u8), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.write_text("/src.js", "function voice() { return 0 }")?
+        let inspect: (u8, str, str) = run_cli(["inspect-file", "/a.wav"], "")
+        assert inspect.0 == 0u8 && inspect.1 == "{\"path\":\"/a.wav\"}\n"
+        let verify: (u8, str, str) = run_cli(["verify-file", "/a.wav", r####"{"maxPeak":-1}"####], "")
+        assert verify.0 == 0u8 && verify.1 == "{\"path\":\"/a.wav\",\"limits\":{\"maxPeak\":-1}}\n"
+        let compare: (u8, str, str) = run_cli(["compare-files", "/a.wav", "/b.wav"], "")
+        assert compare.0 == 0u8 && compare.1 == "{\"a\":\"/a.wav\",\"b\":\"/b.wav\"}\n"
+        let reference: (u8, str, str) = run_cli(["reference-file", "/a.wav", "/b.wav", "--summary"], "")
+        assert reference.0 == 0u8 && reference.1 == "{\"mix\":\"/a.wav\",\"reference\":\"/b.wav\",\"summary\":true}\n"
+        let vocal: (u8, str, str) = run_cli(["vocal-file", "/v.wav"], "")
+        assert vocal.0 == 0u8 && vocal.1 == "{\"vocal\":\"/v.wav\"}\n"
+        let sf_list: (u8, str, str) = run_cli(["soundfont-list", "/bank.sf2"], "")
+        assert sf_list.0 == 0u8 && sf_list.1 == "{\"path\":\"/bank.sf2\"}\n"
+        let sf_import: (u8, str, str) = run_cli(["soundfont-import", "s1", "/bank.sf2", "1", "2"], "")
+        assert sf_import.0 == 0u8 && sf_import.1 == "{\"session\":\"s1\",\"path\":\"/bank.sf2\",\"bank\":1,\"program\":2}\n"
+        let import_ok: (u8, str, str) = run_cli(["import", "s1", "/a.wav"], "")
+        assert import_ok.0 == 0u8 && import_ok.1 == "{\"session\":\"s1\",\"path\":\"/a.wav\"}\n"
+        let import_sf: (u8, str, str) = run_cli(["import", "s1", "/x.SF2"], "")
+        assert import_sf.0 == 1u8
+        assert import_sf.2 == "{\"code\":\"USAGE\",\"message\":\"Use soundfont-list <file> and soundfont-import <session> <file> <bank> <program> for SoundFonts\"}\n"
+        let unpack: (u8, str, str) = run_cli(["unpack", "/bundle.json"], "")
+        assert unpack.0 == 0u8 && unpack.1 == "{\"path\":\"/bundle.json\"}\n"
+        let artifact: (u8, str, str) = run_cli(["artifact-path", "s1", DIGEST], "")
+        assert artifact.0 == 0u8 && artifact.1 == "\"${DIGEST}\"\n"
+        let artifact_raw: (u8, str, str) = run_cli(["artifact-path", "s1", DIGEST, "--raw"], "")
+        assert artifact_raw.0 == 0u8 && artifact_raw.1 == "${DIGEST}\n"
+        let artifact_bad: (u8, str, str) = run_cli(["artifact-path", "s1", "abc"], "")
+        assert artifact_bad.0 == 1u8
+        assert artifact_bad.2.contains("USAGE")
+        let monitor: (u8, str, str) = run_cli(["monitor", "s1", "1", "5"], "")
+        assert monitor.0 == 1u8 && monitor.2.contains("Unknown command monitor")
+        let scan: (u8, str, str) = run_cli(["scan-plugins", "/p1", "/p2"], "")
+        assert scan.0 == 0u8 && scan.1 == "{\"dirs\":[\"/p1\",\"/p2\"]}\n"
+        let new_inline: (u8, str, str) = run_cli(["new", "function voice() { return 0 }"], "")
+        assert new_inline.0 == 0u8 && new_inline.1 == "{\"source\":\"function voice() { return 0 }\"}\n"
+        let extra = run_cli(["new", r#"{"source":"return {version:1}","bpm":90}"#], "")
+        assert extra.0 == 1 && extra.1.is_empty()
+        assert extra.2.trim() == r#"{"code":"UNKNOWN_ARGUMENT","message":"Invalid argument bpm","entity":{"kind":"argument","id":"bpm","tool":"create"},"expected":["source"],"suggestions":["Remove bpm; create accepts source."]}"#
+        let new_at: (u8, str, str) = run_cli(["new", "@/src.js"], "")
+        assert new_at.0 == 0u8 && new_at.1 == "{\"source\":\"function voice() { return 0 }\"}\n"
+        let new_plain: (u8, str, str) = run_cli(["new", "/src.js"], "")
+        assert new_plain.0 == 0u8 && new_plain.1 == "{\"source\":\"function voice() { return 0 }\"}\n"
+        let new_empty: (u8, str, str) = run_cli(["new"], "")
+        assert new_empty.0 == 1u8
+        assert new_empty.2 == "{\"code\":\"USAGE\",\"message\":\"Usage: soundloop new <score.js|@score.js|--file score.js|-|--stdin>\"}\n"
+        let new_blank: (u8, str, str) = run_cli(["new", "   "], "")
+        assert new_blank.0 == 1u8
+        assert new_blank.2 == "{\"code\":\"USAGE\",\"message\":\"Empty JSON request\"}\n"
+        let new_none: (u8, str, str) = run_cli(["new", "{}"], "")
+        assert new_none.0 == 1u8
+        assert new_none.2 == "{\"code\":\"USAGE\",\"message\":\"new requires PsychoScript source; use create for an empty session\"}\n"
+    }
+}
+
+test "native-cli-media-stdout-play-and-modes" {
+    provide { TestOps("", ["probe", "sheet", "review", "audition"], 1u8), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("probe")
+        std.sys.Env.Test.push_arg(REQ_S1.clone())
+        std.sys.Env.Test.push_arg("--stdout")
+        let code: u8 = entry.run()
+        assert code == 0u8
+        let bytes: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert bytes.len() == 3u64 && bytes[0] == 1u8 && bytes[1] == 2u8 && bytes[2] == 3u8
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let normal: (u8, str, str) = run_cli(["probe", REQ_S1.clone()], "")
+        assert normal.0 == 0u8 && normal.1 == "{\"session\":\"s1\"}\n" && normal.2 == ""
+        let played: (u8, str, str) = run_cli(["probe", REQ_S1.clone(), "--play"], "")
+        assert played.0 == 1u8 && played.1 == ""
+        assert played.2 == "{\"code\":\"USAGE\",\"message\":\"Unexpected argument --play\"}\n"
+        let bad_mode: (u8, str, str) = run_cli(["sheet", REQ_S1.clone(), "--play"], "")
+        assert bad_mode.0 == 1u8
+        assert bad_mode.2 == "{\"code\":\"USAGE\",\"message\":\"Unexpected argument --play\"}\n"
+        std.sys.write_text("/req.json", REQ_S1.clone())?
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("probe")
+        std.sys.Env.Test.push_arg("--file")
+        std.sys.Env.Test.push_arg("/req.json")
+        std.sys.Env.Test.push_arg("--stdout")
+        let code2: u8 = entry.run()
+        assert code2 == 0u8
+        let bytes2: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert bytes2.len() == 3u64 && bytes2[0] == 1u8
+    }
+    provide { TestOps("", ["sheet"], 2u8), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("sheet")
+        std.sys.Env.Test.push_arg(REQ_SHEET.clone())
+        std.sys.Env.Test.push_arg("--stdout")
+        let code: u8 = entry.run()
+        assert code == 0u8
+        let bytes: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert bytes.len() == 4u64 && bytes[0] == 137u8 && bytes[3] == 71u8
+    }
+}
+
+test "native-mcp-media-filtering-and-textonly" {
+    provide { TestOps("", ["probe", "read", "sheet"], 1u8), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let lines: str = ""
+        lines.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+        lines.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"probe\",\"arguments\":{\"session\":\"s1\"}}}\n")
+        lines.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"probe\",\"arguments\":{\"session\":\"s1\",\"textOnly\":true}}}\n")
+        lines.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"session\":\"s1\"}}}\n")
+        lines.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"device\",\"arguments\":{\"type\":\"stock.gain\"}}}\n")
+        let (code, out, err) = run_cli(["mcp"], lines)
+        assert code == 0u8 && err == ""
+        let replies: Vec<str> = out.trim().lines()
+        assert replies.len() == 5u64
+        let listed: std.json.Value = parse_raw(replies[0])
+        let names: Vec<str> = Vec.new<str>()
+        let tools: std.json.Value = field(field(listed, "result"), "tools")
+        for i in 0..tools.len() {
+            names.push(sfield(at(tools, i), "name"))
+        }
+        assert names.len() == 3u64
+        assert names.contains("probe") && names.contains("read") && names.contains("sheet")
+        assert !names.contains("device")
+        let probe: std.json.Value = parse_raw(replies[1])
+        let content: std.json.Value = field(field(probe, "result"), "content")
+        assert content.len() == 2u64
+        assert sfield(at(content, 1), "type") == "audio"
+        assert sfield(at(content, 1), "mimeType") == "audio/wav"
+        assert sfield(at(content, 1), "data") == "AQID"
+        let text_only: std.json.Value = parse_raw(replies[2])
+        assert field(field(text_only, "result"), "content").len() == 1u64
+        let read_reply: std.json.Value = parse_raw(replies[3])
+        assert field(field(read_reply, "result"), "content").len() == 1u64
+        assert field(field(read_reply, "result"), "isError") == .Null
+        let device_reply: std.json.Value = parse_raw(replies[4])
+        assert field(field(device_reply, "error"), "code").as_i64() == .Some(-32602i64)
+        assert sfield(field(device_reply, "error"), "message") == "Unknown tool: device"
+    }
+    provide { TestOps("", ["sheet"], 2u8), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let input: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"sheet\",\"arguments\":{\"session\":\"s1\",\"audio\":\"w1\"}}}\n"
+        let (code, out, err) = run_cli(["mcp"], input)
+        assert code == 0u8 && err == ""
+        let reply: std.json.Value = parse_raw(out.trim())
+        let content: std.json.Value = field(field(reply, "result"), "content")
+        assert content.len() == 2u64
+        assert sfield(at(content, 1), "type") == "image"
+        assert sfield(at(content, 1), "mimeType") == "image/png"
+        assert sfield(at(content, 1), "data") == "iVBORw=="
+    }
+}
+
+test "native-errors-sanitized-and-projected" {
+    provide { TestOps("/secret/home", ["read"], 0u8), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let leak: (u8, str, str) = run_cli(["read", REQ_LEAK.clone()], "")
+        assert leak.0 == 1u8 && leak.1 == ""
+        let leak_obj: std.json.Value = parse_raw(leak.2.trim())
+        assert sfield(leak_obj, "code") == "ERROR"
+        assert sfield(leak_obj, "message") == "open <home>/sessions/leak failed"
+        let reason: (u8, str, str) = run_cli(["read", REQ_REASON.clone()], "")
+        assert reason.0 == 1u8
+        let reason_obj: std.json.Value = parse_raw(reason.2.trim())
+        assert sfield(reason_obj, "code") == "CUSTOM_CODE"
+        assert sfield(reason_obj, "message") == "bad thing"
+        let input: str = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"session\":\"leak\"}}}\n"
+        let (code, out, err) = run_cli(["mcp"], input)
+        assert code == 0u8 && err == ""
+        let reply: std.json.Value = parse_raw(out.trim())
+        let err_obj: std.json.Value = field(field(field(reply, "result"), "structuredContent"), "error")
+        assert sfield(err_obj, "message") == "open <home>/sessions/leak failed"
+    }
+}
+
+test "native-static-catalog-queries-route-without-service" {
+    let statics: Vec<str> = ["guide", "schema", "device", "workflow", "rules", "patch", "patches"]
+    provide { TestOps("", statics, 0u8), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let cases: Vec<str> = [r####"guide {}"####, r####"schema {}"####, r####"device {}"####, r####"workflow {}"####, r####"rules {}"####, r####"patch {"name":"fm_ep"}"####, r####"patches {"query":"fm"}"####]
+        for i in 0..cases.len() {
+            let parts: Vec<str> = cases[i].split(" ")
+            let name: str = parts[0].clone()
+            let raw_args: str = cases[i][name.len() + 1u64..cases[i].len()].clone()
+            let call: (u8, str, str) = run_cli([name.clone(), raw_args.clone()], "")
+            assert call.0 == 0u8 && call.2 == ""
+            let args_val: std.json.Value = parse_raw(raw_args)
+            match catalog.query(name, args_val) {
+                .Ok(v) => {
+                    let want: str = v.encode()
+                    want.push("\n")
+                    assert call.1 == want
+                },
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+priv layer MinimalOps: entry.Operations {
+    fn call(name: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> {
+        let _ = name
+        .Ok(args.clone())
+    }
+    fn enabled(_name: str) -> bool { true }
+}
+
+test "native-minimal-operations-defaults" {
+    provide { MinimalOps, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let version: (u8, str, str) = run_cli(["--version"], "")
+        assert version.0 == 0u8 && version.1 == "soundloop 0.1.0\n"
+        let desc: (u8, str, str) = run_cli(["describe"], "")
+        assert desc.0 == 0u8
+        let value: std.json.Value = parse_raw(desc.1.trim())
+        assert field(value, "tools").is_object()
+        let home: str = entry.Operations.home()
+        assert home == ".soundloop"
+    }
+}
+
+test "native-cli-soundfont-list-shows-the-typed-path" {
+    provide { TestOps("/secret/home", ["soundfont-list"], 0u8), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let missing = run_cli(["soundfont-list", "/secret/home/no.sf2"], "")
+        assert missing.0 == 1u8
+        assert missing.2 == "{\"code\":\"ENOENT\",\"message\":\"ENOENT: no such file or directory, stat '/secret/home/no.sf2'\"}\n"
+    }
+}

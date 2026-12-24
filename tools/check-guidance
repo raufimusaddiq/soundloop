@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+skill=skills/soundloop
+required=(README.md REFERENCE.md CHANGELOG.md LICENSE THIRD_PARTY.md docs/dsp.md examples/drop.js "$skill/SKILL.md")
+for topic in start-and-compose score-first genre-and-arrangement sound-design mix master-and-deliver taste-and-sound-identity; do
+  required+=("$skill/references/$topic.md")
+done
+for path in "${required[@]}"; do
+  if [[ ! -s $path ]]; then
+    printf 'Missing Soundloop guidance or notice: %s\n' "$path" >&2
+    exit 1
+  fi
+done
+
+plans=()
+for name in PLAN PLANS IMPROVEMENT IMPROVEMENTS BLOODYSOUND; do
+  plans+=(":(top,icase,literal)$name.md" ":(top,icase,literal)$name.markdown")
+done
+remaining=$(git ls-files -- "${plans[@]}")
+if [[ -n $remaining ]]; then
+  printf 'Remove these temporary planning notes:\n%s\n' "$remaining" >&2
+  exit 1
+fi
