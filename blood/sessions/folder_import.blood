@@ -1,0 +1,215 @@
+namespace sessions
+
+priv const FOLDER_FILES: u64 = 1024
+
+priv struct FolderRead {
+    takes: Vec<samplemap.Take>
+    left_out: Vec<str>
+    seen: u64
+}
+
+priv fn leaf_of(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    path[at..path.len()].clone()
+}
+
+priv fn audio_names(dir: str, label: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let folders = 0u64
+    try {
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+        for i in 0..entries.len() {
+            let name = entries[i].name.clone()
+            let lower = std.text.lower(name)
+            if name.starts_with(".") { continue }
+            if entries[i].kind is std.sys.FileKind.Dir { folders += 1 }
+            if lower.ends_with(".wav") || lower.ends_with(".flac") { out.push(name) }
+        }
+    } catch {
+        std.sys.IoError { .. } => return .Err("NOT_FOUND: cannot list folder $label"),
+    }
+    if out.is_empty() {
+        let hint = if folders > 0 { "; it has subfolders: name the folders that hold the recordings" } else { "" }
+        return .Err("folder $label holds no .wav or .flac recordings$hint")
+    }
+    out.sort()
+    .Ok(out)
+}
+
+priv fn unmarked_majority(found: [samplemap.Take], from: u64) -> Option<samplemap.Kind> {
+    let held = 0u64
+    let struck = 0u64
+    for i in from..found.len() {
+        if found[i].tags.kind.is_some() { continue }
+        if found[i].kind == .Sustain { held += 1 } else { struck += 1 }
+    }
+    if held == 0 || struck == 0 { return .None }
+    .Some(if held > struck { .Sustain } else { .Struck })
+}
+
+priv fn retake(mut found: FolderRead, path: str, label: str, tags: samplemap.Tags, at: u64) needs { std.sys.Fs } {
+    let data = match read_limited(path, SFZ_SAMPLE_BYTES, "recording $label") {
+        .Ok(bytes) => bytes,
+        .Err(_) => return,
+    }
+    let audio = match libraries.decode_audio(data.view_of()) {
+        .Ok(decoded) => decoded,
+        .Err(_) => return,
+    }
+    if samplemap.take(label, tags, move audio) is .Ok(again) { found.takes[at] = again }
+}
+
+priv fn read_folder(mut found: FolderRead, path: str, pattern: str) -> Result<(), str> needs { std.sys.Fs } {
+    let .Some(real) = existing_path(path) else { return .Err("NOT_FOUND: cannot resolve folder ${leaf_of(path)}") }
+    let folder = leaf_of(real)
+    let names = audio_names(real, folder)?
+    found.seen += names.len()
+    if found.seen > FOLDER_FILES { return .Err("more than $FOLDER_FILES recordings; import fewer folders at a time") }
+    let first = found.takes.len()
+    let kept: Vec<str> = []
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let label = "$folder/$name"
+        let tags = if pattern.is_empty() {
+            samplemap.recognise(name, folder)
+        } else {
+            match samplemap.matched(pattern, name, folder)? {
+                .Some(t) => t,
+                .None => {
+                    found.left_out.push("$label: does not match the name pattern")
+                    continue
+                },
+            }
+        }
+        let data = match read_limited(std.path.join(real, name), SFZ_SAMPLE_BYTES, "recording $label") {
+            .Ok(bytes) => bytes,
+            .Err(reason) => {
+                found.left_out.push("$label: $reason")
+                continue
+            },
+        }
+        let audio = match libraries.decode_audio(data.view_of()) {
+            .Ok(decoded) => decoded,
+            .Err(reason) => {
+                found.left_out.push("$label: $reason")
+                continue
+            },
+        }
+        match samplemap.take(label, tags, move audio) {
+            .Ok(take) => {
+                found.takes.push(take)
+                kept.push(name)
+            },
+            .Err(reason) => found.left_out.push("$label: $reason"),
+        }
+    }
+    if unmarked_majority(found.takes.view_of(), first) is .Some(kind) {
+        for i in 0..kept.len() {
+            let at = first + i
+            if found.takes[at].tags.kind.is_some() || found.takes[at].kind == kind { continue }
+            let tags = found.takes[at].tags
+            tags.kind = .Some(kind)
+            let label = found.takes[at].file.clone()
+            retake(mut found, std.path.join(real, kept[i]), label, tags, at)
+        }
+    }
+    .Ok(())
+}
+
+priv fn held_samples(names: [str], move files: Vec<Vec<u8>>) -> Result<SfzSamples, str> {
+    let samples: SfzSamples = SfzSamples {
+        files: std.Map.new<str, Vec<u8>>(),
+        references: std.Map.new<str, str>(),
+        paths: std.Map.new<str, str>(),
+        bytes: 0,
+        values: 0,
+    }
+    let i = 0u64
+    for data in move files {
+        samples.bytes += data.len()
+        if samples.bytes > SFZ_TOTAL_BYTES { return .Err("SFZ sample bytes exceed ${SFZ_TOTAL_BYTES}; import fewer recordings") }
+        let values: u64 = converted_values(data.view_of())?
+        if values > SFZ_CONVERTED_VALUES - samples.values { return .Err("SFZ: converted samples exceed 1 GiB; import fewer or shorter recordings") }
+        samples.values += values
+        let hash: str = identity.digest(data.view_of())
+        if !samples.files.contains(hash) { samples.files.insert(hash.clone(), data) }
+        samples.references.insert(names[i].clone(), hash)
+        i += 1
+    }
+    .Ok(samples)
+}
+
+priv fn import_folder(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
+    let session = field(args, "session")
+    let base = match store.head(home, session) {
+        .Ok(current) => current,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    let original = match store.read(home, session, base) {
+        .Ok(score) => score,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    let request_id = match paths.new_id() {
+        .Ok(id) => id,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    let folders = args.get("folders") ?? .Null
+    let pattern = field(args, "pattern")
+    let found = FolderRead { takes: [], left_out: [], seen: 0 }
+    let count: u64 = if folders.is_array() { folders.len() } else { 0 }
+    if count == 0 { return .Err(errors.project("name at least one folder of recordings", "")) }
+    for i in 0..count {
+        let path = (folders.at(i) ?? .Null).as_str() ?? ""
+        if read_folder(mut found, path, pattern) is .Err(reason) { return .Err(sfz_refusal(reason)) }
+    }
+    let FolderRead { takes, left_out, seen } = move found
+    let takes_owned = takes
+    let left_owned = left_out
+    let built = match samplemap.assemble(mut takes_owned, mut left_owned) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(sfz_refusal(reason)),
+    }
+    let samplemap.Instrument { sfz: mapping, names, files, report } = move built
+    let samples = match held_samples(names.view_of(), move files) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(sfz_refusal(reason)),
+    }
+    let instrument = match sfz.parse(mapping) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(sfz_refusal(reason)),
+    }
+    let bundled = match bundle_samples(original, instrument, move samples, names) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(sfz_refusal(reason)),
+    }
+    let existing: u64 = match original.get("assets") ?? .Null {
+        value => if value.is_array() { value.len() } else { 0 },
+    }
+    if existing + bundled.rows.len() > 1024 {
+        return .Err(sfz_refusal("SFZ: this instrument adds ${bundled.rows.len()} assets and the project has $existing of 1024; remove unused assets or import fewer recordings"))
+    }
+    let files_kept = bundled.rows.len()
+    let payload = std.json.object()
+    payload.push("base", .Str { value: base.clone() })
+    payload.push("replace", .List { items: bundled.rows })
+    let revision = save_assets(home, session, base, request_id, original, payload.finish(), move bundled.files)?
+    let device = std.json.object()
+    device.push("id", .Str { value: "instrument" })
+    device.push("type", .Str { value: "stock.multisampler" })
+    device.push("asset", .Str { value: bundled.asset.clone() })
+    device.push("params", std.json.object().finish())
+    let result = std.json.object()
+    result.push("revision", .Str { value: revision })
+    result.push("asset", .Str { value: bundled.asset.clone() })
+    result.push("device", device.finish())
+    result.push("recordingsRead", std.json.Value.from_u64(seen))
+    result.push("recordingsUsed", std.json.Value.from_u64(names.len()))
+    result.push("assetsAdded", std.json.Value.from_u64(files_kept))
+    result.push("projectAssets", std.json.Value.from_u64(existing + files_kept))
+    if report is .Object { keys, values } {
+        for i in 0..keys.len() { result.push(keys[i], values[i]) }
+    }
+    result.push("next", .Str { value: "test it: probe {session, test:{from, to, step, velocities}, chain:[device]}; put device on a track with edit" })
+    .Ok(result.finish())
+}

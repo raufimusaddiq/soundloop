@@ -1,0 +1,170 @@
+namespace samplemap
+
+pub struct Take {
+    pub file: str
+    pub tags: Tags
+    pub group: str
+    pub kind: Kind
+    pub hz: Option<f64>
+    pub periodic: bool
+    pub vibrato_cents: f64
+    pub seconds: f64
+    pub onset_s: f64
+    pub loud_db: f64
+    pub noise_dbfs: f64
+    pub snr_db: f64
+    pub clipped: u64
+    pub looped: Option<Loop>
+    pub bytes: Vec<u8>
+}
+
+priv fn mono_of(audio: wav.Audio) -> Vec<f32> {
+    let frames = audio.channels[0].len()
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    for i in 0..frames {
+        let sum = 0.0
+        for c in 0..audio.channels.len() { sum += audio.channels[c][i].to_f64() }
+        out.push((sum / audio.channels.len().to_f64()).to_f32())
+    }
+    out
+}
+
+priv fn clipped_runs(audio: wav.Audio) -> u64 {
+    let runs = 0u64
+    for c in 0..audio.channels.len() {
+        let row = 0u64
+        for i in 0..audio.channels[c].len() {
+            if std.f64.abs(audio.channels[c][i].to_f64()) >= 0.999 {
+                row += 1
+                if row == 3 { runs += 1 }
+            } else {
+                row = 0
+            }
+        }
+    }
+    runs
+}
+
+pub fn take(file: str, tags: Tags, move audio: wav.Audio) -> Result<Take, str> {
+    let rate = audio.rate
+    if audio.channels.is_empty() || audio.channels.len() > 2 { return .Err("needs one or two channels") }
+    if rate < 8000 || rate > 192000 { return .Err("sample rate $rate is not supported") }
+    let frames = audio.channels[0].len()
+    if frames < rate / 50 { return .Err("shorter than 20 ms") }
+    let last = audio.channels.len() - 1
+    let env = insttest.envelope(audio.channels[0].view_of(), audio.channels[last].view_of(), rate, 0.005)
+    let ms = env.hop
+    let top = insttest.highest(env.rms.view_of(), 0, env.rms.len())
+    if insttest.db(insttest.peak(audio.channels[0].view_of(), audio.channels[last].view_of(), 0, frames)) < -70.0 { return .Err("silent (never above -70 dBFS)") }
+    let quietest = top
+    let at = 0u64
+    let block = 30u64
+    while at + block <= env.rms.len() {
+        let sum = 0.0
+        for i in at..at + block { sum += env.rms[i] * env.rms[i] }
+        quietest = std.f64.min(quietest, std.f64.sqrt(sum / block.to_f64()))
+        at += block / 2
+    }
+    let gate = std.f64.max(top * 0.03, std.f64.min(quietest * 3.0, top * 0.2))
+    let onset_at = insttest.first_at_least(env.rms.view_of(), 0, gate) ?? 0
+    let onset = std.num.min<u64>(frames - 1, onset_at * ms)
+    let start = if onset > rate / 200 { onset - rate / 200 } else { 0 }
+    let final_at = onset_at
+    let tail_gate = std.f64.max(top * 0.001, std.f64.min(quietest * 1.5, top * 0.05))
+    for i in onset_at..env.rms.len() {
+        if env.rms[i] >= tail_gate { final_at = i }
+    }
+    let stop = std.num.min<u64>(frames, (final_at + 1) * ms + rate / 50)
+    let slow = insttest.envelope(audio.channels[0].view_of(), audio.channels[last].view_of(), rate, 0.25)
+    let slow_top = insttest.highest(slow.rms.view_of(), 0, slow.rms.len())
+    let near_end = onset_at
+    let faint_end = onset_at
+    for i in onset_at..slow.rms.len() {
+        if slow.rms[i] >= slow_top * 0.5 { near_end = i }
+        if slow.rms[i] >= slow_top * 0.032 { faint_end = i }
+    }
+    let holds = near_end - onset_at > 1200 && (near_end - onset_at) * 100 >= (faint_end - onset_at) * 55
+    let kind = tags.kind ?? (if holds { Kind.Sustain } else { Kind.Struck })
+    let mono = mono_of(audio)
+    let lead = if kind == .Sustain { rate / 5 } else { rate / 33 }
+    let from = std.num.min<u64>(onset + lead, stop)
+    if stop - from < rate / 10 { from = onset }
+    let until = std.num.min<u64>(stop, from + (if kind == .Sustain { rate * 3 / 2 } else { rate }))
+    let named: Option<f64> = match tags.note {
+        .Some(n) => .Some(insttest.midi_hz(n.to_f64())),
+        .None => .None,
+    }
+    let hz: Option<f64> = .None
+    let periodic = false
+    let vibrato = 0.0
+    if insttest.detect(mono[from..until], rate, named) is .Some(p) {
+        if p.unsteadiness <= insttest.PERIODIC && !(kind == .Struck && named.is_none() && !insttest.explains_strong_peak(mono[from..until], rate, p)) && !(kind != .Sustain && insttest.struck_without_fundamental(mono[from..until], rate, p)) {
+            hz = .Some(p.hz)
+            periodic = true
+            vibrato = p.vibrato_cents
+        }
+    }
+    if !periodic && insttest.spectrum(mono[from..until], mono[from..until], rate) is .Some(s) {
+        let near: Option<f64> = match named {
+            .Some(n) => .Some(n),
+            .None => insttest.principal_hz(s, 30.0, 2000.0),
+        }
+        if near is .Some(n) { hz = insttest.strongest_hz(s, n * 0.95, n * 1.05) }
+    }
+    let loud = 0.0
+    if kind == .Sustain {
+        let low = std.num.min<u64>(onset + rate * 3 / 20, stop - 1)
+        loud = insttest.rms(audio.channels[0].view_of(), audio.channels[last].view_of(), low, std.num.min<u64>(stop, onset + rate * 2))
+    } else {
+        let step = rate / 100
+        let width = rate / 20
+        let at = onset
+        while at < stop && at < onset + rate {
+            loud = std.f64.max(loud, insttest.rms(audio.channels[0].view_of(), audio.channels[last].view_of(), at, std.num.min<u64>(stop, at + width)))
+            at += step
+        }
+    }
+    let clipped = clipped_runs(audio)
+    let longest = if kind == .Sustain { rate * 8 } else if kind == .Short { rate * 5 } else { rate * 12 }
+    let end = std.num.min<u64>(stop, start + longest)
+    let cut: Vec<Vec<f32>> = []
+    for c in 0..audio.channels.len() {
+        let out: Vec<f32> = Vec.with_capacity<f32>(end - start)
+        for i in start..end { out.push(audio.channels[c][i]) }
+        cut.push(out)
+    }
+    let length = end - start
+    let fade_in = std.num.min<u64>(rate / 500, length)
+    for c in 0..cut.len() {
+        for i in 0..fade_in { cut[c][i] = (cut[c][i].to_f64() * i.to_f64() / fade_in.to_f64()).to_f32() }
+    }
+    let looped: Option<Loop> = .None
+    if kind == .Sustain {
+        let body = insttest.quantile(slow.rms[onset_at..std.num.max<u64>(onset_at + 1, faint_end)], 0.75) * 0.71
+        let settled = insttest.first_at_least(slow.rms.view_of(), onset_at, body) ?? onset_at
+        let body_at = settled
+        for i in settled..slow.rms.len() {
+            if slow.rms[i] >= body { body_at = i }
+        }
+        let body_end = std.num.min<u64>(end, body_at * ms)
+        let plateau = std.num.max<u64>(onset, settled * ms)
+        if body_end > start && plateau >= start { looped = make_loop(mut cut, rate, plateau - start, body_end - start) }
+    }
+    if looped.is_none() {
+        let fade = std.num.min<u64>(rate * 3 / 100, length)
+        for c in 0..cut.len() {
+            for i in 0..fade {
+                let at = cut[c].len() - fade + i
+                cut[c][at] = (cut[c][at].to_f64() * (fade - i - 1).to_f64() / fade.to_f64()).to_f32()
+            }
+        }
+    }
+    let bytes = wav.encode(wav.Audio { rate, channels: cut }, "pcm24")?
+    let noise = insttest.db(quietest)
+    .Ok(Take {
+        file: file.clone(), tags: tags, group: group_of(file, tags), kind, hz, periodic, vibrato_cents: vibrato,
+        seconds: length.to_f64() / rate.to_f64(), onset_s: onset.to_f64() / rate.to_f64(),
+        loud_db: insttest.db(loud), noise_dbfs: noise, snr_db: insttest.db(loud) - noise,
+        clipped, looped, bytes,
+    })
+}

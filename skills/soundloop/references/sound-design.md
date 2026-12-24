@@ -188,3 +188,11 @@ and keep the mix headroom intact.
 - Instrument: `source` (DSL or `patch:name`), `chain` (stock device, or `stock.multisampler` with `asset`) or `track`.
 - Short notes: `"seconds":0.1`. Struck sounds: `"tail":3`.
 - Findings are measurements with a threshold and what to check, not grades. Do not tune all players of a section alike to clear them.
+
+## From recordings to an instrument
+
+```sh
+soundloop import-instrument SESSION path/to/sustains path/to/short --pattern "{*}_{note}_{layer}"
+```
+
+The pattern is optional; common names are recognised. Read `gaps`, `problems` and `leftOut`, then test the returned device as above.

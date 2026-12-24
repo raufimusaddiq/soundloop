@@ -284,3 +284,47 @@ test "native-sessions-create-edit-script-refuse-bad-plugin-values-like-legacy" {
         assert lost == parsed("{\"code\":\"PLUGIN_CRASHED\",\"message\":\"[plugin soundloop.testgain] plugin crashed\",\"device\":\"\",\"plugin\":\"soundloop.testgain\"}")
     }
 }
+
+priv fn recording(hz: f64, seconds: f64) -> Vec<u8> {
+    let frames = std.f64.floor(seconds * 48000.0).to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    for i in 0..frames {
+        let t = i.to_f64() / 48000.0
+        let level = std.f64.min(1.0, t / 0.02) * std.f64.min(1.0, (seconds - t) / 0.1)
+        out.push((std.f64.sin(2.0 * std.f64.PI * hz * t) * level * 0.2).to_f32())
+    }
+    let channels: Vec<Vec<f32>> = []
+    channels.push(out)
+    match wav.encode(wav.Audio { rate: 48000, channels }, "pcm24") {
+        .Ok(bytes) => bytes,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+test "native-sessions-import-instrument-from-a-folder-in-one-revision" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, plugrun.Unavailable } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.path.join(home, "vib")
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write(std.path.join(folder, "t_C4.wav"), recording(261.63, 2.0))?
+        std.sys.Fs.write(std.path.join(folder, "t_G4.wav"), recording(392.0, 2.0))?
+        std.sys.write_text(std.path.join(folder, "notes.txt"), "x")?
+        std.sys.write_text(std.path.join(folder, "bad_D4.wav"), "not audio")?
+        let initial = success(call(home, "create", std.json.object().finish()))
+        let session = field(initial, "session")
+        let args = std.json.Value.parse("{\"session\":\"$session\",\"folders\":[${std.json.encode(folder)}]}")?
+        let result = success(call(home, "import-instrument", args))
+        assert result.get("recordingsRead")?.as_u64() == .Some(3)
+        assert result.get("recordingsUsed")?.as_u64() == .Some(2)
+        assert result.get("assetsAdded")?.as_u64() == .Some(3)
+        assert result.get("leftOut")?.encode().contains("vib/bad_D4.wav")
+        assert field(result, "revision") == must(store.head(home, session))
+        assert std.sys.Fs.read(std.path.join(folder, "t_C4.wav"))?.len() == recording(261.63, 2.0).len()
+        let score = must(store.read(home, session, field(result, "revision")))
+        assert score.get("assets")?.len() == 3
+        let wrong = std.json.Value.parse("{\"session\":\"$session\",\"folders\":[${std.json.encode(home)}]}")?
+        assert call(home, "import-instrument", wrong).is_err()
+    }
+}
