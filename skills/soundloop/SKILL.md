@@ -94,10 +94,22 @@ and asset IDs — no shell, no plugin loading.
 ## Design-first instrument choice
 
 Design sound before writing parts. Start from the brief, `capabilities`,
-`guide design` and `guide instruments`. Every project authors or adapts at
-least one brief-specific `dsl` voice for its signature sound (usually the
-hook, low end or drums) and probes it across register and velocity before
-arranging. Copyable starter (trim to the brief; `dsl` compile-checks it,
+`guide design` and `guide instruments`.
+
+For realistic acoustic instruments, prefer recordings when the user allows
+external material: check the licence and ask before large downloads. Use `dsl`
+(PsychoScript) for synths, textures, effects and special colours, or when no
+recordings are allowed. Offer the user the choice; `guide acoustic` has the
+details.
+
+Every project has at least one brief-specific signature sound (usually the
+hook, low end or drums): an authored or adapted `dsl` voice, or a chosen and
+shaped recorded instrument. Probe it across register and velocity before
+arranging. For measured behaviour with tested examples use `guide resonance`
+(waveguide, svf), `guide envelopes` (adsr, legato, note endings),
+`guide budget` (operations, polyphony), `guide acoustic` (winds, noise) and
+`guide sections`; [DSP primitives](../../docs/dsp.md) has the full tables.
+Copyable `dsl` starter (trim to the brief; `dsl` compile-checks it,
 `lab` lists modeling primitives, return `[left,right]` from `voice` for
 stereo):
 
@@ -153,9 +165,9 @@ Use `sfz.import` with project hashes or generated names over MCP.
 Every deliverable is finished studio work, not a demo. All five pillars must be
 addressed before `deliver`:
 
-1. **Sound design:** intentional, layered, brief-specific timbre. Author or
-   adapt crafted synthesis with expressive articulation, velocity/register
-   response and texture; no generic raw defaults or untouched presets as a
+1. **Sound design:** intentional, layered, brief-specific timbre. Use
+   crafted synthesis or well-chosen recordings with expressive articulation,
+   velocity/register response and texture; no generic raw defaults or untouched presets as a
    signature sound.
 2. **Effects:** purposeful, gain-staged, musically timed FX chains. Saturation,
    modulation, EQ shaping and dynamics serve the arrangement, with no mud,
@@ -175,9 +187,9 @@ addressed before `deliver`:
 
 1. Inspect before editing: head revision, inventory, previous renders.
    State the intended foreground, contrasts, space and constraints in the
-   brief, and read `guide design` for the design playbook. Author or adapt a
-   brief-specific `dsl` voice and test featured sounds across register and
-   velocity with `probe` before arranging. Listen for or measure differences between attack,
+   brief, and read `guide design` for the design playbook. Choose
+   recordings or `dsl` for each sound with the user, and test featured sounds
+   across register and velocity with `probe` before arranging. Listen for or measure differences between attack,
    sustain and release. Choose a change to test rather than a target score.
 2. One decision per change set: stage all edits against the same base,
    commit once. Stale or failed edits leave the project untouched.

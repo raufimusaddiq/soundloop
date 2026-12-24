@@ -23,3 +23,23 @@ if [[ -n $remaining ]]; then
   printf 'Remove these temporary planning notes:\n%s\n' "$remaining" >&2
   exit 1
 fi
+
+guide=blood/catalog/data_guide.blood
+shown=0
+while IFS= read -r example; do
+  shown=$((shown + 1))
+  if ! grep -qF -- "\"source\": \"$example\"" "$guide"; then
+    printf 'An example in docs/dsp.md differs from the one in %s: %.60s\n' "$guide" "$example" >&2
+    exit 1
+  fi
+done < <(awk '
+  /^<!-- guide example: / { wanted = 1; next }
+  wanted && /^```js$/ { inside = 1; wanted = 0; text = ""; next }
+  inside && /^```$/ { print text; inside = 0; next }
+  inside { gsub(/"/, "\\\""); text = text $0 "\\n" }
+' docs/dsp.md)
+listed=$(grep -c '^ *"source": ' "$guide")
+if [[ $shown -ne $listed ]]; then
+  printf 'docs/dsp.md shows %s guide examples, %s has %s\n' "$shown" "$guide" "$listed" >&2
+  exit 1
+fi

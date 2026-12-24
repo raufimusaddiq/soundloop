@@ -1,0 +1,63 @@
+namespace dspcheck_tests
+
+priv struct CostCase {
+    key: str,
+    code: str,
+}
+
+priv fn cost_page(topic: str) -> std.json.Value {
+    let args: std.json.Value = try { std.json.Value.parse("{\"topic\":\"${topic}\"}")? } catch { std.json.Bad { .. } => .Null }
+    match catalog.query("guide", args) {
+        .Ok(page) => page,
+        .Err(_) => .Null,
+    }
+}
+
+priv fn ops_of(source: str) -> u64 needs { std.test.Asserts } {
+    jint(jget(jget(run_desc(source), "work"), "perFrameOps"))
+}
+
+test "native-guide-operation-costs-match-the-checker" {
+    let page = cost_page("budget")
+    let costs = jget(page, "costs")
+    let cases = [
+        CostCase { key: "adsr", code: "adsr(v, 1, 1, 1, 1)" },
+        CostCase { key: "readDelay, writeDelay, saw, square, tri", code: "readDelay(d.l, 1)" },
+        CostCase { key: "readDelay, writeDelay, saw, square, tri", code: "saw(1, 1)" },
+        CostCase { key: "Math.sin, Math.exp, fract", code: "Math.sin(1)" },
+        CostCase { key: "tune", code: "tune(1, 1)" },
+        CostCase { key: "panL, panR", code: "panL(1)" },
+        CostCase { key: "s.bank[i]", code: "s.bank[1]" },
+        CostCase { key: "dcBlock", code: "dcBlock(1, 1, 1, 1, 1)" },
+        CostCase { key: "slew", code: "slew(1, 1, 1, 1, 1)" },
+        CostCase { key: "reflect", code: "reflect(d.l, 1, 1)" },
+        CostCase { key: "expAdsr", code: "expAdsr(v, 1, 1, 1, 1)" },
+        CostCase { key: "pinkNoise", code: "pinkNoise()" },
+        CostCase { key: "svf", code: "svf(d.l, 1, 1, 1, 1)" },
+        CostCase { key: "ladder", code: "ladder(d.l, 1, 1, 1, 1)" },
+        CostCase { key: "resonate", code: "resonate(d.l, 1, 1, 1)" },
+        CostCase { key: "waveguide", code: "waveguide(d.l, 1, 1, 1, 1)" },
+        CostCase { key: "readTable", code: "readTable(t.w, 1)" },
+        CostCase { key: "readTable2D", code: "readTable2D(t.w, 1, 1)" },
+        CostCase { key: "coupledBody", code: "coupledBody(d.l, 1, 1, 1, 1, 1, 1, 1)" },
+    ]
+    for item in cases {
+        let wave = item.code.contains("readTable")
+        let tables = if wave { "const tables = { w: \"builtin:analog_morph\" }\n" } else { "" }
+        let extra = if wave { ", t" } else { "" }
+        let source = "const polyphony = 1\nconst state = { bank: [0, 0] }\nconst delays = { l: 2000 }\n${tables}function voice(v, p, s, d${extra}) { return ${item.code} }"
+        std.test.assert_eq(item.code, ops_of(source), jint(jget(costs, item.key)) + 60)
+    }
+}
+
+test "native-guide-examples-cost-what-the-budget-says" {
+    let topics = ["resonance", "envelopes", "acoustic", "sections"]
+    let bodies: Vec<u64> = [225, 137, 1230, 2448]
+    for i in 0..topics.len() {
+        let topic = topics[i]
+        let page = cost_page(topic)
+        let source = jtxt(jget(jlist_at(jget(page, "examples"), 0), "source"))
+        let voices = jint(jget(run_desc(source), "polyphony"))
+        std.test.assert_eq("${topic} operations", ops_of(source), voices * (bodies[i] + 50) + 8)
+    }
+}

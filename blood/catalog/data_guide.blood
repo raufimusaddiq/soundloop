@@ -4,7 +4,7 @@ priv const GUIDE_TOPICS_JSON: str = r####"{
   "instruments": {
     "question": "Which sounds are available here, including synths, percussion, SFZ samples, effects and plugins?",
     "actions": [
-      "Start with capabilities. Search by sound or role (bass, drums, pad, guitar, delay), add session for project assets, and design at least one brief-specific dsl voice for the signature sound (hook, low end or drums) before arranging. Example dsl probe first (inline source; add stereo return [left,right] from voice if needed): {\"session\":\"ID\",\"source\":\"const params = {\\n  cutoff: { default: 1200, min: 80, max: 12000, unit: \\\"Hz\\\" },\\n  drive:  { default: 0.6,  min: 0,  max: 4,     unit: \\\"x\\\" },\\n}\\nconst state = { phase: 0 }\\nconst delays = { flt: 8 }\\nfunction voice(v, p, s, d) {\\n  s.phase = fract(s.phase + v.freq / v.sr)\\n  const x = saw(s.phase, v.freq / v.sr)\\n  const y = svf(d.flt, x, p.cutoff, 0.35, 0)\\n  return Math.tanh(y * (1 + p.drive * 3)) * adsr(v, 0.005, 0.15, 0.6, 0.25) * v.vel\\n}\",\"textOnly\":true}. Test the intended pitches and velocities.",
+      "Start with capabilities. Search by sound or role (bass, drums, pad, guitar, delay), add session for project assets. For realistic acoustic instruments prefer recordings if external material is allowed, and offer the user the choice (guide acoustic). For synths, textures and special colours design a brief-specific dsl voice before arranging. Example dsl probe first (inline source; add stereo return [left,right] from voice if needed): {\"session\":\"ID\",\"source\":\"const params = {\\n  cutoff: { default: 1200, min: 80, max: 12000, unit: \\\"Hz\\\" },\\n  drive:  { default: 0.6,  min: 0,  max: 4,     unit: \\\"x\\\" },\\n}\\nconst state = { phase: 0 }\\nconst delays = { flt: 8 }\\nfunction voice(v, p, s, d) {\\n  s.phase = fract(s.phase + v.freq / v.sr)\\n  const x = saw(s.phase, v.freq / v.sr)\\n  const y = svf(d.flt, x, p.cutoff, 0.35, 0)\\n  return Math.tanh(y * (1 + p.drive * 3)) * adsr(v, 0.005, 0.15, 0.6, 0.25) * v.vel\\n}\",\"textOnly\":true}. Test the intended pitches and velocities.",
       "Example stock.multisampler probe second for a generated SFZ preset or inline gen/ SFZ: {\"session\":\"ID\",\"chain\":[{\"id\":\"test\",\"type\":\"stock.multisampler\",\"preset\":\"stock.keys\",\"params\":{}}],\"textOnly\":true}. Stock SFZ presets and inline gen/ SFZ use procedurally generated samples, not recordings; use them only as references or placeholders when the brief asks or a sound is not needed.",
       "Read built-in patches with patches/patch as technique references, then adapt their character into your own dsl voice rather than choosing a default. Use stock FX (stock.eq, stock.compressor, stock.saturation, stock.reverb, stock.delay) for mix and master; dsl compile-checks source, lab lists modeling primitives and generate makes original one-shots, wavetables and impulses.",
       "For authorized samples, import a local SFZ with its WAV/FLAC files or use a verified instrument-pack lock. Local SF2/SF3 conversion selects a bank and program; inspect warnings.",
@@ -30,8 +30,8 @@ priv const GUIDE_TOPICS_JSON: str = r####"{
   "design": {
     "question": "What makes this track's signature sound specific to the brief?",
     "actions": [
-      "Read the design playbook in skills/soundloop/references/taste-and-sound-identity.md, then write the brief's character and one role-specific sound sentence per part.",
-      "Author or adapt at least one brief-specific dsl voice for the signature sound (usually the hook, low end or drums); start from the starter in README.md or references/sound-design.md and probe it across pitch and velocity with guide instruments.",
+      "Read the design playbook in skills/soundloop/references/taste-and-sound-identity.md if you have the files, then write the brief's character and one role-specific sound sentence per part.",
+      "Choose the source of each sound. Realistic acoustic instruments: prefer recordings when allowed, after checking the licence and asking before large downloads; guide acoustic has the details. Synths, textures, effects and special colours, or no recordings allowed: author or adapt a brief-specific dsl voice. Offer the user the choice. Start from the probe example in guide instruments and test across pitch and velocity.",
       "Use built-in patches as reading references for synthesis technique, not defaults to drop in. Generated SFZ presets on stock.multisampler are references or placeholders only when the brief asks or a sound is not needed. Use stock FX for mix and master.",
       "Check timbre, palette and critique; compare with contribution and preserve a deliberate A/B when two options fit.",
       "Quality bar: intentional, layered, brief-specific timbre with crafted synthesis, expressive articulation and texture — no untouched default presets. Shape tone and dynamics with purposeful, gain-staged, musically timed FX chains free of mud, clicks and aliasing."
@@ -118,6 +118,7 @@ priv const GUIDE_TOPICS_JSON: str = r####"{
     "question": "Does the instrument keep its identity across its intended range?",
     "actions": [
       "Separate excitation, resonance and radiation. With probe, compare isolated notes at different pitches and velocities. Leave gaps for release.",
+      "Measured behaviour with tested examples: guide resonance (waveguide, svf), guide envelopes (adsr, legato, endings), guide budget (operations, polyphony), guide acoustic (recordings or synthesis, winds, noise) and guide sections (several players).",
       "For stereo DSP return [left,right] from voice. For wavetable synthesis declare tables and use readTable or readTable2D. For authorized sample material, stock.multisampler supports SFZ and locked packs.",
       "Test coupledBody with coupling zero and then enabled. Compare source and body decay. Vary drive separately to hear or measure material-dependent pitch shifts.",
       "Compare fundamental and upper partial energy early and late. A peak moving with pitch suggests a harmonic; a fixed peak suggests a body mode. Confirm with an impulse before changing damping.",
@@ -320,6 +321,161 @@ priv const GUIDE_TOPICS_JSON: str = r####"{
       "contribution",
       "compare",
       "rules"
+    ]
+  },
+  "acoustic": {
+    "question": "Should a real instrument be a recording or PsychoScript, and how do I build one that is believable?",
+    "actions": [
+      "Choose the source first and offer the choice to the user. For realistic acoustic instruments prefer recordings when external material is allowed: in a listening comparison of one orchestral score made both ways, the recordings were preferred. Check the licence, ask before a large download, then import the SFZ with its WAV or FLAC files and probe it.",
+      "Use PsychoScript for synths, textures, effects and special colours, or when recordings are not allowed. Never ship an untouched default preset either way.",
+      "Winds and brass in PsychoScript: add 24 to 40 harmonics, multiply them by formants that stay at fixed Hz for every pitch, and let the treble roll-off open with dynamics. The formant_wind example does this for 1230 operations per voice.",
+      "Breath, bow and cymbal noise is easily heard as hiss in solo passages. Probe twice, once with the tone at 0 and once with the noise at 0, and compare levels.rmsDbfs. Noise 30 dB below the tone was heard as hiss on a flute; 41 dB below was not a problem in the measurements. Start 40 to 50 dB below, louder only in the first 30 ms.",
+      "Do not rely on diagnose.noiseFloor for this: it read -107 dBFS on the flute with audible breath, because it looks at the quietest part of the spectrum."
+    ],
+    "evidence": "Compare harmonics in probe at three pitches and two velocities: the formant peak should stay at the same Hz, and louder notes should be brighter. Realism needs a listener.",
+    "tools": [
+      "capabilities",
+      "sfz.import",
+      "samples",
+      "dsl",
+      "probe",
+      "compare"
+    ],
+    "examples": [
+      {
+        "name": "formant_wind",
+        "use": "Reed-like wind with one fixed formant. Set tone or breath to 0 to measure the other.",
+        "source": "const params = {\n  tone: { default: 1, min: 0, max: 1 },\n  breath: { default: 0.03, min: 0, max: 0.3 },\n  formantHz: { default: 1100, min: 200, max: 4000, unit: \"Hz\" },\n  formantDb: { default: 9, min: 0, max: 20, unit: \"dB\" },\n  softHz: { default: 500, min: 100, max: 4000, unit: \"Hz\" },\n  loudHz: { default: 2200, min: 100, max: 9000, unit: \"Hz\" },\n  slopeDb: { default: 14, min: 3, max: 40, unit: \"dB\" },\n}\nconst polyphony = 6\nconst state = {\n  phase: 0, i: 0, level: 0,\n  a: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],\n}\nconst delays = { air: 4 }\nfunction partialDb(hz, corner, slopeDb, formantHz, formantDb) {\n  const q = hz / corner\n  const u = Math.log(hz / formantHz) / 0.35\n  return formantDb * Math.exp(-u * u) - slopeDb * 0.7213 * Math.log(1 + q * q)\n}\nfunction voice(v, p, s, d) {\n  const env = adsr(v, 0.06, 0.08, 0.94, 0.12)\n  const dyn = clamp(v.expr * (0.2 + 0.8 * v.vel), 0, 1)\n  s.level += (dyn * env - s.level) * 25 / v.sr\n  const corner = p.softHz * Math.pow(p.loudHz / p.softHz, s.level)\n  const hz = v.freq * (s.i + 1)\n  const db = partialDb(hz, corner, p.slopeDb, p.formantHz, p.formantDb)\n  const gain = hz < 0.45 * v.sr ? Math.exp(0.11513 * db) : 0\n  s.a[s.i] += (gain - s.a[s.i]) * 0.1\n  s.i = s.i < 23 ? s.i + 1 : 0\n  s.phase = fract(s.phase + v.freq / v.sr)\n  const c = 2 * Math.cos(6.2831853 * s.phase)\n  let before = 0\n  let now = Math.sin(6.2831853 * s.phase)\n  let sum = 0\n  for (let k = 0; k < 24; k++) {\n    sum += s.a[k] * now\n    const next = c * now - before\n    before = now\n    now = next\n  }\n  const air = svf(d.air, whiteNoise(), 2500, 0.3, 2)\n  const loud = Math.exp(0.11513 * 26 * (dyn - 1))\n  return 0.12 * (p.tone * sum + p.breath * air) * env * loud\n}\n"
+      }
+    ]
+  },
+  "resonance": {
+    "question": "How do I tune and damp a waveguide or filter without guessing?",
+    "actions": [
+      "waveguide needs no pitch correction. Pass v.freq as hz. The measured error was 0.01 cents or less from C1 to C6 and at most 0.09 cents at C7, with damping 0, 0.3 and 1.",
+      "feedback sets the ring time: 0.001^(1/(hz*T60)) divided by the loss per trip, as ringGain does in the example. damping removes treble without moving the pitch. Lower it as pitch rises (40/hz works), or high notes die at once: at C7 and feedback 0.9995, T60 was 1.17 s with damping 0 and 0.15 s with damping 1.",
+      "Highest notes cannot ring long: at feedback 0.99999 and damping 0, T60 was 1.5 to 6 s from C6 to E6 and 0.5 to 1.9 s from F6 to C7. resonate gives the exact T60 at any pitch.",
+      "Negative feedback sounds one octave lower with odd harmonics only; pass 2*hz to correct it. A low-pass inside your own readDelay loop does lower the pitch: with s.lp += c*(x - s.lp), read (1-c)/c samples earlier.",
+      "Excite with noise minus the previous noise value. A plain burst leaves an offset that no damping removes.",
+      "svf band-pass is not normalised: gain at hz is 1/(2*(1-res)). Multiply by 2*(1-res) for 0 dB. The table lists every mode."
+    ],
+    "svf": {
+      "columns": [
+        "res",
+        "gain at hz in dB (low, high and band-pass)",
+        "-3 dB width of band-pass and notch, times hz",
+        "low-pass one octave above hz, dB"
+      ],
+      "rows": [
+        [0, -6, 2, -14],
+        [0.3, -2.9, 1.4, -12.3],
+        [0.5, 0, 1, -11.2],
+        [0.6, 1.9, 0.8, -10.7],
+        [0.7, 4.4, 0.6, -10.3],
+        [0.8, 8, 0.4, -9.9],
+        [0.9, 14, 0.2, -9.7],
+        [0.95, 20, 0.1, -9.7],
+        [0.98, 28, 0.04, -9.6]
+      ],
+      "note": "Low-pass and high-pass are 0 dB in their pass band and fall 12 dB per octave. The notch removes hz. At res 1 the filter rings for ever. Measured at 1 kHz; at 8 kHz the band is about 20% narrower."
+    },
+    "evidence": "Probe single notes across the range. Compare the fundamental with the written pitch and early with late level.",
+    "tools": [
+      "lab",
+      "dsl",
+      "probe"
+    ],
+    "examples": [
+      {
+        "name": "plucked_string",
+        "use": "Plucked string, in tune from C1 to C7, with a chosen ring time.",
+        "source": "const polyphony = 8\nconst state = { last: 0 }\nconst delays = { str: 1500 }\nfunction ringGain(hz, ringS, damping, sr) {\n  const c = 1 - Math.cos(2 * Math.PI * hz / sr)\n  const a = fract(sr / hz)\n  const loss = (1 - 0.5 * damping * c) * Math.sqrt(1 - 2 * a * (1 - a) * c)\n  return clamp(Math.pow(0.001, 1 / (hz * ringS)) / loss, 0, 0.99999)\n}\nfunction voice(v, p, s, d) {\n  const ringS = 5 * Math.pow(v.freq / 32.7, -0.3)\n  const damping = clamp(40 / v.freq, 0, 1)\n  const burst = v.age * v.freq < 1 ? whiteNoise() : 0\n  const hit = burst - s.last\n  s.last = burst\n  const y = waveguide(d.str, hit, v.freq, ringGain(v.freq, ringS, damping, v.sr), damping)\n  return 0.15 * y * v.vel * adsr(v, 0.001, 0.001, 1, 0.3)\n}\n"
+      }
+    ]
+  },
+  "envelopes": {
+    "question": "What do adsr, legato and note endings really do?",
+    "actions": [
+      "adsr is straight lines: 10-90% attack is 0.8*a, and the release is down 6 dB at 0.5*r and 20 dB at 0.9*r. expAdsr is curved: 10-90% attack is 0.51*a, and the release is down 6 dB at 0.17*r, 20 dB at 0.54*r and 40 dB at 0.89*r.",
+      "Release starts from the level reached. A 50 ms note with a 100 ms attack peaks at 0.50 with adsr and 0.88 with expAdsr.",
+      "The last adsr or expAdsr call that runs also decides how long the voice lives: r seconds after note-off, then it is cut. Without either call it lives 2 s. Call the one with the longest release last.",
+      "v.legato is 1 on a slurred note. It is still a new voice: phase, filters and state start fresh while the previous note plays its release. Leave out the attack noise and make the attack as long as the release. Between touching notes the square root of adsr typically kept the level within 0.5 dB (2.5 dB at worst, on semitones and low notes); a plain adsr dipped 3 dB. If the notes overlap by about half the release, plain adsr is the smoother one. Slide pitch with bendCents on the note.",
+      "bounce stops at the last note-off of a dsl instrument unless an effect adds a tail, so the final release is cut off. Set untilFrame to (end of last note + release in seconds) * 48000. stock.multisampler gets 1.5 s automatically."
+    ],
+    "evidence": "plan shows scoreEndFrame and tailFrames. Check that the end of the file is silent and that joined notes show no gap or jump.",
+    "tools": [
+      "dsl",
+      "plan",
+      "bounce",
+      "sheet",
+      "transients"
+    ],
+    "examples": [
+      {
+        "name": "legato_line",
+        "use": "Mark slurred notes legato:true and let them touch.",
+        "source": "const params = {\n  releaseS: { default: 0.09, min: 0.03, max: 0.5, unit: \"s\" },\n}\nconst polyphony = 4\nconst state = { phase: 0 }\nconst delays = { lp: 4 }\nfunction voice(v, p, s, d) {\n  const attackS = v.legato ? p.releaseS : 0.04\n  const env = Math.sqrt(adsr(v, attackS, 0.05, 0.95, p.releaseS))\n  const chiff = v.legato ? 0 : 0.1 * whiteNoise() * Math.exp(-v.age / 0.02)\n  const dt = v.freq / v.sr\n  s.phase = fract(s.phase + dt)\n  const tone = svf(d.lp, saw(s.phase, dt) + chiff, 1500 + 1500 * v.vel, 0.2, 0)\n  return 0.25 * tone * env * v.vel * v.expr\n}\n"
+      }
+    ]
+  },
+  "budget": {
+    "question": "Will this patch fit the 50000 operations limit, and how much polyphony does it need?",
+    "actions": [
+      "Total = polyphony * (cost of one voice + 50) + 8. It must stay at or below 50000, so one voice may cost about 6200 at polyphony 8, 3000 at 16 and 1500 at 32. dsl reports work.perFrameOps and usage without rendering.",
+      "A loop costs its body times its count, a helper costs its body at every call, and both sides of an if count. Players multiply with voices: 8 saw players with tuning and vibrato cost 2448 per voice, 19992 at polyphony 8.",
+      "Cheaper harmonics: one sine and one cosine, then next = 2*cos*now - before. 16 harmonics cost 637 this way and 1397 with a Math.sin each.",
+      "Helpers take at most 8 arguments and cannot use p, s, v or d. Split the helper or compute values in voice first.",
+      "Too little polyphony cuts the oldest note with a click, even when it is only in its release. Use notes held at once + notes still ringing: chord size * 2 when chords follow each other within the release, or notes per second * release seconds + 1. Four-note chords with a 0.3 s release clicked at polyphony 4 to 7 and were clean at 8. Eight notes per second with a 1 s release needed 9."
+    ],
+    "costs": {
+      "number, name, v.x, s.x, each operator": 1,
+      "adsr": 6,
+      "readDelay, writeDelay, saw, square, tri": 3,
+      "Math.sin, Math.exp, fract": 2,
+      "tune": 12,
+      "panL, panR": 16,
+      "s.bank[i]": 17,
+      "dcBlock": 36,
+      "slew": 38,
+      "reflect": 40,
+      "expAdsr": 46,
+      "pinkNoise": 49,
+      "svf": 70,
+      "ladder": 86,
+      "resonate": 101,
+      "waveguide": 106,
+      "readTable": 127,
+      "readTable2D": 248,
+      "coupledBody": 369
+    },
+    "evidence": "Costs include plain one-word arguments. They decide whether a patch is accepted; they are not CPU time.",
+    "tools": [
+      "dsl",
+      "probe",
+      "bounce"
+    ]
+  },
+  "sections": {
+    "question": "How do I make one track sound like several players?",
+    "actions": [
+      "Give every player its own tuning, vibrato rate, vibrato phase and seat. In the example 8 players spread over about 8 cents either way, with vibrato rates between 4.8 and 6 Hz.",
+      "A steady level is not a goal. Measured as the 5-95% range of a 30 ms level on held notes from C3 to A5: one player 0.1 dB, 8 locked players 0.1 to 0.3 dB, 8 players 3 cents apart 3 to 10 dB, 8 cents apart 7 to 10 dB. Locking tuning and vibrato to calm the meter turns a section into one player.",
+      "Independent players add as power, so keep headroom: one note of the example peaks near -9 dBFS and an 8-note chord at +3 dBFS before the fader.",
+      "For players with their own timing, use music.players on separate tracks instead of one voice with many oscillators."
+    ],
+    "evidence": "Compare with spreadCents and apart at 0. A range below 1 dB on a held note means the players are locked. The range shows independence, not beauty.",
+    "tools": [
+      "dsl",
+      "probe",
+      "layers",
+      "contribution"
+    ],
+    "examples": [
+      {
+        "name": "string_section",
+        "use": "Eight bowed players in stereo. Set apart and spreadCents to 0 to hear one locked player.",
+        "source": "const params = {\n  spreadCents: { default: 8, min: 0, max: 30, unit: \"cents\" },\n  vibratoCents: { default: 12, min: 0, max: 50, unit: \"cents\" },\n  apart: { default: 1, min: 0, max: 1 },\n  releaseS: { default: 0.25, min: 0.05, max: 1, unit: \"s\" },\n}\nconst polyphony = 8\nconst state = {\n  first: 1,\n  ph: [0, 0, 0, 0, 0, 0, 0, 0],\n  vp: [0, 0, 0, 0, 0, 0, 0, 0],\n  cents: [0, 0, 0, 0, 0, 0, 0, 0],\n}\nconst delays = { left: 4, right: 4 }\nfunction voice(v, p, s, d) {\n  if (s.first) {\n    s.first = 0\n    for (let k = 0; k < 8; k++) {\n      s.ph[k] = 0.5 + 0.5 * whiteNoise()\n      s.vp[k] = p.apart * (0.5 + 0.5 * whiteNoise())\n      s.cents[k] = p.spreadCents * (2 * fract(0.31 + k * 0.618) - 1)\n    }\n  }\n  const depth = p.vibratoCents * clamp((v.age - 0.15) / 0.5, 0, 1)\n  let l = 0\n  let r = 0\n  for (let k = 0; k < 8; k++) {\n    const rate = 5.4 * (1 + p.apart * 0.24 * (fract(k * 0.382) - 0.5))\n    s.vp[k] = fract(s.vp[k] + rate / v.sr)\n    const dt = tune(v.freq, s.cents[k] + depth * Math.sin(6.2831853 * s.vp[k])) / v.sr\n    s.ph[k] = fract(s.ph[k] + dt)\n    const x = saw(s.ph[k], dt)\n    const seat = k / 7 - 0.5\n    l += x * (1 - seat)\n    r += x * (1 + seat)\n  }\n  const g = 0.09 * adsr(v, 0.12, 0.1, 0.95, p.releaseS) * v.vel * v.expr\n  return [svf(d.left, l, 2500, 0.2, 0) * g, svf(d.right, r, 2500, 0.2, 0) * g]\n}\n"
+      }
     ]
   }
 }"####

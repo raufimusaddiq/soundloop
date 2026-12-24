@@ -9,8 +9,16 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 Soundloop is now one native program written in Blood.
 
+### Added
+
+- Guide topics `acoustic`, `resonance`, `envelopes`, `budget` and `sections`:
+  measured behaviour of the DSP functions with tested example instruments. The
+  full tables are in [docs/dsp.md](docs/dsp.md).
+
 ### Changed
 
+- The guidance now prefers recordings for realistic acoustic instruments when
+  the user allows them, and `dsl` for synths, textures and special colours.
 - The CLI, MCP server, renderer, analysis, CLAP and VST3 hosts are native. The
   release archive needs no Bun, Node or Rust.
 - The first native release is **Linux x86-64 only**. **Windows and macOS users

@@ -1,0 +1,236 @@
+namespace dspvm_tests
+
+const GUIDE_TOPICS: Vec<str> = ["acoustic", "resonance", "envelopes", "budget", "sections"]
+
+priv fn guide_page(topic: str) -> std.json.Value {
+    match catalog.query("guide", json_or_null("{\"topic\":\"${topic}\"}")) {
+        .Ok(page) => page,
+        .Err(_) => .Null,
+    }
+}
+
+priv fn guide_source(topic: str, name: str) -> str {
+    let examples = guide_page(topic).get("examples") ?? .Null
+    for i in 0..jlen2(examples) {
+        let row = jitem(examples, i)
+        if jtxt2(row.get("name") ?? .Null) == name { return jtxt2(row.get("source") ?? .Null) }
+    }
+    ""
+}
+
+priv fn guide_render(label: str, source: str, params: str, frames: u64, events: Vec<dspvm.Event>) -> dspvm.Audio needs { std.test.Asserts } {
+    let input: Vec<f64> = []
+    for _ in 0..frames { input.push(0.0) }
+    try {
+        let program = dspvm.compile(source)?
+        let inst = dspvm.Program.instantiate(program, json_or_null(params))?
+        dspvm.Instance.process(mut inst, input, input, events)?
+    } catch {
+        e => {
+            std.test.fail_msg("${label}: ${dspvm.Error.text(e)}")
+            assert false
+            dspvm.Audio { left: [], right: [] }
+        },
+    }
+}
+
+priv fn guide_note(source: str, params: str, pitch: f64, velocity: f64, frames: u64) -> dspvm.Audio needs { std.test.Asserts } {
+    guide_render("note ${pitch}", source, params, frames, [dspvm.Event.note(0, pitch, velocity, frames)])
+}
+
+priv fn guide_hz(pitch: f64) -> f64 {
+    440.0 * std.f64.exp((pitch - 69.0) / 12.0 * std.f64.ln(2.0))
+}
+
+priv fn to_db(ratio: f64) -> f64 {
+    20.0 * std.f64.ln(ratio) / std.f64.ln(10.0)
+}
+
+priv struct Partial {
+    level: f64,
+    phase: f64,
+}
+
+priv fn partial_at(xs: Vec<f64>, start: u64, n: u64, hz: f64) -> Partial {
+    let tau = 2.0 * std.f64.PI
+    let re = 0.0
+    let im = 0.0
+    for i in 0..n {
+        let window = 0.5 - 0.5 * std.f64.cos(tau * (i.to_f64() + 0.5) / n.to_f64())
+        let turn = tau * hz * (start + i).to_f64() / 48000.0
+        re += xs[start + i] * window * std.f64.cos(turn)
+        im -= xs[start + i] * window * std.f64.sin(turn)
+    }
+    Partial { level: 4.0 * std.f64.sqrt(re * re + im * im) / n.to_f64(), phase: std.f64.atan2(im, re) }
+}
+
+priv fn cents_off(xs: Vec<f64>, start: u64, n: u64, hop: u64, hz: f64) -> f64 {
+    let turn = partial_at(xs, start + hop, n, hz).phase - partial_at(xs, start, n, hz).phase
+    if turn > std.f64.PI { turn -= 2.0 * std.f64.PI }
+    if turn < -std.f64.PI { turn += 2.0 * std.f64.PI }
+    let error_hz = turn / (2.0 * std.f64.PI) * 48000.0 / hop.to_f64()
+    1200.0 * std.f64.ln(1.0 + error_hz / hz) / std.f64.ln(2.0)
+}
+
+priv fn tuning_error(xs: Vec<f64>, start: u64, hz: f64) -> f64 {
+    let coarse = cents_off(xs, start, 12000, 1200, hz)
+    if coarse.abs() > 1.0 { coarse } else { cents_off(xs, start, 12000, 12000, hz) }
+}
+
+priv fn rms_of(xs: Vec<f64>, start: u64, n: u64) -> f64 {
+    let sum = 0.0
+    for i in 0..n { sum += xs[start + i] * xs[start + i] }
+    std.f64.sqrt(sum / n.to_f64())
+}
+
+priv struct Span {
+    low: f64,
+    high: f64,
+}
+
+priv fn level_span(xs: Vec<f64>, from: u64, to: u64, window: u64) -> Span {
+    let low = 1000.0
+    let high = -1000.0
+    let at = from
+    while at + window <= to {
+        let db = to_db(rms_of(xs, at, window))
+        if db < low { low = db }
+        if db > high { high = db }
+        at += 48
+    }
+    Span { low, high }
+}
+
+test "native-guide-examples-compile-sound-and-end-in-silence" {
+    let count: u64 = 0
+    for topic in GUIDE_TOPICS {
+        let examples = guide_page(topic).get("examples") ?? .Null
+        for i in 0..jlen2(examples) {
+            let row = jitem(examples, i)
+            let name = jtxt2(row.get("name") ?? .Null)
+            let audio = guide_render(name, jtxt2(row.get("source") ?? .Null), "{}", 38400, [dspvm.Event.note(0, 60.0, 100.0, 9600)])
+            let peak = 0.0
+            for x in audio.left {
+                assert x == x
+                peak = std.f64.max(peak, x.abs())
+            }
+            std.test.assert_eq("${name} sounds below full scale", peak > 0.02 && peak < 0.9, true)
+            std.test.assert_eq("${name} is silent after its release", rms_of(audio.left, 33600, 4800) == 0.0, true)
+            count += 1
+        }
+    }
+    assert count == 4
+}
+
+test "native-guide-string-is-in-tune-and-rings-as-long-as-asked" {
+    let source = guide_source("resonance", "plucked_string")
+    for pitch in [24.0f64, 36.0, 48.0, 60.0, 72.0, 84.0, 96.0] {
+        let hz = guide_hz(pitch)
+        let left = guide_note(source, "{}", pitch, 100.0, 48000).left
+        let cents = tuning_error(left, 9600, hz)
+        if cents.abs() > 0.1 { std.test.fail_msg("pitch ${pitch} is ${cents} cents off") }
+        if pitch < 96.0 {
+            let fall = to_db(partial_at(left, 9600, 12000, hz).level / partial_at(left, 33600, 12000, hz).level)
+            let wanted = 60.0 * 0.5 / (5.0 * std.f64.exp(-0.3 * std.f64.ln(hz / 32.7)))
+            if (fall / wanted - 1.0).abs() > 0.03 { std.test.fail_msg("pitch ${pitch} fell ${fall} dB, wanted ${wanted}") }
+        }
+    }
+}
+
+test "native-guide-waveguide-stays-in-tune-at-every-damping" {
+    for damping in ["0", "0.3", "1"] {
+        let source = "const polyphony = 1\nconst state = { last: 0 }\nconst delays = { w: 1500 }\nfunction voice(v, p, s, d) {\n  const burst = v.age * v.freq < 1 ? whiteNoise() : 0\n  const hit = burst - s.last\n  s.last = burst\n  return waveguide(d.w, hit, v.freq, 0.9995, ${damping})\n}"
+        for pitch in [24.0f64, 41.0, 60.0, 77.0, 84.0] {
+            let left = guide_note(source, "{}", pitch, 100.0, 28800).left
+            let cents = tuning_error(left, 4800, guide_hz(pitch))
+            if cents.abs() > 0.05 { std.test.fail_msg("damping ${damping} pitch ${pitch} is ${cents} cents off") }
+        }
+    }
+}
+
+test "native-guide-svf-table-matches-the-filter" {
+    let rows = guide_page("resonance").get("svf")?.get("rows")?
+    assert jlen2(rows) == 9
+    for i in 0..jlen2(rows) {
+        let row = jitem(rows, i)
+        let res = jf64(row, 0)
+        for mode in 0..3 {
+            let source = "const polyphony = 1\nconst state = { i: 1 }\nconst delays = { f: 4 }\nfunction voice(v, p, s, d) {\n  const x = s.i\n  s.i = 0\n  return svf(d.f, x, 1000, ${res}, ${mode})\n}"
+            let left = guide_note(source, "{}", 60.0, 127.0, 24000).left
+            let gains: Vec<f64> = []
+            for hz in [1000.0f64, 2000.0] {
+                let re = 0.0
+                let im = 0.0
+                for k in 0..left.len() {
+                    let turn = 2.0 * std.f64.PI * hz * k.to_f64() / 48000.0
+                    re += left[k] * std.f64.cos(turn)
+                    im += left[k] * std.f64.sin(turn)
+                }
+                gains.push(to_db(std.f64.sqrt(re * re + im * im)))
+            }
+            if (gains[0] - jf64(row, 1)).abs() > 0.1 { std.test.fail_msg("res ${res} mode ${mode} gain at hz is ${gains[0]} dB") }
+            if mode == 0 && (gains[1] - jf64(row, 3)).abs() > 0.1 { std.test.fail_msg("res ${res} low-pass one octave up is ${gains[1]} dB") }
+        }
+    }
+}
+
+test "native-guide-legato-notes-join-without-gap-or-click" {
+    let source = guide_source("envelopes", "legato_line")
+    let dips = 0.0
+    let rises = 0.0
+    let moves = [1.0f64, 2.0, 4.0, 7.0, 12.0, -1.0, -3.0, -5.0, -12.0]
+    for move_by in moves {
+        let line: Vec<dspvm.Event> = [dspvm.Event.note(0, 60.0, 100.0, 24000), dspvm.Event.note_legato(24000, 60.0 + move_by, 100.0, 24000)]
+        let left = guide_render("legato", source, "{}", 48000, line).left
+        let before = to_db(rms_of(left, 14400, 7200))
+        let after = to_db(rms_of(left, 33600, 7200))
+        let join = level_span(left, 22500, 31000, 1440)
+        let dip = std.f64.min(before, after) - join.low
+        let rise = join.high - std.f64.max(before, after)
+        dips += dip
+        rises += rise
+        if dip > 3.0 || rise > 3.0 { std.test.fail_msg("move by ${move_by} dips ${dip} dB and rises ${rise} dB") }
+        let steady = 0.0
+        let jump = 0.0
+        for i in 14400..40800 {
+            let step = (left[i] - left[i - 1]).abs()
+            if i >= 23990 && i < 28800 { jump = std.f64.max(jump, step) } else { steady = std.f64.max(steady, step) }
+        }
+        if jump > steady * 1.5 { std.test.fail_msg("move by ${move_by} steps ${jump}, normal ${steady}") }
+    }
+    let count = moves.len().to_f64()
+    if dips / count > 1.2 || rises / count > 1.2 { std.test.fail_msg("joins dip ${dips / count} dB and rise ${rises / count} dB on average") }
+}
+
+test "native-guide-wind-formant-stays-put-and-louder-is-brighter" {
+    let source = guide_source("acoustic", "formant_wind")
+    for pitch in [53.0f64, 58.0, 65.0] {
+        let hz = guide_hz(pitch)
+        let brightness: Vec<f64> = []
+        for velocity in [30.0f64, 115.0] {
+            let left = guide_note(source, "{\"breath\":0}", pitch, velocity, 24000).left
+            let best: u64 = 0
+            let top = 0.0
+            for k in 1..13 {
+                let level = partial_at(left, 14400, 9600, hz * k.to_f64()).level
+                if level > top {
+                    top = level
+                    best = k
+                }
+            }
+            if velocity > 100.0 && (hz * best.to_f64() - 1100.0).abs() > hz * 0.6 {
+                std.test.fail_msg("pitch ${pitch}: strongest harmonic is ${best}")
+            }
+            brightness.push(to_db(partial_at(left, 14400, 9600, hz * 8.0).level / partial_at(left, 14400, 9600, hz).level))
+        }
+        if brightness[1] < brightness[0] + 3.0 { std.test.fail_msg("pitch ${pitch}: soft ${brightness[0]} dB, loud ${brightness[1]} dB") }
+    }
+}
+
+test "native-guide-section-players-are-independent-only-when-apart" {
+    let source = guide_source("sections", "string_section")
+    let free = level_span(guide_note(source, "{}", 69.0, 100.0, 120000).left, 24000, 120000, 1440)
+    let locked = level_span(guide_note(source, "{\"apart\":0,\"spreadCents\":0}", 69.0, 100.0, 120000).left, 24000, 120000, 1440)
+    if free.high - free.low < 3.0 { std.test.fail_msg("independent players move only ${free.high - free.low} dB") }
+    if locked.high - locked.low > 1.0 { std.test.fail_msg("locked players move ${locked.high - locked.low} dB") }
+}
