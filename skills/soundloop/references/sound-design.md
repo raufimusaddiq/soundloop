@@ -112,7 +112,8 @@ and keep the mix headroom intact.
    the automation fields).
 4. Vary one control. Render a one-shot or short range twice with `bounce`
    (same revision pair, `fromFrame`/`untilFrame` or `maxSeconds`), solo and in
-   context; level-match with `compare`.
+   context; level-match with `compare`. A single-tap bounce renders only the
+   nodes that tap depends on; use `tap:"master"` to exercise the whole graph.
 5. Accept physical units only where `device {type}` supplies them; step
    discrete controls (`auto: "step"` requires step curves). Unsupported
    LFO/envelope routing → editable `automation` lane or `UNSUPPORTED` with the

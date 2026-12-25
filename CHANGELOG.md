@@ -7,6 +7,19 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- `bounce` with a single `tap` now renders only the nodes that tap depends on
+  (its audio inputs, sends into it, active sidechain sources and choke-group
+  partners), in the original order. Latency, alignment, tail, choke and freeze
+  planning still use the full graph, and the output is bit-identical to 0.2.1.
+  Recordings used only by nodes outside that closure are checked for existence
+  and hash but not decoded. Runtime faults (non-finite audio) in nodes outside
+  the closure are not reported for that tap; structural, device and input
+  validation still covers the whole score. Telemetry and node-cache paths
+  still render the full graph; multi-tap collection renders the union of its
+  taps' closures.
+
 ## [0.2.1] - 2026-12-25
 
 ### Changed

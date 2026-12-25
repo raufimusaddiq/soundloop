@@ -21,9 +21,14 @@ exported WAV before delivery.
    both branches survive (`restore` takes the current `base`, `requestId` and
    snapshot `name`).
 2. Render the full range (`bounce`) from the pre-master tap (`tap:
-   "premaster"`); apply the master rack (`tap: "master"`). Export pre-master
-   before the master rack; nonlinear master processing is not applied per
-   stem. `bounce` returns `frames`, `durationMs`, `tailFrames` and warns when
+   "premaster"`); apply the master rack (`tap: "master"`). A single-node tap
+   renders only the nodes it depends on, with full-graph latency, tail and
+   alignment planning; its audio is bit-identical to a full render. A runtime
+   non-finite fault in a node outside that tap's dependency closure is not
+   reported for that tap; structural and device errors still refuse the
+   whole score. Export pre-master before the master rack; nonlinear master
+   processing is not applied per stem. `bounce` returns `frames`,
+   `durationMs`, `tailFrames` and warns when
    the default tail exceeds the last bar by > 5 s; cap long tails with
    `maxSeconds` or `untilFrame`. If `master` reports
    `NONDETERMINISTIC_MULTIPASS`, freeze the affected tracks first, including

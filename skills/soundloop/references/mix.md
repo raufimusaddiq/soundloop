@@ -78,7 +78,10 @@ keep sub/bass centered and verify mono compatibility and fold-down loss.
    at most 16.
 7. Re-render the affected range with `bounce` (use `fromFrame`/`untilFrame`
    or `maxSeconds` to bound it) and re-measure with `inspect`/`compare`.
-   Never reuse approximate preview audio for delivery.
+   A `bounce` with one `tap` executes only that tap's dependency closure, so
+   faults outside it are not reported for that tap; `mix` and `review` still
+   render and meter the full graph, while multi-tap collection runs the union
+   of its taps' closures. Never reuse approximate preview audio for delivery.
 
 ## One master across playback systems
 
