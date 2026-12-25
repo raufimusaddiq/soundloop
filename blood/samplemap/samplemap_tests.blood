@@ -185,3 +185,200 @@ test "native-the-same-input-gives-the-same-instrument" {
     assert first.sfz == second.sfz
     assert first.sfz.contains("lovel=0 hivel=63") && first.sfz.contains("lovel=64 hivel=127")
 }
+
+priv fn stack_tone(hz: f64, seconds: f64, amplitude: f64, cents: [f64; 6], weights: [f64; 6]) -> wav.Audio {
+    let frames = std.f64.floor(seconds * RATE.to_f64()).to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    for i in 0..frames {
+        let t = i.to_f64() / RATE.to_f64()
+        let level = std.f64.min(1.0, t / 0.02) * std.f64.min(1.0, (seconds - t) / 0.1)
+        let sum = 0.0
+        for k in 0..6 {
+            let f = hz * (k + 1).to_f64() * std.f64.pow(2.0, cents[k] / 1200.0)
+            sum += weights[k] * std.f64.sin(2.0 * std.f64.PI * f * t)
+        }
+        out.push((sum * level * amplitude).to_f32())
+    }
+    let channels: Vec<Vec<f32>> = []
+    channels.push(out)
+    wav.Audio { rate: RATE, channels }
+}
+
+priv fn steady_take(file: str, move audio: wav.Audio) -> Take needs { std.test.Asserts } {
+    match take(file, recognise(file, "Vib"), move audio) {
+        .Ok(found) => found,
+        .Err(reason) => {
+            std.test.fail_msg(reason)
+            assert false
+        },
+    }
+}
+
+priv fn drum_take(file: str, hz: f64, cents: f64, amps: [f64; 3], ring: f64, note: u64, given: bool, kind: Option<Kind>, seconds: f64) -> Take needs { std.test.Asserts } {
+    let frames = std.f64.floor(seconds * RATE.to_f64()).to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let scale = std.f64.pow(2.0, cents / 1200.0)
+    let ratios: [f64; 3] = [1.0, 1.5, 2.0]
+    for i in 0..frames {
+        let t = i.to_f64() / RATE.to_f64()
+        let level = std.f64.min(1.0, t / 0.002) * if kind is .Some(.Sustain) { std.f64.min(1.0, (seconds - t) / 0.1) } else { std.f64.pow(10.0, 0.0 - t / ring) }
+        let sum = 0.0
+        for m in 0..3 {
+            sum += amps[m] * std.f64.sin(2.0 * std.f64.PI * hz * ratios[m] * scale * t)
+        }
+        out.push((0.2 * sum * level).to_f32())
+    }
+    let channels: Vec<Vec<f32>> = []
+    channels.push(out)
+    let tags = recognise(file, "Hit")
+    tags.note = .Some(note)
+    tags.given = given
+    if kind is .Some(k) { tags.kind = .Some(k) }
+    match take(file, tags, wav.Audio { rate: RATE, channels }) {
+        .Ok(found) => found,
+        .Err(reason) => {
+            std.test.fail_msg(reason)
+            assert false
+        },
+    }
+}
+
+priv fn parsed_sfz(built: Instrument) -> sfz.Instrument needs { std.test.Asserts } {
+    match sfz.parse(built.sfz) {
+        .Ok(value) => value,
+        .Err(reason) => {
+            std.test.fail_msg(reason)
+            assert false
+        },
+    }
+}
+
+priv fn gain_db_at(inst: sfz.Instrument, midi: u64, velocity: f64) -> f64 {
+    let total = 0.0
+    for i in 0..inst.regions.len() {
+        let r = inst.regions[i]
+        if midi < r.lokey || midi > r.hikey || velocity < r.lovel.to_f64() || velocity > r.hivel.to_f64() { continue }
+        let vel_norm = velocity / 127.0
+        let vel_gain = (1.0 - r.amp_veltrack) + r.amp_veltrack * vel_norm
+        total += std.f64.pow(10.0, r.volume_db / 20.0) * vel_gain
+    }
+    20.0 * std.f64.log10(std.f64.max(total, 1.0e-12))
+}
+
+priv fn audible_db_at(inst: sfz.Instrument, midi: u64, velocity: f64, loud_soft: f64, loud_loud: f64) -> f64 {
+    let total = 0.0
+    for i in 0..inst.regions.len() {
+        let r = inst.regions[i]
+        if midi < r.lokey || midi > r.hikey || velocity < r.lovel.to_f64() || velocity > r.hivel.to_f64() { continue }
+        let loud = if r.lovel == 0 { loud_soft } else { loud_loud }
+        let vel_norm = velocity / 127.0
+        let vel_gain = (1.0 - r.amp_veltrack) + r.amp_veltrack * vel_norm
+        total += std.f64.pow(10.0, (r.volume_db + loud) / 20.0) * vel_gain
+    }
+    20.0 * std.f64.log10(std.f64.max(total, 1.0e-12))
+}
+
+test "native-dynamic-layers-have-one-level-and-a-smooth-velocity-range" {
+    let wide: Vec<Take> = []
+    wide.push(steady_take("p_C4_v1.wav", stack_tone(261.63, 2.0, 0.02, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    wide.push(steady_take("p_C4_v2.wav", stack_tone(261.63, 2.0, 0.4, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    let loud_soft = wide[0].loud_db
+    let loud_loud = wide[1].loud_db
+    let none: Vec<str> = []
+    let built = match assemble(mut wide, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(built)
+    assert inst.regions.len() == 2
+    let soft_region = if inst.regions[0].lovel == 0 { inst.regions[0] } else { inst.regions[1] }
+    let loud_region = if inst.regions[0].lovel == 0 { inst.regions[1] } else { inst.regions[0] }
+    assert std.f64.abs((soft_region.volume_db + loud_soft) - (loud_region.volume_db + loud_loud)) < 0.01
+    let previous = audible_db_at(inst, 60, 1.0, loud_soft, loud_loud)
+    for v in 2u64..=127 {
+        let here = audible_db_at(inst, 60, v.to_f64(), loud_soft, loud_loud)
+        assert here >= previous - 1.0e-6
+        assert here - previous <= 3.0
+        previous = here
+    }
+    let span = audible_db_at(inst, 60, 127.0, loud_soft, loud_loud) - audible_db_at(inst, 60, 1.0, loud_soft, loud_loud)
+    assert span >= 20.0 && span <= 30.0
+    let narrow: Vec<Take> = []
+    narrow.push(steady_take("q_E4_v1.wav", stack_tone(329.63, 2.0, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    narrow.push(steady_take("q_E4_v2.wav", stack_tone(329.63, 2.0, 0.25, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    let n1 = narrow[0].loud_db
+    let n2 = narrow[1].loud_db
+    let empty: Vec<str> = []
+    let near = match assemble(mut narrow, mut empty) { .Ok(value) => value, .Err(_) => assert false }
+    let near_inst = parsed_sfz(near)
+    let near_span = audible_db_at(near_inst, 64, 127.0, n1, n2) - audible_db_at(near_inst, 64, 1.0, n1, n2)
+    assert near_span >= 13.5 && near_span <= 14.5
+}
+
+test "native-a-key-with-one-layer-uses-it-over-all-velocities" {
+    let takes: Vec<Take> = []
+    takes.push(steady_take("s_C4_v2.wav", stack_tone(261.63, 2.0, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    takes.push(steady_take("s_E4_v1.wav", stack_tone(329.63, 2.0, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    let none: Vec<str> = []
+    let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(built)
+    assert inst.regions.len() == 2
+    for i in 0..inst.regions.len() {
+        assert inst.regions[i].lovel == 0 && inst.regions[i].hivel == 127
+    }
+}
+
+test "native-tuning-uses-agreeing-partials-and-leaves-disagreement-alone" {
+    let good: Vec<Take> = []
+    good.push(steady_take("t_C4_v1.wav", stack_tone(261.63, 2.0, 0.2, [25.0, 25.0, 25.0, 25.0, 25.0, 25.0], [1.0, 0.7, 0.5, 0.4, 0.3, 0.2])))
+    let none: Vec<str> = []
+    let built = match assemble(mut good, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(built)
+    assert std.f64.abs(inst.regions[0].tune + 25.0) < 2.0
+    assert built.report.encode().contains("cents, corrected")
+    let bad: Vec<Take> = []
+    bad.push(steady_take("u_C4_v1.wav", stack_tone(261.63, 2.0, 0.2, [0.0, 50.0, -40.0, 45.0, -35.0, 40.0], [1.0, 0.7, 0.5, 0.4, 0.3, 0.2])))
+    bad[0].tags.given = true
+    let empty: Vec<str> = []
+    let left = match assemble(mut bad, mut empty) { .Ok(value) => value, .Err(_) => assert false }
+    let left_inst = parsed_sfz(left)
+    assert std.f64.abs(left_inst.regions[0].tune) < 1.0
+    assert left.report.encode().contains("tuning left alone")
+    let calm: Vec<Take> = []
+    calm.push(steady_take("v_C4_v1.wav", stack_tone(261.63, 2.0, 0.2, [3.0, -4.0, 5.0, -2.0, 4.0, -3.0], [1.0, 0.7, 0.5, 0.4, 0.3, 0.2])))
+    let no: Vec<str> = []
+    let in_tune = match assemble(mut calm, mut no) { .Ok(value) => value, .Err(_) => assert false }
+    let in_tune_inst = parsed_sfz(in_tune)
+    assert std.f64.abs(in_tune_inst.regions[0].tune) < 5.0
+    assert !in_tune.report.encode().contains("cents, corrected")
+}
+
+test "native-drums-share-one-mode-fit-and-report-weak-or-far-notes" {
+    let hit: Vec<Take> = []
+    hit.push(drum_take("Timpani1_Hit_v1.wav", 92.5, 52.0, [1.0, 0.15, 0.08], 0.4, 42, true, .None, 2.0))
+    hit.push(drum_take("Timpani1_Hit_v2.wav", 92.5, 52.0, [1.0, 0.12, 0.06], 0.4, 42, true, .None, 2.0))
+    let none: Vec<str> = []
+    let built = match assemble(mut hit, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(built)
+    assert inst.regions.len() == 2
+    for i in 0..2 { assert std.f64.abs(inst.regions[i].tune + 52.0) < 3.0 }
+    let weak: Vec<Take> = []
+    weak.push(drum_take("Timpani2_Hit_v1.wav", 116.54, 60.0, [0.03, 1.0, 0.7], 0.4, 46, true, .None, 2.0))
+    let no: Vec<str> = []
+    let weak_built = match assemble(mut weak, mut no) { .Ok(value) => value, .Err(_) => assert false }
+    let weak_inst = parsed_sfz(weak_built)
+    assert std.f64.abs(weak_inst.regions[0].tune + 60.0) < 4.0
+    let conflict: Vec<Take> = []
+    conflict.push(drum_take("Timpani3_Hit_v1.wav", 138.59, 10.0, [1.0, 0.6, 0.4], 0.4, 49, true, .None, 2.0))
+    conflict.push(drum_take("Timpani3_Hit_v2.wav", 138.59, 80.0, [1.0, 0.6, 0.4], 0.4, 49, true, .None, 2.0))
+    let empty: Vec<str> = []
+    let conflict_built = match assemble(mut conflict, mut empty) { .Ok(value) => value, .Err(_) => assert false }
+    let conflict_inst = parsed_sfz(conflict_built)
+    for i in 0..2 { assert std.f64.abs(conflict_inst.regions[i].tune) < 1.0 }
+    assert conflict_built.report.encode().contains("disagree")
+    let roll: Vec<Take> = []
+    roll.push(drum_take("Timpani2_Roll_v1.wav", 116.54, 155.0, [1.0, 0.7, 0.5], 0.4, 46, true, .Some(.Sustain), 2.0))
+    let other: Vec<str> = []
+    let roll_built = match assemble(mut roll, mut other) { .Ok(value) => value, .Err(_) => assert false }
+    let roll_inst = parsed_sfz(roll_built)
+    assert std.f64.abs(roll_inst.regions[0].tune) < 1.0
+    let report = roll_built.report.encode()
+    assert report.contains("measured +155 cents") && report.contains("--note")
+}

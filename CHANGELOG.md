@@ -7,6 +7,17 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `import-instrument` now gives all velocity layers of a key one measured
+  loudness and carries the soft-to-loud range smoothly with `amp_veltrack`
+  over the whole velocity range instead of stepping at layer boundaries.
+- Tuning is applied only when several partials agree, or when a drum's
+  `1 : 1.5 : 2` modes agree; unsupported estimates are left at 0 and listed in
+  `tuningLeftAlone`. Recordings of one drum and note share one correction or
+  all stay at 0 when they disagree, and a supported estimate more than 100
+  cents from a given note is reported with a `--note` hint.
+
 ## [0.2.1] - 2026-12-25
 
 ### Changed

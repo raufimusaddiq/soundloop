@@ -345,16 +345,10 @@ priv fn most_raise(take: Take) -> f64 {
     std.f64.max(0.0, std.f64.min(36.0, NOISE_CEILING_DBFS - take.noise_dbfs))
 }
 
-priv fn wanted_gain(takes: [Take], placed: [Placed], at: u64, gain: f64, difference: f64) -> f64 {
-    let held = slots(takes, placed, at)
-    let position = if held.count > 1 && difference >= 0.5 { held.last.to_f64() / (held.count - 1).to_f64() } else { 1.0 }
-    gain - difference * (1.0 - position)
-}
-
 priv fn without_noisy(takes: [Take], move placed: Vec<Placed>, mut left_out: Vec<str>) -> Vec<Placed> {
     let found = balance(takes, placed.view_of())
     let short: Vec<f64> = []
-    for i in 0..placed.len() { short.push(wanted_gain(takes, placed.view_of(), i, found.gains[i], found.differences[i]) - most_raise(takes[placed[i].take])) }
+    for i in 0..placed.len() { short.push(found.gains[i] - most_raise(takes[placed[i].take])) }
     let kept: Vec<Placed> = []
     for i in 0..placed.len() {
         let covered = false
@@ -378,13 +372,6 @@ priv struct Balance {
     differences: Vec<f64>
 }
 
-priv fn layered(takes: [Take], placed: [Placed], kind: Kind) -> bool {
-    for i in 1..placed.len() {
-        if takes[placed[i].take].kind == kind && same_key(takes, placed[i - 1], placed[i]) && placed[i - 1].layer != placed[i].layer { return true }
-    }
-    false
-}
-
 priv fn layers_of(takes: [Take], placed: [Placed], at: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in 0..placed.len() {
@@ -397,7 +384,7 @@ priv fn layers_of(takes: [Take], placed: [Placed], at: u64) -> Vec<u64> {
 priv fn layer_loudness(takes: [Take], placed: [Placed], at: u64, layer: u64) -> f64 {
     let found: Vec<f64> = []
     for i in 0..placed.len() {
-        if same_key(takes, placed[i], placed[at]) && placed[i].layer == layer { found.push(takes[placed[i].take].early_db) }
+        if same_key(takes, placed[i], placed[at]) && placed[i].layer == layer { found.push(takes[placed[i].take].loud_db) }
     }
     insttest.median(found.view_of())
 }
@@ -454,48 +441,6 @@ priv fn key_span(takes: [Take], placed: [Placed], at: u64) -> Span {
     Span { low, high }
 }
 
-priv fn ranks_of(takes: [Take], placed: [Placed], kind: Kind) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for i in 0..placed.len() {
-        if takes[placed[i].take].kind == kind && !out.contains(placed[i].layer) { out.push(placed[i].layer) }
-    }
-    out.sort()
-    out
-}
-
-@derive(Copy)
-priv struct Slots {
-    first: u64
-    last: u64
-    count: u64
-}
-
-priv fn slots(takes: [Take], placed: [Placed], at: u64) -> Slots {
-    let ranks = ranks_of(takes, placed, takes[placed[at].take].kind)
-    let have = layers_of(takes, placed, at)
-    let first = ranks.len()
-    let last = 0u64
-    for s in 0..ranks.len() {
-        let nearest = have[0]
-        for i in 1..have.len() {
-            let closer = std.num.max<u64>(have[i], ranks[s]) - std.num.min<u64>(have[i], ranks[s])
-            let before = std.num.max<u64>(nearest, ranks[s]) - std.num.min<u64>(nearest, ranks[s])
-            if closer < before { nearest = have[i] }
-        }
-        if nearest == placed[at].layer {
-            first = std.num.min<u64>(first, s)
-            last = s
-        }
-    }
-    Slots { first: std.num.min<u64>(first, last), last, count: ranks.len() }
-}
-
-priv fn velocity_span(takes: [Take], placed: [Placed], at: u64) -> (u64, u64) {
-    let found = slots(takes, placed, at)
-    let low = if found.first == 0 { 0 } else { 127 * found.first / found.count + 1 }
-    (low, 127 * (found.last + 1) / found.count)
-}
-
 priv fn two_places(value: f64) -> str {
     let scaled = rounded(value * 100.0)
     let sign = if scaled < 0 { "-" } else { "" }
@@ -504,6 +449,98 @@ priv fn two_places(value: f64) -> str {
     "$sign${size / 100}.$pad${size % 100}"
 }
 
+@derive(Copy)
+priv struct Estimate {
+    cents: f64
+    drum: bool
+}
+
+priv fn estimate_of(take: Take, nominal: f64) -> Option<Estimate> {
+    if insttest.harmonic_tuning(take.peaks.view_of(), nominal) is .Some(cents) { return .Some(Estimate { cents, drum: false }) }
+    if insttest.drum_tuning(take.peaks.view_of(), nominal) is .Some(cents) { return .Some(Estimate { cents, drum: true }) }
+    .None
+}
+
+priv fn signed_rounded(value: f64) -> str {
+    if value >= 0.0 { "+${rounded(value)}" } else { "${rounded(value)}" }
+}
+
+priv fn given_away(takes: [Take], placed: [Placed], at: u64, cents: f64) -> str {
+    let item = placed[at]
+    let file = takes[item.take].file.clone()
+    let heard = item.midi.to_f64() + cents / 100.0
+    let near = std.f64.floor(heard + 0.5)
+    let suggestion = spelled(near)
+    "$file: measured ${signed_rounded(cents)} cents from the given note ${spelled(item.midi.to_f64())}; tuning left alone. If the recording is another note, add --note '${leaf_name(file)}=$suggestion'"
+}
+
+priv fn resolve_tuning(takes: [Take], mut placed: Vec<Placed>, mut tuned: Vec<str>, mut left_alone: Vec<str>) {
+    for item in mut placed { item.cents = 0.0 }
+    let estimates: Vec<Option<Estimate>> = []
+    for i in 0..placed.len() {
+        estimates.push(estimate_of(takes[placed[i].take], insttest.midi_hz(placed[i].midi.to_f64())))
+    }
+    let processed: Vec<bool> = Vec.filled<bool>(placed.len(), false)
+    for i in 0..placed.len() {
+        if processed[i] { continue }
+        let est = match estimates[i] { .Some(found) => found, .None => continue }
+        if !est.drum { continue }
+        let supported: Vec<f64> = []
+        for j in 0..placed.len() {
+            if !same_group(takes, placed[i].take, placed[j].take) || placed[j].midi != placed[i].midi { continue }
+            if estimates[j] is .Some(other) && other.drum { supported.push(other.cents) }
+        }
+        if supported.is_empty() { continue }
+        let shared = insttest.median(supported.view_of())
+        let least = insttest.quantile(supported.view_of(), 0.0)
+        let most = insttest.quantile(supported.view_of(), 1.0)
+        let apart = most - least
+        for j in 0..placed.len() {
+            if same_group(takes, placed[i].take, placed[j].take) && placed[j].midi == placed[i].midi { processed[j] = true }
+        }
+        if apart > 30.0 {
+            let file = takes[placed[i].take].file.clone()
+            left_alone.push("${leaf_name(file)} (${spelled(placed[i].midi.to_f64())}): recordings disagree by ${rounded(apart)} cents; tuning left alone")
+            continue
+        }
+        if takes[placed[i].take].tags.given && std.f64.abs(shared) > 100.0 {
+            for j in 0..placed.len() {
+                if same_group(takes, placed[i].take, placed[j].take) && placed[j].midi == placed[i].midi {
+                    left_alone.push(given_away(takes, placed.view_of(), j, shared))
+                }
+            }
+            continue
+        }
+        for j in 0..placed.len() {
+            if !same_group(takes, placed[i].take, placed[j].take) || placed[j].midi != placed[i].midi { continue }
+            placed[j].cents = shared
+            if std.f64.abs(shared) >= 20.0 {
+                tuned.push("${takes[placed[j].take].file}: ${rounded(shared)} cents, corrected")
+            }
+        }
+    }
+    for i in 0..placed.len() {
+        if processed[i] { continue }
+        let file = takes[placed[i].take].file.clone()
+        match estimates[i] {
+            .Some(est) => {
+                if takes[placed[i].take].tags.given && std.f64.abs(est.cents) > 100.0 {
+                    left_alone.push(given_away(takes, placed.view_of(), i, est.cents))
+                } else {
+                    placed[i].cents = est.cents
+                    if std.f64.abs(est.cents) >= 20.0 {
+                        tuned.push("$file: ${rounded(est.cents)} cents, corrected")
+                    }
+                }
+            },
+            .None => left_alone.push("$file: tuning left alone (partials or modes did not agree)"),
+        }
+    }
+}
+priv fn veltrack_percent(range_db: f64) -> f64 {
+    let a = (1.0 - std.f64.pow(10.0, 0.0 - range_db / 20.0)) * 127.0 / 126.0
+    100.0 * std.num.min<f64>(1.0, std.num.max<f64>(0.0, a))
+}
 pub fn assemble(mut takes: Vec<Take>, mut left_out: Vec<str>) -> Result<Instrument, str> {
     takes.sort_by { a, b => if a.file < b.file { .Less } else if a.file > b.file { .Greater } else { .Equal } }
     let problems: Vec<str> = []
@@ -519,6 +556,9 @@ pub fn assemble(mut takes: Vec<Take>, mut left_out: Vec<str>) -> Result<Instrume
     placed = within_limit(takes.view_of(), move placed, mut left_out)
     placed = without_noisy(takes.view_of(), move placed, mut left_out)
     let balance = balance(takes.view_of(), placed.view_of())
+    let tuned: Vec<str> = []
+    let left_alone: Vec<str> = []
+    resolve_tuning(takes.view_of(), mut placed, mut tuned, mut left_alone)
     let kinds: Vec<Kind> = []
     for i in 0..placed.len() {
         if !kinds.contains(takes[placed[i].take].kind) { kinds.push(takes[placed[i].take].kind) }
@@ -530,7 +570,6 @@ pub fn assemble(mut takes: Vec<Take>, mut left_out: Vec<str>) -> Result<Instrume
     }
     let names: Vec<str> = []
     let raised: Vec<str> = []
-    let tuned: Vec<str> = []
     let gaps: Vec<str> = []
     let least = 100.0
     let most = -100.0
@@ -541,16 +580,13 @@ pub fn assemble(mut takes: Vec<Take>, mut left_out: Vec<str>) -> Result<Instrume
     let unlooped: Vec<str> = []
     for i in 0..placed.len() {
         let item = placed[i]
-        let veltrack: u64 = if layered(takes.view_of(), placed.view_of(), takes[item.take].kind) { 30 } else { 80 }
         let n = item.take
         let kind = takes[n].kind
         let span = key_span(takes.view_of(), placed.view_of(), i)
         let (turn, turns) = robin(takes.view_of(), placed.view_of(), i)
-        let found = slots(takes.view_of(), placed.view_of(), i)
         let difference = balance.differences[i]
-        let apart = found.count > 1 && difference >= 0.5
-        let first = if apart { found.first } else { found.count - 1 }
-        let last = if apart { found.last } else { found.count - 1 }
+        let range = std.num.min<f64>(30.0, std.num.max<f64>(14.0, difference))
+        let veltrack = veltrack_percent(range)
         let gain = -200.0
         let file = takes[n].file.clone()
         let name = "take$i.wav"
@@ -578,25 +614,24 @@ pub fn assemble(mut takes: Vec<Take>, mut left_out: Vec<str>) -> Result<Instrume
             for k in 0..kinds.len() { if kinds[k] == kind { mut_key = k } }
             extra.push(" sw_last=$mut_key sw_label=${Kind.label(kind)}")
         }
-        for slot in first..=last {
-            let low: u64 = if !apart || slot == 0 { 0 } else { 127 * slot / found.count + 1 }
-            let high: u64 = if !apart { 127 } else { 127 * (slot + 1) / found.count }
-            let position = if apart { slot.to_f64() / (found.count - 1).to_f64() } else { 1.0 }
-            let wanted = balance.gains[i] - difference * (1.0 - position)
-            let applied = std.f64.max(-60.0, std.f64.min(most_raise(takes[n]), wanted))
-            gain = std.f64.max(gain, applied)
-            least = std.f64.min(least, applied)
-            most = std.f64.max(most, applied)
-            sfz.push("<region> sample=$name lokey=${span.low} hikey=${span.high} pitch_keycenter=${item.midi} lovel=$low hivel=$high")
-            sfz.push(" volume=${two_places(applied)} tune=${two_places(0.0 - item.cents)} amp_veltrack=$veltrack")
-            sfz.push(extra)
-            sfz.push("\n")
-        }
+        let have = layers_of(takes.view_of(), placed.view_of(), i)
+        let count = have.len()
+        let slot = 0u64
+        for s in 0..count { if have[s] == item.layer { slot = s } }
+        let low: u64 = if slot == 0 { 0 } else { 127 * slot / count + 1 }
+        let high: u64 = if slot + 1 == count { 127 } else { 127 * (slot + 1) / count }
+        let applied = std.f64.max(-60.0, std.f64.min(most_raise(takes[n]), balance.gains[i]))
+        gain = std.f64.max(gain, applied)
+        least = std.f64.min(least, applied)
+        most = std.f64.max(most, applied)
+        sfz.push("<region> sample=$name lokey=${span.low} hikey=${span.high} pitch_keycenter=${item.midi} lovel=$low hivel=$high")
+        sfz.push(" volume=${two_places(applied)} tune=${two_places(0.0 - item.cents)} amp_veltrack=${two_places(veltrack)}")
+        sfz.push(extra)
+        sfz.push("\n")
         names.push(name)
-        if std.f64.abs(item.cents) >= 20.0 { tuned.push("$file: ${rounded(item.cents)} cents, corrected") }
         if takes[n].clipped > 0 { problems.push("$file: ${takes[n].clipped} clipped places (three or more samples at full scale)") }
         if takes[n].snr_db < 30.0 { problems.push("$file: noise only ${rounded(takes[n].snr_db)} dB below the sound") }
-        let short = wanted_gain(takes.view_of(), placed.view_of(), i, balance.gains[i], balance.differences[i]) - most_raise(takes[n])
+        let short = balance.gains[i] - most_raise(takes[n])
         if short >= 1.0 {
             raised.push("$file: raised by +${rounded(most_raise(takes[n]))} dB only, so its noise stays at ${rounded(NOISE_CEILING_DBFS)} dBFS; it stays ${rounded(short)} dB quieter than the others. If that is too quiet, move the file out of the folder and import again so a neighbour covers its keys")
         }
@@ -610,11 +645,12 @@ pub fn assemble(mut takes: Vec<Take>, mut left_out: Vec<str>) -> Result<Instrume
         let looped = 0u64
         let low = 127u64
         let high = 0u64
+        let range = 14.0
         for i in 0..placed.len() {
             if takes[placed[i].take].kind != kinds[k] { continue }
             count += 1
             if !keys.contains(placed[i].midi) { keys.push(placed[i].midi) }
-            let (_, top) = velocity_span(takes.view_of(), placed.view_of(), i)
+            range = std.num.min<f64>(30.0, std.num.max<f64>(14.0, balance.differences[i]))
             let (_, turns) = robin(takes.view_of(), placed.view_of(), i)
             robins = std.num.max<u64>(robins, turns)
             if takes[placed[i].take].looped.is_some() { looped += 1 }
@@ -645,6 +681,8 @@ pub fn assemble(mut takes: Vec<Take>, mut left_out: Vec<str>) -> Result<Instrume
         row.push("files", whole(count))
         row.push("layers", whole(layers))
         row.push("roundRobins", whole(robins))
+        row.push("dynamicRangeDb", insttest.tenth(range))
+        row.push("velTrack", insttest.tenth(veltrack_percent(range)))
         if kinds[k] == .Sustain { row.push("looped", text("$looped of $count")) }
         articulations.push(row.finish())
     }
@@ -672,6 +710,7 @@ pub fn assemble(mut takes: Vec<Take>, mut left_out: Vec<str>) -> Result<Instrume
         report.push("loops", found.finish())
     }
     report.push("tuning", capped(tuned, 8))
+    report.push("tuningLeftAlone", capped(left_alone, 12))
     report.push("gaps", capped(gaps, 8))
     report.push("problems", capped(problems, 20))
     report.push("leftOut", capped(left_out, 12))

@@ -102,3 +102,132 @@ pub fn strongest_hz(found: Spectrum, low_hz: f64, high_hz: f64) -> Option<f64> {
     let shift = if curve < 0.0 { std.f64.max(-0.5, std.f64.min(0.5, 0.5 * (a - c) / curve)) } else { 0.0 }
     .Some((best.to_f64() + shift) * found.bin_hz)
 }
+
+@derive(Copy)
+pub struct Peak {
+    pub hz: f64
+    pub power: f64
+}
+
+pub fn tuning_peaks(left: [f32], right: [f32], rate: u64) -> Vec<Peak> {
+    let .Some(found) = spectrum(left, right, rate) else { return [] }
+    let top = found.power.len()
+    if top < 3 { return [] }
+    let strongest = 0.0
+    for i in 1..top - 1 { strongest = std.f64.max(strongest, found.power[i]) }
+    if strongest <= 0.0 { return [] }
+    let out: Vec<Peak> = []
+    for i in 1..top - 1 {
+        let here = found.power[i]
+        if here < strongest * 0.001 || here < found.power[i - 1] || here < found.power[i + 1] { continue }
+        let a = std.f64.ln(found.power[i - 1] + 1.0e-20)
+        let b = std.f64.ln(here + 1.0e-20)
+        let c = std.f64.ln(found.power[i + 1] + 1.0e-20)
+        let curve = a - 2.0 * b + c
+        let shift = if curve < 0.0 { std.f64.max(-0.5, std.f64.min(0.5, 0.5 * (a - c) / curve)) } else { 0.0 }
+        out.push(Peak { hz: (i.to_f64() + shift) * found.bin_hz, power: here })
+    }
+    out.sort_by { a, b => if a.power > b.power { .Less } else if a.power < b.power { .Greater } else { .Equal } }
+    if out.len() > 96 { out.truncate(96) }
+    out
+}
+
+priv fn band_peak(peaks: [Peak], centre: f64, cents_reach: f64) -> Option<Peak> {
+    let low = centre * std.f64.pow(2.0, 0.0 - cents_reach / 1200.0)
+    let high = centre * std.f64.pow(2.0, cents_reach / 1200.0)
+    let sum_power = 0.0
+    let sum_hz = 0.0
+    let peak_power = 0.0
+    for i in 0..peaks.len() {
+        let p = peaks[i]
+        if p.hz >= low && p.hz <= high {
+            sum_power += p.power
+            sum_hz += p.hz * p.power
+            peak_power = std.f64.max(peak_power, p.power)
+        }
+    }
+    if sum_power <= 0.0 { return .None }
+    .Some(Peak { hz: sum_hz / sum_power, power: peak_power })
+}
+
+pub fn harmonic_tuning(peaks: [Peak], nominal_hz: f64) -> Option<f64> {
+    if peaks.is_empty() || nominal_hz <= 0.0 { return .None }
+    let cents: Vec<f64> = []
+    let strengths: Vec<f64> = []
+    for k in 1u64..=6 {
+        let centre = nominal_hz * k.to_f64()
+        if band_peak(peaks, centre, 120.0) is .Some(found) {
+            cents.push(1200.0 * std.f64.log2(found.hz / centre))
+            strengths.push(found.power)
+        }
+    }
+    if cents.len() < 2 { return .None }
+    let strongest = 0.0
+    for i in 0..strengths.len() { strongest = std.f64.max(strongest, strengths[i]) }
+    if strongest <= 0.0 { return .None }
+    let kept: Vec<f64> = []
+    for i in 0..cents.len() {
+        if strengths[i] >= strongest * 0.01 { kept.push(cents[i]) }
+    }
+    if kept.len() < 2 { return .None }
+    let middle = median(kept.view_of())
+    if kept.len() == 2 {
+        if std.f64.abs(kept[0] - kept[1]) > 10.0 { return .None }
+        if band_peak(peaks, nominal_hz * 1.5, 120.0) is .Some(instead) {
+            if instead.power >= strongest * 0.01 { return .None }
+        }
+        return .Some(middle)
+    }
+    let agree = 0u64
+    for i in 0..kept.len() {
+        if std.f64.abs(kept[i] - middle) <= 15.0 { agree += 1 }
+    }
+    if agree >= 3 && agree * 5 >= kept.len() * 4 { .Some(middle) } else { .None }
+}
+
+pub fn drum_tuning(peaks: [Peak], nominal_hz: f64) -> Option<f64> {
+    if peaks.is_empty() || nominal_hz <= 0.0 { return .None }
+    let ratios: [f64; 3] = [1.0, 1.5, 2.0]
+    let cents: Vec<f64> = []
+    let strengths: Vec<f64> = []
+    let ratios_kept: Vec<f64> = []
+    let strongest_peak = 0.0
+    for i in 0..peaks.len() { strongest_peak = std.f64.max(strongest_peak, peaks[i].power) }
+    if strongest_peak <= 0.0 { return .None }
+    for m in 0..3 {
+        let ratio = ratios[m]
+        let centre = nominal_hz * ratio
+        if band_peak(peaks, centre, 250.0) is .Some(found) {
+            if found.power >= strongest_peak * 0.001 {
+                cents.push(1200.0 * std.f64.log2(found.hz / centre))
+                strengths.push(found.power)
+                ratios_kept.push(ratio)
+            }
+        }
+    }
+    if cents.len() < 2 { return .None }
+    let strongest = 0.0
+    for i in 0..strengths.len() { strongest = std.f64.max(strongest, strengths[i]) }
+    let low_at = 0u64
+    let has_low = false
+    let has_mid = false
+    for i in 0..ratios_kept.len() {
+        if ratios_kept[i] == 1.0 {
+            low_at = i
+            has_low = true
+        }
+        if ratios_kept[i] == 1.5 { has_mid = true }
+    }
+    if !has_mid { return .None }
+    if has_low && strengths[low_at] >= strongest * 0.03162277660168379 && std.f64.abs(cents[low_at]) <= 70.0 {
+        return .Some(cents[low_at])
+    }
+    let total = 0.0
+    let weighted = 0.0
+    for i in 0..cents.len() {
+        total += strengths[i]
+        weighted += cents[i] * strengths[i]
+    }
+    if total <= 0.0 { return .None }
+    .Some(weighted / total)
+}

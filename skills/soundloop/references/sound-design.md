@@ -215,4 +215,6 @@ The pattern is optional; common names are recognised. A recording is only placed
 soundloop import-instrument SESSION path/to/drums --note 'Drum1_*=F#2' --note 'Drum2_*=A#2'
 ```
 
-Read `gaps`, `problems`, `leftOut` and `needsNote`, then test the returned device as above.
+Read `tuning`, `tuningLeftAlone`, `gaps`, `problems`, `leftOut` and `needsNote`, then test the returned device as above.
+
+Level matching gives every velocity layer of a key the same measured loudness and carries the soft-to-loud range smoothly across velocities with `amp_veltrack`. Tuning is applied only when several partials agree (or the `1 : 1.5 : 2` modes of a drum fit together); unsupported estimates stay at 0 and appear in `tuningLeftAlone`. Recordings of one drum and note share one correction, or all stay at 0 when they disagree by more than 30 cents. A supported estimate more than 100 cents from a given note is left alone and reported with a `--note` hint.
