@@ -1,0 +1,328 @@
+namespace renderer
+
+pub const NODE_CACHE_BYTES: u64 = 1073741824
+priv const CHUNK_FRAMES: u64 = 16 * WINDOW_FRAMES
+priv const UNUSED_NS: i64 = 604_800_000_000_000
+priv const ANSWERS: str = "answers"
+priv const ANSWERS_KEPT: u64 = 64
+
+pub struct Disk {
+    priv root: str,
+    priv engine: str,
+    priv budget: u64,
+}
+
+struct Reel {
+    path: str,
+    temp: str,
+    hit: bool,
+    capture: bool,
+    frames: u64,
+    loaded: u64,
+    left: Vec<f32>,
+    right: Vec<f32>,
+    stolen: Vec<faults.Stolen>,
+}
+
+pub fn Disk.off() -> Disk { Disk { root: "", engine: "", budget: 0 } }
+
+pub fn Disk.open(home: str) -> Disk needs { std.sys.Fs } {
+    let engine = try {
+        let meta = std.sys.Fs.stat(std.sys.Fs.resolve("/proc/self/exe")?)?
+        "${meta.len}:${meta.modified.ns}"
+    } catch { std.sys.IoError { .. } => return Disk.off() }
+    Disk { root: std.path.join(home, "nodecache"), engine, budget: NODE_CACHE_BYTES }
+}
+
+fn Reel.none() -> Reel {
+    Reel { path: "", temp: "", hit: false, capture: false, frames: 0, loaded: std.u64.MAX, left: [], right: [], stolen: [] }
+}
+
+priv fn chunk_name(dir: str, index: u64) -> str { std.path.join(dir, "$index.f32") }
+
+priv fn marker(dir: str) -> str { std.path.join(dir, "done") }
+
+priv fn stored_frames(dir: str) -> (u64, u64) needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(marker(dir))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return (0, 0) }
+    let parts = text.trim().split(" ")
+    if parts.len() != 2 { return (0, 0) }
+    let frames = std.num.parse_u64(parts[0]) ?? 0
+    let bytes = std.num.parse_u64(parts[1]) ?? 0
+    (frames, bytes)
+}
+
+priv fn node_stolen(node: NodeState) -> Vec<faults.Stolen> {
+    let out: Vec<faults.Stolen> = []
+    for si in 0..node.slots.len() {
+        let (polyphony, voices) = rack.voice_steals(node.slots[si].dev)
+        if voices.is_empty() { continue }
+        out.push(faults.Stolen { track: node.id.clone(), device: node.slots[si].id.clone(), polyphony, voices })
+    }
+    out
+}
+
+priv fn gather(nodes: Vec<NodeState>, mut out: Vec<faults.Stolen>) {
+    for i in 0..nodes.len() {
+        let found = node_stolen(nodes[i])
+        for j in 0..found.len() { out.push(found[j].clone()) }
+    }
+}
+
+priv fn write_stolen(dir: str, stolen: Vec<faults.Stolen>) -> bool needs { std.sys.Fs } {
+    if stolen.is_empty() { return true }
+    let text: str = ""
+    for i in 0..stolen.len() {
+        let item = stolen[i]
+        text.push("device ${item.polyphony} ${item.track} ${item.device}\n")
+        for j in 0..item.voices.len() {
+            let voice = item.voices[j]
+            text.push("${voice.frame} ${std.f64.to_bits(voice.peak)} ${voice.until}\n")
+        }
+    }
+    try { std.sys.write_text(std.path.join(dir, "stolen"), text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn read_stolen(dir: str) -> Vec<faults.Stolen> needs { std.sys.Fs } {
+    let out: Vec<faults.Stolen> = []
+    let text = try { std.sys.Fs.read_text(std.path.join(dir, "stolen"))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return out }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let parts = lines[i].split(" ")
+        if parts.len() == 4 && parts[0] == "device" {
+            out.push(faults.Stolen { polyphony: std.num.parse_u64(parts[1]) ?? 0, track: parts[2].clone(), device: parts[3].clone(), voices: [] })
+        } else if parts.len() == 3 && !out.is_empty() {
+            let frame = std.num.parse_u64(parts[0]) ?? 0
+            let peak = std.f64.from_bits(std.num.parse_u64(parts[1]) ?? 0)
+            let until = std.num.parse_u64(parts[2]) ?? 0
+            out[out.len() - 1].voices.push(dspvm.Steal { frame, peak, until })
+        }
+    }
+    out
+}
+
+priv fn complete(dir: str, bytes: u64) -> bool needs { std.sys.Fs } {
+    let done = try { std.sys.Fs.stat(marker(dir))?.len } catch { std.sys.IoError { .. } => return false }
+    weigh(dir) == bytes + done
+}
+
+priv fn covers(held: u64, wanted: u64) -> bool {
+    held == wanted || held >= (wanted + BLOCK_FRAMES - 1) / BLOCK_FRAMES * BLOCK_FRAMES
+}
+
+priv fn fresh_dir(path: str) -> str needs { std.sys.Fs } {
+    for attempt in 0..64 {
+        let temp = "$path.tmp$attempt"
+        let made = try { std.sys.Fs.create_dir(temp)?; true } catch { std.sys.IoError { .. } => false }
+        if made { return temp }
+    }
+    ""
+}
+
+priv fn disk_eligible(ready: Prepared, node: u64) -> bool {
+    if ready.nodes[node].kind != "track" || ready.nodes[node].slots.len() == 0 { return false }
+    if !ready.base.want { return true }
+    for si in 0..ready.nodes[node].slots.len() {
+        if !ready.nodes[node].slots[si].is_source { return false }
+    }
+    true
+}
+
+priv fn plan_reels(score_value: std.json.Value, ready: Prepared, disk: Disk) -> Vec<Reel> needs { std.sys.Fs } {
+    let reels: Vec<Reel> = []
+    for _ in 0..ready.nodes.len() { reels.push(Reel.none()) }
+    if disk.budget == 0 || disk.root.is_empty() || ready.end == 0 || nodes_have_plugin(ready.nodes) { return reels }
+    let made = try { std.sys.Fs.make_dir_all(disk.root)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return reels }
+    let keys = stem_keys(score_value, ready, 0)
+    for i in 0..keys.len() {
+        if keys[i].is_empty() || !disk_eligible(ready, i) { continue }
+        let name = identity.hash(list([word(disk.engine), word(keys[i])]))
+        let path = std.path.join(disk.root, name)
+        let (held, bytes) = stored_frames(path)
+        if held > 0 && covers(held, ready.end) && complete(path, bytes) {
+            reels[i].path = path.clone()
+            reels[i].hit = true
+            reels[i].frames = held
+            reels[i].stolen = read_stolen(reels[i].path)
+            continue
+        }
+        if ready.end * 8 > disk.budget { continue }
+        let temp = fresh_dir(path)
+        if temp.is_empty() { continue }
+        reels[i].path = path.clone()
+        reels[i].temp = temp
+        reels[i].capture = true
+    }
+    reels
+}
+
+fn Reel.load(mut reel: Reel, start: u64, mut block: signal.Block) -> bool needs { std.sys.Fs } {
+    let count = block.left.len()
+    let index = start / CHUNK_FRAMES
+    if reel.loaded != index {
+        let held = std.num.min<u64>(CHUNK_FRAMES, reel.frames - index * CHUNK_FRAMES)
+        let bytes = try { std.sys.Fs.read(chunk_name(reel.path, index))? } catch { std.sys.IoError { .. } => return false }
+        if !chunks.expand(bytes.view_of(), held, mut reel.left, mut reel.right) { return false }
+        reel.loaded = index
+    }
+    let from = start - index * CHUNK_FRAMES
+    if from + count > reel.left.len() { return false }
+    for i in 0..count {
+        block.left[i] = reel.left[from + i]
+        block.right[i] = reel.right[from + i]
+    }
+    true
+}
+
+fn Reel.keep(mut reel: Reel, block: signal.Block, last: bool) needs { std.sys.Fs } {
+    for i in 0..block.left.len() {
+        reel.left.push(block.left[i])
+        reel.right.push(block.right[i])
+    }
+    if reel.left.len() >= CHUNK_FRAMES || last { Reel.flush(mut reel) }
+}
+
+@inline(never)
+fn Reel.flush(mut reel: Reel) needs { std.sys.Fs } {
+    let path = chunk_name(reel.temp, reel.frames / CHUNK_FRAMES)
+    reel.frames += reel.left.len()
+    if !write_chunk(path, reel.left.view_of(), reel.right.view_of()) {
+        let _ = discard(reel.temp)
+        reel.capture = false
+    }
+    reel.left.clear()
+    reel.right.clear()
+}
+
+@inline(never)
+priv fn write_chunk(path: str, left: [f32], right: [f32]) -> bool needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.into_vec(chunks.squeeze(left, right))
+    try { std.sys.Fs.write(path, out)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn discard(dir: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn weigh(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return 0 }
+    let total = 0u64
+    for i in 0..entries.len() {
+        total += try { std.sys.Fs.stat(std.path.join(dir, entries[i].name))?.len } catch { std.sys.IoError { .. } => 0 }
+    }
+    total
+}
+
+priv fn mark(dir: str, frames: u64, bytes: u64) -> bool needs { std.sys.Fs } {
+    try { std.sys.write_text(marker(dir), "$frames $bytes")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn settle(mut reels: Vec<Reel>, disk: Disk, done: bool) needs { std.sys.Fs } {
+    let touched = false
+    for i in 0..reels.len() {
+        if reels[i].hit && done {
+            let (frames, bytes) = stored_frames(reels[i].path)
+            if frames > 0 { let _ = mark(reels[i].path, frames, bytes) }
+        }
+        if !reels[i].capture { continue }
+        if !done {
+            let _ = discard(reels[i].temp)
+            continue
+        }
+        if !write_stolen(reels[i].temp, reels[i].stolen) || !mark(reels[i].temp, reels[i].frames, weigh(reels[i].temp)) {
+            let _ = discard(reels[i].temp)
+            continue
+        }
+        let _ = discard(reels[i].path)
+        let moved = try { std.sys.Fs.rename(reels[i].temp, reels[i].path)?; true } catch { std.sys.IoError { .. } => false }
+        if !moved { let _ = discard(reels[i].temp) }
+        touched = true
+    }
+    if touched { prune(disk) }
+}
+
+priv struct Held {
+    path: str,
+    bytes: u64,
+    used: i64,
+}
+
+priv fn prune(disk: Disk) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(disk.root)? } catch { std.sys.IoError { .. } => return }
+    let held: Vec<Held> = []
+    let loose: Vec<Held> = []
+    let total = 0u64
+    let newest = 0i64
+    for i in 0..entries.len() {
+        if entries[i].name == ANSWERS { continue }
+        let path = std.path.join(disk.root, entries[i].name)
+        let (frames, bytes) = stored_frames(path)
+        if frames == 0 {
+            let used = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+            loose.push(Held { path, bytes: 0, used })
+            continue
+        }
+        let used = try { std.sys.Fs.stat(marker(path))?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+        newest = std.num.max<i64>(newest, used)
+        total += bytes
+        held.push(Held { path, bytes, used })
+    }
+    for i in 0..loose.len() {
+        if loose[i].used + 3_600_000_000_000 < newest { let _ = discard(loose[i].path) }
+    }
+    held.sort_by({ (a: Held, b: Held) -> std.Ordering =>
+        if a.used < b.used { .Less } else if a.used > b.used { .Greater } else { .Equal }
+    })
+    for i in 0..held.len() {
+        if total <= disk.budget && held[i].used + UNUSED_NS >= newest { break }
+        let _ = discard(held[i].path)
+        total -= held[i].bytes
+    }
+}
+
+priv fn answer_path(disk: Disk, key: str) -> str { std.path.join(std.path.join(disk.root, ANSWERS), key) }
+
+pub fn Disk.answer_key(disk: Disk, parts: [str]) -> str {
+    if disk.budget == 0 || disk.root.is_empty() { return "" }
+    let words: Vec<std.json.Value> = [word(disk.engine)]
+    for i in 0..parts.len() { words.push(word(parts[i])) }
+    identity.hash(list(words))
+}
+
+pub fn Disk.answer(disk: Disk, key: str) -> Option<str> needs { std.sys.Fs } {
+    if key.is_empty() { return .None }
+    let text = try { std.sys.Fs.read_text(answer_path(disk, key))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+pub fn Disk.keep_answer(disk: Disk, key: str, text: str) -> bool needs { std.sys.Fs } {
+    if key.is_empty() { return false }
+    let dir = std.path.join(disk.root, ANSWERS)
+    let path = answer_path(disk, key)
+    let temp = "$path.tmp"
+    let kept = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(temp, text)?
+        std.sys.Fs.rename(temp, path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if kept { trim_answers(dir) }
+    kept
+}
+
+priv fn trim_answers(dir: str) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    if entries.len() <= ANSWERS_KEPT { return }
+    let held: Vec<Held> = []
+    for i in 0..entries.len() {
+        let path = std.path.join(dir, entries[i].name)
+        let used = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+        held.push(Held { path, bytes: 0, used })
+    }
+    held.sort_by({ (a: Held, b: Held) -> std.Ordering =>
+        if a.used < b.used { .Less } else if a.used > b.used { .Greater } else { .Equal }
+    })
+    for i in 0..held.len() - ANSWERS_KEPT {
+        let _ = discard(held[i].path)
+    }
+}

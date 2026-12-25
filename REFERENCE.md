@@ -18,9 +18,14 @@ do not certify successful audio processing. Use `probe` with the intended
 notes and velocities. Only scan trusted roots when authorized.
 
 `guide design`, `guide instruments` and `guide samples` cover design-first
-sound selection. Every project authors or adapts at least one brief-specific
-`dsl` voice for its signature sound (hook, low end or drums) and probes it
-before arranging; built-in `patches` are reading references to adapt and stock
+sound selection. For realistic acoustic instruments, prefer recordings when the user allows
+external material: check the licence and ask before large downloads. Use `dsl`
+(PsychoScript) for synths, textures, effects and special colours, or when no
+recordings are allowed. Offer the user the choice; `guide acoustic` has the
+details.
+`guide resonance`, `envelopes`, `budget`, `acoustic` and `sections` give measured
+behaviour with tested `dsl` examples. Probe the signature sound (hook, low end or
+drums) before arranging; built-in `patches` are reading references to adapt and stock
 FX handles mix and master. All delivered audio must meet the studio-quality bar:
 designed, layered timbres; purposeful, gain-staged, timed FX chains free of mud,
 clicks and aliasing; clean frequency separation, sub/low-end discipline,

@@ -214,6 +214,65 @@ priv const DESCRIBE_JSON: str = r####"{
           "compare",
           "rules"
         ]
+      },
+      {
+        "topic": "acoustic",
+        "question": "Should a real instrument be a recording or PsychoScript, and how do I build one that is believable?",
+        "tools": [
+          "capabilities",
+          "sfz.import",
+          "samples",
+          "dsl",
+          "probe",
+          "compare"
+        ]
+      },
+      {
+        "topic": "resonance",
+        "question": "How do I tune and damp a waveguide or filter without guessing?",
+        "tools": [
+          "lab",
+          "dsl",
+          "probe"
+        ]
+      },
+      {
+        "topic": "envelopes",
+        "question": "What do adsr, legato and note endings really do?",
+        "tools": [
+          "dsl",
+          "plan",
+          "bounce",
+          "sheet",
+          "transients"
+        ]
+      },
+      {
+        "topic": "budget",
+        "question": "Will this patch fit the 50000 operations limit, and how much polyphony does it need?",
+        "tools": [
+          "dsl",
+          "probe",
+          "bounce"
+        ]
+      },
+      {
+        "topic": "sections",
+        "question": "How do I make one track sound like several players?",
+        "tools": [
+          "dsl",
+          "probe",
+          "layers",
+          "contribution"
+        ]
+      },
+      {
+        "topic": "starter",
+        "question": "What does a complete small score look like?",
+        "tools": [
+          "preflight",
+          "bounce"
+        ]
       }
     ],
     "use": "guide <topic> or guide {topic}. Follow the evidence back to any stage. Set textOnly:true to omit MCP attachments without losing numeric results.",
@@ -302,7 +361,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "guide": {
-      "description": "Start here for production decisions. Omit topic to discover all topics, including timeline, plugins, vocals and delivery. Use textOnly:true on media tools to omit MCP attachments.",
+      "description": "Start here for production decisions. Omit topic to discover all topics, including sound design, timeline, plugins, vocals and delivery. Use textOnly:true on media tools to omit MCP attachments.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -324,7 +383,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "probe": {
-      "description": "Read-only device test at the session base BPM. Use capabilities for SFZ and modeled instrument examples. PsychoScript source + params or ordered stock/DSL/CLAP/VST3 chain. Compare isolated notes (ticks) or default A4. Effects alone get an impulse with arrival, C80 clarity, D50 and decay estimates. Returns audio, timbre, partials and DC.",
+      "description": "Read-only device test at the session base BPM. Command line with a DSL file: soundloop probe voice.js '{\"session\":\"s-…\",\"notes\":[…]}' takes source from the file. Use capabilities for SFZ and modeled instrument examples. PsychoScript source + params or ordered stock/DSL/CLAP/VST3 chain. Compare isolated notes (ticks) or default A4. Effects alone get an impulse with arrival, C80 clarity, D50 and decay estimates. Returns audio, timbre, partials and DC. With test it instead returns a per-note table and findings over pitches and levels for one instrument; use it to judge an instrument. Also reports stolenVoices (audible voices cut off at the polyphony limit) and, for notes, hiss (steady noise between tones; a measurement, not a verdict) when present.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -400,6 +459,26 @@ priv const DESCRIBE_JSON: str = r####"{
                   }
                 }
               ]
+            }
+          },
+          "track": {
+            "type": "string",
+            "description": "with test: test this project track's own instrument and effects"
+          },
+          "test": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "instrument test over a range in one render: tuning, level, attack, partials, noise, movement, decay, release and clicks per note, then evenness, a chord, a fast phrase, slurs and cost. Instrument from source (DSL or patch:name), chain (stock, plugin, or stock.multisampler with asset) or track",
+            "properties": {
+              "pitches": { "type": "array", "minItems": 1, "maxItems": 96, "description": "note names such as E1 or F#4, or MIDI numbers", "items": {} },
+              "from": { "description": "lowest note when pitches is left out" },
+              "to": { "description": "highest note" },
+              "step": { "type": "integer", "minimum": 1, "maximum": 24, "description": "semitones between tested notes, default 6" },
+              "velocities": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "type": "integer", "minimum": 1, "maximum": 127 }, "description": "default 40, 80, 120" },
+              "expression": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "type": "number", "minimum": 0, "maximum": 1 }, "description": "CC11 levels 0..1, default 1" },
+              "seconds": { "type": "number", "minimum": 0.03, "maximum": 8, "description": "length of each note, default 1.5" },
+              "tail": { "type": "number", "minimum": 0.2, "maximum": 8, "description": "time after note-off, default 1; use 2.5 or more for struck sounds" },
+              "articulation": { "type": "string", "description": "articulation on every note, for example staccato" }
             }
           },
           "textOnly": {
@@ -1119,7 +1198,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "review": {
-      "description": "After bounce: prioritized findings with evidence and next tools, numeric and PNG log spectra, dynamics, translation, score critique and section-role checks (explicit sectionIntents, expectLift and energyTarget override role defaults; setup sections judged on headroom with the ending described, lift sections on level, brightness or width, prechorus/bridge on preparation before a lift; findings carry rule ids, thresholds and measured values). Set detailed:true for per-profile peaks and stereo-channel tone analysis. Optional sectionBars starts with 1. Optional sectionIntents maps a bar to lift|contrast|reduction|sustain|release|breakdown, e.g. {\"21\":\"breakdown\"}, so deliberate quiet sections are judged against their intent. Optional reference (WAV/asset ID) adds mix-vs-reference findings; optional vocal (vocal stem WAV ID) with bed adds vocal findings. Optional PsychoScript source assesses score and review against the brief; advisory.",
+      "description": "After bounce: prioritized findings with evidence and next tools, numeric and PNG log spectra, dynamics, translation, score critique and section-role checks (explicit sectionIntents, expectLift and energyTarget override role defaults; setup sections judged on headroom with the ending described, lift sections on level, brightness or width, prechorus/bridge on preparation before a lift; findings carry rule ids, thresholds and measured values). Set detailed:true for per-profile peaks and stereo-channel tone analysis. Optional sectionBars starts with 1. Optional sectionIntents maps a bar to lift|contrast|reduction|sustain|release|breakdown, e.g. {\"21\":\"breakdown\"}, so deliberate quiet sections are judged against their intent. Optional reference (WAV/asset ID) adds mix-vs-reference findings; optional vocal (vocal stem WAV ID) with bed adds vocal findings. Optional PsychoScript source assesses score and review against the brief; advisory. Also reports stolenVoices recorded by the bounce of this audio and hiss measured on it, when present.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3190,7 +3269,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "bounce": {
-      "description": "Render after preflight. Default length includes tails. For exact duration set untilFrame (seconds × 48000 from frame zero). Default float32; optionally pcm24. onNonFinite \"abort\" (default) throws on any NaN/Infinity; \"contain\" zeroes the offending block, resets the device, keeps rendering and reports nonFinite findings. verifyCache:true checks the output bytes against an independent render with no scheduler, stem or block cache before publishing (deterministic devices only). blockCache reports cumulative host-lifetime block-cache stats, not per-render counts. Next run review.",
+      "description": "Render after preflight. Default length includes effect tails but not the release of a dsl instrument: set untilFrame past it (guide envelopes). For exact duration set untilFrame (seconds × 48000 from frame zero). Default float32; optionally pcm24. onNonFinite \"abort\" (default) throws on any NaN/Infinity; \"contain\" zeroes the offending block, resets the device, keeps rendering and reports nonFinite findings. verifyCache:true checks the output bytes against an independent render with no scheduler, stem or block cache before publishing (deterministic devices only). blockCache reports cumulative host-lifetime block-cache stats, not per-render counts. stolenVoices appears as short warnings when a DSP instrument cut off audible voices. Next run review.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3952,7 +4031,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "dsl": {
-      "description": "Author or adapt custom PsychoScript instruments or effects for a brief-specific signature sound. Use patches and patch as references to adapt; don't ship library patches at defaults. Compile-check here, then probe to audition. Compile-check numeric PsychoScript DSP (CRLF tolerated). voice(v,p,s,d) returns mono or stereo [outL,outR]; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.duration, v.releaseAge, v.voiceId (slot index), v.pitch (scheduled MIDI note number, not Hz), v.bendCents (per-note bend ramp; already applied to v.freq), v.expression (per-note gain ramp; applied to the output automatically), v.sr, v.gate, v.bpm, and expression v.bend (semitones), v.expr (CC11, default 1), v.mod (CC1), v.pressure, v.bright (CC74, default 0.5), v.sustain (CC64 pedal 0/1; holds notes past note-off), v.legato, v.pan (-1..1). Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numbers or fixed numeric arrays: s.bank[i], 1..256 entries, integer indices), delays (sizes), polyphony, tables (read-only wavetables: \"builtin:analog_morph\" | \"asset:<sha256>\" | {asset|builtin,frames}; add t as the last voice/process parameter, then readTable(t.wt, phase) / readTable2D(t.wt, morph, phase), 4-point Hermite, phase wraps, morph clamps). Math, whiteNoise(), noise(), pinkNoise(), fract, clamp, adsr(v,a,d,s,r), expAdsr(v,a,d,s,r), svf(d.line,x,hz,res,mode), ladder(d.line,x,hz,res,drive), resonate, waveguide, reflect, coupledBody. See lab for modeling. source may be a built-in patch name (\"rhodes_tine\") or \"patch:rhodes_tine\".",
+      "description": "Author or adapt custom PsychoScript instruments or effects: synths, textures, effects, special colours, or acoustic sounds when recordings are not allowed (guide acoustic). Use patches and patch as references to adapt; don't ship library patches at defaults. Compile-check here, then probe to audition. Compile-check numeric PsychoScript DSP (CRLF tolerated). voice(v,p,s,d) returns mono or stereo [outL,outR]; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.duration, v.releaseAge, v.voiceId (slot index), v.pitch (scheduled MIDI note number, not Hz), v.bendCents (per-note bend ramp; already applied to v.freq), v.expression (per-note gain ramp; applied to the output automatically), v.sr, v.gate, v.bpm, and expression v.bend (semitones), v.expr (CC11, default 1), v.mod (CC1), v.pressure, v.bright (CC74, default 0.5), v.sustain (CC64 pedal 0/1; holds notes past note-off), v.legato, v.pan (-1..1). Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numbers or fixed numeric arrays: s.bank[i], 1..256 entries, integer indices), delays (sizes), polyphony, tables (read-only wavetables: \"builtin:analog_morph\" | \"asset:<sha256>\" | {asset|builtin,frames}; add t as the last voice/process parameter, then readTable(t.wt, phase) / readTable2D(t.wt, morph, phase), 4-point Hermite, phase wraps, morph clamps). Math, whiteNoise(), noise(), pinkNoise(), fract, clamp, adsr(v,a,d,s,r), expAdsr(v,a,d,s,r), svf(d.line,x,hz,res,mode), ladder(d.line,x,hz,res,drive), resonate, waveguide, reflect, coupledBody. See lab for modeling, and guide resonance, envelopes, budget, acoustic and sections for measured behaviour with tested examples. source may be a built-in patch name (\"rhodes_tine\") or \"patch:rhodes_tine\".",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4296,7 +4375,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "mix": {
-      "description": "Measure levels, clipping, dynamics and band leaders by track in a frame range. Set monoTones:true for persistent narrow peaks per node and master with timeline frame positions. dynamics lists compressor/limiter gain reduction per bounded, latency-aligned window with trigger times and master peak clusters. Check simultaneous overlap with masking, then actual master change with contribution. Sidechains can act during rests.",
+      "description": "Measure levels, clipping, dynamics and band leaders by track in a frame range. Set monoTones:true for persistent narrow peaks per node and master with timeline frame positions. dynamics lists compressor/limiter gain reduction per bounded, latency-aligned window with trigger times and master peak clusters. Check simultaneous overlap with masking, then actual master change with contribution. Sidechains can act during rests. Faults that cannot be heard are reported only when present: stolenVoices (a DSP instrument cut off a still audible voice: count, first bar and time, loudest cut voice before track gain, enough polyphony), hiss (steady noise between tones per band and range, with the loudest source track; a measurement, not a verdict) and limiter (share of time taking off 1 dB or more, most reduction and where). An identical call on the same revision is answered from a stored copy at once (not with plugins). Track audio from mix is kept in <home>/nodecache (up to 1 GiB, unused entries removed after 7 days), so other windows that end no later are faster; buses, returns and master are still processed from the start. bounce does not fill the cache.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -4872,6 +4951,7 @@ priv const DESCRIBE_JSON: str = r####"{
     "new <score.js|@score.js|--file score.js|-|--stdin>",
     "unpack <bundle.json>",
     "import <session> <audio-file|file.sfz>",
+    "import-instrument <session> <folder> [<folder>...] [--pattern <name-pattern>] [--note <file-or-pattern>=<note>]...",
     "scan-plugins <dir...>",
     "artifact-path <session> <artifact-id> [--raw]",
     "mcp",

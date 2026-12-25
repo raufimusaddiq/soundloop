@@ -96,6 +96,7 @@ test "native-cli-transcripts" {
         let cases = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/boundaries.json")?)?
         let query = cases.get("request")?.as_str() ?? ""
         std.sys.write_text(std.path.join(home, "query.json"), query)?
+        let version = std.sys.Fs.read_text("../../VERSION")?.trim()
         let rows = cases.get("cli")?
         assert rows.len() == 11
         for i in 0..rows.len() {
@@ -105,7 +106,13 @@ test "native-cli-transcripts" {
             for j in 0..args.len() { argv.push(args.at(j)?.as_str() ?? "") }
             let out = if argv.contains("--stdin") { command(home, argv, query)? } else { command(home, argv, "")? }
             let expected = row.get("exitCode")?.as_u64() ?? 255
-            let stdout = row.get("stdout")?.as_str() ?? ""
+            let recorded = row.get("stdout")?.as_str() ?? ""
+            let stdout = if i < 3 {
+                assert recorded.contains("0.1.0")
+                recorded.replace("0.1.0", version)
+            } else {
+                recorded
+            }
             let stderr = row.get("stderr")?.as_str() ?? ""
             assert out.status == std.sys.Exit.Code { code: expected.to_u8() }
             assert out.stdout == stdout
@@ -476,16 +483,22 @@ test "native-release-entire-tool-catalog" {
         let actual = catalog.get("tools")?
         assert expected.len() == 82
         assert actual.len() == expected.len()
-        assert actual.encode() == expected.encode()
-        let forms = catalog.get("local")?
-        assert forms.len() == 20
         let descriptors = reference.get("descriptors")?
         assert descriptors.len() == 22
+        let shipped: Vec<std.json.Value> = []
         for i in 0..descriptors.len() {
-            let descriptor = descriptors.at(i)?
-            let kind = descriptor.get("id")?.as_str() ?? ""
-            let tool = run(home, ["device", kind.clone()])?
-            std.test.assert_eq(kind, tool.encode(), descriptor.encode())
+            shipped.push(run(home, ["device", descriptors.at(i)?.get("id")?.as_str() ?? ""])?)
+        }
+        let list = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/contract_changes.json")?)?
+        let checked = contractlist.check(reference, list, actual, shipped.clone())
+        std.test.assert_eq("contract changes", std.text.join(checked.problems.clone(), "\n"), "")
+        assert actual.encode() == checked.tools.encode()
+        let forms = catalog.get("local")?
+        std.test.assert_eq("local commands", std.text.join(contractlist.check_local(list, 20, forms), "\n"), "")
+        assert checked.devices.len() == shipped.len()
+        for i in 0..checked.devices.len() {
+            let want = checked.devices[i].clone()
+            std.test.assert_eq(want.get("id")?.as_str() ?? "", shipped[i].encode(), want.encode())
         }
     }
 }

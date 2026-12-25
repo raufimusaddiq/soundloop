@@ -1,0 +1,91 @@
+namespace chunks
+
+pub const SILENT_FRAMES: u64 = 4096
+pub const HEADER_BYTES: u64 = 16
+
+priv fn number_at(bytes: [u8], at: u64) -> u64 {
+    let value = 0u64
+    for i in 0..8u64 { value |= bytes[at + i].to_u64() << (i * 8) }
+    value
+}
+
+pub fn expand(bytes: [u8], frames: u64, mut left: Vec<f32>, mut right: Vec<f32>) -> bool {
+    if bytes.len() < HEADER_BYTES { return false }
+    let present = number_at(bytes, 0)
+    let channels = number_at(bytes, 8)
+    if channels != 1 && channels != 2 { return false }
+    left.clear()
+    right.clear()
+    let at = HEADER_BYTES
+    let block = 0u64
+    let start = 0u64
+    while start < frames {
+        let count = std.num.min<u64>(SILENT_FRAMES, frames - start)
+        if (present >> block) & 1 == 1 {
+            if at + count * 4 * channels > bytes.len() { return false }
+            unpack(bytes, at, count, mut left)
+            unpack(bytes, at + if channels == 2 { count * 4 } else { 0 }, count, mut right)
+            at += count * 4 * channels
+        } else {
+            for _ in 0..count {
+                left.push(0.0)
+                right.push(0.0)
+            }
+        }
+        start += count
+        block += 1
+    }
+    at == bytes.len()
+}
+
+priv fn unpack(bytes: [u8], at: u64, count: u64, mut out: Vec<f32>) {
+    let held = bytes[at..at + count * 4]
+    for i in 0..count {
+        let j = i * 4
+        let bits = held[j].to_u32() | (held[j + 1].to_u32() << 8) | (held[j + 2].to_u32() << 16) | (held[j + 3].to_u32() << 24)
+        out.push(std.f32.from_bits(bits))
+    }
+}
+
+priv fn pack(samples: [f32], mut out: std.bytes.Bytes) {
+    for i in 0..samples.len() { out.push_u32_le(std.f32.to_bits(samples[i])) }
+}
+
+priv fn silent(left: [f32], right: [f32]) -> bool {
+    let bits = 0u32
+    for i in 0..left.len() { bits |= std.f32.to_bits(left[i]) | std.f32.to_bits(right[i]) }
+    bits == 0
+}
+
+pub fn squeeze(left: [f32], right: [f32]) -> std.bytes.Bytes {
+    let mono = for i in 0..left.len() {
+        if std.f32.to_bits(left[i]) != std.f32.to_bits(right[i]) { break false }
+    } else { true }
+    let present = 0u64
+    let start = 0u64
+    let block = 0u64
+    while start < left.len() {
+        let end = std.num.min<u64>(start + SILENT_FRAMES, left.len())
+        if !silent(left[start..end], right[start..end]) { present |= 1u64 << block }
+        start = end
+        block += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(HEADER_BYTES + left.len() * if mono { 4 } else { 8 })
+    let channels = if mono { 1u64 } else { 2u64 }
+    out.push_u32_le((present & 0xffffffff).to_u32())
+    out.push_u32_le((present >> 32).to_u32())
+    out.push_u32_le(channels.to_u32())
+    out.push_u32_le(0)
+    start = 0
+    block = 0
+    while start < left.len() {
+        let end = std.num.min<u64>(start + SILENT_FRAMES, left.len())
+        if (present >> block) & 1 == 1 {
+            pack(left[start..end], mut out)
+            if !mono { pack(right[start..end], mut out) }
+        }
+        start = end
+        block += 1
+    }
+    out
+}

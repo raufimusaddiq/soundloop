@@ -34,19 +34,21 @@ test "native-offline-wav-published-with-repeatable-cache-and-cold-verification" 
 }
 
 test "native-offline-phase-aligned-post-fader-taps" {
+    provide { std.tasks.PoolTasks } {
     provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs } {
         let rows = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/render.json")?)?.get("rows")?
         let row = rows.at(5)?
         let score = row.get("score")?
         let rev = row.get("revision")?.as_str() ?? ""
-        let .Ok(response) = phase(score, rev, renderinputs.empty(), "lead", "echo", 1) else { assert false; return }
+        let .Ok(response) = phase(score, rev, renderinputs.empty(), "lead", "echo", 1, "") else { assert false; return }
         assert response.get("before")?.is_null()
         assert response.get("onset")?.get("correlation")?.as_f64().is_some()
         assert response.get("lowPassHz")?.as_u64() == .Some(120)
-        assert phase(score, rev, renderinputs.empty(), "lead", "lead", 1).is_err()
-        assert phase(score, rev, renderinputs.empty(), "lead", "absent", 1).is_err()
-        assert phase(score, rev, renderinputs.empty(), "lead", "echo", 0).is_err()
+        assert phase(score, rev, renderinputs.empty(), "lead", "lead", 1, "").is_err()
+        assert phase(score, rev, renderinputs.empty(), "lead", "absent", 1, "").is_err()
+        assert phase(score, rev, renderinputs.empty(), "lead", "echo", 0, "").is_err()
+    }
     }
     }
 }
@@ -72,13 +74,13 @@ test "native-offline-parallel-bounce-publishes-the-same-bytes" {
                 .Ok(value) => value,
                 .Err(reason) => { std.test.fail_msg(reason); return },
             }
-            let many = match bounce_parallel(mut other, second_temp.path(), revision, score, plan, args, renderinputs.empty()) {
+            let many = match bounce_parallel(mut other, second_temp.path(), second_temp.path(), revision, score, plan, args, renderinputs.empty()) {
                 .Ok(value) => value,
                 .Err(reason) => { std.test.fail_msg(reason); return },
             }
             assert one.get("id")?.as_str().is_some()
             assert one.get("id")?.as_str() == many.get("id")?.as_str()
-            assert bounce_parallel(mut other, second_temp.path(), "other", score, plan, args, renderinputs.empty()).is_err()
+            assert bounce_parallel(mut other, second_temp.path(), second_temp.path(), "other", score, plan, args, renderinputs.empty()).is_err()
         }
     }
     }

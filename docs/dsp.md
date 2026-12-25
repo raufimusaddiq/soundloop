@@ -192,7 +192,9 @@ Drive level matters. This is a reduced modal model, not measured material data.
   input plus a delayed reflection. The round trip is `sr/hz` samples
   (clamped to `[2,size-2]`), with linear interpolation and a symmetric
   three-tap loss filter. Use `ceil(sr/minHz)+2` samples or more. Feedback
-  is signed, limited to ±0.99999; damping 0..1. Negative reflection inverts
+  is signed, limited to ±0.99999; damping 0..1. It is in tune without any
+  correction; see [tuning and ring time](#waveguide-tuning-and-ring-time) for
+  choosing both values. Negative reflection inverts
   the wave on every trip, doubling the period of a repeating impulse.
 - `resonate(d.mode, input, hz, decayS)` rotates a damped pair of coordinates.
   An impulse of 1 yields `sin(2π hz t) × 0.001^(t/decayS)` for constant
@@ -231,6 +233,389 @@ At 48 kHz the reflection arrives after 960 frames. Test with `probe` before
 placing it on a return. Existing user helpers take precedence over modeling
 functions with the same name.
 
+## Measured behaviour and tested examples
+
+The numbers were measured at 48 kHz with the finished app: from bounces, or from
+`dsl` for operation costs. Notes about the orchestra test come from the agents who
+built its instruments. The app has the same facts in short form, with the same example sources:
+`guide resonance`, `guide envelopes`, `guide budget`, `guide acoustic` and
+`guide sections`. The measurements cannot tell you whether a sound is beautiful.
+
+### Recordings or PsychoScript
+
+For **realistic acoustic instruments, prefer recordings** when the user allows
+external material. In a listening comparison of one orchestral score made both
+ways, by one listener, the recordings were preferred. Check the licence, ask before a large download, import
+the SFZ with its WAV or FLAC files (`import SESSION file.sfz`) and probe it.
+Use **PsychoScript** for synths, textures, effects and special colours, or when
+no recordings are allowed. Offer the user the choice. Neither way is an excuse
+for an untouched default preset.
+
+### `waveguide`: tuning and ring time
+
+One round trip is exactly `sr/hz` samples and the damping filter adds no delay,
+so **no pitch correction is needed**. Error of the fundamental and T60 (time to
+fall 60 dB), with feedback 0.998 up to C3 and 0.9995 from C4:
+
+| note | error, damping 0 / 0.3 / 1 | T60 in s, damping 0 / 0.3 / 1 |
+|---|---|---|
+| C1 | 0.00 / 0.00 / 0.00 cents | 106.6 / 106.5 / 106.3 |
+| C2 | 0.00 / 0.00 / 0.00 | 52.6 / 52.5 / 52.1 |
+| C3 | 0.00 / 0.00 / 0.00 | 26.3 / 26.0 / 25.4 |
+| C4 | 0.00 / 0.00 / 0.00 | 40.9 / 36.0 / 28.1 |
+| C5 | 0.00 / 0.00 / 0.00 | 13.8 / 10.1 / 6.2 |
+| C6 | -0.01 / -0.01 / -0.01 | 4.2 / 2.2 / 1.05 |
+| C7 | -0.05 / -0.06 / -0.09 | 1.17 / 0.39 / 0.15 |
+
+The level is multiplied on every trip by `feedback * loss`, where
+
+```text
+c    = 1 - cos(2*pi*hz/sr)
+a    = fract(sr/hz)
+loss = (1 - 0.5*damping*c) * sqrt(1 - 2*a*(1-a)*c)
+T60  = -6.908 / (hz * ln(feedback * loss))
+```
+
+The square root is the treble lost by reading between two samples. The formula
+matched the measurement within about 1%. Turn it around to choose the ring time:
+`feedback = 0.001^(1/(hz*T60)) / loss`. For the same treble loss at every pitch,
+let damping fall as `1/hz`.
+
+- Feedback stops at 0.99999, so the highest notes cannot ring long. With damping
+  0 the longest T60 was 1.5 to 6 s from C6 to E6 and 0.5 to 1.9 s from F6 to C7,
+  and it jumps from note to note. `resonate` gave exactly the T60 asked for at C7.
+- Negative feedback sounds an octave lower with odd harmonics only. Pass `2*hz`
+  to get the written pitch back (measured error 0.00 cents at C4).
+- Excite with noise minus the previous noise value. A plain burst leaves an
+  offset that damping cannot remove.
+- A filter inside **your own** `readDelay` loop does lower the pitch. A one-pole
+  `s.lp += c*(x - s.lp)` delays low tones by `(1-c)/c` samples. With a 4 kHz
+  cutoff the error was -3.4 cents at C2, -13.6 at C4 and -52.7 at C6. Reading
+  `(1-c)/c` samples earlier left 0.0, 0.0 and +1.5 cents.
+
+This string is in tune from C1 to C7 (at most 0.05 cents off). Its measured T60
+was 5.0 s at C1, 2.7 s at C4 and 1.8 s at C6, as asked, and 1.2 s instead of 1.4 s
+at C7 because of the feedback limit.
+
+<!-- guide example: plucked_string -->
+```js
+const polyphony = 8
+const state = { last: 0 }
+const delays = { str: 1500 }
+function ringGain(hz, ringS, damping, sr) {
+  const c = 1 - Math.cos(2 * Math.PI * hz / sr)
+  const a = fract(sr / hz)
+  const loss = (1 - 0.5 * damping * c) * Math.sqrt(1 - 2 * a * (1 - a) * c)
+  return clamp(Math.pow(0.001, 1 / (hz * ringS)) / loss, 0, 0.99999)
+}
+function voice(v, p, s, d) {
+  const ringS = 5 * Math.pow(v.freq / 32.7, -0.3)
+  const damping = clamp(40 / v.freq, 0, 1)
+  const burst = v.age * v.freq < 1 ? whiteNoise() : 0
+  const hit = burst - s.last
+  s.last = burst
+  const y = waveguide(d.str, hit, v.freq, ringGain(v.freq, ringS, damping, v.sr), damping)
+  return 0.15 * y * v.vel * adsr(v, 0.001, 0.001, 1, 0.3)
+}
+```
+
+### `svf`: gain and bandwidth
+
+At `hz` the low-pass, high-pass and band-pass all have the gain `1/(2*(1-res))`.
+The band-pass is not normalised: multiply it by `2*(1-res)` to put its peak at
+0 dB. Its -3 dB width is `2*(1-res)*hz`, and the notch is just as wide.
+
+| `res` | gain at `hz` | low-pass and high-pass peak | width / `hz` | width in octaves | low-pass at `2*hz` | at `4*hz` |
+|---|---|---|---|---|---|---|
+| 0 | -6.0 dB | 0.0 dB | 1.98 | 2.53 | -14.0 dB | -25.0 dB |
+| 0.1 | -5.1 | 0.0 | 1.79 | 2.32 | -13.5 | -24.8 |
+| 0.2 | -4.1 | 0.0 | 1.59 | 2.11 | -12.9 | -24.6 |
+| 0.3 | -2.9 | 0.0 | 1.39 | 1.88 | -12.3 | -24.5 |
+| 0.5 | 0.0 | 1.2 | 1.00 | 1.38 | -11.2 | -24.2 |
+| 0.6 | 1.9 | 2.7 | 0.80 | 1.12 | -10.7 | -24.1 |
+| 0.7 | 4.4 | 4.8 | 0.60 | 0.85 | -10.3 | -24.0 |
+| 0.8 | 8.0 | 8.1 | 0.40 | 0.57 | -9.9 | -24.0 |
+| 0.9 | 14.0 | 14.0 | 0.20 | 0.29 | -9.7 | -23.9 |
+| 0.95 | 20.0 | 20.0 | 0.10 | 0.14 | -9.7 | -23.9 |
+| 0.98 | 28.0 | 28.0 | 0.04 | 0.06 | -9.6 | -23.9 |
+
+Low-pass and high-pass are 0 dB in their pass band. The notch removes `hz`
+completely. At `res` 1 the filter rings at a constant level for ever. The table
+was measured at 1 kHz; at 8 kHz the band for `res` 0.6 was 0.64 instead of 0.80.
+
+### `adsr` and `expAdsr`: exact curves
+
+With `x` running from 0 to 1 through each stage:
+
+| | attack | decay and release fall | 10-90% attack | release -6 / -20 / -40 dB |
+|---|---|---|---|---|
+| `adsr` | `x` | `1 - x` | `0.80*a` | `0.50*r` / `0.90*r` / `0.99*r` |
+| `expAdsr` | `(1-exp(-4x))/(1-exp(-4))` | `(exp(-4x)-exp(-4))/(1-exp(-4))` | `0.51*a` | `0.17*r` / `0.54*r` / `0.89*r` |
+
+- The release starts from the level the note reached. A 50 ms note with a 100 ms
+  attack peaked at 0.50 with `adsr` and 0.88 with `expAdsr`.
+- Anything you multiply in changes the attack. The square of `adsr` has a 10-90%
+  attack of `0.63*a`. A level meter with a 10 ms window read 10, 40 and 96 ms for
+  `adsr` attacks of 10, 50 and 120 ms. A filter that opens with the note adds to it.
+- The last `adsr` or `expAdsr` call that runs also sets how long the voice lives:
+  `r` seconds after note-off, and then it is cut. With two calls, put the one
+  with the longest release last. Without any call the voice lives 2 s.
+
+### `v.legato`: joined notes
+
+`v.legato` is 1 on a note with `legato: true`. It is still a **new voice**: phase,
+filters and state start fresh, and it cannot see the previous note, which plays
+its own release at the same time. So make the join a crossfade:
+
+- leave out the attack noise, pitch scoop and accent;
+- make the attack as long as the release;
+- take the square root of `adsr` when notes only touch;
+- if the score overlaps the notes by half the release, use plain `adsr` instead.
+
+Level around the join against the held notes, over 14 intervals from C3, C4 and
+C5 with a 30 ms window. The worst cases are semitones and low notes, where the
+two notes beat against each other during the crossfade:
+
+| envelope of the example | notes | typical dip / rise | worst dip / rise |
+|---|---|---|---|
+| square root of `adsr` | touch | -0.5 / +0.5 dB | -2.5 / +2.5 dB |
+| square root of `adsr` | overlap 45 ms | -0.2 / +2.0 | -1.4 / +4.2 |
+| plain `adsr` | touch | -3.0 / +0.4 | -5.1 / +0.8 |
+| plain `adsr` | overlap 45 ms | -0.1 / +1.3 | -1.7 / +3.1 |
+| square root, attack 5 ms | touch | -0.2 / +2.7 | -1.1 / +4.8 |
+
+For a slide between the pitches put `bendCents` on the second note.
+
+<!-- guide example: legato_line -->
+```js
+const params = {
+  releaseS: { default: 0.09, min: 0.03, max: 0.5, unit: "s" },
+}
+const polyphony = 4
+const state = { phase: 0 }
+const delays = { lp: 4 }
+function voice(v, p, s, d) {
+  const attackS = v.legato ? p.releaseS : 0.04
+  const env = Math.sqrt(adsr(v, attackS, 0.05, 0.95, p.releaseS))
+  const chiff = v.legato ? 0 : 0.1 * whiteNoise() * Math.exp(-v.age / 0.02)
+  const dt = v.freq / v.sr
+  s.phase = fract(s.phase + dt)
+  const tone = svf(d.lp, saw(s.phase, dt) + chiff, 1500 + 1500 * v.vel, 0.2, 0)
+  return 0.25 * tone * env * v.vel * v.expr
+}
+```
+
+### Endings: the release of the last note
+
+`bounce` stops at the last note-off when the instrument is `dsl`, unless an effect
+on the way adds a tail. The final release is then missing: a 0.15 s note gave a
+0.15 s file that ended at full level. Set `untilFrame` to
+`(end of the last note + release) * 48000`; the same note then faded to silence.
+`plan` shows `scoreEndFrame` and `tailFrames` before you render.
+`stock.multisampler` always gets 1.5 s, and `stock.synth` 0.3 s in this test.
+
+### The 50 000 operations limit and polyphony
+
+```text
+total = polyphony * (operations of voice + 50) + 8      must be <= 50000
+```
+
+`dsl` returns `work.perFrameOps` and `usage` without rendering. One voice may cost
+about 6200 at polyphony 8, 3000 at 16 and 1500 at 32. A loop costs its body times
+its count, a helper costs its body at every call, and both sides of an `if` count.
+These are the costs with one-word arguments. They decide whether a patch is
+accepted; they are not CPU time.
+
+| operations | what |
+|---|---|
+| 1 | a number, a name, `v.x`, `p.x`, `s.x`, each operator, `whiteNoise()` |
+| 2 to 4 | `Math.sin`, `Math.exp`, `fract` 2; `saw`, `square`, `tri`, `Math.pow`, `readDelay`, `writeDelay` 3; `clamp` 4 |
+| 6 to 20 | `adsr` 6; `tune` 12; `panL`, `panR` 16; `s.bank[i]` 17; writing `s.bank[i]` 20 |
+| 27 to 50 | `bowForce` 27; `dcBlock` 36; `slew` 38; `reflect` 40; `expAdsr` 46; `pinkNoise` 49 |
+| 70 and more | `svf` 70; `ladder` 86; `resonate` 101; `waveguide` 106; `readTable` 127; `readTable2D` 248; `coupledBody` 369 |
+
+Whole building blocks for one voice: 10 saw players with their own phase 665;
+16 harmonics 1397 with a `Math.sin` each, or 637 with the recurrence
+`next = 2*cos*now - before`; 24 harmonics 949 and 40 harmonics 1573 with it.
+The examples here cost 225 (string), 137 (legato), 1230 (wind) and 2448 (section).
+
+A long delay also costs one operation per sample of its size at each note start.
+
+**Polyphony.** When all voices are busy, a new note takes the oldest one, even if
+that is only in its release, and the cut clicks. Count the notes that are held
+plus those still ringing:
+
+- chords: chord size * 2 if the next chord starts within the release. Four-note
+  chords with a 0.3 s release clicked at polyphony 3, 4, 5 and 7 and were clean at 8;
+- lines: notes per second * release in seconds + 1. Eight notes per second with a
+  1 s release clicked at 6 and 8 and were clean at 9.
+
+### Section sounds
+
+Give each player an own tuning, vibrato rate, vibrato phase and seat. A steady
+level is **not** a goal: real players drift against each other. Measured on held
+notes at C3, A3, A4 and A5, as the 5-95% range of a 30 ms level:
+
+| example with 8 players | range |
+|---|---|
+| one saw with vibrato (A4) | 0.1 dB |
+| locked: same tuning, same vibrato | 0.1 to 0.3 dB |
+| within 3 cents, own vibrato | 3.1 to 10.2 dB |
+| within 8 cents, own vibrato (the example) | 6.6 to 9.6 dB |
+| within 15 cents, own vibrato | 7.9 to 8.9 dB |
+
+Two agents who aimed for a steady level ended up locking all players, which
+leaves the sound of one player. Independent players add as power: one note of the
+example peaked near -9 dBFS and an 8-note chord at +3.4 dBFS before the fader, so
+leave headroom. `whiteNoise()` restarts with one seed per voice slot, so a random
+tuning would change with the slot. The example takes tuning and vibrato rate from
+the player number, and only the starting phases from noise.
+
+<!-- guide example: string_section -->
+```js
+const params = {
+  spreadCents: { default: 8, min: 0, max: 30, unit: "cents" },
+  vibratoCents: { default: 12, min: 0, max: 50, unit: "cents" },
+  apart: { default: 1, min: 0, max: 1 },
+  releaseS: { default: 0.25, min: 0.05, max: 1, unit: "s" },
+}
+const polyphony = 8
+const state = {
+  first: 1,
+  ph: [0, 0, 0, 0, 0, 0, 0, 0],
+  vp: [0, 0, 0, 0, 0, 0, 0, 0],
+  cents: [0, 0, 0, 0, 0, 0, 0, 0],
+}
+const delays = { left: 4, right: 4 }
+function voice(v, p, s, d) {
+  if (s.first) {
+    s.first = 0
+    for (let k = 0; k < 8; k++) {
+      s.ph[k] = 0.5 + 0.5 * whiteNoise()
+      s.vp[k] = p.apart * (0.5 + 0.5 * whiteNoise())
+      s.cents[k] = p.spreadCents * (2 * fract(0.31 + k * 0.618) - 1)
+    }
+  }
+  const depth = p.vibratoCents * clamp((v.age - 0.15) / 0.5, 0, 1)
+  let l = 0
+  let r = 0
+  for (let k = 0; k < 8; k++) {
+    const rate = 5.4 * (1 + p.apart * 0.24 * (fract(k * 0.382) - 0.5))
+    s.vp[k] = fract(s.vp[k] + rate / v.sr)
+    const dt = tune(v.freq, s.cents[k] + depth * Math.sin(6.2831853 * s.vp[k])) / v.sr
+    s.ph[k] = fract(s.ph[k] + dt)
+    const x = saw(s.ph[k], dt)
+    const seat = k / 7 - 0.5
+    l += x * (1 - seat)
+    r += x * (1 + seat)
+  }
+  const g = 0.09 * adsr(v, 0.12, 0.1, 0.95, p.releaseS) * v.vel * v.expr
+  return [svf(d.left, l, 2500, 0.2, 0) * g, svf(d.right, r, 2500, 0.2, 0) * g]
+}
+```
+
+### Breath, bow and cymbal noise
+
+Noise is easily heard as hiss in solo passages, where nothing covers it. Give the
+patch separate gains for tone and noise, as below, and probe the same note twice:
+once with `breath: 0`, once with `tone: 0`. The difference of `levels.rmsDbfs` is
+how far the noise lies below the tone. In the wind example at A4 and velocity 100
+that is -23.6 against -72.6 dBFS: 49 dB. Soft and high notes leave less distance
+(41 dB at F5, velocity 30), so test those.
+
+| flute of the orchestra test | noise below tone | what we know |
+|---|---|---|
+| breath 0.13 | 30.0 dB | a listener heard hiss |
+| 0.07 | 35.4 dB | not judged |
+| 0.035 | 41.4 dB | no problem in the measurements |
+| 0.015 | 48.8 dB | not judged |
+
+Start 40 to 50 dB below the tone and let only the first 30 ms be louder. The number
+in the patch means nothing by itself, because it depends on the filter and the
+tone gain. For bow noise, section strings with their noise 46 to 50 dB below the
+tone raised no complaint. Cymbals are noise by nature: check them in the quietest
+passage they ring into. `diagnose.noiseFloor` does not find this kind of noise; it
+read -107 dBFS on the flute with audible breath.
+
+`probe`, `mix` and `review` report a `hiss` finding (rule `mix.hiss`) only for steady
+noise from 1.5 to 16 kHz that is above -66 dBFS and less than 36 dB under the
+music. No finding does not mean the noise cannot be heard: with the breath of `formant_wind` raised to about 33 dB under the tone there was still none, so keep comparing the two probes. At its default the example's breath is 41 dB or more under the tone.
+
+### Wind and brass voices: harmonics with fixed formants
+
+This recipe gave the most even wind and brass instruments:
+
+1. Add 24 harmonics for high instruments, 40 for low ones, with the sine recurrence.
+2. Multiply each harmonic by formants at a fixed frequency in Hz, the same for
+   every pitch.
+3. Roll the treble off above a corner that rises with dynamics, so louder is
+   brighter and not only stronger.
+4. Update one harmonic gain per sample instead of all of them.
+
+In the example the strongest harmonic stays near 1100 Hz: number 6 at F3, number 3
+at F4, numbers 1 and 2 at F5. From velocity 30 to 115 the eighth harmonic at F4
+came up from -24 to -18 dB. These starting points come from the orchestra test.
+They met their measured targets, but no listener judged them one by one:
+
+| instrument | formants in Hz | treble corner, soft to loud | other |
+|---|---|---|---|
+| oboe | 1100, 2700 | 600 to 1400 Hz | fundamental -6 dB |
+| clarinet | none | 330 to 560 Hz at A3, moves with pitch | even harmonics -24 dB in the low register, -10 dB above B4 |
+| bassoon | 470 strong, 1150 | 850 to 2500 Hz | fundamental -4 dB |
+| horn | 420 broad, 1400 | 800 to 2200 Hz | no vibrato |
+| trumpet | 1200, 2500 | 520 to 9000 Hz | extra roll-off above harmonic 8 |
+| trombone | 520, 1500 | 350 to 3200 Hz | no vibrato |
+| tuba | 260 broad, 620 | 500 to 900 Hz | fundamental +3 dB |
+
+<!-- guide example: formant_wind -->
+```js
+const params = {
+  tone: { default: 1, min: 0, max: 1 },
+  breath: { default: 0.03, min: 0, max: 0.3 },
+  formantHz: { default: 1100, min: 200, max: 4000, unit: "Hz" },
+  formantDb: { default: 9, min: 0, max: 20, unit: "dB" },
+  softHz: { default: 500, min: 100, max: 4000, unit: "Hz" },
+  loudHz: { default: 2200, min: 100, max: 9000, unit: "Hz" },
+  slopeDb: { default: 14, min: 3, max: 40, unit: "dB" },
+}
+const polyphony = 6
+const state = {
+  phase: 0, i: 0, level: 0,
+  a: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+}
+const delays = { air: 4 }
+function partialDb(hz, corner, slopeDb, formantHz, formantDb) {
+  const q = hz / corner
+  const u = Math.log(hz / formantHz) / 0.35
+  return formantDb * Math.exp(-u * u) - slopeDb * 0.7213 * Math.log(1 + q * q)
+}
+function voice(v, p, s, d) {
+  const env = adsr(v, 0.06, 0.08, 0.94, 0.12)
+  const dyn = clamp(v.expr * (0.2 + 0.8 * v.vel), 0, 1)
+  s.level += (dyn * env - s.level) * 25 / v.sr
+  const corner = p.softHz * Math.pow(p.loudHz / p.softHz, s.level)
+  const hz = v.freq * (s.i + 1)
+  const db = partialDb(hz, corner, p.slopeDb, p.formantHz, p.formantDb)
+  const gain = hz < 0.45 * v.sr ? Math.exp(0.11513 * db) : 0
+  s.a[s.i] += (gain - s.a[s.i]) * 0.1
+  s.i = s.i < 23 ? s.i + 1 : 0
+  s.phase = fract(s.phase + v.freq / v.sr)
+  const c = 2 * Math.cos(6.2831853 * s.phase)
+  let before = 0
+  let now = Math.sin(6.2831853 * s.phase)
+  let sum = 0
+  for (let k = 0; k < 24; k++) {
+    sum += s.a[k] * now
+    const next = c * now - before
+    before = now
+    now = next
+  }
+  const air = svf(d.air, whiteNoise(), 2500, 0.3, 2)
+  const loud = Math.exp(0.11513 * 26 * (dyn - 1))
+  return 0.12 * (p.tone * sum + p.breath * air) * env * loud
+}
+```
+
 ## Allowed subset
 
 Values are f64 numbers. No dynamic objects, dynamic arrays, strings, booleans-as-values beyond 1/0,
@@ -266,13 +651,14 @@ or functions.
     shared noise LCG; per-voice state in instrument mode, shared in effect mode
   - `adsr(v, a, d, s, r)` — voice mode only; seconds; uses the voice gate/age; also tells the
     runtime the release tail is `r` seconds (without an `adsr` call the default tail is 2 s
-    after gate-off)
+    after gate-off). See [exact curves](#adsr-and-expadsr-exact-curves)
   - `expAdsr(v, a, d, sus, r)` — voice mode only; analog exponential ADSR: normalized
     exponential rise/decay/release curves with exact endpoints and a clean denormal/tail
     cutoff; like `adsr` it also sets the release tail to `r` seconds
   - `svf(d.line, input, hz, res, mode)` — trapezoidal zero-delay-feedback state-variable
     filter, stable under fast modulation; `mode` 0=lp 1=hp 2=bp 3=notch, `res` 0..1 (1
-    self-oscillates); dedicated delay of size >= 4
+    self-oscillates); dedicated delay of size >= 4. See the
+    [gain and bandwidth table](#svf-gain-and-bandwidth)
   - `ladder(d.line, input, hz, res, drive)` — 4-pole 24 dB/oct one-pole ladder with tanh
     drive and resonant feedback; `hz` is the per-stage pole, `drive` ~1 lifts gently and
     >1 saturates; dedicated delay of size >= 5
@@ -282,8 +668,8 @@ or functions.
 - **Objects**: `p.<param>` (read-only), `s.<state>` (read/write), `d.<delay>` only as the
   first argument to delay or physical modeling functions, `v.freq/pitch/bendCents/expression/gate/vel/age/duration/releaseAge/voiceId/sr/bpm` in voice mode,
   `ctx.sr/bpm/sidechainL/sidechainR` in effect mode. No other property access.
-- **Helpers**: top-level `function name(a, b, ...) { ... return expr }` with numeric parameters
-  and return value. Helpers cannot touch `p/s/v/d/ctx` or the
+- **Helpers**: top-level `function name(a, b, ...) { ... return expr }` with at most
+  8 numeric parameters and a return value. Helpers cannot touch `p/s/v/d/ctx` or the
   stateful built-ins (`whiteNoise`, `noise`, `adsr`, delay I/O); pass values in as arguments. Helpers may
   call other helpers, but recursion (direct or mutual cycles) is rejected at compile time
   with line:col + hint.
@@ -292,7 +678,9 @@ or functions.
   (event velocity / 127), `age` in seconds since note start, `duration` scheduled gate length
   in seconds, `releaseAge` seconds since gate-off (zero while held), `voiceId` the voice's
   deterministic slot index (0..polyphony-1), `sr` sample rate, `bpm` context
-  tempo. Voice slots allocate the first free slot or steal the oldest active voice.
+  tempo. Voice slots allocate the first free slot or steal the oldest active voice,
+  which clicks if that voice still sounds. `mix`, `review`, `probe` and `bounce` report it as
+  `stolenVoices` with the polyphony that would be enough.
 - **Expression fields** (voice mode, from note fields and track MIDI lanes): `v.bend`
   semitones (note `detuneCents/100` + `expression.bend` + the track `pitchBend` lane),
   `v.expr` CC11 0..1 (default 1), `v.mod` CC1 0..1 (default 0), `v.pressure` 0..1
@@ -315,7 +703,9 @@ or functions.
 - polyphony 1..32
 - fixed loop iterations ≤ 64 (unrolled)
 - total compiled statement/expression operations ≤ 250 000
-- expanded work ≤ 50 000 operations per output sample, checked when the source
+- helper functions take at most 8 arguments
+- expanded work ≤ 50 000 operations per output sample ([costs and
+  polyphony](#the-50-000-operations-limit-and-polyphony)), checked when the source
   is compiled and again for every processed chunk, including note spawns and
   short final blocks. Loops are bounded and recursion is rejected, so every
   accepted chunk has bounded work.

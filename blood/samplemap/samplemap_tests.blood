@@ -1,0 +1,187 @@
+namespace samplemap
+
+priv const RATE: u64 = 48000
+
+priv fn tone(hz: f64, seconds: f64, amplitude: f64, swell: f64) -> wav.Audio {
+    let frames = std.f64.floor(seconds * RATE.to_f64()).to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let phase = 0.0
+    for i in 0..frames {
+        let t = i.to_f64() / RATE.to_f64()
+        let bend = std.f64.pow(2.0, 20.0 * std.f64.sin(2.0 * std.f64.PI * 5.3 * t) / 1200.0)
+        phase += 2.0 * std.f64.PI * hz * bend / RATE.to_f64()
+        let level = std.f64.min(1.0, t / 0.05) * std.f64.min(1.0, (seconds - t) / 0.2) * (1.0 + swell * t / seconds)
+        out.push(((std.f64.sin(phase) + 0.4 * std.f64.sin(2.0 * phase)) * level * amplitude).to_f32())
+    }
+    let channels: Vec<Vec<f32>> = []
+    channels.push(out)
+    wav.Audio { rate: RATE, channels }
+}
+
+priv fn taken(file: str, move audio: wav.Audio) -> Take needs { std.test.Asserts } {
+    match take(file, recognise(file, "Vib"), move audio) {
+        .Ok(found) => found,
+        .Err(reason) => {
+            std.test.fail_msg(reason)
+            assert false
+        },
+    }
+}
+
+test "native-common-file-names-are-read" {
+    let tags = recognise("VlnEns_susVib_F#3_v2_rr1.wav", "x")
+    assert tags.note == .Some(54) && tags.layer == .Some(2) && tags.rr == .Some(1)
+    assert tags.kind is .Some(.Sustain)
+    let harp = recognise("KSHarp_B1_mf.wav", "Harp")
+    assert harp.note == .Some(35) && harp.layer == .Some(5)
+    assert harp.kind is .None
+    let short = recognise("Oboe_Stacc_A#2_v3_rr2_Main.wav", "Stacc")
+    assert short.note == .Some(46) && short.kind is .Some(.Short)
+}
+
+test "native-name-pattern" {
+    let found = match matched("{note}-{layer}-{rr}_{*}", "C4-2-3_take.wav", "stac") {
+        .Ok(t) => t,
+        .Err(_) => assert false,
+    }
+    let tags = found ?? Tags {}
+    assert tags.note == .Some(60) && tags.layer == .Some(2) && tags.rr == .Some(3)
+    assert tags.kind is .Some(.Short)
+    assert matched("{note}_x", "other.wav", "") is .Ok(.None)
+    assert matched("{nope}", "a.wav", "") is .Err(_)
+}
+
+test "native-octave-naming-follows-the-measurement" {
+    let takes: Vec<Take> = []
+    takes.push(taken("v_A3_v1.wav", tone(440.0, 2.0, 0.2, 0.0)))
+    takes.push(taken("v_C4_v1.wav", tone(523.2511 * std.f64.pow(2.0, 25.0 / 1200.0), 2.0, 0.05, 0.0)))
+    let left: Vec<str> = []
+    let built = match assemble(mut takes, mut left) {
+        .Ok(found) => found,
+        .Err(_) => assert false,
+    }
+    assert built.sfz.contains("pitch_keycenter=69") && built.sfz.contains("pitch_keycenter=72")
+    assert built.sfz.contains("tune=-2")
+    let report = built.report.encode()
+    assert report.contains("1 octave(s) below")
+    assert report.contains("cents, corrected")
+}
+
+test "native-takes-of-one-name-that-read-different-notes-are-all-left-out" {
+    let takes: Vec<Take> = []
+    takes.push(taken("drum_v1_rr1.wav", tone(65.41, 1.0, 0.1, 0.0)))
+    takes.push(taken("drum_v1_rr2.wav", tone(65.41, 1.0, 0.1, 0.0)))
+    takes.push(taken("drum_v2_rr1.wav", tone(110.0, 1.0, 0.4, 0.0)))
+    let left: Vec<str> = []
+    match assemble(mut takes, mut left) {
+        .Ok(_) => assert false,
+        .Err(reason) => assert reason.contains("drum_v*") && reason.contains("--note"),
+    }
+}
+
+priv fn membrane(hz: f64, fifth: f64, octave: f64, upper: f64, ring: f64) -> wav.Audio {
+    let frames = RATE * 6 / 5
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    for i in 0..frames {
+        let t = i.to_f64() / RATE.to_f64()
+        let turn = 2.0 * std.f64.PI * hz * t
+        let sum = std.f64.sin(turn) + fifth * std.f64.sin(1.5 * turn) + octave * std.f64.sin(2.0 * turn) + upper * std.f64.sin(2.44 * turn)
+        out.push((0.2 * sum * std.f64.pow(10.0, -t / ring) * std.f64.min(1.0, t / 0.002)).to_f32())
+    }
+    let channels: Vec<Vec<f32>> = []
+    channels.push(out)
+    wav.Audio { rate: RATE, channels }
+}
+
+priv fn drum(file: str, move audio: wav.Audio) -> Take needs { std.test.Asserts } {
+    match take(file, recognise(file, "Hit"), move audio) {
+        .Ok(found) => found,
+        .Err(reason) => {
+            std.test.fail_msg(reason)
+            assert false
+        },
+    }
+}
+
+test "native-a-certain-struck-reading-is-never-at-the-wrong-pitch" {
+    let sure = 0u64
+    let refused = 0u64
+    let wrong = 0u64
+    let levels: [f64] = [0.0, 0.03, 0.1, 0.3, 0.7, 1.0, 1.5]
+    for i in 0..28u64 {
+        let hz = 55.0 * std.f64.pow(2.0, (i % 29).to_f64() / 12.0)
+        let found = drum("hit.wav", membrane(hz, levels[i % 7], levels[(i / 4) % 7], levels[(i / 3 + 2) % 7], 0.3 + (i % 4).to_f64() * 0.2))
+        if !found.sure {
+            refused += 1
+            continue
+        }
+        sure += 1
+        if std.f64.abs(insttest.hz_midi(found.hz ?? 1.0) - insttest.hz_midi(hz)) > 0.5 { wrong += 1 }
+    }
+    assert wrong == 0
+    assert sure > 0 && refused > 0
+}
+
+test "native-unnamed-inharmonic-drums-are-left-out-until-their-note-is-given" {
+    let takes: Vec<Take> = []
+    takes.push(drum("skin_v1_rr1.wav", membrane(140.0, 1.2, 0.8, 0.5, 0.5)))
+    takes.push(drum("skin_v1_rr2.wav", membrane(140.0, 1.0, 0.9, 0.6, 0.5)))
+    takes.push(taken("string.wav", tone(220.0, 2.0, 0.2, 0.0)))
+    let left: Vec<str> = []
+    let built = match assemble(mut takes, mut left) {
+        .Ok(found) => found,
+        .Err(_) => assert false,
+    }
+    let report = built.report.encode()
+    assert built.names.len() == 1 && built.sfz.contains("pitch_keycenter=57")
+    assert report.contains("needsNote") && report.contains("skin_v1_rr*") && report.contains("confidence")
+    let again: Vec<Take> = []
+    for n in 1u64..=2 {
+        let tags = recognise("skin_v1_rr$n.wav", "Hit")
+        tags.note = .Some(49)
+        tags.given = true
+        match take("skin_v1_rr$n.wav", tags, membrane(140.0, 1.2, 0.8, 0.5, 0.5)) {
+            .Ok(found) => again.push(found),
+            .Err(_) => assert false,
+        }
+    }
+    let none: Vec<str> = []
+    let mapped = match assemble(mut again, mut none) {
+        .Ok(found) => found,
+        .Err(_) => assert false,
+    }
+    assert mapped.sfz.contains("pitch_keycenter=49") && !mapped.report.encode().contains("needsNote")
+}
+
+test "native-wildcards-match-file-names" {
+    assert wildcard("Drum1_*", "Drum1_v1.wav") && !wildcard("Drum1_*", "Drum10_v1.wav")
+    assert wildcard("*v1*.wav", "Drum_v1_rr2.wav") && wildcard("a.wav", "a.wav") && !wildcard("a.wav", "aa.wav")
+}
+
+test "native-a-swelling-recording-gets-a-loop-that-holds" {
+    let found = taken("s_A3.wav", tone(220.0, 4.0, 0.2, 0.6))
+    let loop_found = found.looped ?? Loop { start: 0, end: 0, seam_ratio: 99.0, swing_db: 99.0, swing_was_db: 0.0 }
+    assert loop_found.end > loop_found.start + RATE
+    assert loop_found.seam_ratio < 1.5
+    assert loop_found.swing_db < 1.0 && loop_found.swing_was_db > 2.0
+}
+
+test "native-silent-and-tiny-recordings-are-refused" {
+    assert take("a_C4.wav", Tags {}, tone(261.6, 2.0, 0.0, 0.0)).is_err()
+    assert take("a_C4.wav", Tags {}, tone(261.6, 0.01, 0.5, 0.0)).is_err()
+}
+
+test "native-the-same-input-gives-the-same-instrument" {
+    let one: Vec<Take> = []
+    let two: Vec<Take> = []
+    one.push(taken("a_C4_v1.wav", tone(261.63, 1.6, 0.1, 0.0)))
+    one.push(taken("a_C4_v2.wav", tone(261.63, 1.6, 0.4, 0.0)))
+    two.push(taken("a_C4_v2.wav", tone(261.63, 1.6, 0.4, 0.0)))
+    two.push(taken("a_C4_v1.wav", tone(261.63, 1.6, 0.1, 0.0)))
+    let none: Vec<str> = []
+    let other: Vec<str> = []
+    let first = match assemble(mut one, mut none) { .Ok(v) => v, .Err(_) => assert false }
+    let second = match assemble(mut two, mut other) { .Ok(v) => v, .Err(_) => assert false }
+    assert first.sfz == second.sfz
+    assert first.sfz.contains("lovel=0 hivel=63") && first.sfz.contains("lovel=64 hivel=127")
+}

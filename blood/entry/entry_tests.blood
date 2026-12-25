@@ -137,7 +137,14 @@ test "native-cli-boundaries-fixture" {
                 let (code, out, err) = run_cli(argv2, stdin_text)
                 let expected_code: u64 = field(row, "exitCode").as_u64() ?? 255u64
                 assert code == expected_code.to_u8()
-                assert out == sfield(row, "stdout")
+                let recorded_out: str = sfield(row, "stdout")
+                let want_out: str = if i < 3 {
+                    assert recorded_out.contains("0.1.0")
+                    recorded_out.replace("0.1.0", entry.VERSION)
+                } else {
+                    recorded_out
+                }
+                assert out == want_out
                 assert err == sfield(row, "stderr")
             }
         }
@@ -496,7 +503,7 @@ priv layer MinimalOps: entry.Operations {
 test "native-minimal-operations-defaults" {
     provide { MinimalOps, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
         let version: (u8, str, str) = run_cli(["--version"], "")
-        assert version.0 == 0u8 && version.1 == "soundloop 0.1.0\n"
+        assert version.0 == 0u8 && version.1 == "soundloop 0.2.0\n"
         let desc: (u8, str, str) = run_cli(["describe"], "")
         assert desc.0 == 0u8
         let value: std.json.Value = parse_raw(desc.1.trim())

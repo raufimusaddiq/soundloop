@@ -15,7 +15,7 @@ const MODELING_JSON: str = r####"{
     "resonate(d.mode,input,hz,decayS)": "One rotating mode, unit sine impulse envelope decaying to -60 dB. Not gain normalized: sustained resonant drive accumulates. Probe before summing. Dedicated delay size 3.",
     "stiffPartial(hz,partial,stiffness)": "Stretch a positive harmonic index with a nonnegative string stiffness coefficient; preserves partial 1. Keep modes below Nyquist.",
     "disperse(input,previousInput,previousOutput,coefficient)": "First-order allpass for frequency-dependent delay. Store both histories per path. Retune loop length after insertion.",
-    "waveguide(d.line,input,hz,feedback,damping)": "Fractional round-trip delay with signed reflection (-0.99999..0.99999) and high-frequency loss (0..1). Returns the new traveling signal. Allocate at least ceil(sr/minHz)+2."
+    "waveguide(d.line,input,hz,feedback,damping)": "Fractional round-trip delay with signed reflection (-0.99999..0.99999) and high-frequency loss (0..1). Returns the new traveling signal. Allocate at least ceil(sr/minHz)+2. In tune without correction; guide resonance shows how feedback and damping set the ring time."
   },
   "expression": {
     "note.bendCents, note.expression": "Independent {from,to,ticks,at?} ramps relative to each onset. v.freq includes bend, v.pitch stays at the written MIDI pitch after transpose. v.expression scales the returned voice automatically.",
@@ -25,12 +25,13 @@ const MODELING_JSON: str = r####"{
     "dcBlock(input,previousInput,previousOutput,hz,sr)": "High-pass DC rejection. Store current input and output for the next frame, independently per channel.",
     "v.duration, v.releaseAge": "Scheduled note length and elapsed release in seconds; releaseAge is zero while held. Use v.gate for the transition.",
     "v.voiceId": "Deterministic integer slot index (0..polyphony-1) of this voice. Use it for per-voice pan, tremolo phase and subtle analog drift.",
+    "v.legato": "1 on a slurred note, which is still a new voice with fresh state. Skip the attack noise and match the attack to the release (guide envelopes).",
     "expAdsr(v,a,d,sus,r)": "Analog exponential ADSR: normalized exponential rise/decay/release (charge-curve attack), clean tail cutoff. Voice mode; like adsr it also sets the voice release tail to r seconds.",
     "v.pitch": "Scheduled MIDI note number (C4 = 60) after clip transpose, constant for the note. Not Hz: use v.freq for frequency. Key-tracking: (v.pitch - 60) / 12 octaves from middle C.",
     "Math.sign(x)": "Returns -1 or 1 for nonzero numbers and preserves signed zero and NaN."
   },
   "filters": {
-    "svf(d.line,input,hz,res,mode)": "Zero-delay-feedback state-variable filter (trapezoidal integrators, stable under fast modulation). mode 0=lp 1=hp 2=bp 3=notch; res 0..1 (1 self-oscillates). Dedicated delay of size >= 4.",
+    "svf(d.line,input,hz,res,mode)": "Zero-delay-feedback state-variable filter (trapezoidal integrators, stable under fast modulation). mode 0=lp 1=hp 2=bp 3=notch; res 0..1 (1 self-oscillates). Gain at hz is 1/(2*(1-res)); band-pass is not normalised (guide resonance). Dedicated delay of size >= 4.",
     "ladder(d.line,input,hz,res,drive)": "4-pole 24 dB/oct one-pole ladder with tanh drive and resonant feedback. hz is the per-stage pole; drive ~1 lifts gently, >1 saturates. Dedicated delay of size >= 5.",
     "pinkNoise()": "Kellet-refined pink noise from the shared noise LCG. Per-voice state in instrument mode, shared in effect mode."
   },
@@ -700,9 +701,9 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
     tools.push("mastering", .List { items: mastering })
     out.push("tools", tools.finish())
     let next: str = if current {
-        "Author or adapt a brief-specific dsl voice and probe it first; use guide design and guide instruments for starter examples. Use stock FX for mix/master."
+        "Choose recordings or dsl for each sound (guide acoustic), then probe it first; use guide design and guide instruments for starter examples. Use stock FX for mix/master."
     } else {
-        "Create or select a session and supply its session ID to probe a designed dsl voice. Use guide design and guide instruments for starter examples."
+        "Create or select a session and supply its session ID to probe a dsl voice or imported recordings. Use guide design, guide acoustic and guide instruments for starter examples."
     }
     out.push("next", sval(next))
     .Ok(out.finish())

@@ -1,0 +1,220 @@
+namespace renderer
+
+priv fn nc_voice(poly: u64, gain: str) -> str {
+    "{\"type\":\"dsl\",\"params\":{},\"source\":\"const polyphony = ${poly}\\nfunction voice(v,p,s,d){ return [(Math.sin(v.age*v.freq*6.28318)+whiteNoise()*0.05)*${gain}*v.gate, Math.sin(v.age*v.freq*6.29)*${gain}*v.gate] }\"}"
+}
+
+priv fn nc_score(first: u64, poly: u64, insert: bool) -> str {
+    let devices: Vec<str> = []
+    let chains: Vec<str> = []
+    let tracks: Vec<str> = []
+    for i in 0..3u64 {
+        tracks.push(pl_track("t$i", "b", ",\"gainDb\":-$i"))
+        devices.push(pl_device("i$i", nc_voice(poly, "0.1")))
+        let order = if insert && i == 0 { "\"i0\",\"g0\"" } else { "\"i$i\"" }
+        chains.push(pl_chain("t$i", order))
+    }
+    if insert { devices.push(pl_stock("g0", "stock.compressor", "{}", "")) }
+    devices.push(pl_stock("rv", "stock.reverb", "{}", ""))
+    chains.push(pl_chain("b", "\"rv\""))
+    let notes = "{\"id\":\"a\",\"at\":0,\"duration\":1900,\"pitch\":$first,\"velocity\":100},{\"id\":\"c\",\"at\":960,\"duration\":1900,\"pitch\":64,\"velocity\":90},{\"id\":\"e\",\"at\":1920,\"duration\":1900,\"pitch\":67,\"velocity\":90}"
+    "{\"version\":1,\"bpm\":120,\"tempoMap\":[{\"atTick\":0,\"bpm\":120,\"curve\":\"linear\"},{\"atTick\":3840,\"bpm\":80,\"curve\":\"step\"}],\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[${notes}]}],\"tracks\":[${pl_join(tracks)}],\"buses\":[{\"id\":\"b\",\"name\":\"b\",\"output\":\"premaster\"}],\"returns\":[],\"sends\":[],\"devices\":[${pl_join(devices)}],\"chains\":[${pl_join(chains)}],\"automation\":[]}"
+}
+
+priv fn nc_plan(from: u64, until: u64) -> str {
+    "{\"sampleRate\":48000,\"fromFrame\":$from,\"untilFrame\":$until,\"tap\":\"master\"}"
+}
+
+priv fn nc_bits(a: wav.Audio, b: wav.Audio) -> bool {
+    if a.channels.len() != b.channels.len() { return false }
+    for ch in 0..a.channels.len() {
+        if a.channels[ch].len() != b.channels[ch].len() { return false }
+        for i in 0..a.channels[ch].len() {
+            if std.f32.to_bits(a.channels[ch][i]) != std.f32.to_bits(b.channels[ch][i]) { return false }
+        }
+    }
+    true
+}
+
+priv fn nc_fresh(score: str, from: u64, until: u64) -> Result<wav.Audio, str> needs { plugrun.Plugins } {
+    render(parse(score), parse(nc_plan(from, until)), renderinputs.empty())
+}
+
+priv fn nc_stored(score: str, from: u64, until: u64, disk: Disk, mut stolen: Vec<faults.Stolen>) -> Result<wav.Audio, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
+    render_reporting(parse(score), parse(nc_plan(from, until)), renderinputs.empty(), disk, mut stolen)
+}
+
+priv fn nc_entries(root: str) -> u64 needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return 0 }
+    entries.len()
+}
+
+priv fn nc_same(label: str, score: str, from: u64, until: u64, disk: Disk) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.test.Asserts, plugrun.Plugins } {
+    let stolen: Vec<faults.Stolen> = []
+    let fresh = match nc_fresh(score, from, until) {
+        .Ok(x) => x,
+        .Err(e) => { std.test.fail_msg("$label: $e"); return 0 },
+    }
+    let held = match nc_stored(score, from, until, disk, mut stolen) {
+        .Ok(x) => x,
+        .Err(e) => { std.test.fail_msg("$label: $e"); return 0 },
+    }
+    if !nc_bits(fresh, held) { std.test.fail_msg("$label: stored render differs from a fresh one") }
+    let times = 0u64
+    for i in 0..stolen.len() { times += stolen[i].voices.len() }
+    times
+}
+
+test "native-node-cache-windows-equal-fresh-renders-bit-for-bit" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "nodes")
+        let disk = Disk { root: root.clone(), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = nc_score(60, 8, false)
+        let _ = nc_same("long first", score, 30000, 150000, disk)
+        assert nc_entries(root) == 3
+        let _ = nc_same("same again", score, 30000, 150000, disk)
+        let _ = nc_same("shorter from a longer entry", score, 1000, 70001, disk)
+        let _ = nc_same("block aligned shorter", score, 0, 65536, disk)
+        assert nc_entries(root) == 3
+    }
+    }
+    }
+}
+
+test "native-node-cache-longer-windows-render-again" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "nodes")
+        let disk = Disk { root: root.clone(), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = nc_score(60, 8, false)
+        let _ = nc_same("long first", score, 30000, 150000, disk)
+        assert nc_entries(root) == 3
+        let _ = nc_same("longer renders again", score, 90000, 200000, disk)
+        let _ = nc_same("then hits", score, 90000, 200000, disk)
+        assert nc_entries(root) == 3
+    }
+    }
+    }
+}
+
+test "native-node-cache-edits-and-engines-do-not-share-entries" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "nodes")
+        let disk = Disk { root: root.clone(), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = nc_score(60, 8, false)
+        let _ = nc_same("long first", score, 30000, 150000, disk)
+        assert nc_entries(root) == 3
+        let _ = nc_same("edited note", nc_score(62, 8, false), 30000, 150000, disk)
+        assert nc_entries(root) == 6
+        let _ = nc_same("other engine", score, 0, 65536, Disk { root: root.clone(), engine: "two", budget: NODE_CACHE_BYTES })
+        assert nc_entries(root) == 9
+    }
+    }
+    }
+}
+
+test "native-node-cache-damage-and-budget" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "nodes")
+        let disk = Disk { root: root.clone(), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = nc_score(60, 8, false)
+        let _ = nc_same("store", score, 0, 100000, disk)
+        let entries = std.sys.Fs.list(root)?
+        for i in 0..entries.len() {
+            std.sys.write_text(std.path.join(std.path.join(root, entries[i].name), "0.f32"), "short")?
+        }
+        let _ = nc_same("damaged chunks render again", score, 0, 100000, disk)
+        let _ = nc_same("and are replaced", score, 0, 100000, disk)
+        let small = Disk { root: std.path.join(temp.path(), "small"), engine: "one", budget: 1000000 }
+        let _ = nc_same("one entry fits", score, 0, 100000, small)
+        assert nc_entries(small.root) == 1
+        let _ = nc_same("another replaces it", nc_score(65, 8, false), 0, 100000, small)
+        assert nc_entries(small.root) == 1
+        let none = Disk { root: std.path.join(temp.path(), "none"), engine: "one", budget: 0 }
+        let _ = nc_same("budget zero", score, 0, 100000, none)
+        assert nc_entries(none.root) == 0
+    }
+    }
+    }
+}
+
+test "native-node-cache-keeps-stolen-voices-and-skips-nothing-metered" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let disk = Disk { root: std.path.join(temp.path(), "nodes"), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = nc_score(60, 1, true)
+        let cold = nc_same("cold", score, 0, 120000, disk)
+        assert cold > 0
+        assert nc_same("warm", score, 0, 120000, disk) == cold
+        assert nc_same("enough voices", nc_score(60, 8, true), 0, 120000, disk) == 0
+        for want in [false, true] {
+            let first: Vec<f32> = []
+            let again: Vec<f32> = []
+            let a: Vec<faults.Stolen> = []
+            let b: Vec<faults.Stolen> = []
+            let one = stream_stored(parse(score), parse(nc_plan(0, 120000)), ["master", "t0"], [], renderinputs.empty(), want, disk, mut a, { _, l, _ => for i in 0..l.len() { first.push(l[i]) } })
+            let two = stream_stored(parse(score), parse(nc_plan(0, 120000)), ["master", "t0"], [], renderinputs.empty(), want, disk, mut b, { _, l, _ => for i in 0..l.len() { again.push(l[i]) } })
+            let .Ok(.Some(x)) = one else { assert false; return }
+            let .Ok(.Some(y)) = two else { assert false; return }
+            assert x.encode() == y.encode()
+            assert first.len() == again.len() && first.len() == 240000
+            for i in 0..first.len() { assert std.f32.to_bits(first[i]) == std.f32.to_bits(again[i]) }
+        }
+    }
+    }
+    }
+}
+
+test "native-node-cache-that-cannot-be-written-changes-nothing" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let blocked = std.path.join(temp.path(), "file")
+        std.sys.write_text(blocked, "not a folder")?
+        let disk = Disk { root: std.path.join(blocked, "nodes"), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = nc_score(60, 8, false)
+        let _ = nc_same("unwritable", score, 0, 100000, disk)
+        assert !Disk.keep_answer(disk, Disk.answer_key(disk, ["a"]), "text")
+        assert Disk.answer(disk, Disk.answer_key(disk, ["a"])).is_none()
+        let reel = Reel.none()
+        reel.temp = std.path.join(temp.path(), "missing")
+        reel.capture = true
+        let block = signal.silence(512)
+        Reel.keep(mut reel, block, true)
+        assert !reel.capture
+    }
+    }
+    }
+}
+
+test "native-node-cache-answers-are-limited" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let disk = Disk { root: "${temp.path()}", engine: "one", budget: NODE_CACHE_BYTES }
+        for i in 0..ANSWERS_KEPT + 3 { assert Disk.keep_answer(disk, Disk.answer_key(disk, ["$i"]), "answer $i") }
+        assert std.sys.Fs.list(std.path.join(temp.path(), ANSWERS))?.len() == ANSWERS_KEPT
+        assert Disk.answer(disk, Disk.answer_key(disk, ["${ANSWERS_KEPT + 2}"])) == .Some("answer ${ANSWERS_KEPT + 2}")
+        assert Disk.answer_key(Disk.off(), ["a"]) == ""
+    }
+}

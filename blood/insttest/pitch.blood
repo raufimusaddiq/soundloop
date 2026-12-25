@@ -1,0 +1,288 @@
+namespace insttest
+
+pub const PERIODIC: f64 = 0.2
+
+@derive(Copy)
+pub struct Pitch {
+    pub hz: f64
+    pub unsteadiness: f64
+    pub vibrato_cents: f64
+}
+
+priv const COARSE_RATE: u64 = 16000
+priv const LOWEST_HZ: f64 = 24.0
+priv const HIGHEST_HZ: f64 = 4800.0
+
+pub fn db(amplitude: f64) -> f64 { 20.0 * std.f64.log10(std.f64.max(amplitude, 1.0e-9)) }
+
+pub fn note_name(midi: u64) -> str {
+    let names: [str] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    let octave = (midi / 12).to_i64() - 1
+    "${names[midi % 12]}$octave"
+}
+
+pub fn midi_hz(midi: f64) -> f64 { 440.0 * std.f64.pow(2.0, (midi - 69.0) / 12.0) }
+
+pub fn hz_midi(hz: f64) -> f64 { 69.0 + 12.0 * std.f64.log2(hz / 440.0) }
+
+pub fn cents(hz: f64, reference: f64) -> f64 { 1200.0 * std.f64.log2(hz / reference) }
+
+priv fn decimate(mono: [f32], step: u64) -> Vec<f32> {
+    let n = mono.len() / step
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let sum = 0.0
+        for k in 0..step { sum += mono[i * step + k].to_f64() }
+        out.push((sum / step.to_f64()).to_f32())
+    }
+    out
+}
+
+priv fn difference(x: [f32], at: u64, width: u64, lag: u64) -> f64 {
+    let a = x[at..at + width]
+    let b = x[at + lag..at + lag + width]
+    let sum = 0.0
+    for j in 0..width {
+        let e = a[j].to_f64() - b[j].to_f64()
+        sum += e * e
+    }
+    sum
+}
+
+priv fn vertex(a: f64, b: f64, c: f64) -> f64 {
+    let curve = a - 2.0 * b + c
+    if curve <= 0.0 { return 0.0 }
+    std.f64.max(-0.5, std.f64.min(0.5, (a - c) / (2.0 * curve)))
+}
+
+@derive(Copy)
+priv struct Candidate {
+    lag: f64
+    dip: f64
+}
+
+priv fn coarse(x: [f32], at: u64, width: u64, shortest: u64, longest: u64, mut table: Vec<f64>) -> Option<Candidate> {
+    table.clear()
+    table.push(1.0)
+    let running = 0.0
+    for lag in 1..=longest + 1 {
+        let value = difference(x, at, width, lag)
+        running += value
+        table.push(if running > 0.0 { value * lag.to_f64() / running } else { 1.0 })
+    }
+    let least = table[shortest]
+    for other in shortest..=longest { least = std.f64.min(least, table[other]) }
+    let limit = std.f64.min(0.15, std.f64.max(0.03, least * 2.0 + 0.02))
+    let chosen = 0u64
+    let lag = shortest
+    while lag <= longest {
+        if table[lag] < limit {
+            chosen = lag
+            while chosen < longest && table[chosen + 1] < table[chosen] { chosen += 1 }
+            break
+        }
+        lag += 1
+    }
+    if chosen == 0 {
+        chosen = shortest
+        for other in shortest..=longest {
+            if table[other] < table[chosen] { chosen = other }
+        }
+    }
+    for multiple in 2u64..4 {
+        if table[chosen] <= 0.03 || chosen * multiple + 2 > longest { break }
+        let other = chosen * multiple - 2
+        for near in chosen * multiple - 2..=chosen * multiple + 2 {
+            if table[near] < table[other] { other = near }
+        }
+        if table[other] < table[chosen] * 0.5 {
+            chosen = other
+            break
+        }
+    }
+    if table[chosen] > 0.5 { return .None }
+    let shift = vertex(table[chosen - 1], table[chosen], table[chosen + 1])
+    .Some(Candidate { lag: chosen.to_f64() + shift, dip: std.f64.max(table[chosen], 0.0) })
+}
+
+priv fn refine(mono: [f32], at: u64, width: u64, period: f64, rate: u64) -> Option<f64> {
+    let periods = std.f64.max(1.0, std.f64.floor(0.006 * rate.to_f64() / period))
+    let centre = period * periods
+    let reach = std.f64.max(2.0, std.f64.min(centre * 0.02, period * 0.3))
+    let low = std.f64.max(1.0, std.f64.floor(centre - reach)).to_u64()
+    let high = std.f64.floor(centre + reach).to_u64() + 1
+    if at + width + high + 2 > mono.len() { return .None }
+    let best = low
+    let least = difference(mono, at, width, low)
+    for lag in low + 1..=high {
+        let value = difference(mono, at, width, lag)
+        if value < least {
+            least = value
+            best = lag
+        }
+    }
+    let before = if best > 1 { difference(mono, at, width, best - 1) } else { least }
+    let shift = vertex(before, least, difference(mono, at, width, best + 1))
+    .Some((best.to_f64() + shift) / periods)
+}
+
+priv fn strength(found: Spectrum, hz: f64) -> f64 {
+    let low = std.num.max<u64>(1, std.f64.floor(hz * 0.97 / found.bin_hz).to_u64())
+    let high = std.num.min<u64>(found.power.len() - 1, std.f64.ceil(hz * 1.03 / found.bin_hz).to_u64())
+    let top = 0.0
+    for i in low..=high { top = std.f64.max(top, found.power[i]) }
+    top
+}
+
+priv fn settled_octave(mono: [f32], rate: u64, hz: f64) -> f64 {
+    let .Some(found) = spectrum(mono, mono, rate) else { return hz }
+    let most = 0.0
+    let sum = 0.0
+    let which = 1u64
+    for k in 1u64..=8 {
+        let here = strength(found, hz * k.to_f64())
+        sum += here
+        if here > most {
+            most = here
+            which = k
+        }
+    }
+    if which > 1 && most >= sum * 0.98 && strength(found, hz) < most * 0.001 { return hz * which.to_f64() }
+    let odd = 0.0
+    let even = 0.0
+    for k in 1u64..=8 {
+        let here = strength(found, hz * k.to_f64())
+        if k % 2 == 0 { even += here } else { odd += here }
+    }
+    if found.resolution_hz * 4.0 < hz && odd < even * 0.0003 { return hz * 2.0 }
+    let strongest = 0.0
+    for i in 0..found.power.len() { strongest = std.f64.max(strongest, found.power[i]) }
+    if hz > 80.0 && found.resolution_hz * 4.0 < hz && strength(found, hz * 0.5) > strongest * 0.001 && strength(found, hz * 1.5) > strongest * 0.0001 { return hz * 0.5 }
+    hz
+}
+
+pub fn principal_hz(found: Spectrum, low_hz: f64, high_hz: f64) -> Option<f64> {
+    let low = std.num.max<u64>(2, std.f64.floor(low_hz / found.bin_hz).to_u64())
+    let high = std.num.min<u64>(found.power.len() - 2, std.f64.ceil(high_hz / found.bin_hz).to_u64())
+    let strongest = 0.0
+    for i in low..high { strongest = std.f64.max(strongest, found.power[i]) }
+    if strongest <= 0.0 { return .None }
+    for i in low..high {
+        if found.power[i] >= strongest * 0.1 && found.power[i] >= found.power[i - 1] && found.power[i] >= found.power[i + 1] {
+            let spread = std.num.max<u64>(1, std.f64.floor(found.resolution_hz / found.bin_hz).to_u64())
+            let top = i
+            for j in i..=std.num.min<u64>(high, i + spread * 2) {
+                if found.power[j] > found.power[top] { top = j }
+            }
+            return strongest_hz(found, (top - 1).to_f64() * found.bin_hz, (top + 1).to_f64() * found.bin_hz)
+        }
+    }
+    .None
+}
+
+pub const SURE: f64 = 0.9
+
+pub fn harmonic_fit(mono: [f32], rate: u64, hz: f64, struck: bool, swing_cents: f64) -> f64 {
+    let .Some(found) = spectrum(mono, mono, rate) else { return 0.0 }
+    if hz < found.resolution_hz * 4.0 { return 0.0 }
+    let lowest = std.num.max<u64>(2, std.f64.floor(25.0 / found.bin_hz).to_u64())
+    let strongest = 0.0
+    for i in lowest..found.power.len() { strongest = std.f64.max(strongest, found.power[i]) }
+    if strongest <= 0.0 { return 0.0 }
+    if struck && strength(found, hz) < strongest * 0.01 { return 0.0 }
+    let drift = if struck { 0.0 } else { std.f64.pow(2.0, swing_cents / 2400.0) - 1.0 }
+    let relative = std.f64.min(0.04, 0.015 + drift)
+    let reach = std.num.max<u64>(1, std.f64.floor(found.resolution_hz * 4.0 / found.bin_hz).to_u64())
+    let all = 0.0
+    let fitting = 0.0
+    let i = lowest
+    while i + 1 < found.power.len() {
+        let here = found.power[i]
+        if here >= strongest * 0.00316 && here >= found.power[i - 1] && here >= found.power[i + 1] {
+            let top = true
+            for j in (if i > reach { i - reach } else { 0 })..=std.num.min<u64>(found.power.len() - 1, i + reach) {
+                if found.power[j] > here { top = false }
+            }
+            if top {
+                let at = i.to_f64() * found.bin_hz
+                let times = std.f64.floor(at / hz + 0.5)
+                let slack = std.f64.max(std.f64.min(relative * times * hz, hz * 0.2), found.resolution_hz)
+                all += here
+                if times >= 1.0 && std.f64.abs(at - times * hz) <= slack { fitting += here }
+            }
+        }
+        i += 1
+    }
+    if all > 0.0 { fitting / all } else { 0.0 }
+}
+
+priv fn peak_refined(mono: [f32], rate: u64, hz: f64) -> f64 {
+    let .Some(found) = spectrum(mono, mono, rate) else { return hz }
+    if found.resolution_hz * 10.0 > hz { return hz }
+    let strongest = 0.0
+    for i in 0..found.power.len() { strongest = std.f64.max(strongest, found.power[i]) }
+    if strength(found, hz) < strongest * 0.1 { return hz }
+    let .Some(near) = strongest_hz(found, hz * 0.98, hz * 1.02) else { return hz }
+    if std.f64.abs(cents(near, hz)) > 30.0 { return hz }
+    near
+}
+
+pub fn detect(mono: [f32], rate: u64, expected: Option<f64>) -> Option<Pitch> {
+    let needed = std.num.max<u64>(COARSE_RATE, std.f64.floor(std.f64.min((expected ?? 0.0) * 32.0, 48000.0)).to_u64())
+    let step = std.num.max<u64>(1, rate / needed)
+    let low_rate = rate.to_f64() / step.to_f64()
+    let small = decimate(mono, step)
+    let guide = expected ?? 110.0
+    let lowest = std.f64.max(LOWEST_HZ, std.f64.min(guide / 3.0, 60.0))
+    let highest = std.f64.max(HIGHEST_HZ, guide * 4.0)
+    let longest = std.f64.ceil(low_rate / lowest).to_u64()
+    let shortest = std.num.max<u64>(2, std.f64.floor(low_rate / highest).to_u64())
+    let wanted = std.f64.max(0.03, 3.0 / std.f64.max(expected ?? 60.0, LOWEST_HZ))
+    let width = std.f64.floor(wanted * low_rate).to_u64()
+    if small.len() < longest + 3 + 64 { return .None }
+    let room = small.len() - longest - 3
+    let window = std.num.min<u64>(width, room)
+    let hop = std.num.max<u64>(std.f64.floor(0.011 * low_rate).to_u64(), (room - window) / 80 + 1)
+    let found: Vec<f64> = []
+    let dips: Vec<f64> = []
+    let table: Vec<f64> = []
+    let at = 0u64
+    while at + window <= room {
+        if coarse(small, at, window, shortest, longest, mut table) is .Some(c) {
+            let period = c.lag * step.to_f64()
+            let full = refine(mono, at * step, window * step, period, rate) ?? period
+            found.push(rate.to_f64() / full)
+            dips.push(c.dip)
+        }
+        at += hop
+    }
+    let frames = (room - window) / hop + 1
+    if found.is_empty() || found.len() * 3 < frames { return .None }
+    let middle = median(found)
+    let sum = 0.0
+    let kept = 0u64
+    let offsets: Vec<f64> = []
+    for i in 0..found.len() {
+        let off = cents(found[i], middle)
+        if std.f64.abs(off) > 150.0 { continue }
+        sum += off
+        kept += 1
+        offsets.push(off)
+    }
+    if kept == 0 { return .None }
+    let hz = settled_octave(mono, rate, middle * std.f64.pow(2.0, sum / kept.to_f64() / 1200.0))
+    let spread = quantile(offsets, 0.9) - quantile(offsets, 0.1)
+    let exact = if spread < 6.0 { peak_refined(mono, rate, hz) } else { hz }
+    .Some(Pitch { hz: exact, unsteadiness: median(dips), vibrato_cents: spread })
+}
+
+pub fn quantile(values: [f64], share: f64) -> f64 {
+    if values.is_empty() { return 0.0 }
+    let sorted: Vec<f64> = Vec.with_capacity<f64>(values.len())
+    for i in 0..values.len() { sorted.push(values[i]) }
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let at = std.f64.floor(share * (sorted.len() - 1).to_f64() + 0.5).to_u64()
+    sorted[std.num.min<u64>(at, sorted.len() - 1)]
+}
+
+pub fn median(values: [f64]) -> f64 { quantile(values, 0.5) }

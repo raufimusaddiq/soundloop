@@ -1,7 +1,20 @@
 # Sound design
 
-Design a brief-specific voice first, then inspect parameters, snapshot the
+Choose the source of each sound first, then inspect parameters, snapshot the
 patch, vary exactly one control, and compare level-matched previews.
+
+## Recordings or PsychoScript
+
+For realistic acoustic instruments, prefer recordings when the user allows
+external material: check the licence and ask before large downloads. Use `dsl`
+(PsychoScript) for synths, textures, effects and special colours, or when no
+recordings are allowed. Offer the user the choice; `guide acoustic` has the
+details. Never ship an untouched default preset either way.
+
+The guide topics `resonance`, `envelopes`, `budget`, `acoustic` and `sections`
+give measured behaviour with tested examples; [DSP
+primitives](../../../docs/dsp.md#measured-behaviour-and-tested-examples) has the
+full tables.
 
 ## Starter voice
 
@@ -34,8 +47,8 @@ function voice(v, p, s, d) {
   `query?` and required `session` fields), `guide`, `guide design` and
   `guide instruments`, `workflow`, `lab`, `patches` and `device {}`.
 
-Quality bar for every sound: intentional, layered design (crafted synthesis and
-expressive articulation, never a raw default); purposeful, gain-staged,
+Quality bar for every sound: intentional, layered design (crafted synthesis or
+well-chosen recordings with expressive articulation, never a raw default); purposeful, gain-staged,
 musically timed FX (saturation, modulation, EQ, dynamics) with no mud, clicks,
 ringing or aliasing. Test nonlinear stages at oversampled settings when needed
 and keep the mix headroom intact.
@@ -44,9 +57,9 @@ and keep the mix headroom intact.
 
 1. Cold start with `capabilities`, `guide design`, `guide instruments`,
    `lab`, `patches`/`patch`, `device {}` and `device {type}`. Design from
-   the brief: every project authors or adapts at least one brief-specific
-   `dsl` voice for its signature sound (hook, low end or drums), starting
-   from the starter above, and probes it before arranging. Built-in
+   the brief: choose recordings or `dsl` as described above, give the signature
+   sound (hook, low end or drums) a brief-specific design, starting a `dsl`
+   voice from the starter above, and probe it before arranging. Built-in
    `patches` are reading references for synthesis techniques to adapt, not
    defaults to drop in; use stock FX (`stock.eq`, `stock.compressor`,
    `stock.saturation`, `stock.reverb`, `stock.delay`, ...) for mix and
@@ -169,10 +182,37 @@ and keep the mix headroom intact.
 
 ## Outputs
 
-- Chosen instrument or device, which `dsl` voice was authored or adapted, and
+- Chosen instrument or device, which `dsl` voice was authored or adapted or
+  which recordings were used (with licence), and
   whether any preset was a brief-requested placeholder or authorized external;
   availability vs probed/tested behavior stated plainly.
 - Changed parameter ID with old → new value and unit.
 - Solo and in-context previews, loudness-matched, same revision pair.
 - Measurement deltas (level, tone bands, timing) between the two variants.
 - Snapshot ID to restore the previous patch.
+
+## Judge an instrument over its range
+
+`probe` with `test` renders every pitch and level in one pass and measures each note: tuning, level, attack, partials, noise, movement, decay, release and clicks, then evenness, a chord, a fast phrase, slurs and cost.
+
+```json
+{"session":"ID","source":"patch:rhodes_tine","test":{"from":"C2","to":"C6","step":6,"velocities":[40,80,120]}}
+```
+
+- Instrument: `source` (DSL or `patch:name`), `chain` (stock device, or `stock.multisampler` with `asset`) or `track`.
+- Short notes: `"seconds":0.1`. Struck sounds: `"tail":3`.
+- Findings are measurements with a threshold and what to check, not grades. Do not tune all players of a section alike to clear them.
+
+## From recordings to an instrument
+
+```sh
+soundloop import-instrument SESSION path/to/sustains path/to/short --pattern "{*}_{note}_{layer}"
+```
+
+The pattern is optional; common names are recognised. A recording is only placed on a note the importer is certain of. Others are left out and listed in `needsNote`; give their notes from the library's documentation or SFZ and import again:
+
+```sh
+soundloop import-instrument SESSION path/to/drums --note 'Drum1_*=F#2' --note 'Drum2_*=A#2'
+```
+
+Read `gaps`, `problems`, `leftOut` and `needsNote`, then test the returned device as above.

@@ -1060,6 +1060,7 @@ priv fn multi_track_score_json() -> str {
 }
 
 test "native-verify-render-threads-give-equal-bits" {
+    provide { std.sys.SystemFs } {
     provide { plugrun.Unavailable } {
     provide { std.tasks.PoolTasks } {
         verify.property(name: "render_threads_bits", seed: 803u64, trials: 8u64) { mut t =>
@@ -1077,6 +1078,7 @@ test "native-verify-render-threads-give-equal-bits" {
             }
             render_window_bits_equal(one.0, many.0, 0u64, 4096u64)
         }
+    }
     }
     }
 }
@@ -1117,7 +1119,7 @@ priv fn audio_key_score(keyed: bool, audio_flag: str, other_flag: str) -> str {
     "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":900,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"a\",\"name\":\"Aud\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]$audio_flag},{\"id\":\"m\",\"name\":\"M\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]$other_flag}],\"devices\":[{\"id\":\"s\",\"type\":\"stock.synth\",\"params\":{}}],\"chains\":[{\"id\":\"c2\",\"owner\":\"m\",\"order\":[\"s\"]}]}"
 }
 
-priv fn audio_key_render(score: str, tap: str, omit: str, threads: u64) -> wav.Audio needs { std.test.Asserts, std.tasks.Tasks, plugrun.Plugins } {
+priv fn audio_key_render(score: str, tap: str, omit: str, threads: u64) -> wav.Audio needs { std.test.Asserts, std.tasks.Tasks, plugrun.Plugins, std.sys.Fs } {
     let plan = "{\"sampleRate\":48000,\"fromFrame\":0,\"untilFrame\":4096,\"frames\":4096,\"tap\":\"$tap\",\"omitAudioFrom\":\"$omit\"}"
     let inputs = renderinputs.empty()
     let pcm = addr_pcm(mut inputs, Vec.filled(4096, 0.5f32), Vec.filled(4096, 0.5f32), 48000)
@@ -1141,6 +1143,7 @@ priv fn loudest(audio: wav.Audio) -> f32 {
 }
 
 test "native-unheard-audio-track-is-silent-in-its-own-tap-and-still-keys" {
+    provide { std.sys.SystemFs } {
     provide { plugrun.Unavailable } {
     provide { std.tasks.PoolTasks } {
         let muted = ",\"mute\":true"
@@ -1156,9 +1159,11 @@ test "native-unheard-audio-track-is-silent-in-its-own-tap-and-still-keys" {
         assert render_window_bits_equal(heard, audio_key_render(audio_key_score(true, "", solo), "m", "", 1), 0, 4096)
     }
     }
+    }
 }
 
 test "native-omitting-a-node-keeps-its-key-on-one-and-several-threads" {
+    provide { std.sys.SystemFs } {
     provide { plugrun.Unavailable } {
     provide { std.tasks.PoolTasks } {
         let score = audio_key_score(true, "", "")
@@ -1166,6 +1171,7 @@ test "native-omitting-a-node-keeps-its-key-on-one-and-several-threads" {
         for threads in [1u64, 3] {
             assert render_window_bits_equal(ducked, audio_key_render(score, "master", "a", threads), 0, 4096)
         }
+    }
     }
     }
 }

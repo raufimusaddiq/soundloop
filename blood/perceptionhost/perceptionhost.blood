@@ -1236,14 +1236,14 @@ priv fn batch_of(ids: [str], at: u64, size: u64) -> Vec<str> {
     out
 }
 
-priv fn fingerprint_rows(mut rows: buf<std.json.Value>, home: str, dir: str, score: std.json.Value, ids: [str], prefix: str) -> Result<(), str> needs { std.sys.Fs, plugrun.Plugins } {
+priv fn fingerprint_rows(mut rows: buf<std.json.Value>, home: str, dir: str, score: std.json.Value, ids: [str], prefix: str) -> Result<(), str> needs { std.sys.Fs, plugrun.Plugins, std.tasks.Tasks } {
     if ids.len() == 0 { return .Ok(()) }
     let window = open_window(home, dir, score, ids[0], .None, .None)?
     let size = renderer.retention(window.plan, window.inputs)?
     let at = 0u64
     while at < ids.len() {
         let batch = batch_of(ids, at, size)
-        let audios = renderer.collect(score, window.plan, batch.view_of(), window.inputs)?
+        let audios = renderer.collect_stored(score, window.plan, batch.view_of(), window.inputs, renderer.Disk.open(home))?
         for i in 0..batch.len() {
             let fp = timbre.fingerprint(audios[i], .Null)?
             let row = std.json.object()
@@ -1256,7 +1256,7 @@ priv fn fingerprint_rows(mut rows: buf<std.json.Value>, home: str, dir: str, sco
     .Ok(())
 }
 
-priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
+priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins, std.tasks.Tasks } {
     let (score, revision, dir) = open_session(home, args)?
     planner.assert_deterministic(home.clone(), score.clone())?
     let all = track_ids(score)
@@ -1289,7 +1289,7 @@ priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value,
         let at = 0u64
         while at < ids.len() {
             let batch = batch_of(ids.view_of(), at, size)
-            let audios = renderer.collect(score, window.plan, batch.view_of(), window.inputs)?
+            let audios = renderer.collect_stored(score, window.plan, batch.view_of(), window.inputs, renderer.Disk.open(home))?
             for i in 0..batch.len() {
                 let id = batch[i]
                 let fp = timbre.fingerprint(audios[i], .Null)?
@@ -1313,7 +1313,7 @@ priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value,
     .Ok(o.finish())
 }
 
-priv fn palette_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { plugrun.Plugins, std.sys.Fs } {
+priv fn palette_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { plugrun.Plugins, std.sys.Fs, std.tasks.Tasks } {
     let (score, revision, dir) = open_session(home, args)?
     let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let all = track_ids(score)
@@ -1389,7 +1389,7 @@ priv fn sounding_tracks_in_frames(score: std.json.Value, assets: std.json.Value,
     .Ok(out)
 }
 
-priv fn masking_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
+priv fn masking_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins, std.tasks.Tasks } {
     let (score, revision, dir) = open_session(home, args)?
     let from_bar = int_req(args, "fromBar")?
     let until_bar = int_req(args, "untilBar")?
@@ -1447,7 +1447,7 @@ priv fn masking_result(home: str, args: std.json.Value) -> Result<std.json.Value
         return .Err("BAD_TRACKS: masking requires 2–16 distinct track IDs")
     }
     let window = open_window(home, dir, score, ids[0], .Some(from_frame.to_u64()), .Some(until_frame.to_u64()))?
-    let taps: Vec<wav.Audio> = renderer.collect(score, window.plan, ids.view_of(), window.inputs)?
+    let taps: Vec<wav.Audio> = renderer.collect_stored(score, window.plan, ids.view_of(), window.inputs, renderer.Disk.open(home))?
     let report = hearing.masking(taps, ids)?
     let o = std.json.object()
     o.push("revision", sv(revision))
@@ -1648,6 +1648,23 @@ priv fn audio_k_weighted(audio: wav.Audio) -> Option<Vec<Vec<f64>>> {
     }
 }
 
+priv fn sections_within(score: std.json.Value, raw: std.json.Value, bar_count: u64) -> std.json.Value {
+    if !raw.is_array() { return raw.clone() }
+    let authored = score.get("sections") ?? .Null
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..raw.len() {
+        let item = raw.at(i) ?? .Null
+        let bar = (item.get("bar") ?? item.clone()).as_u64() ?? 0
+        let beyond = bar > bar_count
+        let written = false
+        for k in 0..authored.len() {
+            if ((authored.at(k) ?? .Null).get("startBar") ?? .Null).as_u64() == .Some(bar) { written = true }
+        }
+        if !(beyond && written) { items.push(item.clone()) }
+    }
+    .List { items: move items }
+}
+
 pub fn fingerprint_bars(score: std.json.Value, audio: wav.Audio, section_bars_raw: Option<std.json.Value>) -> Result<std.json.Value, str> {
     let sr = audio.rate
     let sr_f = sr.to_f64()
@@ -1837,7 +1854,7 @@ pub fn fingerprint_bars(score: std.json.Value, audio: wav.Audio, section_bars_ra
                 for i in 0..bounds.len() { starts.push(bounds[i]) }
                 .None
             } else {
-                let normalized = rules.normalize_section_bars(raw, bar_count.to_i64())?
+                let normalized = rules.normalize_section_bars(sections_within(score, raw, bar_count), bar_count.to_i64())?
                 let bars_v: Vec<u64> = Vec.with_capacity(normalized.len())
                 for i in 0..normalized.len() { bars_v.push(normalized[i].bar.to_u64() - 1) }
                 starts = bars_v
@@ -2051,7 +2068,7 @@ priv fn fingerprint_output(score: std.json.Value, revision: str, dir: str, args:
     .Ok(o.finish())
 }
 
-pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
+pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins, std.tasks.Tasks } {
     if !handles(name) { return .Err("UNKNOWN_COMMAND: Unknown command ${name}") }
     validate_args(name, args)?
     let result: Result<std.json.Value, str> = if name == "layers" {

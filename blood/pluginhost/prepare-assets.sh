@@ -33,7 +33,26 @@ printf 'Workspace { members: ["claphost", "vsthost"] }\n' > "$stage/work/blood/w
 (cd "$stage/work/blood" && "${BLOOD:-blood}" build claphost -o "$stage/build/clap-host" >&2 && "${BLOOD:-blood}" build vsthost -o "$stage/build/vst3-host" >&2)
 rm -rf "$stage/work"
 fx="$stage/fixtures"
-mkdir -p "$fx/clap-valid" "$fx/clap-multi-valid" "$fx/corrupt" "$fx/crash" "$fx/empty" "$fx/vst3-valid/testgain.vst3/Contents/x86_64-linux" "$fx/vst3-multi-valid/testmulti.vst3/Contents/x86_64-linux" "$fx/hang"
+gain_vst3="vst3-valid/testgain.vst3/Contents/x86_64-linux/testgain.so"
+multi_vst3="vst3-multi-valid/testmulti.vst3/Contents/x86_64-linux/testmulti.so"
+if [[ "$(uname -s)" == Darwin ]]; then
+  gain_vst3="vst3-valid/testgain.vst3/Contents/MacOS/testgain"
+  multi_vst3="vst3-multi-valid/testmulti.vst3/Contents/MacOS/testmulti"
+fi
+mkdir -p "$fx/clap-valid" "$fx/clap-multi-valid" "$fx/corrupt" "$fx/crash" "$fx/empty" "$fx/$(dirname "$gain_vst3")" "$fx/$(dirname "$multi_vst3")" "$fx/hang"
+info_plist() {
+  printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+    '<plist version="1.0"><dict>' \
+    "<key>CFBundleExecutable</key><string>$1</string>" \
+    "<key>CFBundleIdentifier</key><string>dev.soundloop.$1</string>" \
+    "<key>CFBundlePackageType</key><string>BNDL</string>" \
+    '</dict></plist>' > "$2/Contents/Info.plist"
+}
+if [[ "$(uname -s)" == Darwin ]]; then
+  info_plist testgain "$fx/vst3-valid/testgain.vst3"
+  info_plist testmulti "$fx/vst3-multi-valid/testmulti.vst3"
+fi
 : > "$fx/empty/.keep"
 printf 'not a plugin\n' > "$fx/corrupt/text.clap"
 : > "$fx/corrupt/empty.clap"
@@ -41,17 +60,17 @@ rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plu
 rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/testgain.rs" -o "$fx/clap-valid/testgain.clap"
 rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/testmulti.rs" -o "$fx/clap-multi-valid/testmulti.clap"
 rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/scancrash.rs" -o "$fx/crash/scancrash.clap"
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/vst3/testgain.rs" -o "$fx/vst3-valid/testgain.vst3/Contents/x86_64-linux/testgain.so"
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/fixture-src/vst3_multi.rs" -o "$fx/vst3-multi-valid/testmulti.vst3/Contents/x86_64-linux/testmulti.so"
+rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/vst3/testgain.rs" -o "$fx/$gain_vst3"
+rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/fixture-src/vst3_multi.rs" -o "$fx/$multi_vst3"
 rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/fixture-src/hanginit.rs" -o "$fx/hang/hanginit.clap"
-for f in "$fx/clap-valid/testsynth.clap" "$fx/clap-valid/testgain.clap" "$fx/clap-multi-valid/testmulti.clap" "$fx/crash/scancrash.clap" "$fx/vst3-valid/testgain.vst3/Contents/x86_64-linux/testgain.so" "$fx/vst3-multi-valid/testmulti.vst3/Contents/x86_64-linux/testmulti.so" "$fx/hang/hanginit.clap"; do
+for f in "$fx/clap-valid/testsynth.clap" "$fx/clap-valid/testgain.clap" "$fx/clap-multi-valid/testmulti.clap" "$fx/crash/scancrash.clap" "$fx/$gain_vst3" "$fx/$multi_vst3" "$fx/hang/hanginit.clap"; do
   strip "$f" 2>/dev/null || true
 done
 digest() { printf '%s %s\n' "$1" "$(sha256sum "$2" | cut -d' ' -f1)"; }
 {
   digest ae9aee900d903d5530ef62f514a394d29fd7e5d246a7850a80a6cb80ab498793 "$fx/clap-valid/testgain.clap"
   digest 928da542bad6e00ff5e2ecde95e8fc51fa8c6b2d836a49026c032b0125124f9c "$fx/clap-valid/testsynth.clap"
-  digest 2fa19f163918916f28d1586441cb3c9628c17bb2c473164f365c341aaa2a2303 "$fx/vst3-valid/testgain.vst3/Contents/x86_64-linux/testgain.so"
+  digest 2fa19f163918916f28d1586441cb3c9628c17bb2c473164f365c341aaa2a2303 "$fx/$gain_vst3"
   digest ca674fcf9aa0c57256dd08e6896b550f99142e345eaf08d821554a2799ccead7 "$fx/crash/scancrash.clap"
   digest 16805387fd06ef1f7e93327a66684a121a87649e91b89e57c0e680c6ccd0385f "$fx/hang/hanginit.clap"
 } > "$out/digests"

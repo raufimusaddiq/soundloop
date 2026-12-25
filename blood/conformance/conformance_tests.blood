@@ -501,7 +501,16 @@ test "native-conformance-contracts-catalog" {
         for i in 0..tool_keys.len() {
             check_eq("tool key order ${i}", str_at(tool_keys, i), str_at(fixture_keys, i))
         }
-        check_eq("discovery tools bytes", tools.encode(), fixture_tools.encode())
+        let descriptors = jlist(discovery, "descriptors")
+        assert descriptors.len() == 22
+        let shipped: Vec<std.json.Value> = []
+        for i in 0..descriptors.len() {
+            let id = jstr(item_at(descriptors, i), "id")
+            shipped.push(ok_val(catalog.query("device", json_text("{\"type\":\"${id}\"}")), "device ${id}"))
+        }
+        let expected = contractlist.check(discovery, fixture("contract_changes")?, tools, shipped)
+        check_eq("contract changes", std.text.join(expected.problems, "\n"), "")
+        check_eq("discovery tools bytes", tools.encode(), expected.tools.encode())
         let schemas = jlist(contracts, "schemas")
         assert schemas.len() == 82
         for i in 0..schemas.len() {
@@ -509,7 +518,8 @@ test "native-conformance-contracts-catalog" {
             let name = jstr(row, "name")
             check_eq("schema order ${i}", str_at(tool_keys, i), name)
             let tool = jget(tools, name)
-            check_eq("schema hash ${name}", identity.hash(tool), jstr(row, "sha256"))
+            check_eq("recorded schema hash ${name}", identity.hash(jget(fixture_tools, name)), jstr(row, "sha256"))
+            check_eq("schema hash ${name}", identity.hash(tool), identity.hash(jget(expected.tools, name)))
         }
         let device_list = ok_val(catalog.query("device", parse_ok("{}")), "device list")
         let devices = list_items(device_list)
@@ -534,18 +544,25 @@ test "native-conformance-contracts-catalog" {
         for i in 0..18 {
             check_eq("music order ${i}", jstr(item_at(desc_music, i), "name"), item_at(music_rows, i).as_str() ?? "")
         }
-        let descriptors = jlist(discovery, "descriptors")
-        assert descriptors.len() == 22
-        for i in 0..descriptors.len() {
-            let want = item_at(descriptors, i)
+        for i in 0..expected.devices.len() {
+            let want = item_at(expected.devices, i)
             let id = jstr(want, "id")
-            let args = json_text("{\"type\":\"${id}\"}")
-            let got = ok_val(catalog.query("device", args), "device ${id}")
+            let got = item_at(shipped, i)
             check_eq("descriptor keys ${id}", std.text.join(obj_keys(got), ","), std.text.join(obj_keys(want), ","))
             check_eq("descriptor bytes ${id}", got.encode(), want.encode())
         }
     }
 }
+priv fn check_announced(label: str, list: std.json.Value, recorded: std.json.Value, got: str) needs { std.test.Asserts } {
+    if jget(jget(recorded, "result"), "instructions").as_str().is_none() {
+        check_eq(label, got, recorded.encode())
+        return
+    }
+    let announced = contractlist.check_instructions(list, recorded, json_text(got))
+    check_eq("$label changes", std.text.join(announced.problems, "\n"), "")
+    check_eq(label, got, announced.message.encode())
+}
+
 test "native-conformance-protocol-wire" {
     provide { std.sys.SystemFs } {
         let contracts = fixture("contracts")?
@@ -575,7 +592,7 @@ test "native-conformance-protocol-wire" {
                             }
                         }
                     }
-                    .Reply { text } => check_eq("wire response ${i}", text, expected.encode()),
+                    .Reply { text } => check_announced("wire response ${i}", fixture("contract_changes")?, expected, text),
                     .Silent => {
                         std.test.fail_msg("wire row ${i} unexpected silent")
                         assert false
@@ -583,7 +600,7 @@ test "native-conformance-protocol-wire" {
                 }
             } else {
                 let text = reply_of(protocol.request(line, tools, "0.1.0"), "wire ${i}")
-                check_eq("wire response ${i}", text, expected.encode())
+                check_announced("wire response ${i}", fixture("contract_changes")?, expected, text)
             }
         }
     }
@@ -821,5 +838,127 @@ test "native-corrupt-bundle-error-projection" {
             check_eq("corrupt code ${i}", jstr(projected, "code"), code)
             check_eq("corrupt message ${i}", jstr(projected, "message"), msg)
         }
+    }
+}
+
+priv fn recorded_contract(path: Vec<str>) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let value = fixture("discovery")?
+    for key in path { value = jget(value, key) }
+    value
+}
+
+priv fn entry(name: str, path: str, recorded: str, value: str) -> str {
+    "{\"kind\":\"tool\",\"name\":\"$name\",\"path\":$path,\"recorded\":\"$recorded\",\"value\":$value,\"reason\":\"test\"}"
+}
+
+priv fn change_list(entries: str) -> std.json.Value {
+    json_text("{\"changes\":[$entries]}")
+}
+
+priv fn refused(label: str, problems: Vec<str>, wanted: str) needs { std.test.Asserts } {
+    let text = std.text.join(problems, "\n")
+    if !text.contains(wanted) { std.test.fail_msg("$label: expected '$wanted' in: $text") }
+    assert text.contains(wanted)
+}
+
+priv fn shipped_as_listed(discovery: std.json.Value, list: std.json.Value) -> Vec<str> {
+    let devices = jlist(discovery, "descriptors")
+    let first = contractlist.check(discovery, list, jget(discovery, "tools"), devices)
+    contractlist.check(discovery, list, first.tools, first.devices).problems.clone()
+}
+
+test "native-conformance-contract-list-refuses-stale-missing-and-unlisted" {
+    provide { std.sys.SystemFs } {
+        let discovery = fixture("discovery")?
+        let devices = jlist(discovery, "descriptors")
+        let recorded = jget(discovery, "tools")
+        let old = contractlist.value_hash(recorded_contract(["tools", "capabilities", "description"])?)
+        let good = change_list(entry("capabilities", "[\"description\"]", old, "\"new words\""))
+        let shipped = contractlist.check(discovery, good, recorded, devices)
+        refused("listed but not in the app", shipped.problems, "the listed change is not in the app")
+        assert contractlist.check(discovery, good, shipped.tools, shipped.devices).problems.is_empty()
+        let stale = change_list(entry("capabilities", "[\"description\"]", std.text.repeat("0", 64u64), "\"new words\""))
+        refused("stale recorded value", shipped_as_listed(discovery, stale), "no longer matches the recorded value")
+        let unlisted = contractlist.check(discovery, good, recorded_with(recorded, "guide"), devices)
+        refused("unlisted description", unlisted.problems, "tool guide: differs from the recording and the list")
+        let device = devices.clone()
+        device[0] = json_text("{\"id\":\"stock.gain\"}")
+        refused("unlisted device", contractlist.check(discovery, good, shipped.tools, device).problems.clone(), "device stock.gain: differs")
+    }
+}
+
+priv fn recorded_with(tools: std.json.Value, name: str) -> std.json.Value {
+    let text = tools.encode()
+    let tool = jget(tools, name)
+    let description = jget(tool, "description").encode()
+    json_text(text.replace(description, "\"changed without being listed\""))
+}
+
+test "native-conformance-contract-list-refuses-incompatible-arguments" {
+    provide { std.sys.SystemFs } {
+        let discovery = fixture("discovery")?
+        let schema = recorded_contract(["tools", "capabilities", "inputSchema"])?
+        let properties = jget(schema, "properties").encode()
+        let fields = "[\"inputSchema\",\"properties\"]"
+        let hash = contractlist.value_hash(jget(schema, "properties"))
+        let removed = properties.replace("\"query\":{\"type\":\"string\"},", "")
+        let renamed = properties.replace("\"query\":", "\"search\":")
+        assert removed != properties && renamed != properties
+        for value in [removed, renamed] {
+            let list = change_list(entry("capabilities", fields, hash, value))
+            refused("removed or renamed argument", shipped_as_listed(discovery, list), "capabilities.inputSchema.query: removes or renames an existing argument")
+        }
+        let required = contractlist.value_hash(jget(schema, "required"))
+        let demand = change_list(entry("capabilities", "[\"inputSchema\",\"required\"]", required, "[\"query\"]"))
+        refused("required argument", shipped_as_listed(discovery, demand), "makes \"query\" required")
+        let kind = "[\"inputSchema\",\"properties\",\"query\",\"type\"]"
+        let text = contractlist.value_hash(json_text("\"string\""))
+        let narrower = change_list(entry("capabilities", kind, text, "\"integer\""))
+        refused("narrowed type", shipped_as_listed(discovery, narrower), "narrows the accepted type")
+        let wider = change_list(entry("capabilities", kind, text, "[\"string\",\"null\"]"))
+        assert shipped_as_listed(discovery, wider).is_empty()
+        let limit = change_list(entry("capabilities", "[\"inputSchema\",\"properties\",\"query\",\"maxLength\"]", "absent", "4"))
+        refused("narrowed range", shipped_as_listed(discovery, limit), "narrows the range by maxLength")
+        let choice = change_list(entry("capabilities", "[\"inputSchema\",\"properties\",\"query\",\"enum\"]", "absent", "[\"a\"]"))
+        refused("narrowed values", shipped_as_listed(discovery, choice), "narrows the accepted values")
+    }
+}
+
+test "native-conformance-contract-list-guards-server-instructions" {
+    provide { std.sys.SystemFs } {
+        let recorded = json_text("{\"result\":{\"instructions\":\"old\",\"other\":1}}")
+        let app = json_text("{\"result\":{\"instructions\":\"new\",\"other\":1}}")
+        let hash = contractlist.value_hash(json_text("\"old\""))
+        let good = change_list("{\"kind\":\"server\",\"name\":\"instructions\",\"recorded\":\"$hash\",\"value\":\"new\",\"reason\":\"test\"}")
+        assert contractlist.check_instructions(good, recorded, app).problems.is_empty()
+        refused("instructions not in the app", contractlist.check_instructions(good, recorded, recorded).problems.clone(), "the listed change is not in the app")
+        refused("unlisted instructions", contractlist.check_instructions(change_list(""), recorded, app).problems.clone(), "differs from the recording and the list")
+        let changed = json_text("{\"result\":{\"instructions\":\"older\",\"other\":1}}")
+        refused("stale instructions", contractlist.check_instructions(good, changed, app).problems.clone(), "no longer matches the recorded value")
+    }
+}
+
+test "native-conformance-contract-list-advice-is-current" {
+    provide { std.sys.SystemFs } {
+        let list = fixture("contract_changes")?
+        let recordings: Vec<std.json.Value> = []
+        for name in ["judgehost", "judgehost_cases", "judgehost_song", "perceptionhost", "deliverhost"] { recordings.push(fixture(name)?) }
+        check_eq("advice", std.text.join(contractlist.stale_advice(list, recordings), "\n"), "")
+        let stale = change_list("{\"kind\":\"advice\",\"name\":\"gone\",\"recorded\":\"00\",\"value\":\"x\",\"reason\":\"test\"}")
+        refused("stale advice", contractlist.stale_advice(stale, recordings), "no longer matches any recorded value")
+        let old = json_text("{\"a\":[\"old\",\"other\"]}")
+        let hash = contractlist.value_hash(json_text("\"old\""))
+        let one = change_list("{\"kind\":\"advice\",\"name\":\"a\",\"recorded\":\"$hash\",\"value\":\"new\",\"reason\":\"test\"}")
+        check_eq("advised", contractlist.advised(one, old).encode(), "{\"a\":[\"new\",\"other\"]}")
+    }
+}
+
+test "native-conformance-contract-list-guards-local-commands" {
+    provide { std.sys.SystemFs } {
+        let list = fixture("contract_changes")?
+        let forms = jget(catalog.describe(), "local")
+        check_eq("local commands", std.text.join(contractlist.check_local(list, 20, forms), "\n"), "")
+        refused("unlisted command", contractlist.check_local(change_list(""), 20, forms), "neither recorded nor listed")
+        refused("command not in the app", contractlist.check_local(list, 20, json_text("[]")), "the listed change is not in the app")
     }
 }

@@ -1,0 +1,78 @@
+namespace faults
+
+pub const MOST_VOICES: u64 = 32
+
+pub struct Stolen {
+    pub track: str
+    pub device: str
+    pub polyphony: u64
+    pub voices: Vec<dspvm.Steal>
+}
+
+pub struct StolenSummary {
+    pub times: u64
+    pub needed: u64
+    pub loudest_dbfs: f64
+    pub first: Vec<u64>
+}
+
+priv fn decibels(amplitude: f64) -> f64 { 20.0 * std.f64.log10(std.f64.max(amplitude, 1.0e-12)) }
+
+pub fn summarize(stolen: Stolen, from: u64, until: u64) -> Option<StolenSummary> {
+    let times = 0u64
+    let needed = stolen.polyphony
+    let loudest = 0.0
+    let first: Vec<u64> = []
+    let sounding: Vec<u64> = []
+    for i in 0..stolen.voices.len() {
+        let found = stolen.voices[i]
+        let kept = 0u64
+        for j in 0..sounding.len() {
+            if sounding[j] > found.frame {
+                sounding[kept] = sounding[j]
+                kept += 1
+            }
+        }
+        sounding.truncate(kept)
+        sounding.push(found.until)
+        if found.frame < from || found.frame >= until { continue }
+        times += 1
+        needed = std.num.max<u64>(needed, stolen.polyphony + sounding.len())
+        loudest = std.f64.max(loudest, found.peak)
+        if first.len() < 3 { first.push(found.frame) }
+    }
+    if times == 0 { return .None }
+    .Some(StolenSummary { times, needed, loudest_dbfs: decibels(loudest), first })
+}
+
+priv fn advice(needed: u64) -> str {
+    if needed > MOST_VOICES { "more than $MOST_VOICES voices are wanted: shorten releases or split the part" } else { "const polyphony = $needed" }
+}
+
+pub fn stolen_findings(found: Vec<Stolen>, grid: timing.Timing, rate: u64, from: u64, until: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..found.len() {
+        let .Some(summary) = summarize(found[i], from, until) else { continue }
+        let row = judged("mix.stolenVoices", summary.times.to_f64())
+        row.push("track", text(found[i].track))
+        row.push("device", text(found[i].device))
+        row.push("polyphony", whole(found[i].polyphony))
+        row.push("loudestCutDbfs", real(summary.loudest_dbfs))
+        row.push("enough", text(advice(summary.needed)))
+        let places: Vec<std.json.Value> = []
+        for j in 0..summary.first.len() { places.push(place_value(grid, summary.first[j], rate).finish()) }
+        row.push("first", listed(places))
+        out.push(row.finish())
+    }
+    out
+}
+
+pub fn stolen_warnings(found: Vec<Stolen>, grid: timing.Timing, rate: u64, from: u64, until: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..found.len() {
+        let .Some(summary) = summarize(found[i], from, until) else { continue }
+        let cut = std.f64.floor(summary.loudest_dbfs + 0.5).to_i64()
+        out.push("${found[i].track}: ${summary.times} sounding voices cut off (polyphony ${found[i].polyphony}), first at ${spot(grid, summary.first[0], rate)}, loudest $cut dBFS; ${advice(summary.needed)}")
+    }
+    out
+}
