@@ -34,9 +34,7 @@ not a requirement to insert a fill. Add `sectionIntents`, e.g.
 specific; a `sustain` bar without a cue then counts as intended continuation.
 
 Check pitches, timing, gaps, sustains and velocity. Inspect the actual device
-chains. A tap bounce checks the full graph but renders only the tap's
-dependency closure; do not use it to prove a fault-free full mix. Does a long
-tail overlap the next attack? Is one slow sub voice being
+chains. Does a long tail overlap the next attack? Is one slow sub voice being
 asked to supply both weight and punch? A single voice can work if its
 transient carries the rhythm. Do not impose a kit or a numeric grade on every
 brief. `repeated` compares written notes, not automation or effects; `varied`

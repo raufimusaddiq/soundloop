@@ -112,10 +112,7 @@ and keep the mix headroom intact.
    the automation fields).
 4. Vary one control. Render a one-shot or short range twice with `bounce`
    (same revision pair, `fromFrame`/`untilFrame` or `maxSeconds`), solo and in
-   context; level-match with `compare`. A single-tap bounce renders only the
-   nodes that tap depends on (including `tap:"master"`, which still omits
-   muted, solo-excluded and empty tracks); use telemetry or a cache-enabled
-   path when you need the whole graph to run.
+   context; level-match with `compare`.
 5. Accept physical units only where `device {type}` supplies them; step
    discrete controls (`auto: "step"` requires step curves). Unsupported
    LFO/envelope routing → editable `automation` lane or `UNSUPPORTED` with the
@@ -218,6 +215,9 @@ The pattern is optional; common names are recognised. A recording is only placed
 soundloop import-instrument SESSION path/to/drums --note 'Drum1_*=F#2' --note 'Drum2_*=A#2'
 ```
 
-Read `tuning`, `tuningLeftAlone`, `gaps`, `problems`, `leftOut` and `needsNote`, then test the returned device as above.
+Read the report, then test the returned device as above:
 
-Level matching gives every velocity layer of a key the same measured loudness and carries the soft-to-loud range smoothly across velocities with `amp_veltrack`; a layer whose noise cap keeps it quieter stays quieter and is listed in `leftQuiet`. Tuning of pitched recordings is applied only when the periodicity measurement agrees within 12 cents with a Hann-spectrum harmonic check; a drum uses its `1 : 1.5 : 2` modes. Unsupported estimates stay at 0 and appear in `tuningLeftAlone` (a periodicity/harmonic disagreement lists both values, unless the periodicity is more than 100 cents from a named note, which is reported with a `--note` hint instead). Recordings of one drum and note share one correction, or all stay at 0 when they disagree by more than 30 cents. An estimate more than 100 cents from a named note is left alone and reported with a `--note` hint.
+- `needsNote`: recordings that were not placed; give their note with `--note`.
+- `tuningLeftAlone`: tuning it was not sure of. A recording more than 100 cents from the note you gave is listed here too: check the note.
+- `leftOut`: recordings too noisy to raise. `leftQuiet`: layers that stay quieter than the others for the same reason.
+- `gaps` and `problems`: missing notes and anything else to check.
