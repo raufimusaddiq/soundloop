@@ -1450,7 +1450,7 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
     let hb_fade_max = std.f64.max(1.0, js_round(0.002 * sr))
     let osc2_wave = d.p[PS_OSC2_WAVE].to_u64()
     let osc2_level = clampf(d.p[PS_OSC2_LEVEL], 0.0, 1.0)
-    let osc2_ratio = std.f64.exp2(d.p[PS_OSC2_DETUNE] / 1200.0)
+    let osc2_ratio = std.f64.pow(2.0, d.p[PS_OSC2_DETUNE] / 1200.0)
     let sub_level = clampf(d.p[PS_SUB], 0.0, 1.0)
     let noise_level = clampf(d.p[PS_NOISE], 0.0, 1.0)
     let pw_base = clampf(d.p[PS_PW], 0.05, 0.95)
@@ -1473,7 +1473,6 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
     let lfo2_active = (lfo2_dest != 0 && lfo2_depth != 0.0) || synth_mod_uses(d, 2)
     let pitch_env_amount = d.p[PS_PENV_AMT]
     let pitch_env_decay_f = std.f64.max(1.0, (d.p[PS_PENV_DECAY] * sr) / 1000.0)
-    let pitch_env_step = if pitch_env_amount != 0.0 { std.f64.exp(-1.0 / pitch_env_decay_f) } else { 0.0 }
     let cut_frames = smooth_frames(d.rate)
     let q_frames = smooth_frames(d.rate)
     let pres_frames = smooth_frames(d.rate)
@@ -1491,10 +1490,6 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
             let unison_n = vs[V_UNISON].to_u64()
             let unorm = if unison_n > 1 { 1.0 / std.f64.sqrt(unison_n.to_f64()) } else { 1.0 }
             let has_glide = vs[V_TAU] > 0.0
-            let glide_step = if has_glide { std.f64.exp(-1.0 / vs[V_TAU]) } else { 0.0 }
-            let glide_env = if has_glide { std.f64.exp(-age / vs[V_TAU]) } else { 0.0 }
-            let penv = if pitch_env_amount != 0.0 { std.f64.exp(-age / pitch_env_decay_f) } else { 0.0 }
-            let step_i: u64 = 0
             while i < b_end {
                 if d.su[i] != 0.0 && age + 1.0 >= vs[V_DUR] && age <= vs[V_DUR] + 1.0 {
                     vs[V_DUR] = age + 2.0
@@ -1507,17 +1502,16 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                 let pres_v = sm_next(mut vs, V_PRES_SM)
                 let bright_v = sm_next(mut vs, V_BRIGHT_SM)
                 if age >= vs[V_LIFE] { break }
-                if step_i != 0u64 && (step_i & 16383u64) == 0u64 {
-                    if has_glide { glide_env = std.f64.exp(-age / vs[V_TAU]) }
-                    if pitch_env_amount != 0.0 { penv = std.f64.exp(-age / pitch_env_decay_f) }
-                }
                 let bmp = if tempo_ramp { bpm0 + (bpm1 - bpm0) * ((i.to_f64() + 0.5) / frames_total.to_f64()) } else { bpm0 }
                 let r1 = if tempo_ramp && lfo_div { bmp / (60.0 * lfo_val) } else { lfo_rate0 }
                 let r2 = if tempo_ramp && lfo2_div { bmp / (60.0 * lfo2_val) } else { lfo2_rate0 }
                 let base_f = if has_glide {
-                    vs[V_F0] + (vs[V_FG] - vs[V_F0]) * glide_env
+                    vs[V_F0] + (vs[V_FG] - vs[V_F0]) * std.f64.exp(-age / vs[V_TAU])
                 } else { vs[V_F0] }
                 base_f *= voice_bend_factor(vs, 0, age, V_BEND_ACT, V_BEND_FROM)
+                if pitch_env_amount != 0.0 {
+                    base_f *= std.f64.pow(2.0, (pitch_env_amount * std.f64.exp(-age / pitch_env_decay_f)) / 12.0)
+                }
                 let lfo = 0.0
                 if lfo1_active {
                     let nph = vs[V_LFO_PH] + r1 / sr
@@ -1585,18 +1579,16 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                     }
                 }
                 let eff_lfo_amount = lfo_amount * (1.0 + m_lfo1)
-                let pitch_oct = 0.0
-                if pitch_env_amount != 0.0 { pitch_oct += (pitch_env_amount * penv) / 12.0 }
+                let pitch_mul = 1.0
                 let semis = d.be[i] + vs[V_TUNE]
-                if semis != 0.0 { pitch_oct += semis / 12.0 }
+                if semis != 0.0 { pitch_mul *= std.f64.pow(2.0, semis / 12.0) }
                 if d.mo[i] > 0.0 {
                     vs[V_MOD_PH] = fract(vs[V_MOD_PH] + r1 / sr)
-                    pitch_oct += (std.f64.sin(TWO_PI * vs[V_MOD_PH]) * d.mo[i] * 50.0) / 1200.0
+                    pitch_mul *= std.f64.pow(2.0, (std.f64.sin(TWO_PI * vs[V_MOD_PH]) * d.mo[i] * 50.0) / 1200.0)
                 }
-                if m_pitch != 0.0 { pitch_oct += m_pitch * 4.0 }
-                if lfo_dest == 1 && lfo_amount != 0.0 { pitch_oct += (lfo * eff_lfo_amount) / 1200.0 }
-                if lfo2_dest == 1 && lfo2_depth != 0.0 { pitch_oct += (lfo2 * lfo2_depth) / 1200.0 }
-                let pitch_mul = if pitch_oct != 0.0 { std.f64.exp2(pitch_oct) } else { 1.0 }
+                if m_pitch != 0.0 { pitch_mul *= std.f64.pow(2.0, (m_pitch * 4800.0) / 1200.0) }
+                if lfo_dest == 1 && lfo_amount != 0.0 { pitch_mul *= std.f64.pow(2.0, (lfo * eff_lfo_amount) / 1200.0) }
+                if lfo2_dest == 1 && lfo2_depth != 0.0 { pitch_mul *= std.f64.pow(2.0, (lfo2 * lfo2_depth) / 1200.0) }
                 let amp_mod = 1.0
                 if lfo_dest == 3 && lfo_amount != 0.0 {
                     let depth = clampf(eff_lfo_amount / 1200.0, 0.0, 1.0)
@@ -1623,17 +1615,15 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                     pgr = a2
                 }
                 let cut_t = clampf(cutoff_base * vs[V_VEL_FACTOR], 20.0, sr * 0.49)
-                let cut_oct = 0.0
-                if lfo_dest == 2 && lfo_amount != 0.0 { cut_oct += (lfo * eff_lfo_amount) / 1200.0 }
-                if lfo2_dest == 2 && lfo2_depth != 0.0 { cut_oct += (lfo2 * lfo2_depth) / 1200.0 }
-                if m_cut != 0.0 { cut_oct += m_cut * 4.0 }
-                if cut_oct != 0.0 { cut_t *= std.f64.exp2(cut_oct) }
+                if lfo_dest == 2 && lfo_amount != 0.0 { cut_t *= std.f64.pow(2.0, (lfo * eff_lfo_amount) / 1200.0) }
+                if lfo2_dest == 2 && lfo2_depth != 0.0 { cut_t *= std.f64.pow(2.0, (lfo2 * lfo2_depth) / 1200.0) }
+                if m_cut != 0.0 { cut_t *= std.f64.pow(2.0, (m_cut * 4800.0) / 1200.0) }
                 if filter_env_amount != 0.0 {
                     let fenv = synth_env_at(age, vs[V_DUR], vs[V_FA], vs[V_FD], vs[V_FSUS], vs[V_FR])
                     cut_t += filter_env_amount * fenv
                 }
                 cut_t = clampf(cut_t, 20.0, sr * 0.49)
-                let q_mul = if m_res != 0.0 { std.f64.exp2(m_res * 4.0) } else { 1.0 }
+                let q_mul = if m_res != 0.0 { std.f64.pow(2.0, (m_res * 4800.0) / 1200.0) } else { 1.0 }
                 let q_t = clampf(q_raw * q_mul, 0.05, 40.0)
                 if cut_t != vs[V_CUT_IN] {
                     vs[V_CUT_IN] = cut_t
@@ -1648,12 +1638,12 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                 let cut_sm = sm_next(mut vs, V_CUT_SM)
                 if cut_sm != vs[V_CUT_EXP_IN] {
                     vs[V_CUT_EXP_IN] = cut_sm
-                    vs[V_CUT_EXP] = std.f64.exp2(cut_sm)
+                    vs[V_CUT_EXP] = std.f64.pow(2.0, cut_sm)
                 }
                 let q_sm = sm_next(mut vs, V_Q_SM)
                 if q_sm != vs[V_Q_EXP_IN] {
                     vs[V_Q_EXP_IN] = q_sm
-                    vs[V_Q_EXP] = std.f64.exp2(q_sm)
+                    vs[V_Q_EXP] = std.f64.pow(2.0, q_sm)
                 }
                 let cut_cur = vs[V_CUT_EXP]
                 let q_cur = vs[V_Q_EXP]
@@ -1769,10 +1759,7 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                 let or = block.right[i].to_f64()
                 block.left[i] = (ol + out_l).to_f32()
                 block.right[i] = (or + out_r).to_f32()
-                if has_glide { glide_env *= glide_step }
-                if pitch_env_amount != 0.0 { penv *= pitch_env_step }
                 age += 1.0
-                step_i += 1u64
                 i += 1
             }
         }
