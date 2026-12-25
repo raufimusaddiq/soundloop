@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+case "${1:-}" in
+  ""|--release) ;;
+  *) echo "usage: tools/check-blood [--release]" >&2; exit 2 ;;
+esac
 tools/blood-deps --check
 tools/lint-blood
 (cd tools/rollback && blood check && blood lint)
@@ -14,6 +18,6 @@ done
 blood test --list "${targets[@]}"
 blood test "${targets[@]}"
 blood test -k timing-generated --engine vm --seeds 0:10000 timing/
-blood test --release -k native- "${targets[@]}"
+if [[ "${1:-}" == --release ]]; then blood test --release -k native- "${targets[@]}"; fi
 blood check "${targets[@]}"
 blood lint "${targets[@]}"
