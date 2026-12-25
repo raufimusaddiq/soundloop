@@ -912,12 +912,34 @@ test "native-eq-kernel-ifft-matches-dct" {
         "{\"phaseMode\":\"linear\",\"band1Type\":\"bell\",\"band1Hz\":800,\"band1GainDb\":6,\"band1Channel\":\"mid\",\"band2Type\":\"highShelf\",\"band2Hz\":4000,\"band2GainDb\":-6,\"band2Channel\":\"side\"}",
         48000u64,
     )
-    let blk = signal.silence(2048u64)
+    let lat = latency(dev_ms)
+    assert lat >= 1024u64
+    let mag_m = zeros(8193u64)
+    eq_fill_mag(dev_ms.p, 48000.0, 0u64, mut mag_m)
+    let mag_s = zeros(8193u64)
+    eq_fill_mag(dev_ms.p, 48000.0, 1u64, mut mag_s)
+    let h_m = eq_build_kernel_dct_ref(mag_m)
+    let h_s = eq_build_kernel_dct_ref(mag_s)
+    assert std.f64.abs(h_m[1024] - h_s[1024]) > 0.1
+    let blk = signal.silence(4096u64)
     blk.left[0] = 1.0
     blk.right[0] = 1.0
     assert fx_run_block(mut dev_ms, mut blk)
-    for i in 0..2048u64 {
-        assert close(blk.left[i].to_f64(), blk.right[i].to_f64(), 1e-6)
+    let side_dev = ok_device(
+        "stock.eq",
+        "{\"phaseMode\":\"linear\",\"band1Type\":\"bell\",\"band1Hz\":800,\"band1GainDb\":6,\"band1Channel\":\"mid\",\"band2Type\":\"highShelf\",\"band2Hz\":4000,\"band2GainDb\":-6,\"band2Channel\":\"side\"}",
+        48000u64,
+    )
+    let anti = signal.silence(4096u64)
+    anti.left[0] = 1.0
+    anti.right[0] = -1.0
+    assert fx_run_block(mut side_dev, mut anti)
+    for n in 0..2049u64 {
+        let i = lat - 1024u64 + n
+        assert close(blk.left[i].to_f64(), h_m[n], 1e-6)
+        assert close(blk.right[i].to_f64(), h_m[n], 1e-6)
+        assert close(anti.left[i].to_f64(), h_s[n], 1e-6)
+        assert close(anti.right[i].to_f64(), -h_s[n], 1e-6)
     }
 }
 
