@@ -32,6 +32,59 @@ pub fn spectrum(left: [f32], right: [f32], rate: u64) -> Option<Spectrum> {
     .Some(Spectrum { power, bin_hz: rate.to_f64() / size.to_f64(), resolution_hz: rate.to_f64() / n.to_f64() })
 }
 
+pub fn harmonic_center(left: [f32], right: [f32], rate: u64, nominal_hz: f64) -> Option<f64> {
+    let n = std.num.min<u64>(left.len(), MOST_FFT)
+    if n < 64 || nominal_hz <= 0.0 { return .None }
+    let size = 1024u64
+    while size < n * 2 && size < MOST_FFT * 2 { size *= 2 }
+    let plan = spectral.fft_plan_pow2(size)
+    let re: Vec<f64> = Vec.filled<f64>(size, 0.0)
+    let im: Vec<f64> = Vec.filled<f64>(size, 0.0)
+    let power: Vec<f64> = Vec.filled<f64>(size / 2, 0.0)
+    let turn = 2.0 * std.f64.PI / (n - 1).to_f64()
+    for i in 0..n {
+        let weight = 0.5 - 0.5 * std.f64.cos(turn * i.to_f64())
+        re[i] = left[i].to_f64() * weight
+        im[i] = right[i].to_f64() * weight
+    }
+    spectral.fft_exec(mut re, mut im, plan, false)
+    for k in 0..size / 2 {
+        let mirror = if k == 0 { 0 } else { size - k }
+        power[k] = 0.5 * (re[k] * re[k] + im[k] * im[k] + re[mirror] * re[mirror] + im[mirror] * im[mirror])
+    }
+    let bin_hz = rate.to_f64() / size.to_f64()
+    let top = size / 2
+    let centres: Vec<f64> = []
+    let powers: Vec<f64> = []
+    let strongest = 0.0
+    for h in 1u64..=8 {
+        let nominal = nominal_hz * h.to_f64()
+        if nominal >= 9000.0 { continue }
+        let low = std.num.max<u64>(1, std.f64.floor(nominal * std.f64.pow(2.0, 0.0 - 70.0 / 1200.0) / bin_hz).to_u64())
+        let high = std.num.min<u64>(top - 1, std.f64.ceil(nominal * std.f64.pow(2.0, 70.0 / 1200.0) / bin_hz).to_u64())
+        if high < low { continue }
+        let sum_power = 0.0
+        let sum_hz = 0.0
+        for i in low..=high {
+            let p = power[i]
+            sum_power += p
+            sum_hz += i.to_f64() * bin_hz * p
+        }
+        if sum_power > 0.0 {
+            centres.push(1200.0 * std.f64.log2(sum_hz / sum_power / nominal))
+            powers.push(sum_power)
+            strongest = std.f64.max(strongest, sum_power)
+        }
+    }
+    if centres.is_empty() || strongest <= 0.0 { return .None }
+    let kept: Vec<f64> = []
+    for i in 0..centres.len() {
+        if powers[i] >= strongest * 0.001 { kept.push(centres[i]) }
+    }
+    if kept.is_empty() { return .None }
+    .Some(median(kept.view_of()))
+}
+
 pub struct Partials {
     pub levels_db: Vec<f64>
     pub centroid_hz: f64
@@ -144,98 +197,6 @@ pub fn tuning_peaks(left: [f32], right: [f32], rate: u64) -> Vec<Peak> {
     out
 }
 
-priv fn guard_reach(k: u64) -> f64 {
-    if k <= 1 { 300.0 } else { std.f64.min(300.0, 0.48 * 1200.0 * std.f64.log2(k.to_f64() / (k - 1).to_f64())) }
-}
-
-priv fn band_partial(peaks: [Peak], centre: f64, k: u64) -> Option<Peak> {
-    let reach = guard_reach(k)
-    let low = centre * std.f64.pow(2.0, 0.0 - reach / 1200.0)
-    let high = centre * std.f64.pow(2.0, reach / 1200.0)
-    let best_power = 0.0
-    for i in 0..peaks.len() {
-        let p = peaks[i]
-        if p.hz >= low && p.hz <= high { best_power = std.f64.max(best_power, p.power) }
-    }
-    if best_power <= 0.0 { return .None }
-    let chosen_hz = centre
-    let best_distance = 1.0e9
-    let found = false
-    for i in 0..peaks.len() {
-        let p = peaks[i]
-        if p.hz < low || p.hz > high || p.power < best_power * 0.5 { continue }
-        let distance = std.f64.abs(1200.0 * std.f64.log2(p.hz / centre))
-        if !found || distance < best_distance {
-            chosen_hz = p.hz
-            best_distance = distance
-            found = true
-        }
-    }
-    if !found { return .None }
-    let near_low = chosen_hz * std.f64.pow(2.0, 0.0 - 120.0 / 1200.0)
-    let near_high = chosen_hz * std.f64.pow(2.0, 120.0 / 1200.0)
-    let sum_power = 0.0
-    let sum_hz = 0.0
-    let peak_power = 0.0
-    for i in 0..peaks.len() {
-        let p = peaks[i]
-        if p.hz >= near_low && p.hz <= near_high {
-            sum_power += p.power
-            sum_hz += p.hz * p.power
-            peak_power = std.f64.max(peak_power, p.power)
-        }
-    }
-    if sum_power <= 0.0 { return .None }
-    .Some(Peak { hz: sum_hz / sum_power, power: peak_power })
-}
-
-priv fn band_partial_guided(peaks: [Peak], search_centre: f64, k: u64) -> Option<Peak> {
-    let reach = guard_reach(k)
-    let low = search_centre * std.f64.pow(2.0, 0.0 - reach / 1200.0)
-    let high = search_centre * std.f64.pow(2.0, reach / 1200.0)
-    let best_power = 0.0
-    for i in 0..peaks.len() {
-        let p = peaks[i]
-        if p.hz >= low && p.hz <= high { best_power = std.f64.max(best_power, p.power) }
-    }
-    if best_power <= 0.0 { return .None }
-    let chosen = Peak { hz: search_centre, power: 0.0 }
-    let best_distance = 1.0e9
-    let found = false
-    for i in 0..peaks.len() {
-        let p = peaks[i]
-        if p.hz < low || p.hz > high || p.power < best_power * 0.002 { continue }
-        let distance = std.f64.abs(1200.0 * std.f64.log2(p.hz / search_centre))
-        if !found || distance < best_distance {
-            chosen = p
-            best_distance = distance
-            found = true
-        }
-    }
-    if !found { return .None }
-    .Some(chosen)
-}
-
-priv fn band_mode_near(peaks: [Peak], centre: f64, cents_reach: f64, min_power: f64) -> Option<Peak> {
-    let low = centre * std.f64.pow(2.0, 0.0 - cents_reach / 1200.0)
-    let high = centre * std.f64.pow(2.0, cents_reach / 1200.0)
-    let found = false
-    let best = Peak { hz: centre, power: 0.0 }
-    let best_distance = 1.0e9
-    for i in 0..peaks.len() {
-        let p = peaks[i]
-        if p.hz < low || p.hz > high || p.power < min_power { continue }
-        let distance = std.f64.abs(1200.0 * std.f64.log2(p.hz / centre))
-        if !found || distance < best_distance {
-            best = p
-            best_distance = distance
-            found = true
-        }
-    }
-    if !found { return .None }
-    .Some(best)
-}
-
 priv fn band_mode_above(peaks: [Peak], centre: f64, cents_reach: f64, min_power: f64) -> Option<Peak> {
     let low = centre * std.f64.pow(2.0, 0.0 - cents_reach / 1200.0)
     let high = centre * std.f64.pow(2.0, cents_reach / 1200.0)
@@ -266,121 +227,6 @@ priv fn band_mode(peaks: [Peak], centre: f64, cents_reach: f64) -> Option<Peak> 
     }
     if !found { return .None }
     .Some(best)
-}
-
-@derive(Copy)
-struct Fit {
-    cents: f64
-    agree: u64
-    odd: u64
-    has_low: bool
-}
-
-priv fn fit_partials(ks: [u64], cs: [f64], ss: [f64]) -> Option<Fit> {
-    if cs.len() < 3 { return .None }
-    let strongest = 0.0
-    for i in 0..ss.len() { strongest = std.f64.max(strongest, ss[i]) }
-    if strongest <= 0.0 { return .None }
-    let kept_k: Vec<u64> = []
-    let kept_c: Vec<f64> = []
-    for i in 0..cs.len() {
-        if ss[i] >= strongest * 0.00316 {
-            kept_k.push(ks[i])
-            kept_c.push(cs[i])
-        }
-    }
-    if kept_k.len() < 3 { return .None }
-    let squares: Vec<f64> = []
-    for i in 0..kept_k.len() { squares.push(kept_k[i].to_f64() * kept_k[i].to_f64()) }
-    let slopes: Vec<f64> = []
-    for i in 0..kept_c.len() {
-        for j in i + 1..kept_c.len() {
-            let span = squares[j] - squares[i]
-            if span > 0.0 { slopes.push((kept_c[j] - kept_c[i]) / span) }
-        }
-    }
-    if slopes.is_empty() { return .None }
-    slopes.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
-    let slope = slopes[(slopes.len() - 1) / 2]
-    let residuals: Vec<f64> = []
-    for i in 0..kept_c.len() { residuals.push(kept_c[i] - slope * squares[i]) }
-    let middle = median(residuals.view_of())
-    let agree = 0u64
-    let odd = 0u64
-    for i in 0..residuals.len() {
-        if std.f64.abs(residuals[i] - middle) <= 15.0 {
-            agree += 1
-            if kept_k[i] % 2 == 1 { odd += 1 }
-        }
-    }
-    if agree < 3 || agree * 4 < kept_k.len() * 3 { return .None }
-    let has_low = false
-    for i in 0..kept_k.len() {
-        if kept_k[i] == 1 {
-            has_low = true
-            if std.f64.abs(residuals[i] - middle) > 15.0 { return .None }
-        }
-    }
-    .Some(Fit { cents: middle, agree, odd, has_low })
-}
-
-priv fn harmonic_candidate(peaks: [Peak], nominal_hz: f64) -> Option<Fit> {
-    if peaks.is_empty() || nominal_hz <= 0.0 { return .None }
-    let ks: Vec<u64> = []
-    let cs: Vec<f64> = []
-    let ss: Vec<f64> = []
-    for k in 1u64..=6 {
-        let centre = nominal_hz * k.to_f64()
-        if band_partial(peaks, centre, k) is .Some(found) {
-            ks.push(k)
-            cs.push(1200.0 * std.f64.log2(found.hz / centre))
-            ss.push(found.power)
-        }
-    }
-    fit_partials(ks.view_of(), cs.view_of(), ss.view_of())
-}
-
-priv fn harmonic_candidate_guided(peaks: [Peak], nominal_hz: f64, guide_hz: f64) -> Option<Fit> {
-    if peaks.is_empty() || nominal_hz <= 0.0 || guide_hz <= 0.0 { return .None }
-    let ks: Vec<u64> = []
-    let cs: Vec<f64> = []
-    let ss: Vec<f64> = []
-    for k in 1u64..=6 {
-        let centre = nominal_hz * k.to_f64()
-        let search = guide_hz * k.to_f64()
-        if band_partial_guided(peaks, search, k) is .Some(found) {
-            ks.push(k)
-            cs.push(1200.0 * std.f64.log2(found.hz / centre))
-            ss.push(found.power)
-        }
-    }
-    fit_partials(ks.view_of(), cs.view_of(), ss.view_of())
-}
-
-pub fn harmonic_tuning(peaks: [Peak], nominal_hz: f64) -> Option<f64> {
-    if peaks.is_empty() || nominal_hz <= 0.0 { return .None }
-    let base = harmonic_candidate(peaks, nominal_hz)
-    let up = harmonic_candidate(peaks, nominal_hz * 2.0)
-    let down = harmonic_candidate(peaks, nominal_hz * 0.5)
-    if base is .Some(found) {
-        if found.odd == 0 && up is .Some(higher) && higher.has_low && higher.agree >= found.agree {
-            return .Some(higher.cents + 1200.0)
-        }
-        if down is .Some(lower) && lower.has_low && lower.agree > found.agree {
-            return .Some(lower.cents - 1200.0)
-        }
-        return .Some(found.cents)
-    }
-    if up is .Some(higher) && higher.has_low && higher.agree >= 4 && band_partial(peaks, nominal_hz, 1) is .None { return .Some(higher.cents + 1200.0) }
-    if down is .Some(lower) && lower.has_low { return .Some(lower.cents - 1200.0) }
-    .None
-}
-
-pub fn harmonic_tuning_guided(peaks: [Peak], nominal_hz: f64, guide_hz: Option<f64>) -> Option<f64> {
-    if guide_hz is .Some(guide) {
-        if harmonic_candidate_guided(peaks, nominal_hz, guide) is .Some(found) { return .Some(found.cents) }
-    }
-    harmonic_tuning(peaks, nominal_hz)
 }
 
 struct ModeFit {
