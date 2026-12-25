@@ -513,3 +513,35 @@ test "native-tap-pruning-shared-multisampler-choke-owners" {
         assert pr_render(score, plan, "a", args, false).is_err()
     }
 }
+priv fn pr_collect(score_text: str, plan_text: str, taps: [str], args_text: str, allow: bool) -> Result<Vec<wav.Audio>, str> needs { plugrun.Plugins } {
+    let score = parse(score_text)
+    let plan = parse(plan_text)
+    let inputs = args_inputs(parse(args_text), 48000u64)
+    let handles: Vec<u64> = Vec.new<u64>()
+    let ready = match prepare(score, plan, taps, [], inputs, false, mut handles, allow) {
+        .Ok(r) => r,
+        .Err(e) => { close_handles(handles); return .Err(e) },
+    }
+    let stems = cache.StemCache.new(0)
+    let stolen: Vec<faults.Stolen> = []
+    let res = collect_ready(score, mut ready, inputs, taps.len(), mut stems, mut stolen)
+    close_handles(handles)
+    match res {
+        .Ok(pair) => .Ok(pair.0),
+        .Err(e) => .Err(e),
+    }
+}
+
+test "native-tap-pruning-multi-tap-union-matches-full" {
+    provide { plugrun.Unavailable } {
+        let score = pr_base_score()
+        let plan = pr_plan("t1", 1024u64)
+        let taps: [str; 3] = ["t1", "c1", "rv"]
+        let full = match pr_collect(score, plan, taps, pr_args(), false) { .Ok(v)=>v, .Err(e)=>{ std.test.fail_msg(e); return } }
+        let pruned = match pr_collect(score, plan, taps, pr_args(), true) { .Ok(v)=>v, .Err(e)=>{ std.test.fail_msg(e); return } }
+        assert full.len() == taps.len() && pruned.len() == taps.len()
+        for i in 0..taps.len() {
+            assert pr_same(full[i], pruned[i])
+        }
+    }
+}
