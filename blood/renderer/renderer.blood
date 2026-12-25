@@ -860,6 +860,35 @@ priv fn resolve_table_binding(name: str, b: std.json.Value, inputs: renderinputs
             let data: Vec<f64> = []
             let frames: Option<u64> = .None
             let ref_text: Option<str> = .None
+            let has_data = false
+            let asset: Option<str> = .None
+            match b.get_view("ref") {
+                .Some(rv) => match rv.as_str() {
+                    .Some(text) => match table_ref_hash(text) {
+                        .Some(hash) => asset = .Some(hash),
+                        .None => ref_text = .Some(text.clone()),
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+            match asset {
+                .Some(hash) => {
+                    data = decode_table_asset(inputs, score, hash)?
+                    has_data = true
+                },
+                .None => match b.get_view("data") {
+                    .Some(dv) => match dv {
+                        .List { items } => {
+                            data = parse_table_f64_list(items, name)?
+                            has_data = true
+                            ref_text = .None
+                        },
+                        _ => {},
+                    },
+                    .None => {},
+                },
+            }
             match b.get_view("frames") {
                 .Some(fv_node) => if !(fv_node is .Null) {
                     match fv_node.as_f64() {
@@ -873,34 +902,6 @@ priv fn resolve_table_binding(name: str, b: std.json.Value, inputs: renderinputs
                     }
                 },
                 .None => {},
-            }
-            let has_data = false
-            match b.get_view("data") {
-                .Some(dv) => match dv {
-                    .List { items } => {
-                        data = parse_table_f64_list(items, name)?
-                        has_data = true
-                    },
-                    _ => {},
-                },
-                .None => {},
-            }
-            if !has_data {
-                match b.get_view("ref") {
-                    .Some(rv) => match rv.as_str() {
-                        .Some(text) => match table_ref_hash(text) {
-                            .Some(hash) => {
-                                data = decode_table_asset(inputs, score, hash)?
-                                has_data = true
-                            },
-                            .None => {
-                                ref_text = .Some(text.clone())
-                            },
-                        },
-                        .None => {},
-                    },
-                    .None => {},
-                }
             }
             return .Ok(dspvm.TableBind { name: name.clone(), data, has_data, frames, ref_text })
         },
