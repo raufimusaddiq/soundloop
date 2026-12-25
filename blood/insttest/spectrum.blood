@@ -32,7 +32,13 @@ pub fn spectrum(left: [f32], right: [f32], rate: u64) -> Option<Spectrum> {
     .Some(Spectrum { power, bin_hz: rate.to_f64() / size.to_f64(), resolution_hz: rate.to_f64() / n.to_f64() })
 }
 
-pub fn harmonic_center(left: [f32], right: [f32], rate: u64, nominal_hz: f64) -> Option<f64> {
+@derive(Copy)
+pub struct HarmonicCheck {
+    pub cents: f64
+    pub count: u64
+}
+
+pub fn harmonic_check(left: [f32], right: [f32], rate: u64, nominal_hz: f64) -> Option<HarmonicCheck> {
     let n = std.num.min<u64>(left.len(), MOST_FFT)
     if n < 64 || nominal_hz <= 0.0 { return .None }
     let size = 1024u64
@@ -82,7 +88,7 @@ pub fn harmonic_center(left: [f32], right: [f32], rate: u64, nominal_hz: f64) ->
         if powers[i] >= strongest * 0.001 { kept.push(centres[i]) }
     }
     if kept.is_empty() { return .None }
-    .Some(median(kept.view_of()))
+    .Some(HarmonicCheck { cents: median(kept.view_of()), count: kept.len() })
 }
 
 pub struct Partials {

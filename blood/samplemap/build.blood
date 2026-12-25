@@ -456,27 +456,47 @@ priv struct Estimate {
     alone: bool
 }
 
+priv fn has_peak_near(take: Take, hz: f64) -> bool {
+    for i in 0..take.peaks.len() {
+        if std.f64.abs(insttest.cents(take.peaks[i].hz, hz)) <= 100.0 { return true }
+    }
+    false
+}
+
 priv fn estimate_of(take: Take, nominal: f64, mut left_alone: Vec<str>) -> Option<Estimate> {
-    let drum = if take.kind == .Sustain {
-        insttest.drum_tuning(take.peaks.view_of(), nominal)
-    } else {
-        insttest.drum_tuning_attack(take.peaks.view_of(), take.attack.view_of(), nominal)
+    let periodicity: Option<f64> = if take.periodic {
+        match take.hz {
+            .Some(hz) => .Some(insttest.cents(hz, nominal)),
+            .None => .None,
+        }
+    } else { .None }
+    let checked: Option<insttest.HarmonicCheck> = if periodicity is .Some(_) {
+        insttest.harmonic_check(take.analysis.view_of(), take.analysis.view_of(), take.rate, nominal)
+    } else { .None }
+    let fundamental = match take.hz {
+        .Some(hz) => periodicity is .Some(_) && insttest.cents(hz, nominal) < -100.0 && has_peak_near(take, hz),
+        .None => false,
     }
-    if drum is .Some(cents) { return .Some(Estimate { cents, drum: true, alone: false }) }
-    if !take.periodic { return .None }
-    let .Some(hz) = take.hz else { return .None }
-    let periodicity = insttest.cents(hz, nominal)
-    if take.tags.note.is_some() && std.f64.abs(periodicity) > 100.0 {
-        return .Some(Estimate { cents: periodicity, drum: false, alone: false })
+    let enough = if checked is .Some(check) { check.count >= 3 } else { false }
+    if !(periodicity is .Some(_) && (fundamental || enough)) {
+        let drum = if take.kind == .Sustain {
+            insttest.drum_tuning(take.peaks.view_of(), nominal)
+        } else {
+            insttest.drum_tuning_attack(take.peaks.view_of(), take.attack.view_of(), nominal)
+        }
+        if drum is .Some(cents) { return .Some(Estimate { cents, drum: true, alone: false }) }
     }
-    let checked = insttest.harmonic_center(take.analysis.view_of(), take.analysis.view_of(), take.rate, nominal)
-    if checked is .Some(harmonics) && std.f64.abs(periodicity - harmonics) <= 12.0 {
-        return .Some(Estimate { cents: periodicity, drum: false, alone: false })
+    let .Some(p) = periodicity else { return .None }
+    if take.tags.note.is_some() && std.f64.abs(p) > 100.0 {
+        return .Some(Estimate { cents: p, drum: false, alone: false })
+    }
+    if checked is .Some(check) && std.f64.abs(p - check.cents) <= 12.0 {
+        return .Some(Estimate { cents: p, drum: false, alone: false })
     }
     let file = take.file.clone()
     match checked {
-        .Some(harmonics) => left_alone.push("$file: tuning left alone (periodicity ${signed_rounded(periodicity)} cents, harmonic check ${signed_rounded(harmonics)} cents)"),
-        .None => left_alone.push("$file: tuning left alone (periodicity ${signed_rounded(periodicity)} cents, harmonic check unavailable)"),
+        .Some(check) => left_alone.push("$file: tuning left alone (periodicity ${signed_rounded(p)} cents, harmonic check ${signed_rounded(check.cents)} cents)"),
+        .None => left_alone.push("$file: tuning left alone (periodicity ${signed_rounded(p)} cents, harmonic check unavailable)"),
     }
     .Some(Estimate { cents: 0.0, drum: false, alone: true })
 }
@@ -516,7 +536,9 @@ priv fn resolve_tuning(takes: [Take], mut placed: Vec<Placed>, mut tuned: Vec<st
         let most = insttest.quantile(supported.view_of(), 1.0)
         let apart = most - least
         for j in 0..placed.len() {
-            if same_group(takes, placed[i].take, placed[j].take) && placed[j].midi == placed[i].midi { processed[j] = true }
+            if !same_group(takes, placed[i].take, placed[j].take) || placed[j].midi != placed[i].midi { continue }
+            if estimates[j] is .Some(other) && !other.drum { continue }
+            processed[j] = true
         }
         if apart > 30.0 {
             let file = takes[placed[i].take].file.clone()
@@ -525,14 +547,15 @@ priv fn resolve_tuning(takes: [Take], mut placed: Vec<Placed>, mut tuned: Vec<st
         }
         if takes[placed[i].take].tags.note.is_some() && std.f64.abs(shared) > 100.0 {
             for j in 0..placed.len() {
-                if same_group(takes, placed[i].take, placed[j].take) && placed[j].midi == placed[i].midi {
-                    left_alone.push(given_away(takes, placed.view_of(), j, shared))
-                }
+                if !same_group(takes, placed[i].take, placed[j].take) || placed[j].midi != placed[i].midi { continue }
+                if estimates[j] is .Some(other) && !other.drum { continue }
+                left_alone.push(given_away(takes, placed.view_of(), j, shared))
             }
             continue
         }
         for j in 0..placed.len() {
             if !same_group(takes, placed[i].take, placed[j].take) || placed[j].midi != placed[i].midi { continue }
+            if estimates[j] is .Some(other) && !other.drum { continue }
             placed[j].cents = shared
             if std.f64.abs(shared) >= 20.0 {
                 tuned.push("${takes[placed[j].take].file}: ${rounded(shared)} cents, corrected")

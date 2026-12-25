@@ -15,10 +15,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Tuning of pitched recordings is applied only when the periodicity
   measurement agrees within 12 cents with a Hann-spectrum harmonic check; a
   drum uses its `1 : 1.5 : 2` modes. Unsupported or conflicting estimates are
-  left at 0 and listed in `tuningLeftAlone` with both values. Recordings of
-  one drum and note share one correction or all stay at 0 when they disagree,
-  and a supported estimate more than 100 cents from a given note is reported
-  with a `--note` hint.
+  left at 0 and listed in `tuningLeftAlone` (a periodicity/harmonic
+  disagreement lists both values). Recordings of one drum and note share one
+  correction or all stay at 0 when they disagree, and a supported estimate
+  more than 100 cents from a given note is reported with a `--note` hint.
 
 ## [0.2.1] - 2026-12-25
 

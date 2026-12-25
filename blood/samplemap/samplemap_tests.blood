@@ -378,6 +378,52 @@ test "native-in-tune-tremolo-stays-at-zero" {
     assert report.contains("tuning left alone") && report.contains("periodicity -30 cents") && report.contains("harmonic check")
 }
 
+test "native-octave-away-harmonic-tones-are-not-drums" {
+    let takes: Vec<Take> = []
+    takes.push(steady_take("Tone_C3.wav", stack_tone(130.81, 2.0, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.7, 0.5, 0.4, 0.3, 0.2])))
+    takes[0].tags.note = .Some(60)
+    takes[0].tags.given = true
+    takes.push(steady_take("Tone_C5.wav", stack_tone(523.25, 2.0, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.8, 0.03, 0.7, 0.5, 0.0])))
+    takes[1].tags.note = .Some(60)
+    takes[1].tags.given = true
+    let none: Vec<str> = []
+    let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(built)
+    assert inst.regions.len() == 2
+    for i in 0..2 { assert std.f64.abs(inst.regions[i].tune) < 1.0 }
+    let report = built.report.encode()
+    assert report.contains("Tone_C3.wav: measured -1200 cents") && report.contains("Tone_C5.wav: measured +1200 cents")
+    assert !report.contains("cents, corrected")
+}
+
+test "native-drum-sharing-does-not-touch-pitched-neighbours" {
+    let takes: Vec<Take> = []
+    takes.push(drum_take("Mix_C4_v1.wav", 261.63, [50.0, 50.0, 50.0], [1.0, 0.6, 0.4], 0.4, 60, true, .None, 2.0))
+    takes.push(steady_take("Mix_C4_v2.wav", stack_tone(261.63, 2.0, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.7, 0.5, 0.4, 0.3, 0.2])))
+    let nominal = insttest.midi_hz(60.0)
+    takes[1].hz = .Some(nominal * std.f64.pow(2.0, 30.0 / 1200.0))
+    takes[1].periodic = true
+    takes.push(steady_take("Mix_C4_v3.wav", stack_tone(261.63, 2.0, 0.2, [25.0, 25.0, 25.0, 25.0, 25.0, 25.0], [1.0, 0.7, 0.5, 0.4, 0.3, 0.2])))
+    let none: Vec<str> = []
+    let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(built)
+    assert inst.regions.len() == 3
+    let drum = false
+    let alone = false
+    let pitched = false
+    for i in 0..inst.regions.len() {
+        let tune = inst.regions[i].tune
+        if std.f64.abs(tune + 50.0) < 3.0 { drum = true }
+        if std.f64.abs(tune) < 1.0 { alone = true }
+        if std.f64.abs(tune + 25.0) < 3.0 { pitched = true }
+    }
+    assert drum && alone && pitched
+    let report = built.report.encode()
+    assert report.contains("Mix_C4_v2.wav: tuning left alone (periodicity +30 cents, harmonic check +0 cents)")
+    assert !report.contains("Mix_C4_v2.wav: 50 cents")
+    assert report.contains("Mix_C4_v3.wav: 25 cents, corrected")
+}
+
 priv fn noise_tone(seconds: f64, amplitude: f64, seed: u64) -> wav.Audio {
     let frames = std.f64.floor(seconds * RATE.to_f64()).to_u64()
     let out: Vec<f32> = Vec.with_capacity<f32>(frames)
