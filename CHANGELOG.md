@@ -11,14 +11,17 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 - `import-instrument` now gives all velocity layers of a key one measured
   loudness and carries the soft-to-loud range smoothly with `amp_veltrack`
-  over the whole velocity range instead of stepping at layer boundaries.
+  over the whole velocity range instead of stepping at layer boundaries; a
+  layer whose noise cap keeps it quieter is reported in `leftQuiet`.
 - Tuning of pitched recordings is applied only when the periodicity
   measurement agrees within 12 cents with a Hann-spectrum harmonic check; a
   drum uses its `1 : 1.5 : 2` modes. Unsupported or conflicting estimates are
   left at 0 and listed in `tuningLeftAlone` (a periodicity/harmonic
-  disagreement lists both values). Recordings of one drum and note share one
-  correction or all stay at 0 when they disagree, and a supported estimate
-  more than 100 cents from a given note is reported with a `--note` hint.
+  disagreement lists both values, unless the periodicity is more than 100
+  cents from a named note, which is reported with a `--note` hint instead).
+  Recordings of one drum and note share one correction or all stay at 0 when
+  they disagree, and an estimate more than 100 cents from a named note is
+  left alone and reported with a `--note` hint.
 
 ## [0.2.1] - 2026-12-25
 
