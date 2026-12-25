@@ -834,3 +834,157 @@ test "native-verify-effects-saturation-any-block-size-equals-one-pass" {
         fx_split_ok("stock.saturation", "{\"mode\":\"tube\",\"driveDb\":6,\"mix\":1,\"oversample\":1}", mut t)
     }
 }
+
+priv fn eq_build_kernel_dct_ref(mag: [f64]) -> Vec<f64> {
+    let M = 1024u64
+    let N = 2049u64
+    let h_out = zeros(N)
+    let ib = i0_series(8.6)
+    for k in 0..=M {
+        let mut_s = 0.5 * mag[0]
+        for b in 1..8192u64 {
+            mut_s += mag[b] * std.f64.cos((std.f64.PI * b.to_f64() * k.to_f64()) / 8192.0)
+        }
+        mut_s += 0.5 * mag[8192] * std.f64.cos(std.f64.PI * k.to_f64())
+        let half = mut_s / 8192.0
+        let kf = k.to_f64() / M.to_f64()
+        let arg = 1.0 - kf * kf
+        let kv = i0_series(8.6 * std.f64.sqrt(if arg > 0.0 { arg } else { 0.0 })) / ib
+        let hval = half * kv
+        h_out[M - k] = hval
+        h_out[M + k] = hval
+    }
+    let mut_dc = 0.0
+    for n in 0..N { mut_dc += h_out[n] }
+    if std.f64.abs(mut_dc) > 1e-9 && mag[0] > 1e-9 {
+        let scale = mag[0] / mut_dc
+        for n in 0..N { h_out[n] *= scale }
+    }
+    for n in 0..N { h_out[n] = flushv(h_out[n]) }
+    h_out
+}
+
+test "native-eq-kernel-ifft-matches-dct" {
+    let p8192 = spectral.fft_plan_pow2(8192u64)
+    let p16384 = spectral.fft_plan_pow2(16384u64)
+    let z_im = zeros(8193u64)
+    let y_k = zeros(16384u64)
+    let t_re = zeros(8192u64)
+    let t_im = zeros(8192u64)
+    let dev_st = ok_device(
+        "stock.eq",
+        "{\"phaseMode\":\"linear\",\"hpHz\":80,\"hpSlope\":24,\"lpHz\":12000,\"lpSlope\":24,\"band1Type\":\"bell\",\"band1Hz\":1000,\"band1GainDb\":6,\"band1Q\":1.5}",
+        48000u64,
+    )
+    let mag_st = zeros(8193u64)
+    eq_fill_mag(dev_st.p, 48000.0, 0u64, mut mag_st)
+    let got_st = zeros(2049u64)
+    eq_build_kernel_from_mag(mag_st, mut got_st, z_im, mut y_k, mut t_re, mut t_im, p8192, p16384)
+    let ref_st = eq_build_kernel_dct_ref(mag_st)
+    for n in 0..2049u64 {
+        assert close(got_st[n], ref_st[n], 1e-12)
+    }
+    verify.compare<(f64, f64), bool>(
+        verify.TrialOptions { seed: 504u64, trials: 4u64, name: "eq_kernel_ifft_vs_dct" },
+        { mut t: std.Tape =>
+            let hz = 120.0 + (t.pick(6000u64).to_f64())
+            let gain = -12.0 + (t.pick(25u64).to_f64())
+            (hz, gain)
+        },
+        { pair =>
+            let (hz, gain) = pair
+            let mode_json = "{\"phaseMode\":\"linear\",\"band1Type\":\"bell\",\"band1Hz\":${hz},\"band1GainDb\":${gain},\"band1Q\":1.2,\"band2Type\":\"lowShelf\",\"band2Hz\":300,\"band2GainDb\":-3,\"band2Channel\":\"side\"}"
+            let d = ok_device("stock.eq", mode_json, 48000u64)
+            let mag = zeros(8193u64)
+            eq_fill_mag(d.p, 48000.0, 1u64, mut mag)
+            let got = zeros(2049u64)
+            eq_build_kernel_from_mag(mag, mut got, z_im, mut y_k, mut t_re, mut t_im, p8192, p16384)
+            let expected = eq_build_kernel_dct_ref(mag)
+            for n in 0..2049u64 {
+                if !close(got[n], expected[n], 1e-12) { return false }
+            }
+            true
+        },
+        { _ => true },
+    )
+    let dev_ms = ok_device(
+        "stock.eq",
+        "{\"phaseMode\":\"linear\",\"band1Type\":\"bell\",\"band1Hz\":800,\"band1GainDb\":6,\"band1Channel\":\"mid\",\"band2Type\":\"highShelf\",\"band2Hz\":4000,\"band2GainDb\":-6,\"band2Channel\":\"side\"}",
+        48000u64,
+    )
+    let lat = latency(dev_ms)
+    assert lat >= 1024u64
+    let mag_m = zeros(8193u64)
+    eq_fill_mag(dev_ms.p, 48000.0, 0u64, mut mag_m)
+    let mag_s = zeros(8193u64)
+    eq_fill_mag(dev_ms.p, 48000.0, 1u64, mut mag_s)
+    let h_m = eq_build_kernel_dct_ref(mag_m)
+    let h_s = eq_build_kernel_dct_ref(mag_s)
+    assert std.f64.abs(h_m[1024] - h_s[1024]) > 0.1
+    let blk = signal.silence(4096u64)
+    blk.left[0] = 1.0
+    blk.right[0] = 1.0
+    assert fx_run_block(mut dev_ms, mut blk)
+    let side_dev = ok_device(
+        "stock.eq",
+        "{\"phaseMode\":\"linear\",\"band1Type\":\"bell\",\"band1Hz\":800,\"band1GainDb\":6,\"band1Channel\":\"mid\",\"band2Type\":\"highShelf\",\"band2Hz\":4000,\"band2GainDb\":-6,\"band2Channel\":\"side\"}",
+        48000u64,
+    )
+    let anti = signal.silence(4096u64)
+    anti.left[0] = 1.0
+    anti.right[0] = -1.0
+    assert fx_run_block(mut side_dev, mut anti)
+    for n in 0..2049u64 {
+        let i = lat - 1024u64 + n
+        assert close(blk.left[i].to_f64(), h_m[n], 1e-6)
+        assert close(blk.right[i].to_f64(), h_m[n], 1e-6)
+        assert close(anti.left[i].to_f64(), h_s[n], 1e-6)
+        assert close(anti.right[i].to_f64(), -h_s[n], 1e-6)
+    }
+}
+
+test "native-gain-rounds-once-and-ignores-block-size" {
+    let settings = ["{\"trimDb\":24,\"width\":1.7}", "{\"trimDb\":-7.3,\"mono\":true,\"invertR\":true}", "{\"trimDb\":11.1,\"invertL\":true}"]
+    let n = 37u64
+    for c in 0..3u64 {
+        let text: str = settings[c].clone()
+        let whole = ok_device("stock.gain", text, 48000)
+        let single = ok_device("stock.gain", settings[c].clone(), 48000)
+        let b = signal.silence(n)
+        for i in 0..n {
+            b.left[i] = (-0.984375 + 0.0537 * i.to_f64()).to_f32()
+            b.right[i] = (0.671875 - 0.0291 * i.to_f64()).to_f32()
+        }
+        let x: Vec<f32> = b.left.clone()
+        let y: Vec<f32> = b.right.clone()
+        must(process(mut whole, mut b, signal.Context {}))
+        let wrong = 0u64
+        for i in 0..n {
+            let one = signal.silence(1)
+            one.left[0] = x[i]
+            one.right[0] = y[i]
+            must(process(mut single, mut one, signal.Context {}))
+            let l = x[i].to_f64()
+            let r = y[i].to_f64()
+            let wl = l
+            let wr = r
+            if c == 0 {
+                let m = (l + r) / 2.0
+                let s = ((l - r) / 2.0) * 1.7
+                wl = (m + s) * std.f64.pow(10.0, 24.0 / 20.0)
+                wr = (m - s) * std.f64.pow(10.0, 24.0 / 20.0)
+            } else if c == 1 {
+                let g = std.f64.pow(10.0, -7.3 / 20.0)
+                wl = ((l + r) / 2.0) * g
+                wr = -((l + r) / 2.0) * g
+            } else {
+                let g = std.f64.pow(10.0, 11.1 / 20.0)
+                wl = -l * g
+                wr = r * g
+            }
+            if std.f32.to_bits(b.left[i]) != std.f32.to_bits(wl.to_f32()) || std.f32.to_bits(b.right[i]) != std.f32.to_bits(wr.to_f32()) { wrong += 1 }
+            if std.f32.to_bits(b.left[i]) != std.f32.to_bits(one.left[0]) || std.f32.to_bits(b.right[i]) != std.f32.to_bits(one.right[0]) { wrong += 1 }
+        }
+        assert wrong == 0
+    }
+}

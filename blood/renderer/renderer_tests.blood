@@ -1175,3 +1175,35 @@ test "native-omitting-a-node-keeps-its-key-on-one-and-several-threads" {
     }
     }
 }
+
+test "native-table-binding-errors-keep-their-position-prefix" {
+    let bindings = ["[1, \"x\"]", "{\"data\":[\"x\"]}", "{\"frames\":0}", "{\"frames\":\"two\"}", "7"]
+    let messages = [
+        "table \"t\" sample 1 is not finite",
+        "table \"t\" sample 0 is not finite",
+        "table \"t\" frames must be an integer in 1..",
+        "table \"t\" frames must be an integer in 1..",
+        "table \"t\" binding must be a sample array or { data, frames }",
+    ]
+    for i in 0..5u64 {
+        let text: str = bindings[i].clone()
+        let binding = std.json.Value.parse(text)?
+        let got = match resolve_table_binding("t", binding, renderinputs.empty(), std.json.Value.Null) { .Ok(_) => "accepted", .Err(e) => e }
+        let message: str = messages[i].clone()
+        assert got.starts_with("dsl: invalid at 1:1: $message")
+    }
+}
+
+test "native-table-asset-ref-takes-precedence-over-inline-data" {
+    let hash = "0000000000000000000000000000000000000000000000000000000000000000"
+    let text = "{\"ref\":\"$hash\",\"data\":[0,1,0,-1]}"
+    let binding = std.json.Value.parse(text)?
+    let got = match resolve_table_binding("t", binding, renderinputs.empty(), std.json.Value.Null) { .Ok(_) => "used inline data", .Err(e) => e }
+    let alone = std.json.Value.parse("{\"ref\":\"$hash\"}")?
+    let want = match resolve_table_binding("t", alone, renderinputs.empty(), std.json.Value.Null) { .Ok(_) => "accepted", .Err(e) => e }
+    assert want != "accepted"
+    assert got == want
+    let builtin = std.json.Value.parse("{\"ref\":\"builtin:analog_morph\",\"data\":[0,1,0,-1]}")?
+    let .Ok(bound) = resolve_table_binding("t", builtin, renderinputs.empty(), std.json.Value.Null) else { assert false; return }
+    assert bound.has_data && bound.data.len() == 4 && bound.ref_text.is_none()
+}

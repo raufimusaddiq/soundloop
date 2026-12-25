@@ -9,6 +9,8 @@ pub struct FftPlan {
     rev: Vec<u32>
     cos: Vec<f64>
     sin: Vec<f64>
+    tw_re: Vec<f64>
+    tw_im: Vec<f64>
 }
 
 pub struct Peak {
@@ -105,11 +107,24 @@ pub fn fft_plan_pow2(n: u64) -> FftPlan requires n >= 1 && n <= MAX_FFT && (n & 
         cos.push(std.f64.cos(ang))
         sin.push(std.f64.sin(ang))
     }
-    FftPlan { n, rev, cos, sin }
+    let tw_re: Vec<f64> = Vec.with_capacity(if n > 1 { n - 1 } else { 0 })
+    let tw_im: Vec<f64> = Vec.with_capacity(if n > 1 { n - 1 } else { 0 })
+    let sz: u64 = 2
+    while sz <= n {
+        let h = sz >> 1
+        let stride = n / sz
+        for k in 0..h {
+            tw_re.push(cos[k * stride])
+            tw_im.push(sin[k * stride])
+        }
+        sz <<= 1
+    }
+    FftPlan { n, rev, cos, sin, tw_re, tw_im }
 }
 
 pub fn fft_exec(mut re: Vec<f64>, mut im: Vec<f64>, plan: FftPlan, inverse: bool) {
     let n = plan.n
+    if n <= 1 { return }
     for i in 0..n {
         let j = plan.rev[i].to_u64()
         if i < j {
@@ -121,33 +136,90 @@ pub fn fft_exec(mut re: Vec<f64>, mut im: Vec<f64>, plan: FftPlan, inverse: bool
             im[j] = ti
         }
     }
-    let size: u64 = 2
+    let i0: u64 = 0
+    while i0 < n {
+        let ur = re[i0]
+        let ui = im[i0]
+        let vr = re[i0 + 1]
+        let vi = im[i0 + 1]
+        re[i0] = ur + vr
+        im[i0] = ui + vi
+        re[i0 + 1] = ur - vr
+        im[i0 + 1] = ui - vi
+        i0 += 2
+    }
+    if n >= 4 {
+        let i4: u64 = 0
+        if inverse {
+            while i4 < n {
+                let r0 = re[i4]
+                let j0 = im[i4]
+                let r2 = re[i4 + 2]
+                let j2 = im[i4 + 2]
+                re[i4] = r0 + r2
+                im[i4] = j0 + j2
+                re[i4 + 2] = r0 - r2
+                im[i4 + 2] = j0 - j2
+                let r1 = re[i4 + 1]
+                let j1 = im[i4 + 1]
+                let r3 = re[i4 + 3]
+                let j3 = im[i4 + 3]
+                let xr = -j3
+                let xi = r3
+                re[i4 + 1] = r1 + xr
+                im[i4 + 1] = j1 + xi
+                re[i4 + 3] = r1 - xr
+                im[i4 + 3] = j1 - xi
+                i4 += 4
+            }
+        } else {
+            while i4 < n {
+                let r0 = re[i4]
+                let j0 = im[i4]
+                let r2 = re[i4 + 2]
+                let j2 = im[i4 + 2]
+                re[i4] = r0 + r2
+                im[i4] = j0 + j2
+                re[i4 + 2] = r0 - r2
+                im[i4 + 2] = j0 - j2
+                let r1 = re[i4 + 1]
+                let j1 = im[i4 + 1]
+                let r3 = re[i4 + 3]
+                let j3 = im[i4 + 3]
+                let xr = j3
+                let xi = -r3
+                re[i4 + 1] = r1 + xr
+                im[i4 + 1] = j1 + xi
+                re[i4 + 3] = r1 - xr
+                im[i4 + 3] = j1 - xi
+                i4 += 4
+            }
+        }
+    }
+    let sign_v = std.simd.f64x4.splat(if inverse { -1.0 } else { 1.0 })
+    let size: u64 = 8
     while size <= n {
         let half = size >> 1
-        let angle = (-2.0 * std.f64.PI) / size.to_f64()
-        let w_re = std.f64.cos(angle)
-        let w_im0 = std.f64.sin(angle)
-        let w_im = if inverse { -w_im0 } else { w_im0 }
+        let tw_off = half - 1
         let istart: u64 = 0
         while istart < n {
-            let cur_re: f64 = 1.0
-            let cur_im: f64 = 0.0
-            for k in 0..half {
+            let k: u64 = 0
+            while k + 4 <= half {
                 let a = istart + k
                 let b = a + half
-                let br = re[b]
-                let bi = im[b]
-                let xr = br * cur_re - bi * cur_im
-                let xi = br * cur_im + bi * cur_re
-                let ur = re[a]
-                let ui = im[a]
-                re[a] = ur + xr
-                im[a] = ui + xi
-                re[b] = ur - xr
-                im[b] = ui - xi
-                let next_re = cur_re * w_re - cur_im * w_im
-                cur_im = cur_re * w_im + cur_im * w_re
-                cur_re = next_re
+                let wr = std.simd.f64x4.load_slice(plan.tw_re.view_of(), tw_off + k)
+                let wi = std.simd.f64x4.mul(std.simd.f64x4.load_slice(plan.tw_im.view_of(), tw_off + k), sign_v)
+                let br = std.simd.f64x4.load_slice(re.view_of(), b)
+                let bi = std.simd.f64x4.load_slice(im.view_of(), b)
+                let xr = std.simd.f64x4.sub(std.simd.f64x4.mul(br, wr), std.simd.f64x4.mul(bi, wi))
+                let xi = std.simd.f64x4.fma(br, wi, std.simd.f64x4.mul(bi, wr))
+                let ur = std.simd.f64x4.load_slice(re.view_of(), a)
+                let ui = std.simd.f64x4.load_slice(im.view_of(), a)
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(ur, xr), mut re, a)
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(ui, xi), mut im, a)
+                std.simd.f64x4.store_slice(std.simd.f64x4.sub(ur, xr), mut re, b)
+                std.simd.f64x4.store_slice(std.simd.f64x4.sub(ui, xi), mut im, b)
+                k += 4
             }
             istart += size
         }
@@ -155,10 +227,94 @@ pub fn fft_exec(mut re: Vec<f64>, mut im: Vec<f64>, plan: FftPlan, inverse: bool
     }
     if inverse {
         let inv = 1.0 / n.to_f64()
-        for i in 0..n {
+        let vinv = std.simd.f64x4.splat(inv)
+        let i: u64 = 0
+        while i + 4 <= n {
+            std.simd.f64x4.store_slice(std.simd.f64x4.mul(std.simd.f64x4.load_slice(re.view_of(), i), vinv), mut re, i)
+            std.simd.f64x4.store_slice(std.simd.f64x4.mul(std.simd.f64x4.load_slice(im.view_of(), i), vinv), mut im, i)
+            i += 4
+        }
+        while i < n {
             re[i] = re[i] * inv
             im[i] = im[i] * inv
+            i += 1
         }
+    }
+}
+
+pub fn rfft_exec(
+    x: [f64],
+    mut out_re: [f64],
+    mut out_im: [f64],
+    mut tmp_re: Vec<f64>,
+    mut tmp_im: Vec<f64>,
+    plan_m: FftPlan,
+    plan_n: FftPlan,
+) {
+    let m = plan_m.n
+    for t in 0..m {
+        tmp_re[t] = x[t * 2u64]
+        tmp_im[t] = x[t * 2u64 + 1u64]
+    }
+    fft_exec(mut tmp_re, mut tmp_im, plan_m, false)
+    let r0 = tmp_re[0]
+    let i0 = tmp_im[0]
+    out_re[0] = r0 + i0
+    out_im[0] = 0.0
+    out_re[m] = r0 - i0
+    out_im[m] = 0.0
+    for k in 1..m {
+        let k2 = m - k
+        let ar = tmp_re[k]
+        let ai = tmp_im[k]
+        let br = tmp_re[k2]
+        let bi = tmp_im[k2]
+        let er = 0.5 * (ar + br)
+        let ei = 0.5 * (ai - bi)
+        let orr = 0.5 * (ai + bi)
+        let oi = -0.5 * (ar - br)
+        let wr = plan_n.cos[k]
+        let wi = plan_n.sin[k]
+        out_re[k] = er + (orr * wr - oi * wi)
+        out_im[k] = ei + (orr * wi + oi * wr)
+    }
+}
+
+pub fn irfft_exec(
+    in_re: [f64],
+    in_im: [f64],
+    mut out: [f64],
+    mut tmp_re: Vec<f64>,
+    mut tmp_im: Vec<f64>,
+    plan_m: FftPlan,
+    plan_n: FftPlan,
+) {
+    let m = plan_m.n
+    let x0 = in_re[0]
+    let xm = in_re[m]
+    tmp_re[0] = 0.5 * (x0 + xm)
+    tmp_im[0] = 0.5 * (x0 - xm)
+    for k in 1..m {
+        let k2 = m - k
+        let ar = in_re[k]
+        let ai = in_im[k]
+        let br = in_re[k2]
+        let bi = in_im[k2]
+        let sr = ar + br
+        let si = ai - bi
+        let dr = ar - br
+        let di = ai + bi
+        let wr = plan_n.cos[k]
+        let wi = -plan_n.sin[k]
+        let o_re = 0.5 * (dr * wr - di * wi)
+        let o_im = 0.5 * (dr * wi + di * wr)
+        tmp_re[k] = 0.5 * sr - o_im
+        tmp_im[k] = 0.5 * si + o_re
+    }
+    fft_exec(mut tmp_re, mut tmp_im, plan_m, true)
+    for t in 0..m {
+        out[t * 2u64] = tmp_re[t]
+        out[t * 2u64 + 1u64] = tmp_im[t]
     }
 }
 
@@ -437,9 +593,20 @@ priv fn harmonicity_of(mono: [f32], starts: [u64], win: u64, sr: f64, n: u64) ->
         let e0 = prefix[start + span] - prefix[start]
         let best_r: f64 = 0.0
         for lag in min_lag..=max_lag {
-            let dot: f64 = 0.0
-            for i in 0..span {
+            let vdot = std.simd.f64x4.splat(0.0)
+            let i: u64 = 0
+            while i + 4 <= span {
+                let s0 = start + i
+                let s1 = s0 + lag
+                let va = std.simd.f64x4.from_array([mono[s0].to_f64(), mono[s0 + 1].to_f64(), mono[s0 + 2].to_f64(), mono[s0 + 3].to_f64()])
+                let vb = std.simd.f64x4.from_array([mono[s1].to_f64(), mono[s1 + 1].to_f64(), mono[s1 + 2].to_f64(), mono[s1 + 3].to_f64()])
+                vdot = std.simd.f64x4.fma(va, vb, vdot)
+                i += 4
+            }
+            let dot: f64 = std.simd.f64x4.reduce_add(vdot)
+            while i < span {
                 dot = dot + mono[start + i].to_f64() * mono[start + i + lag].to_f64()
+                i += 1
             }
             let e1 = prefix[start + span + lag] - prefix[start + lag]
             let rv = if e0 > 0.0 && e1 > 0.0 { dot / (e0 * e1).sqrt() } else { 0.0 }
@@ -715,44 +882,63 @@ pub fn fingerprint(block: signal.Block, rate: u64) -> Result<std.json.Value, str
     } else {
         starts.push(0)
     }
-    let frame_ps: Vec<f64> = Vec.with_capacity(starts.len())
+    let bins = m + 1
+    let n_starts = starts.len()
+    let all_flat: Vec<f64> = Vec.with_capacity(n_starts * bins)
+    let frame_ps: Vec<f64> = Vec.with_capacity(n_starts)
+    let re: Vec<f64> = Vec.filled(m, 0.0)
+    let im: Vec<f64> = Vec.filled(m, 0.0)
+    let row_pow: Vec<f64> = Vec.filled(bins, 0.0)
     let max_frame_power: f64 = 0.0
-    for i in 0..starts.len() {
-        let mags = magnitudes_with(block, starts[i], win, w, plan_m, plan_n)
+    for i in 0..n_starts {
+        for k in 0..bins { row_pow[k] = 0.0 }
+        accumulate_channel(block.left, starts[i], win, w, plan_m, plan_n, mut re, mut im, mut row_pow)
+        accumulate_channel(block.right, starts[i], win, w, plan_m, plan_n, mut re, mut im, mut row_pow)
         let ps: f64 = 0.0
-        for k in 0..mags.len() {
-            ps = ps + mags[k] * mags[k]
+        for k in 0..bins {
+            let p = row_pow[k]
+            ps = ps + p
+            all_flat.push(p)
         }
         if ps > max_frame_power {
             max_frame_power = ps
         }
         frame_ps.push(ps)
     }
-    let active_starts: Vec<u64> = Vec.with_capacity(starts.len())
-    for i in 0..starts.len() {
+    let active_starts: Vec<u64> = Vec.with_capacity(n_starts)
+    let flat: Vec<f64> = Vec.with_capacity(n_starts * bins)
+    let thr = max_frame_power * 1e-4
+    for i in 0..n_starts {
         let ps = frame_ps[i]
-        if ps > 0.0 && ps >= max_frame_power * 1e-4 {
+        if ps > 0.0 && ps >= thr {
             active_starts.push(starts[i])
+            let base = i * bins
+            for k in 0..bins {
+                flat.push(all_flat[base + k])
+            }
         }
     }
     let active_n = active_starts.len()
     if active_n == 0 {
         return .Ok(empty_fingerprint())
     }
-    let bins = m + 1
-    let flat: Vec<f64> = Vec.with_capacity(active_n * bins)
-    for i in 0..active_n {
-        let mags = magnitudes_with(block, active_starts[i], win, w, plan_m, plan_n)
-        for k in 0..bins {
-            flat.push(mags[k] * mags[k])
-        }
-    }
     let mono: Vec<f32> = Vec.filled(n, 0.0f32)
-    for i in 0..n {
-        let l = (mono[i].to_f64() + block.left[i].to_f64() / 2.0).to_f32()
-        mono[i] = l
-        let r = (mono[i].to_f64() + block.right[i].to_f64() / 2.0).to_f32()
-        mono[i] = r
+    let half_v = std.simd.f64x4.splat(0.5)
+    let mi = 0u64
+    while mi + 4u64 <= n {
+        let vl = std.simd.f64x4.from_array([block.left[mi].to_f64(), block.left[mi + 1u64].to_f64(), block.left[mi + 2u64].to_f64(), block.left[mi + 3u64].to_f64()])
+        let vr = std.simd.f64x4.from_array([block.right[mi].to_f64(), block.right[mi + 1u64].to_f64(), block.right[mi + 2u64].to_f64(), block.right[mi + 3u64].to_f64()])
+        let vm = std.simd.f64x4.to_array(std.simd.f64x4.add(std.simd.f64x4.mul(vl, half_v), std.simd.f64x4.mul(vr, half_v)))
+        mono[mi] = vm[0].to_f32()
+        mono[mi + 1u64] = vm[1].to_f32()
+        mono[mi + 2u64] = vm[2].to_f32()
+        mono[mi + 3u64] = vm[3].to_f32()
+        mi += 4u64
+    }
+    while mi < n {
+        let l = (block.left[mi].to_f64() * 0.5 + block.right[mi].to_f64() * 0.5).to_f32()
+        mono[mi] = l
+        mi += 1u64
     }
     let harmonicity = harmonicity_of(mono, active_starts, win, sr, n)
     let avg: Vec<f64> = Vec.filled(bins, 0.0)

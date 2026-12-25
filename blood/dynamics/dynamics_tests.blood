@@ -565,3 +565,172 @@ test "native-limiter-matches-legacy-recorded-window" {
         assert near(block.left[210u64 + i].to_f64(), expected[i], 1e-6)
     }
 }
+
+priv fn make_test_block(n: u64, phase: f64, gain: f64) -> signal.Block {
+    let b = signal.silence(n)
+    for i in 0..n {
+        let fi = i.to_f64()
+        let burst = if (i % 40u64) < 6u64 { 0.9 } else { 0.08 }
+        let l = (std.f64.sin(fi * 0.23 + phase) * burst * gain).to_f32()
+        let r = (std.f64.cos(fi * 0.19 + phase * 0.5) * burst * gain * 0.85).to_f32()
+        b.left[i] = l
+        b.right[i] = r
+    }
+    b
+}
+
+priv fn check_metered_kind(
+    kind: str, params_json: str, rate: u64,
+    events: Vec<signal.Automation>, use_sc: bool,
+    m_from: u64, m_until: u64, block_start: u64,
+    spots: [f64], top: f64,
+) {
+    let params: std.json.Value = std.json.Value.parse(params_json) ?? .Null
+    let .Ok(da) = open(kind, params, rate) else { assert false; return }
+    let .Ok(db) = open(kind, params, rate) else { assert false; return }
+    let n = 320u64
+    let ba = make_test_block(n, 0.3, 1.3)
+    let bb = make_test_block(n, 0.3, 1.3)
+    let sc = make_test_block(n, 1.7, 1.2)
+    let lat = latency(da)
+    let wf = 80u64
+    let wc = 8u64
+    let win_frames = 640u64
+    let at_base = block_start.to_i64() - lat.to_i64()
+    let trig_base = block_start.to_i64()
+    let ms = MeterSpec {
+        from: m_from,
+        until: m_until,
+        at_base: at_base,
+        trig_base: trig_base,
+        trig_off: 0i64,
+        win_frames: win_frames,
+        win_wf: wf,
+        win_count: wc,
+        windows: .None,
+    }
+    let ctx_a = signal.Context {
+        frame: block_start,
+        bpm: 120.0,
+        bpm_end: 120.0,
+        notes: [],
+        controls: [],
+        events: events.clone(),
+        sidechain: if use_sc { .Some(signal.Block { left: sc.left.clone(), right: sc.right.clone() }) } else { .None },
+    }
+    let .Ok(meter) = process_metered(mut da, mut ba, ctx_a, mut ms) else { assert false; return }
+
+    let ref_max_gr = 0.0
+    let ref_max_det = -1.0e300
+    let ref_max_tr_red = 0.0
+    let ref_win = DynWindows.new(win_frames, wf, wc)
+    let ref_has_win = false
+    let key_peak = -1.0
+    let key_at = 0i64
+    let ev_k = 0u64
+    for i in 0..n {
+        while ev_k < events.len() && events[ev_k].offset <= i {
+            let .Ok(_) = set_param(mut db, events[ev_k].parameter, events[ev_k].value) else { assert false; return }
+            ev_k += 1u64
+        }
+        let ol = bb.left[i]
+        let or = bb.right[i]
+        let in_m = i >= m_from && i < m_until
+        if in_m && kind == "stock.compressor" {
+            let kl = if use_sc { sc.left[i].to_f64() } else { ol.to_f64() }
+            let kr = if use_sc { sc.right[i].to_f64() } else { or.to_f64() }
+            let ka = max_f64(abs_f64(kl), abs_f64(kr))
+            if ka > key_peak {
+                key_peak = ka
+                key_at = i.to_i64()
+            }
+        }
+        let one = stereo([ol], [or])
+        let one_sc: Option<signal.Block> = if use_sc { .Some(stereo([sc.left[i]], [sc.right[i]])) } else { .None }
+        let one_ctx = signal.Context { frame: block_start + i, bpm: 120.0, bpm_end: 120.0, notes: [], controls: [], events: [], sidechain: one_sc }
+        let .Ok(_) = process(mut db, mut one, one_ctx) else { assert false; return }
+        bb.left[i] = one.left[0]
+        bb.right[i] = one.right[0]
+        if in_m {
+            let tv = telemetry(db)
+            if kind == "stock.compressor" {
+                let gr = match tv.get_view("gainReductionDb") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                let det = match tv.get_view("detectorDb") { .Some(v) => v.as_f64() ?? -120.0, .None => -120.0 }
+                if gr > ref_max_gr { ref_max_gr = gr }
+                if det > ref_max_det { ref_max_det = det }
+                if gr > 0.0 {
+                    ref_has_win = true
+                    DynWindows.record(mut ref_win, gr, at_base + i.to_i64(), trig_base + key_at)
+                }
+            } else if kind == "stock.limiter" {
+                let gr = match tv.get_view("gainReductionDb") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                if gr > ref_max_gr { ref_max_gr = gr }
+                if gr > 0.0 {
+                    ref_has_win = true
+                    let tg = if db.cfg.l_look == 0u64 { trig_base + i.to_i64() } else { db.st.l_trig_c }
+                    DynWindows.record(mut ref_win, gr, at_base + i.to_i64(), tg)
+                }
+            } else if kind == "stock.transient" {
+                let gdb = match tv.get_view("gainDb") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                let red = if -gdb > 0.0 { -gdb } else { 0.0 }
+                if red > ref_max_tr_red { ref_max_tr_red = red }
+            } else {
+                let gr = match tv.get_view("gainReductionDb") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                if gr > ref_max_gr { ref_max_gr = gr }
+            }
+        }
+    }
+    let got: [f64] = [ba.left[30].to_f64(), ba.right[90].to_f64(), ba.left[210].to_f64(), ba.right[270].to_f64(), ba.left[319].to_f64()]
+    for i in 0..5u64 {
+        assert near(got[i], spots[i], 1e-6)
+    }
+    if kind == "stock.transient" {
+        assert near(meter.max_tr_red, top, 1e-6)
+    } else {
+        assert near(meter.max_gr, top, 1e-6)
+    }
+    for i in 0..n {
+        assert near(ba.left[i].to_f64(), bb.left[i].to_f64(), 1e-6)
+        assert near(ba.right[i].to_f64(), bb.right[i].to_f64(), 1e-6)
+    }
+    assert near(meter.max_gr, ref_max_gr, 1e-6)
+    if kind == "stock.compressor" {
+        assert near(meter.max_det, ref_max_det, 1e-6)
+    }
+    if kind == "stock.transient" {
+        assert near(meter.max_tr_red, ref_max_tr_red, 1e-6)
+    }
+    if ref_has_win {
+        match meter.windows {
+            .Some(mw) => {
+                for w in 0..wc {
+                    assert near(mw.db[w].to_f64(), ref_win.db[w].to_f64(), 1e-5)
+                    assert mw.at[w] == ref_win.at[w]
+                    assert mw.trig[w] == ref_win.trig[w]
+                }
+            },
+            .None => assert false,
+        }
+    } else {
+        assert meter.windows is .None
+    }
+}
+
+test "native-process-metered-matches-single-sample-loop" {
+    let comp_ev: Vec<signal.Automation> = [signal.Automation { offset: 96u64, parameter: "thresholdDbfs", value: -28.0 }]
+    check_metered_kind("stock.compressor", "{\"thresholdDbfs\":-18,\"ratio\":6,\"kneeDb\":6,\"detectorHpHz\":120,\"attackMs\":2,\"releaseMs\":40,\"makeupDb\":2,\"mix\":0.8}", 48000u64, comp_ev, true, 16u64, 300u64, 24u64, [0.09963912516832352, -0.002581340027973056, -0.04063815250992775, 0.012558472342789173, -0.037789203226566315], 15.656539140513608)
+    let gate_ev: Vec<signal.Automation> = [signal.Automation { offset: 120u64, parameter: "thresholdDbfs", value: -12.0 }]
+    check_metered_kind("stock.gate", "{\"thresholdDbfs\":-22,\"attackMs\":0.5,\"holdMs\":1.0,\"releaseMs\":20,\"rangeDb\":-40}", 48000u64, gate_ev, true, 10u64, 310u64, 0u64, [0.06008487939834595, -0.0024852287024259567, -0.10351856797933578, 0.03330375999212265, -0.10271376371383667], 8.542876741706158)
+    let lim_ev: Vec<signal.Automation> = [signal.Automation { offset: 160u64, parameter: "ceilingDbtp", value: -6.0 }]
+    check_metered_kind("stock.limiter", "{\"inputGainDb\":6,\"ceilingDbtp\":-3,\"lookaheadMs\":4,\"releaseMs\":80}", 48000u64, lim_ev, false, 0u64, 320u64, 192u64, [0.0, 0.0, -0.04664753004908562, -0.02911224216222763, -0.04118741676211357], 13.54819592552129)
+    check_metered_kind("stock.limiter", "{\"inputGainDb\":6,\"ceilingDbtp\":-3,\"lookaheadMs\":0,\"releaseMs\":80}", 48000u64, lim_ev, false, 0u64, 320u64, 0u64, [0.05088086053729057, -0.0016133084427565336, -0.05381005257368088, 0.01673414371907711, -0.047284096479415894], 13.003929580436749)
+    let mb_ev: Vec<signal.Automation> = [signal.Automation { offset: 110u64, parameter: "band2ThresholdDb", value: -34.0 }]
+    check_metered_kind("stock.multiband", "{\"bands\":\"3\",\"band1ThresholdDb\":-24,\"band2ThresholdDb\":-20,\"band3ThresholdDb\":-24,\"band1Ratio\":4,\"band2Ratio\":4,\"band3Ratio\":4,\"attackMs\":2}", 48000u64, mb_ev, false, 20u64, 300u64, 0u64, [-0.1104491576552391, -0.08428682386875153, -0.17182010412216187, 0.08252543956041336, -0.055924929678440094], 7.314322867997755)
+    let mb4_ev: Vec<signal.Automation> = [signal.Automation { offset: 110u64, parameter: "band4ThresholdDb", value: -32.0 }]
+    check_metered_kind("stock.multiband", "{\"bands\":\"4\",\"band1ThresholdDb\":-24,\"band2ThresholdDb\":-24,\"band3ThresholdDb\":-24,\"band4ThresholdDb\":-20,\"band1Ratio\":3,\"band2Ratio\":3,\"band3Ratio\":3,\"band4Ratio\":4}", 48000u64, mb4_ev, false, 0u64, 320u64, 0u64, [0.24470321834087372, 0.8085429668426514, -0.3085823357105255, -0.23408997058868408, -0.1360330730676651], 0.0)
+    let ds_ev: Vec<signal.Automation> = [signal.Automation { offset: 140u64, parameter: "thresholdDb", value: -42.0 }]
+    check_metered_kind("stock.deesser", "{\"freqHz\":5000,\"thresholdDb\":-30,\"ratio\":6,\"maxReductionDb\":12,\"attackMs\":0.2,\"releaseMs\":15,\"mode\":\"split\"}", 48000u64, ds_ev, false, 15u64, 315u64, 0u64, [0.07399696111679077, -0.017209606245160103, -0.2284369319677353, 0.039501216262578964, -0.09829394519329071], 12.0)
+    check_metered_kind("stock.deesser", "{\"freqHz\":5000,\"thresholdDb\":-30,\"ratio\":6,\"maxReductionDb\":12,\"attackMs\":0.2,\"releaseMs\":15,\"mode\":\"wide\"}", 48000u64, ds_ev, false, 15u64, 315u64, 0u64, [0.020733477547764778, -0.0006385209271684289, -0.026006601750850677, 0.008365629240870476, -0.025800572708249092], 12.0)
+    let tr_ev: Vec<signal.Automation> = [signal.Automation { offset: 100u64, parameter: "sustainDb", value: -8.0 }]
+    check_metered_kind("stock.transient", "{\"attackDb\":6,\"sustainDb\":-4,\"attackMs\":5,\"releaseMs\":60,\"outputGainDb\":1,\"mix\":0.9}", 48000u64, tr_ev, false, 0u64, 320u64, 0u64, [0.15277230739593506, -0.005349327344447374, -0.2202065885066986, 0.07083924859762192, -0.21847757697105408], 0.0)
+}

@@ -149,20 +149,152 @@ priv struct Alignment {
     aligned: Option<bool>
 }
 
-priv fn correlation_at(channels_pre: [Vec<f32>], channels_post: [Vec<f32>], lo: i64, hi: i64, lag: i64) -> f64 {
-    let xy: f64 = 0.0
-    let xx: f64 = 0.0
-    let yy: f64 = 0.0
-    let i = lo
-    while i < hi {
-        let x = mono_at(channels_pre, i.to_u64())
-        let y = mono_at(channels_post, (i + lag).to_u64())
-        xy += x * y
-        xx += x * x
-        yy += y * y
-        i += 1
+priv const CBRT_2: f64 = 1.2599210498948732
+
+priv fn alignment_inner_checked(pre: wav.Audio, post: wav.Audio, n: u64) -> Alignment {
+    let sr_f = pre.rate.to_f64()
+    let max_lag = js_round(0.012 * sr_f).to_i64()
+    let half = js_round(0.05 * sr_f).to_i64()
+    let nc = pre.channels.len()
+    let inv_nc = 1.0 / nc.to_f64()
+    let pre_mono: Vec<f64> = Vec.with_capacity(n)
+    let peak_at: i64 = -1
+    let peak: f64 = 0.0
+    if nc == 2u64 {
+        for i in 0..n {
+            let m = (pre.channels[0][i].to_f64() + pre.channels[1][i].to_f64()) * 0.5
+            pre_mono.push(m)
+            let v = abs_f64(m)
+            if v > peak {
+                peak = v
+                peak_at = i.to_i64()
+            }
+        }
+    } else if nc == 1u64 {
+        for i in 0..n {
+            let m = pre.channels[0][i].to_f64()
+            pre_mono.push(m)
+            let v = abs_f64(m)
+            if v > peak {
+                peak = v
+                peak_at = i.to_i64()
+            }
+        }
+    } else {
+        for i in 0..n {
+            let s: f64 = 0.0
+            for c in 0..nc { s += pre.channels[c][i].to_f64() }
+            let m = s * inv_nc
+            pre_mono.push(m)
+            let v = abs_f64(m)
+            if v > peak {
+                peak = v
+                peak_at = i.to_i64()
+            }
+        }
     }
-    if xx > 0.0 && yy > 0.0 { xy / std.f64.sqrt(xx * yy) } else { 0.0 }
+    if peak_at < 0 || peak < 1e-5 {
+        return Alignment {
+            lag_frames: .None,
+            correlation: .None,
+            zero_lag_correlation: .None,
+            max_lag_frames: max_lag,
+            aligned: .None,
+        }
+    }
+    let n_i = n.to_i64()
+    let lo = std.num.max<i64>(max_lag, peak_at - half)
+    let hi = std.num.min<i64>(n_i - max_lag, peak_at + half)
+    if !(hi > lo) {
+        return Alignment {
+            lag_frames: .None,
+            correlation: .None,
+            zero_lag_correlation: .None,
+            max_lag_frames: max_lag,
+            aligned: .None,
+        }
+    }
+    let lo_u = lo.to_u64()
+    let hi_u = hi.to_u64()
+    let win_len = hi_u - lo_u
+    let p_lo = (lo - max_lag).to_u64()
+    let p_hi = (hi + max_lag).to_u64()
+    let p_len = p_hi - p_lo
+    let post_mono: Vec<f64> = Vec.with_capacity(p_len)
+    if nc == 2u64 {
+        for i in p_lo..p_hi {
+            let m = (post.channels[0][i].to_f64() + post.channels[1][i].to_f64()) * 0.5
+            post_mono.push(m)
+        }
+    } else if nc == 1u64 {
+        for i in p_lo..p_hi {
+            let m = post.channels[0][i].to_f64()
+            post_mono.push(m)
+        }
+    } else {
+        for i in p_lo..p_hi {
+            let s: f64 = 0.0
+            for c in 0..nc { s += post.channels[c][i].to_f64() }
+            let m = s * inv_nc
+            post_mono.push(m)
+        }
+    }
+    let xx_v = std.simd.f64x4.splat(0.0)
+    let xi = lo_u
+    while xi + 4u64 <= hi_u {
+        let vx = std.simd.f64x4.load_slice(pre_mono, xi)
+        xx_v = std.simd.f64x4.fma(vx, vx, xx_v)
+        xi += 4u64
+    }
+    let xx = std.simd.f64x4.reduce_add(xx_v)
+    while xi < hi_u {
+        let vx = pre_mono[xi]
+        xx += vx * vx
+        xi += 1u64
+    }
+    let best: i64 = 0
+    let best_c: f64 = std.f64.NEG_INFINITY
+    let zero_c: f64 = 0.0
+    let lag = -max_lag
+    while lag <= max_lag {
+        let po = (lag + max_lag).to_u64()
+        let c: f64 = 0.0
+        if xx > 0.0 {
+            let xy_v = std.simd.f64x4.splat(0.0)
+            let yy_v = std.simd.f64x4.splat(0.0)
+            let k: u64 = 0
+            while k + 4u64 <= win_len {
+                let vx = std.simd.f64x4.load_slice(pre_mono, lo_u + k)
+                let vy = std.simd.f64x4.load_slice(post_mono, po + k)
+                xy_v = std.simd.f64x4.fma(vx, vy, xy_v)
+                yy_v = std.simd.f64x4.fma(vy, vy, yy_v)
+                k += 4u64
+            }
+            let xy = std.simd.f64x4.reduce_add(xy_v)
+            let yy = std.simd.f64x4.reduce_add(yy_v)
+            while k < win_len {
+                xy += pre_mono[lo_u + k] * post_mono[po + k]
+                yy += post_mono[po + k] * post_mono[po + k]
+                k += 1u64
+            }
+            if yy > 0.0 { c = xy / std.f64.sqrt(xx * yy) }
+        }
+        if lag == 0 { zero_c = c }
+        let abs_lag = if lag < 0 { -lag } else { lag }
+        let abs_best = if best < 0 { -best } else { best }
+        if c > best_c + 1e-12 || (abs_f64(c - best_c) <= 1e-12 && abs_lag < abs_best) {
+            best_c = c
+            best = lag
+        }
+        lag += 1
+    }
+    Alignment {
+        lag_frames: .Some(best),
+        correlation: .Some(round4(best_c)),
+        zero_lag_correlation: .Some(round4(zero_c)),
+        max_lag_frames: max_lag,
+        aligned: .Some(best == 0),
+    }
 }
 
 priv fn alignment_inner(pre: wav.Audio, post: wav.Audio) -> Result<Alignment, str> {
@@ -170,62 +302,7 @@ priv fn alignment_inner(pre: wav.Audio, post: wav.Audio) -> Result<Alignment, st
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    let sr_f = pre.rate.to_f64()
-    let max_lag = js_round(0.012 * sr_f).to_i64()
-    let half = js_round(0.05 * sr_f).to_i64()
-    let peak_at: i64 = -1
-    let peak: f64 = 0.0
-    for i in 0..n {
-        let v = abs_f64(mono_at(pre.channels, i))
-        if v > peak {
-            peak = v
-            peak_at = i.to_i64()
-        }
-    }
-    if peak_at < 0 || peak < 1e-5 {
-        return .Ok(Alignment {
-            lag_frames: .None,
-            correlation: .None,
-            zero_lag_correlation: .None,
-            max_lag_frames: max_lag,
-            aligned: .None,
-        })
-    }
-    let n_i = n.to_i64()
-    let lo = std.num.max<i64>(max_lag, peak_at - half)
-    let hi = std.num.min<i64>(n_i - max_lag, peak_at + half)
-    let best: i64 = 0
-    let best_c: f64 = std.f64.NEG_INFINITY
-    if hi > lo {
-        let lag = -max_lag
-        while lag <= max_lag {
-            let c = correlation_at(pre.channels, post.channels, lo, hi, lag)
-            let abs_lag = if lag < 0 { -lag } else { lag }
-            let abs_best = if best < 0 { -best } else { best }
-            if c > best_c + 1e-12 || (abs_f64(c - best_c) <= 1e-12 && abs_lag < abs_best) {
-                best_c = c
-                best = lag
-            }
-            lag += 1
-        }
-    }
-    if hi > lo {
-        let zero = correlation_at(pre.channels, post.channels, lo, hi, 0)
-        return .Ok(Alignment {
-            lag_frames: .Some(best),
-            correlation: .Some(round4(best_c)),
-            zero_lag_correlation: .Some(round4(zero)),
-            max_lag_frames: max_lag,
-            aligned: .Some(best == 0),
-        })
-    }
-    .Ok(Alignment {
-        lag_frames: .None,
-        correlation: .None,
-        zero_lag_correlation: .None,
-        max_lag_frames: max_lag,
-        aligned: .None,
-    })
+    .Ok(alignment_inner_checked(pre, post, n))
 }
 
 priv fn alignment_json(a: Alignment) -> std.json.Value {
@@ -285,11 +362,7 @@ priv fn window_stats(channels: [Vec<f32>], start: u64, len: u64) -> (f64, f64) {
     (peak, rms)
 }
 
-priv fn transient_loss_inner(pre: wav.Audio, post: wav.Audio, lag: i64, window_ms: f64, count: u64) -> Result<TransientResult, str> {
-    let n = match validate_pair(pre, post) {
-        .Ok(v) => v,
-        .Err(e) => return .Err(e),
-    }
+priv fn transient_loss_inner_checked(pre: wav.Audio, post: wav.Audio, n: u64, lag: i64, window_ms: f64, count: u64) -> Result<TransientResult, str> {
     if !std.f64.is_finite(window_ms) || window_ms <= 0.0 {
         return .Err("windowMs must be a finite number > 0")
     }
@@ -301,44 +374,58 @@ priv fn transient_loss_inner(pre: wav.Audio, post: wav.Audio, lag: i64, window_m
     let len: u64 = if len_f2 > n.to_f64() { 1 } else { len_f2.to_u64() }
     let len_i: i64 = len.to_i64()
     let floor = std.f64.pow(10.0, -50.0 / 20.0)
-    let cand_at: Vec<u64> = Vec.new<u64>()
-    let cand_crest: Vec<f64> = Vec.new<f64>()
-    let cand_rms: Vec<f64> = Vec.new<f64>()
+    let candidates: u64 = 0
+    let top_at: Vec<u64> = Vec.with_capacity(count)
+    let top_crest: Vec<f64> = Vec.with_capacity(count)
+    let top_rms: Vec<f64> = Vec.with_capacity(count)
     if !no_windows {
         let at_start: i64 = if lag < 0 { -lag } else { 0 }
         let at = at_start
         while at + len_i <= n_i && at + lag + len_i <= n_i {
-            let (peak, rms) = window_stats(pre.channels, at.to_u64(), len)
+            let at_u = at.to_u64()
+            let (peak, rms) = window_stats(pre.channels, at_u, len)
             if !(rms < floor) && peak > 0.0 {
-                cand_at.push(at.to_u64())
-                cand_crest.push(to_db(peak / rms))
-                cand_rms.push(rms)
+                candidates += 1
+                if count > 0u64 {
+                    let crest = to_db(peak / rms)
+                    let cur_len = top_at.len()
+                    let skip = cur_len == count && (top_crest[cur_len - 1] > crest || (top_crest[cur_len - 1] == crest && top_at[cur_len - 1] <= at_u))
+                    if !skip {
+                        let insert_at = cur_len
+                        let c = 0u64
+                        while c < cur_len {
+                            if top_crest[c] < crest || (top_crest[c] == crest && top_at[c] > at_u) {
+                                insert_at = c
+                                break
+                            }
+                            c += 1
+                        }
+                        if insert_at == cur_len {
+                            top_at.push(at_u)
+                            top_crest.push(crest)
+                            top_rms.push(rms)
+                        } else {
+                            let _ = top_at.insert(insert_at, at_u) ?? ()
+                            let _ = top_crest.insert(insert_at, crest) ?? ()
+                            let _ = top_rms.insert(insert_at, rms) ?? ()
+                            if top_at.len() > count {
+                                let _ = top_at.pop() ?? 0u64
+                                let _ = top_crest.pop() ?? 0.0
+                                let _ = top_rms.pop() ?? 0.0
+                            }
+                        }
+                    }
+                }
             }
             at += len_i
         }
     }
-    let order: Vec<u64> = Vec.with_capacity(cand_at.len())
-    for i in 0..cand_at.len() {
-        let pos = order.len()
-        let insert_at = pos
-        let c = 0u64
-        while c < order.len() {
-            let oi = order[c]
-            if cand_crest[oi] < cand_crest[i] || (cand_crest[oi] == cand_crest[i] && cand_at[oi] > cand_at[i]) {
-                insert_at = c
-                break
-            }
-            c += 1
-        }
-        if insert_at == order.len() { order.push(i) } else { let _ = order.insert(insert_at, i) ?? () }
-    }
-    let top = std.num.min<u64>(count, order.len())
+    let top = top_at.len()
     let windows: Vec<TransientWindow> = Vec.with_capacity(top)
     for oi in 0..top {
-        let ci = order[oi]
-        let at = cand_at[ci]
-        let crest = cand_crest[ci]
-        let pre_rms = cand_rms[ci]
+        let at = top_at[oi]
+        let crest = top_crest[oi]
+        let pre_rms = top_rms[oi]
         let post_start = (at.to_i64() + lag).to_u64()
         let (m_peak, m_rms) = window_stats(post.channels, post_start, len)
         let post_crest: Option<f64> = if m_peak > 0.0 && m_rms > 0.0 { .Some(to_db(m_peak / m_rms)) } else { .None }
@@ -385,11 +472,19 @@ priv fn transient_loss_inner(pre: wav.Audio, post: wav.Audio, lag: i64, window_m
     let max_loss: Option<f64> = if losses.len() > 0 { .Some(losses[losses.len() - 1]) } else { .None }
     .Ok(TransientResult {
         window_ms,
-        candidates: cand_at.len(),
+        candidates,
         windows,
         median_loss_db: median,
         max_loss_db: max_loss,
     })
+}
+
+priv fn transient_loss_inner(pre: wav.Audio, post: wav.Audio, lag: i64, window_ms: f64, count: u64) -> Result<TransientResult, str> {
+    let n = match validate_pair(pre, post) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    transient_loss_inner_checked(pre, post, n, lag, window_ms, count)
 }
 
 priv fn transient_window_json(w: TransientWindow) -> std.json.Value {
@@ -674,6 +769,15 @@ priv struct MonoMeter {
     powers: Vec<Vec<f64>>
     cumulative: Vec<f64>
     single: SinglePeak
+    plan_m: spectral.FftPlan
+    plan_n: spectral.FftPlan
+    win: Vec<f64>
+    x_buf: Vec<f64>
+    tmp_re: Vec<f64>
+    tmp_im: Vec<f64>
+    out_re: Vec<f64>
+    out_im: Vec<f64>
+    mag: Vec<f64>
 }
 
 priv fn mono_tone_new(sr: u64, origin: u64) -> MonoMeter {
@@ -681,8 +785,12 @@ priv fn mono_tone_new(sr: u64, origin: u64) -> MonoMeter {
     let ratio = sr_f * 4096.0 / 48000.0
     let exponent = js_round(std.f64.log2(ratio))
     let n = std.f64.pow(2.0, exponent).to_u64()
+    if n < 2u64 || n > spectral.MAX_FFT || (n & (n - 1u64)) != 0u64 {
+        n = 4096u64
+    }
+    let m = n >> 1
     let history = 1u64 + std.f64.ceil(0.120 * sr_f / (n.to_f64() / 2.0)).to_u64()
-    let bins_count = n / 2 + 1
+    let bins_count = m + 1u64
     let path: Vec<u64> = Vec.filled(history, 0u64)
     let samples: Vec<f32> = Vec.filled(n, 0.0f32)
     let powers: Vec<Vec<f64>> = Vec.with_capacity(history)
@@ -693,7 +801,7 @@ priv fn mono_tone_new(sr: u64, origin: u64) -> MonoMeter {
         pitch.push(Vec.filled(bins_count, 0.0))
         contrast.push(Vec.filled(bins_count, 0.0))
     }
-    let cumulative: Vec<f64> = Vec.filled(n / 2 + 2, 0.0)
+    let cumulative: Vec<f64> = Vec.filled(m + 2u64, 0.0)
     let edges: [f64; 5] = [400.0, 900.0, 1600.0, 4000.0, 6000.0]
     let bands: Vec<ToneBand> = Vec.with_capacity(4)
     let i = 1u64
@@ -702,14 +810,27 @@ priv fn mono_tone_new(sr: u64, origin: u64) -> MonoMeter {
         let lo_hz = edges[i - 1]
         let hi_hz = std.f64.min(edges[i], sr_f / 2.0)
         let bin_lo = std.f64.ceil(lo_hz * n.to_f64() / sr_f).to_u64()
-        let bin_hi = std.num.min<u64>(n / 2 - 1, std.f64.ceil(hi_hz * n.to_f64() / sr_f).to_u64())
+        let bin_hi = std.num.min<u64>(m - 1, std.f64.ceil(hi_hz * n.to_f64() / sr_f).to_u64())
         bands.push(ToneBand { lo_hz, hi_hz, bin_lo, bin_hi, power: 0.0, bin: 0, start: 0, prominence_db: 0.0, bins: Vec.new<u64>() })
         i += 1
     }
+    let plan_m = spectral.fft_plan_pow2(m)
+    let plan_n = spectral.fft_plan_pow2(n)
+    let win = match spectral.hann(n) {
+        .Ok(w) => w,
+        .Err(_) => Vec.filled(n, 0.0),
+    }
+    let x_buf: Vec<f64> = Vec.filled(n, 0.0)
+    let tmp_re: Vec<f64> = Vec.filled(m, 0.0)
+    let tmp_im: Vec<f64> = Vec.filled(m, 0.0)
+    let out_re: Vec<f64> = Vec.filled(bins_count, 0.0)
+    let out_im: Vec<f64> = Vec.filled(bins_count, 0.0)
+    let mag: Vec<f64> = Vec.filled(bins_count, 0.0)
     MonoMeter {
         sr, origin, n, history, samples, used: 0, frames: 0, energy: 0.0, count: 0,
         bands, path, pitch, contrast, powers, cumulative,
         single: SinglePeak { power: 0.0, bin: 0, start: 0, prominent: false },
+        plan_m, plan_n, win, x_buf, tmp_re, tmp_im, out_re, out_im, mag,
     }
 }
 
@@ -734,9 +855,8 @@ priv fn p_prominence_ratio() -> f64 {
 }
 
 priv fn contrast_ratio(cumulative: [f64], k: u64, power: f64) -> f64 {
-    let third = std.f64.pow(2.0, 1.0 / 3.0)
-    let lo = std.f64.floor(k.to_f64() / third).to_u64()
-    let hi = std.num.min<u64>(cumulative.len() - 1, std.f64.ceil(k.to_f64() * third).to_u64() + 1)
+    let lo = std.f64.floor(k.to_f64() / CBRT_2).to_u64()
+    let hi = std.num.min<u64>(cumulative.len() - 1, std.f64.ceil(k.to_f64() * CBRT_2).to_u64() + 1)
     if hi >= cumulative.len() || lo >= cumulative.len() { return 1e12 }
     let background = cumulative[hi] - cumulative[lo] - power
     if background <= 0.0 { return 1e12 }
@@ -746,9 +866,15 @@ priv fn contrast_ratio(cumulative: [f64], k: u64, power: f64) -> f64 {
 
 priv fn mono_tone_push(mut meter: MonoMeter, left: [f32], right: [f32], stereo: bool) {
     let n = meter.n
+    let half = n >> 1
+    let bins_count = half + 1u64
     let history = meter.history
     let nf = n.to_f64()
-    let zeros: Vec<f32> = Vec.filled(n, 0.0f32)
+    let floor_base = tone_floor_power(nf)
+    let p_ratio = p_prominence_ratio()
+    let p_tol = p_tolerance()
+    let p_drift = p_total_drift()
+    let band_count = meter.bands.len()
     meter.count += left.len()
     let count = left.len()
     for i in 0..count {
@@ -759,41 +885,54 @@ priv fn mono_tone_push(mut meter: MonoMeter, left: [f32], right: [f32], stereo: 
         meter.samples[meter.used] = x.to_f32()
         meter.used += 1
         if meter.used < n { continue }
-        let block = signal.Block { left: meter.samples.clone(), right: zeros.clone() }
-        let mag = match spectral.magnitudes(block, 0, n) {
-            .Ok(v) => v,
-            .Err(_) => { meter.used = n / 2; continue },
+        for j in 0..n {
+            meter.x_buf[j] = meter.samples[j].to_f64() * meter.win[j]
         }
+        spectral.rfft_exec(
+            meter.x_buf.view_of(),
+            mut meter.out_re.items.slice_mut(0u64, bins_count),
+            mut meter.out_im.items.slice_mut(0u64, bins_count),
+            mut meter.tmp_re,
+            mut meter.tmp_im,
+            meter.plan_m,
+            meter.plan_n,
+        )
+        let r0 = meter.out_re[0]
+        let i0 = meter.out_im[0]
+        meter.mag[0] = (r0 * r0 + i0 * i0).sqrt()
         let window_max = 0.0
-        for k in 1..mag.len() {
-            let p = mag[k] * mag[k]
+        for k in 1..bins_count {
+            let rr = meter.out_re[k]
+            let ii = meter.out_im[k]
+            let size = (rr * rr + ii * ii).sqrt()
+            meter.mag[k] = size
+            let p = size * size
             meter.cumulative[k + 1] = meter.cumulative[k] + p
             if p > window_max { window_max = p }
         }
-        let min_floor = std.f64.max(tone_floor_power(nf), window_max * 1e-6)
+        let min_floor = std.f64.max(floor_base, window_max * 1e-6)
         let row_idx = meter.frames % history
-        let p_ratio = p_prominence_ratio()
-        let p_tol = p_tolerance()
-        let p_drift = p_total_drift()
-        let band_count = meter.bands.len()
         for bi in 0..band_count {
             let bin_lo = meter.bands[bi].bin_lo
             let bin_hi = meter.bands[bi].bin_hi
-            let end = std.num.min<u64>(mag.len() - 2, bin_hi)
+            let end = std.num.min<u64>(bins_count - 2, bin_hi)
             let mut_k = bin_lo
             while mut_k < end {
                 let k = mut_k
-                if !(mag[k] > mag[k - 1] && mag[k] >= mag[k + 1]) {
+                let mk = meter.mag[k]
+                let mk_prev = meter.mag[k - 1]
+                let mk_next = meter.mag[k + 1]
+                if !(mk > mk_prev && mk >= mk_next) {
                     meter.powers[row_idx][k] = 0.0
                     mut_k += 1
                     continue
                 }
-                let power = mag[k - 1] * mag[k - 1] + mag[k] * mag[k] + mag[k + 1] * mag[k + 1]
+                let power = mk_prev * mk_prev + mk * mk + mk_next * mk_next
                 let ratio = if power > min_floor { contrast_ratio(meter.cumulative, k, power) } else { 0.0 }
                 if power > min_floor && power > meter.single.power {
                     meter.single.power = power
                     meter.single.bin = k
-                    meter.single.start = meter.origin + meter.frames * (n / 2)
+                    meter.single.start = meter.origin + meter.frames * half
                     meter.single.prominent = ratio >= p_ratio
                 }
                 if ratio < p_ratio {
@@ -802,7 +941,7 @@ priv fn mono_tone_push(mut meter: MonoMeter, left: [f32], right: [f32], stereo: 
                     continue
                 }
                 let kf = k.to_f64()
-                let pitch_val = kf + 2.0 * (mag[k + 1] - mag[k - 1]) / (mag[k - 1] + 2.0 * mag[k] + mag[k + 1])
+                let pitch_val = kf + 2.0 * (mk_next - mk_prev) / (mk_prev + 2.0 * mk + mk_next)
                 meter.pitch[row_idx][k] = pitch_val
                 meter.powers[row_idx][k] = power
                 meter.contrast[row_idx][k] = ratio
@@ -867,14 +1006,14 @@ priv fn mono_tone_push(mut meter: MonoMeter, left: [f32], right: [f32], stereo: 
                 meter.bands[bi].power = floor_p
                 meter.bands[bi].bin = k
                 meter.bands[bi].bins = meter.path.clone()
-                meter.bands[bi].start = meter.origin + (meter.frames + 1 - history) * (n / 2)
+                meter.bands[bi].start = meter.origin + (meter.frames + 1 - history) * half
                 meter.bands[bi].prominence_db = 10.0 * std.f64.log10(min_ratio)
                 mut_k += 1
             }
         }
         meter.frames += 1
-        for j in 0..(n / 2) { meter.samples[j] = meter.samples[j + n / 2] }
-        meter.used = n / 2
+        for j in 0..half { meter.samples[j] = meter.samples[j + half] }
+        meter.used = half
     }
 }
 
@@ -1045,6 +1184,16 @@ priv fn tone_report_json(r: ToneReport, extra_context: Option<str>) -> std.json.
     o.finish()
 }
 
+priv fn mono_tones_inner_checked(audio: wav.Audio, origin: u64) -> ToneReport {
+    let meter = mono_tone_new(audio.rate, origin)
+    if audio.channels.len() > 1 {
+        mono_tone_push(mut meter, audio.channels[0], audio.channels[1], true)
+    } else {
+        mono_tone_push(mut meter, audio.channels[0], audio.channels[0], false)
+    }
+    tone_report(meter)
+}
+
 priv fn mono_tones_inner(audio: wav.Audio, origin: u64) -> Result<ToneReport, str> {
     if audio.rate < MIN_TONE_RATE || audio.rate > MAX_TONE_RATE {
         return .Err("Mono tone analysis requires 8–192 kHz")
@@ -1053,13 +1202,7 @@ priv fn mono_tones_inner(audio: wav.Audio, origin: u64) -> Result<ToneReport, st
         .Ok(_) => (),
         .Err(e) => return .Err(e),
     }
-    let meter = mono_tone_new(audio.rate, origin)
-    if audio.channels.len() > 1 {
-        mono_tone_push(mut meter, audio.channels[0], audio.channels[1], true)
-    } else {
-        mono_tone_push(mut meter, audio.channels[0], audio.channels[0], false)
-    }
-    .Ok(tone_report(meter))
+    .Ok(mono_tones_inner_checked(audio, origin))
 }
 
 pub fn mono_tones(audio: wav.Audio, origin: u64) -> Result<std.json.Value, str> {
@@ -1225,55 +1368,68 @@ priv struct TelInfo {
 }
 
 priv fn opt_number_field(obj: std.json.Value, key: str, where: str) -> Result<Option<f64>, str> {
-    let v = obj.get(key) ?? std.json.Value.Null
-    match v {
-        .Null => .Ok(.None),
-        .Number { .. } => match v.as_f64() {
-            .Some(x) => .Ok(.Some(x)),
-            .None => .Err("${where}.${key} must be a finite number, got ${value_repr(v)}"),
+    match obj.get_view(key) {
+        .None => .Ok(.None),
+        .Some(v) => match v {
+            .Null => .Ok(.None),
+            .Number { .. } => match v.as_f64() {
+                .Some(x) => .Ok(.Some(x)),
+                .None => .Err("${where}.${key} must be a finite number, got ${value_repr(v)}"),
+            },
+            .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => .Err("${where}.${key} must be a finite number, got ${value_repr(v)}"),
         },
-        .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => .Err("${where}.${key} must be a finite number, got ${value_repr(v)}"),
     }
 }
 
 priv fn telemetry_lookup(telemetry: std.json.Value, device: str) -> Result<Option<TelInfo>, str> {
-    let v = telemetry.get(device) ?? std.json.Value.Null
+    let v = match telemetry.get_view(device) {
+        .Some(x) => x,
+        .None => return .Ok(.None),
+    }
     if v is .Null { return .Ok(.None) }
     if !(v is .Object) {
         return .Err("telemetry.${device} must be an object, got ${value_repr(v)}")
     }
-    let blocks_v = v.get("blocks") ?? std.json.Value.Null
-    let blocks: f64 = match blocks_v {
-        .Null => 0.0,
-        .Number { .. } => match blocks_v.as_f64() {
-            .Some(x) => x,
-            .None => return .Err("telemetry.${device}.blocks must be a finite number, got ${value_repr(blocks_v)}"),
+    let blocks: f64 = match v.get_view("blocks") {
+        .None => 0.0,
+        .Some(blocks_v) => match blocks_v {
+            .Null => 0.0,
+            .Number { .. } => match blocks_v.as_f64() {
+                .Some(x) => x,
+                .None => return .Err("telemetry.${device}.blocks must be a finite number, got ${value_repr(blocks_v)}"),
+            },
+            .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => return .Err("telemetry.${device}.blocks must be a finite number, got ${value_repr(blocks_v)}"),
         },
-        .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => return .Err("telemetry.${device}.blocks must be a finite number, got ${value_repr(blocks_v)}"),
     }
     let active_share = match opt_number_field(v, "activeShare", "telemetry.${device}") {
         .Ok(o) => o,
         .Err(e) => return .Err(e),
     }
-    let max_obj = v.get("max") ?? std.json.Value.Null
-    let max_gr: Option<f64> = .None
-    if max_obj is .Object {
-        max_gr = match opt_number_field(max_obj, "gainReductionDb", "telemetry.${device}.max") {
-            .Ok(o) => o,
-            .Err(e) => return .Err(e),
-        }
-    } else if !(max_obj is .Null) {
-        return .Err("telemetry.${device}.max must be an object, got ${value_repr(max_obj)}")
+    let max_gr: Option<f64> = match v.get_view("max") {
+        .None => .None,
+        .Some(max_obj) => if max_obj is .Object {
+            match opt_number_field(max_obj, "gainReductionDb", "telemetry.${device}.max") {
+                .Ok(o) => o,
+                .Err(e) => return .Err(e),
+            }
+        } else if max_obj is .Null {
+            .None
+        } else {
+            return .Err("telemetry.${device}.max must be an object, got ${value_repr(max_obj)}")
+        },
     }
-    let mean_obj = v.get("mean") ?? std.json.Value.Null
-    let mean_gr: Option<f64> = .None
-    if mean_obj is .Object {
-        mean_gr = match opt_number_field(mean_obj, "gainReductionDb", "telemetry.${device}.mean") {
-            .Ok(o) => o,
-            .Err(e) => return .Err(e),
-        }
-    } else if !(mean_obj is .Null) {
-        return .Err("telemetry.${device}.mean must be an object, got ${value_repr(mean_obj)}")
+    let mean_gr: Option<f64> = match v.get_view("mean") {
+        .None => .None,
+        .Some(mean_obj) => if mean_obj is .Object {
+            match opt_number_field(mean_obj, "gainReductionDb", "telemetry.${device}.mean") {
+                .Ok(o) => o,
+                .Err(e) => return .Err(e),
+            }
+        } else if mean_obj is .Null {
+            .None
+        } else {
+            return .Err("telemetry.${device}.mean must be an object, got ${value_repr(mean_obj)}")
+        },
     }
     .Ok(.Some(TelInfo { blocks, active_share, max_gr, mean_gr }))
 }
@@ -1332,15 +1488,19 @@ priv fn parse_evidence_args(args: std.json.Value) -> Result<EvidenceArgs, str> {
                                 if !(item is .Object) {
                                     return .Err("chain[${j}] must be an object, got ${value_repr(item)}")
                                 }
-                                let idv = item.get("id") ?? std.json.Value.Null
-                                let typev = item.get("type") ?? std.json.Value.Null
-                                let id = match idv.as_str() {
-                                    .Some(s) => s,
-                                    .None => return .Err("chain[${j}].id must be a string, got ${value_repr(idv)}"),
+                                let id = match item.get_view("id") {
+                                    .Some(idv) => match idv.as_str() {
+                                        .Some(s) => s,
+                                        .None => return .Err("chain[${j}].id must be a string, got ${value_repr(idv)}"),
+                                    },
+                                    .None => return .Err("chain[${j}].id must be a string, got null"),
                                 }
-                                let dtype = match typev.as_str() {
-                                    .Some(s) => s,
-                                    .None => return .Err("chain[${j}].type must be a string, got ${value_repr(typev)}"),
+                                let dtype = match item.get_view("type") {
+                                    .Some(typev) => match typev.as_str() {
+                                        .Some(s) => s,
+                                        .None => return .Err("chain[${j}].type must be a string, got ${value_repr(typev)}"),
+                                    },
+                                    .None => return .Err("chain[${j}].type must be a string, got null"),
                                 }
                                 chain.push(ChainDevice { id: id.clone(), type: dtype.clone() })
                             }
@@ -1425,17 +1585,14 @@ pub fn evidence(pre: wav.Audio, post: wav.Audio, args: std.json.Value) -> Result
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    match validate_pair(pre, post) {
-        .Ok(_) => (),
+    let n = match validate_pair(pre, post) {
+        .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
     if pre.rate < MIN_TONE_RATE || pre.rate > MAX_TONE_RATE {
         return .Err("Mono tone analysis requires 8–192 kHz")
     }
-    let align = match alignment_inner(pre, post) {
-        .Ok(v) => v,
-        .Err(e) => return .Err(e),
-    }
+    let align = alignment_inner_checked(pre, post, n)
     let lag: i64 = match align.lag_frames {
         .Some(v) => v,
         .None => 0,
@@ -1449,18 +1606,12 @@ pub fn evidence(pre: wav.Audio, post: wav.Audio, args: std.json.Value) -> Result
         },
         .None => .None,
     }
-    let trans = match transient_loss_inner(pre, post, lag, 100.0, 8) {
+    let trans = match transient_loss_inner_checked(pre, post, n, lag, 100.0, 8) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    let pre_rep = match mono_tones_inner(pre, 0) {
-        .Ok(v) => v,
-        .Err(e) => return .Err(e),
-    }
-    let post_rep = match mono_tones_inner(post, 0) {
-        .Ok(v) => v,
-        .Err(e) => return .Err(e),
-    }
+    let pre_rep = mono_tones_inner_checked(pre, 0)
+    let post_rep = mono_tones_inner_checked(post, 0)
     let lim_opt = match telemetry_lookup(opts.telemetry, opts.limiter_id) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),

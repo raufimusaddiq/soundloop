@@ -379,3 +379,11 @@ test "native-stem-cache-model-mutant-wrong-eviction-is-caught" {
     let proof = sp.try_conform(found.space, mut sut, .{ name: "stem_cache_bug" })
     verify.breaks("wrong_stem_eviction", proof, op: .Some("put_2_0"), kind: .Some(verify.FailureKind.ConformDrift)).assert_caught()
 }
+
+test "native-telemetry-bytes-are-the-encoded-length" {
+    let value = std.json.Value.parse("{\"a\":0,\"b\":[1.5,true,null,\"q\\\"\"]}")?
+    let size = std.json.Value.encode(value).len()
+    assert telemetry_bytes(.Some(value)) == size
+    let empty: Option<std.json.Value> = .None
+    assert telemetry_bytes(empty) == 0
+}

@@ -9,6 +9,14 @@ priv fn voice_without_allocating(mut inst: Instance, src: Sources, len: u64, lef
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn process_f32_without_allocating(mut inst: Instance, mut left: [f32], mut right: [f32], empty_sc: [f32], empty_ev: [Event], empty_auto: [ParamEvent]) fails { Error } {
+    match Instance.process_f32_into(mut inst, mut left, mut right, empty_sc, empty_sc, empty_ev, empty_auto) {
+        .Ok(()) => {},
+        .Err(e) => fail e,
+    }
+}
+
 test "native-dspvm-columns-do-not-allocate-per-block" {
     provide { std.sys.SystemFs } {
         let zero: Vec<f64> = Vec.filled<f64>(BLOCK, 0.0)
@@ -40,5 +48,113 @@ test "native-dspvm-columns-do-not-allocate-per-block" {
                 assert done
             }
         }
+    }
+}
+
+test "native-dspvm-process-f32-into-does-not-allocate" {
+    provide { std.sys.SystemFs } {
+        let zero: Vec<f64> = Vec.filled<f64>(BLOCK, 0.0)
+        let left: Vec<f32> = Vec.filled<f32>(BLOCK, 0.0f32)
+        let right: Vec<f32> = Vec.filled<f32>(BLOCK, 0.0f32)
+        let empty_sc: [f32] = []
+        let empty_ev: [Event] = []
+        let empty_auto: [ParamEvent] = []
+        for name in ["bowed_string", "nylon_guitar", "morph_wavetable", "blown_flute", "formant_vox", "supersaw_pad"] {
+            let source = catalog.patch_source(name) ?? ""
+            let prog = match compile(source) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    assert Error.text(e) == ""
+                    return
+                },
+            }
+            let inst = match Program.instantiate(prog, .Null) {
+                .Ok(i) => i,
+                .Err(e) => {
+                    assert Error.text(e) == ""
+                    return
+                },
+            }
+            assert Instance.uses_columns(inst)
+            let warm = Instance.process(mut inst, zero, zero, [Event.note(0, 48.0, 100.0, 96000), Event.note(0, 60.0, 100.0, 96000)])
+            assert warm.is_ok()
+            for _block in 0..8 {
+                let done: bool = try {
+                    process_f32_without_allocating(mut inst, mut left.items.slice_mut(0u64, BLOCK), mut right.items.slice_mut(0u64, BLOCK), empty_sc, empty_ev, empty_auto)?
+                    true
+                } catch { Error { .. } => false }
+                assert done
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn keyed_effect_without_allocating(mut inst: Instance, mut left: [f32], mut right: [f32], side: [f32], empty_ev: [Event], empty_auto: [ParamEvent]) fails { Error } {
+    match Instance.process_f32_into(mut inst, mut left, mut right, side, side, empty_ev, empty_auto) {
+        .Ok(()) => {},
+        .Err(e) => fail e,
+    }
+}
+
+test "native-dspvm-keyed-effect-does-not-allocate" {
+    let prog = match compile("const state = { a: 0 }\nfunction process(inL, inR, p, s, d, ctx) {\n  s.a = s.a + (Math.abs(ctx.sidechainL) - s.a) * 0.01\n  return [inL * (1 - s.a), inR * (1 - s.a)]\n}\n") {
+        .Ok(p) => p,
+        .Err(e) => { assert Error.text(e) == ""; return },
+    }
+    let inst = match Program.instantiate(prog, .Null) { .Ok(i) => i, .Err(e) => { assert Error.text(e) == ""; return } }
+    assert Instance.uses_columns(inst)
+    let left: Vec<f32> = Vec.filled<f32>(512, 0.1f32)
+    let right: Vec<f32> = Vec.filled<f32>(512, 0.1f32)
+    let side: Vec<f32> = Vec.filled<f32>(512, 0.3f32)
+    let ev: [Event] = []
+    let au: [ParamEvent] = []
+    assert Instance.process_f32_into(mut inst, mut left.items.slice_mut(0, 512), mut right.items.slice_mut(0, 512), side.view_of(), side.view_of(), ev, au).is_ok()
+    let done = try { keyed_effect_without_allocating(mut inst, mut left.items.slice_mut(0, 512), mut right.items.slice_mut(0, 512), side.view_of(), ev, au)?; true } catch { Error { .. } => false }
+    assert done
+    assert left[511] < 0.1f32 && left[511] > 0.0f32
+}
+
+priv fn direct_frame(amps: Vec<f64>, max_h: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled<f64>(TABLE_FRAME_SAMPLES, 0.0)
+    let max_f = (max_h + 1).to_f64()
+    for h in 1..=max_h {
+        let hf = h.to_f64()
+        let a = amps[h] * std.f64.sin(PI * hf / max_f) / (PI * hf / max_f)
+        if a != 0.0 {
+            for n in 0..TABLE_FRAME_SAMPLES {
+                out[n] = out[n] + a * std.f64.sin(2.0 * PI * hf * n.to_f64() / TABLE_FRAME_SAMPLES.to_f64())
+            }
+        }
+    }
+    let sum: f64 = 0.0
+    let peak: f64 = 0.0
+    for n in 0..TABLE_FRAME_SAMPLES {
+        sum += out[n] * out[n]
+        let ab = std.f64.abs(out[n])
+        if ab > peak { peak = ab }
+    }
+    let g = std.f64.minimum(0.5 / std.f64.sqrt(sum / TABLE_FRAME_SAMPLES.to_f64()), 1.0 / peak)
+    for n in 0..TABLE_FRAME_SAMPLES { out[n] = out[n] * g }
+    out
+}
+
+test "native-builtin-wavetables-match-direct-arithmetic" {
+    for bank in ["analog_morph", "vocal_formant", "glass_bell"] {
+        let frames = builtin_table_frames(bank)
+        assert frames > 0
+        let data = build_builtin_data(bank)
+        assert data.len() == frames * TABLE_FRAME_SAMPLES
+        let max_h: u64 = if bank == "glass_bell" { 48 } else { 64 }
+        let wrong: u64 = 0
+        for k in 0..frames {
+            let amps: Vec<f64> = Vec.filled<f64>(max_h + 1, 0.0)
+            fill_bank(bank, k, frames, mut amps)
+            let want = direct_frame(amps, max_h)
+            for n in 0..TABLE_FRAME_SAMPLES {
+                if data[k * TABLE_FRAME_SAMPLES + n].to_bits() != want[n].to_bits() { wrong += 1 }
+            }
+        }
+        assert wrong == 0
     }
 }

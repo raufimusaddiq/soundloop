@@ -1187,7 +1187,10 @@ pub fn graph_with(score_value: std.json.Value, options: Options) -> Result<std.j
     for i in 0..nodes.len() {
         let out = nodes[i].output.clone()
         if node_ids.contains(out) {
-            let ti = node_idx.get(out) catch { NotFound { .. } => 0 }
+            let ti = match node_idx.lookup(out) {
+                .Some(v) => v,
+                .None => return .Err("routing: missing node index for ${out}"),
+            }
             add_edge(mut edges, mut out_edges, mut in_edges, Edge {
                 from: nodes[i].id.clone(),
                 to: out.clone(),
@@ -1209,8 +1212,14 @@ pub fn graph_with(score_value: std.json.Value, options: Options) -> Result<std.j
     }
     for i in 0..m.sends.len() {
         let s = m.sends[i]
-        let fi = node_idx.get(s.from) catch { NotFound { .. } => 0 }
-        let ti = node_idx.get(s.to) catch { NotFound { .. } => 0 }
+        let fi = match node_idx.lookup(s.from) {
+            .Some(v) => v,
+            .None => return .Err("routing: missing node index for ${s.from}"),
+        }
+        let ti = match node_idx.lookup(s.to) {
+            .Some(v) => v,
+            .None => return .Err("routing: missing node index for ${s.to}"),
+        }
         let tap_str = match s.tap { .Some(x) => x.clone(), .None => "" }
         let has_tap = match s.tap { .Some(_) => true, .None => false }
         let gain = match s.gain_db { .Some(g) => g, .None => 0.0 }
@@ -1233,17 +1242,31 @@ pub fn graph_with(score_value: std.json.Value, options: Options) -> Result<std.j
             to_idx: ti,
         })
     }
+    let device_owner: Map<str, str> = Map.new<str, str>()
+    for ci in 0..m.chains.len() {
+        for oi in 0..m.chains[ci].order.len() {
+            if !device_owner.contains(m.chains[ci].order[oi]) {
+                device_owner.insert(m.chains[ci].order[oi].clone(), m.chains[ci].owner.clone())
+            }
+        }
+    }
     for i in 0..m.devices.len() {
         let d = m.devices[i]
         match d.key {
             .Some(k) => {
-                match owner_of(m.chains, d.id) {
+                match device_owner.get_view(d.id) {
                     .Some(owner) => {
-                        let fi = node_idx.get(k.node) catch { NotFound { .. } => 0 }
-                        let ti = node_idx.get(owner) catch { NotFound { .. } => 0 }
+                        let fi = match node_idx.lookup(k.node) {
+                            .Some(v) => v,
+                            .None => return .Err("routing: missing node index for ${k.node}"),
+                        }
+                        let ti = match node_idx.lookup(owner) {
+                            .Some(v) => v,
+                            .None => return .Err("routing: missing node index for ${owner}"),
+                        }
                         add_edge(mut edges, mut out_edges, mut in_edges, Edge {
                             from: k.node.clone(),
-                            to: owner.clone(),
+                            to: owner.to_owned(),
                             via: "sidechain",
                             has_tap: k.has_tap,
                             tap: k.tap.clone(),
@@ -1286,9 +1309,9 @@ pub fn graph_with(score_value: std.json.Value, options: Options) -> Result<std.j
             let list = in_edges[idx]
             for j in 0..list.len() {
                 let ei = list[j]
-                let e = edges[ei].clone()
-                if e.via != "sidechain" {
-                    if nodes[e.from_idx].live { edges[ei].active = true }
+                let from_i = edges[ei].from_idx
+                if edges[ei].via != "sidechain" {
+                    if nodes[from_i].live { edges[ei].active = true }
                 }
             }
         } else {
@@ -1309,9 +1332,9 @@ pub fn graph_with(score_value: std.json.Value, options: Options) -> Result<std.j
             let list = in_edges[idx]
             for j in 0..list.len() {
                 let ei = list[j]
-                let e = edges[ei].clone()
-                if e.via == "sidechain" { continue }
-                if !nodes[e.from_idx].live || !passes { continue }
+                if edges[ei].via == "sidechain" { continue }
+                let from_i = edges[ei].from_idx
+                if !nodes[from_i].live || !passes { continue }
                 live = true
                 edges[ei].active = true
             }
@@ -1346,32 +1369,35 @@ pub fn graph_with(score_value: std.json.Value, options: Options) -> Result<std.j
         let up: f64 = 0.0
         for j in 0..list.len() {
             let ei = list[j]
-            let e = edges[ei].clone()
-            if e.via == "sidechain" && !e.active { continue }
-            let lead = if e.has_device {
-                match before_insert.lookup(e.device) { .Some(v) => v, .None => 0.0 }
+            if edges[ei].via == "sidechain" && !edges[ei].active { continue }
+            let lead = if edges[ei].has_device {
+                match before_insert.lookup(edges[ei].device) { .Some(v) => v, .None => 0.0 }
             } else { 0.0 }
-            let cand = nodes[e.from_idx].path_ms - lead
+            let cand = nodes[edges[ei].from_idx].path_ms - lead
             if cand > up { up = cand }
         }
         for j in 0..list.len() {
             let ei = list[j]
-            let e = edges[ei].clone()
-            let lead = if e.has_device {
-                match before_insert.lookup(e.device) { .Some(v) => v, .None => 0.0 }
+            let lead = if edges[ei].has_device {
+                match before_insert.lookup(edges[ei].device) { .Some(v) => v, .None => 0.0 }
             } else { 0.0 }
-            let al = up + lead - nodes[e.from_idx].path_ms
+            let al = up + lead - nodes[edges[ei].from_idx].path_ms
             edges[ei].alignment_ms = if al > 0.0 { al } else { 0.0 }
         }
         nodes[idx].path_ms = up + nodes[idx].latency_ms
     }
+    let sibling_max: Map<str, f64> = Map.new<str, f64>()
     for i in 0..nodes.len() {
-        let out = nodes[i].output.clone()
-        let slowest = nodes[i].path_ms
-        for j in 0..nodes.len() {
-            if nodes[j].output == out && nodes[j].path_ms > slowest { slowest = nodes[j].path_ms }
+        let out = nodes[i].output
+        let cur = nodes[i].path_ms
+        match sibling_max.lookup(out) {
+            .Some(prev) => if cur > prev { sibling_max.insert(out.clone(), cur) },
+            .None => sibling_max.insert(out.clone(), cur),
         }
-        nodes[i].alignment_ms = slowest - nodes[i].path_ms
+    }
+    for node in mut nodes {
+        let slowest = sibling_max.lookup(node.output) ?? node.path_ms
+        node.alignment_ms = slowest - node.path_ms
     }
     let result = std.json.object()
     let nodes_arr = std.buf.new<std.json.Value>()

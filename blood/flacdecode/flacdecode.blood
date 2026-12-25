@@ -32,14 +32,21 @@ priv fn read_bits(mut r: Reader, data: [u8], n: u64) -> Result<u64, str> {
         return .Err("FLAC: truncated stream")
     }
     let len: u64 = data.len()
+    let idx0: u64 = r.p >> 3u64
+    if idx0 + 8u64 <= len {
+        let bit_off: u64 = r.p & 7u64
+        let word: u64 = std.bytes.load_u64_be(data, idx0)
+        r.p += n
+        return .Ok((word << bit_off) >> (64u64 - n))
+    }
     let v: u64 = 0u64
     let left: u64 = n
     while left > 0u64 {
-        let idx: u64 = r.p / 8u64
+        let idx: u64 = r.p >> 3u64
         if idx >= len {
             return .Err("FLAC: truncated stream")
         }
-        let avail: u64 = 8u64 - (r.p % 8u64)
+        let avail: u64 = 8u64 - (r.p & 7u64)
         let take: u64 = if avail < left { avail } else { left }
         let sh: u64 = avail - take
         let mask: u64 = if take == 8u64 { 255u64 } else { (1u64 << take) - 1u64 }
@@ -68,17 +75,45 @@ priv fn read_signed(mut r: Reader, data: [u8], n: u64) -> Result<i64, str> {
 }
 
 priv fn read_unary(mut r: Reader, data: [u8], limit: u64) -> Result<u64, str> {
+    let len: u64 = data.len()
     let count: u64 = 0u64
-    let done: bool = false
-    while !done {
-        let bit: u64 = read_bits(mut r, data, 1u64)?
-        if bit != 0u64 {
-            done = true
-        } else {
-            count += 1u64
-            if count > limit {
+    while true {
+        let idx: u64 = r.p >> 3u64
+        if idx >= len {
+            return .Err("FLAC: truncated stream")
+        }
+        let bit_off: u64 = r.p & 7u64
+        let avail: u64 = 8u64 - bit_off
+        if bit_off == 0u64 {
+            while idx + 8u64 <= len && std.bytes.load_u64_be(data, idx) == 0u64 {
+                if 64u64 > limit - count {
+                    return .Err("FLAC: unary run too long")
+                }
+                count += 64u64
+                r.p += 64u64
+                idx += 8u64
+            }
+            if idx >= len {
+                return .Err("FLAC: truncated stream")
+            }
+        }
+        let b: u64 = (data[idx].to_u64() << bit_off) & 0xffu64
+        if b == 0u64 {
+            if avail > limit - count {
                 return .Err("FLAC: unary run too long")
             }
+            count += avail
+            r.p += avail
+        } else {
+            let z: u64 = 0u64
+            while (b & (0x80u64 >> z)) == 0u64 {
+                z += 1u64
+            }
+            if z > limit - count {
+                return .Err("FLAC: unary run too long")
+            }
+            r.p += z + 1u64
+            return .Ok(count + z)
         }
     }
     .Ok(count)

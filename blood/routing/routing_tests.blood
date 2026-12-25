@@ -536,3 +536,9 @@ test "native-verify-routing-acyclic-order" {
         }
     }
 }
+
+test "native-routing-shared-device-keys-the-first-chain" {
+    let s = std.json.Value.parse("{\"bpm\":120,\"tracks\":[{\"id\":\"a\",\"output\":\"premaster\"},{\"id\":\"b\",\"output\":\"premaster\"}],\"devices\":[{\"id\":\"d\",\"type\":\"stock.compressor\",\"params\":{},\"key\":{\"track\":\"a\"}}],\"chains\":[{\"id\":\"c1\",\"owner\":\"b\",\"order\":[\"d\"]},{\"id\":\"c2\",\"owner\":\"a\",\"order\":[\"d\"]}]}")?
+    let got = match routing.graph(s) { .Ok(v) => v.encode(), .Err(e) => e }
+    assert got.contains("\"from\":\"a\",\"to\":\"b\",\"via\":\"sidechain\"")
+}

@@ -93,6 +93,7 @@ pub struct Jobs {
     priv max_history: u64
     priv entries: Vec<JobEntry>
     priv queue: Vec<str>
+    priv queue_head: u64
     priv running_count: u64
     priv total_bytes: u64
     priv clock: u64
@@ -144,6 +145,7 @@ pub fn Jobs.with_options(options: JobsOptions) -> Jobs {
         max_pending_bytes: options.max_pending_bytes,
         entries: Vec.new<JobEntry>(),
         queue: Vec.new<str>(),
+        queue_head: 0,
         running_count: 0,
         total_bytes: 0,
         clock: 0,
@@ -217,10 +219,10 @@ priv fn drop_uncached(mut jobs: Jobs, i: u64) {
 }
 
 priv fn remove_queued(mut jobs: Jobs, id: str) {
-    let i: u64 = 0
+    let i: u64 = jobs.queue_head
     while i < jobs.queue.len() {
         if jobs.queue[i] == id {
-            let _ = std.Vec.try_remove(mut jobs.queue, i)
+            jobs.queue[i] = ""
             return
         }
         i += 1
@@ -255,10 +257,17 @@ priv fn pump(mut jobs: Jobs) {
             .Some(max) => jobs.running_count < max,
         }
         if !can_start { break }
-        let id: str = match std.Vec.try_remove(mut jobs.queue, 0) {
-            .Some(v) => v,
-            .None => break,
+        if jobs.queue_head >= jobs.queue.len() {
+            if jobs.queue_head > 0 {
+                jobs.queue.clear()
+                jobs.queue_head = 0
+            }
+            break
         }
+        let id: str = jobs.queue[jobs.queue_head].clone()
+        jobs.queue[jobs.queue_head] = ""
+        jobs.queue_head += 1
+        if id.is_empty() { continue }
         match index_by_id(jobs, id) {
             .Some(i) => {
                 if jobs.entries[i].status is .Queued {
@@ -268,6 +277,16 @@ priv fn pump(mut jobs: Jobs) {
             },
             .None => {}
         }
+    }
+    if jobs.queue_head >= 64 && jobs.queue_head * 2 >= jobs.queue.len() {
+        let remain: Vec<str> = Vec.with_capacity<str>(jobs.queue.len() - jobs.queue_head)
+        for i in jobs.queue_head..jobs.queue.len() {
+            if !jobs.queue[i].is_empty() {
+                remain.push(jobs.queue[i].clone())
+            }
+        }
+        jobs.queue = remain
+        jobs.queue_head = 0
     }
 }
 
@@ -598,24 +617,43 @@ pub fn block_source_digest_silent(block_start: u64, frames: u64) -> str {
 }
 
 pub fn block_source_digest(start: i64, left: [f32], right: [f32], block_start: u64, frames: u64) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_str("src-v1|${block_start}|${frames}")
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
     let bs: i64 = block_start.to_i64()
     let lo: i64 = if bs > start { bs } else { start }
     let ae: i64 = start + left.len().to_i64()
     let be: i64 = bs + frames.to_i64()
     let hi: i64 = if ae < be { ae } else { be }
     let count: i64 = if hi > lo { hi - lo } else { 0 }
-    b.push_str("|${lo - bs}:${count}")
+    let hdr: str = "src-v1|${block_start}|${frames}|${lo - bs}:${count}"
+    let hdr_bytes: [u8] = hdr
+    h.update(hdr_bytes)
     if count > 0 {
         let a: u64 = (lo - start).to_u64()
         let n: u64 = count.to_u64()
+        let chunk: [u8; 1024] = [0u8; 1024]
+        let pos: u64 = 0u64
         for i in 0..n {
-            b.push_u32_le(std.f32.to_bits(left[a + i]))
-            b.push_u32_le(std.f32.to_bits(right[a + i]))
+            let lb: u32 = std.f32.to_bits(left[a + i])
+            let rb: u32 = std.f32.to_bits(right[a + i])
+            chunk[pos] = (lb & 255u32).to_u8()
+            chunk[pos + 1u64] = ((lb >> 8u32) & 255u32).to_u8()
+            chunk[pos + 2u64] = ((lb >> 16u32) & 255u32).to_u8()
+            chunk[pos + 3u64] = ((lb >> 24u32) & 255u32).to_u8()
+            chunk[pos + 4u64] = (rb & 255u32).to_u8()
+            chunk[pos + 5u64] = ((rb >> 8u32) & 255u32).to_u8()
+            chunk[pos + 6u64] = ((rb >> 16u32) & 255u32).to_u8()
+            chunk[pos + 7u64] = ((rb >> 24u32) & 255u32).to_u8()
+            pos += 8u64
+            if pos == 1024u64 {
+                h.update(chunk[0..1024])
+                pos = 0u64
+            }
+        }
+        if pos > 0u64 {
+            h.update(chunk[0..pos])
         }
     }
-    std.enc.hex_32(std.crypto.sha256(b.view_of()))
+    std.enc.hex_32(h.finish())
 }
 
 pub struct BlockTelemetryTrack {
@@ -775,11 +813,7 @@ priv fn find_slot(c: BlockCache, kind: u8, prefix: str) -> u64 {
 }
 
 priv fn starts_with(s: str, prefix: str) -> bool {
-    if prefix.len() > s.len() { return false }
-    for i in 0..prefix.len() {
-        if s.byte(i) != prefix.byte(i) { return false }
-    }
-    true
+    s.starts_with(prefix)
 }
 
 priv fn touch_slot(mut c: BlockCache, i: u64) {
@@ -981,6 +1015,7 @@ pub struct StemCache {
     priv clock: u64
     priv epoch: u64
     priv entries: Vec<StemEntry>
+    priv index: Map<str, u64>
 }
 
 pub fn StemCache.default() -> StemCache {
@@ -994,6 +1029,7 @@ pub fn StemCache.new(budget: u64) -> StemCache {
         clock: 0,
         epoch: std.u64.MAX,
         entries: Vec.new<StemEntry>(),
+        index: Map.new<str, u64>(),
     }
 }
 
@@ -1001,10 +1037,14 @@ pub fn StemCache.budget(c: StemCache) -> u64 { c.budget }
 pub fn StemCache.resident_bytes(c: StemCache) -> u64 { c.bytes }
 
 priv fn stem_index(c: StemCache, key: str) -> u64 {
+    c.index.lookup(key) ?? c.entries.len()
+}
+
+priv fn rebuild_stem_index(mut c: StemCache) {
+    c.index = Map.new<str, u64>()
     for i in 0..c.entries.len() {
-        if c.entries[i].key == key { return i }
+        c.index.insert(c.entries[i].key.clone(), i)
     }
-    c.entries.len()
 }
 
 priv fn stem_touch(mut c: StemCache, i: u64) {
@@ -1033,12 +1073,15 @@ pub fn StemCache.read(c: StemCache, key: str, from: u64, mut block: signal.Block
     let i: u64 = stem_index(c, key)
     if i == c.entries.len() { return false }
     let n: u64 = block.left.len()
-    if from + n > c.entries[i].pair.left.len() { return false }
-    let mono: bool = c.entries[i].pair.right.is_empty()
-    for k in 0..n {
-        let left: f32 = c.entries[i].pair.left[from + k]
-        block.left[k] = left
-        block.right[k] = if mono { left } else { c.entries[i].pair.right[from + k] }
+    let src_len: u64 = c.entries[i].pair.left.len()
+    if n > src_len || from > src_len - n { return false }
+    let src_l = c.entries[i].pair.left.view_of()[from..from + n]
+    let _ = std.slice.copy_from(mut block.left.items.slice_mut(0, n), src_l)
+    if c.entries[i].pair.right.is_empty() {
+        let _ = std.slice.copy_from(mut block.right.items.slice_mut(0, n), src_l)
+    } else {
+        let src_r = c.entries[i].pair.right.view_of()[from..from + n]
+        let _ = std.slice.copy_from(mut block.right.items.slice_mut(0, n), src_r)
     }
     true
 }
@@ -1077,18 +1120,27 @@ pub fn StemCache.get_telemetry(c: StemCache, key: str) -> Option<std.json.Value>
 pub fn StemCache.put(mut c: StemCache, key: str, move pair: signal.Block, telemetry: Option<std.json.Value>) -> bool {
     let size: u64 = (pair.left.len() + pair.right.len()) * 4
     if size > c.budget || stem_index(c, key) < c.entries.len() || size > c.room() { return false }
+    let evicted = false
     while c.bytes + size > c.budget && c.entries.len() > 0 {
         let victim: u64 = 0
         for i in 1..c.entries.len() {
             if c.entries[i].last_used < c.entries[victim].last_used { victim = i }
         }
-        if c.entries[victim].last_used >= c.epoch { return false }
+        if c.entries[victim].last_used >= c.epoch {
+            if evicted { rebuild_stem_index(mut c) }
+            return false
+        }
         match std.Vec.try_remove(mut c.entries, victim) {
-            .Some(old) => { c.bytes -= old.bytes },
+            .Some(old) => {
+                c.bytes -= old.bytes
+                evicted = true
+            },
             .None => break,
         }
     }
+    if evicted { rebuild_stem_index(mut c) }
     c.clock += 1
+    let idx = c.entries.len()
     c.entries.push(StemEntry {
         key: key.clone(),
         pair: pair,
@@ -1096,6 +1148,7 @@ pub fn StemCache.put(mut c: StemCache, key: str, move pair: signal.Block, teleme
         bytes: size,
         last_used: c.clock,
     })
+    c.index.insert(key.clone(), idx)
     c.bytes += size
     true
 }
@@ -1106,6 +1159,7 @@ pub fn StemCache.invalidate(mut c: StemCache, key: str) -> bool {
     match std.Vec.try_remove(mut c.entries, i) {
         .Some(old) => {
             c.bytes -= old.bytes
+            rebuild_stem_index(mut c)
             true
         },
         .None => false,
@@ -1114,5 +1168,6 @@ pub fn StemCache.invalidate(mut c: StemCache, key: str) -> bool {
 
 pub fn StemCache.clear(mut c: StemCache) {
     c.entries.clear()
+    c.index = Map.new<str, u64>()
     c.bytes = 0
 }

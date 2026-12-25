@@ -958,13 +958,30 @@ priv fn prepare_controls(mut d: Device, ctx: signal.Context, frames: u64) -> Res
     d.su.clear()
     d.pr.clear()
     d.br.clear()
-    let k: u64 = 0
+    d.ex.reserve(frames)
+    d.mo.reserve(frames)
+    d.be.reserve(frames)
+    d.su.reserve(frames)
+    d.pr.reserve(frames)
+    d.br.reserve(frames)
     let expr_v = d.st[S_EXPR_V]
     let mod_v = d.st[S_MOD_V]
     let sus_on = d.st[S_SUS_ON]
     let bend_v = d.st[S_BEND_V]
     let pres_v = d.st[S_PRES_V]
     let bright_v = d.st[S_BRIGHT_V]
+    if ne == 0u64 {
+        for _ in 0..frames {
+            d.ex.push(expr_v)
+            d.mo.push(mod_v)
+            d.be.push(bend_v)
+            d.su.push(sus_on)
+            d.pr.push(pres_v)
+            d.br.push(bright_v)
+        }
+        return .Ok(())
+    }
+    let k: u64 = 0
     let at: u64 = 0
     while at < frames {
         while k < ne && ctx.events[d.evs[k]].offset <= at {
@@ -1397,15 +1414,21 @@ priv fn synth_any_mod(d: Device) -> bool {
 
 priv fn synth_prune(mut d: Device) {
     let count = d.v.len() / V_STRIDE
-    let idx: u64 = 0
-    while idx < count {
-        let b = idx * V_STRIDE
-        if d.v[b + V_AGE] < d.v[b + V_LIFE] {
-            idx += 1
-        } else {
-            synth_remove(mut d, idx)
-            return synth_prune(mut d)
+    let write: u64 = 0
+    for read in 0..count {
+        let src = read * V_STRIDE
+        if d.v[src + V_AGE] < d.v[src + V_LIFE] {
+            if write != read {
+                let dst = write * V_STRIDE
+                for k in 0..V_STRIDE {
+                    d.v[dst + k] = d.v[src + k]
+                }
+            }
+            write += 1
         }
+    }
+    if write != count {
+        d.v.truncate(write * V_STRIDE)
     }
 }
 
@@ -1445,6 +1468,7 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
     let lfo2_rate0 = if lfo2_div { bpm0 / (60.0 * lfo2_val) } else { lfo2_val }
     let tempo_ramp = bpm1 != bpm0 && frames_total > 0
     let any_mod = synth_any_mod(d)
+    let mod_uses_env = any_mod && synth_mod_uses(d, 3)
     let lfo1_active = (lfo_dest != 0 && lfo_amount != 0.0) || synth_mod_uses(d, 1)
     let lfo2_active = (lfo2_dest != 0 && lfo2_depth != 0.0) || synth_mod_uses(d, 2)
     let pitch_env_amount = d.p[PS_PENV_AMT]
@@ -1452,6 +1476,8 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
     let cut_frames = smooth_frames(d.rate)
     let q_frames = smooth_frames(d.rate)
     let pres_frames = smooth_frames(d.rate)
+    let stage_f = stage_type.to_f64()
+    let lp_f = if lp24 { 1.0 } else { 0.0 }
     let count = d.v.len() / V_STRIDE
     let vi: u64 = 0
     while vi < count {
@@ -1461,6 +1487,9 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
         let i = std.f64.max(a.to_f64(), vs[V_START]).to_u64()
         let life_start = vs[V_LIFE]
         if age < life_start {
+            let unison_n = vs[V_UNISON].to_u64()
+            let unorm = if unison_n > 1 { 1.0 / std.f64.sqrt(unison_n.to_f64()) } else { 1.0 }
+            let has_glide = vs[V_TAU] > 0.0
             while i < b_end {
                 if d.su[i] != 0.0 && age + 1.0 >= vs[V_DUR] && age <= vs[V_DUR] + 1.0 {
                     vs[V_DUR] = age + 2.0
@@ -1476,7 +1505,7 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                 let bmp = if tempo_ramp { bpm0 + (bpm1 - bpm0) * ((i.to_f64() + 0.5) / frames_total.to_f64()) } else { bpm0 }
                 let r1 = if tempo_ramp && lfo_div { bmp / (60.0 * lfo_val) } else { lfo_rate0 }
                 let r2 = if tempo_ramp && lfo2_div { bmp / (60.0 * lfo2_val) } else { lfo2_rate0 }
-                let base_f = if vs[V_TAU] > 0.0 {
+                let base_f = if has_glide {
                     vs[V_F0] + (vs[V_FG] - vs[V_F0]) * std.f64.exp(-age / vs[V_TAU])
                 } else { vs[V_F0] }
                 base_f *= voice_bend_factor(vs, 0, age, V_BEND_ACT, V_BEND_FROM)
@@ -1516,8 +1545,13 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                 let m_pan = 0.0
                 let m_pw = 0.0
                 let m_lfo1 = 0.0
+                let cached_env = 0.0
+                let have_env = false
                 if any_mod {
-                    let menv = synth_env_at(age, vs[V_DUR], vs[V_AF], vs[V_DF], vs[V_SUS], vs[V_RF])
+                    if mod_uses_env {
+                        cached_env = synth_env_at(age, vs[V_DUR], vs[V_AF], vs[V_DF], vs[V_SUS], vs[V_RF])
+                        have_env = true
+                    }
                     for m in 0..4 {
                         let mb = PS_MOD + m * 3
                         let amt = d.p[mb + 2]
@@ -1528,7 +1562,7 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                             let sv = 0.0
                             if src == 1 { sv = lfo }
                             else if src == 2 { sv = lfo2 }
-                            else if src == 3 { sv = menv }
+                            else if src == 3 { sv = cached_env }
                             else if src == 4 { sv = vs[V_VELNOR] }
                             else if src == 5 { sv = pres_v }
                             else if src == 6 { sv = bright_v }
@@ -1613,8 +1647,6 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                 }
                 let cut_cur = vs[V_CUT_EXP]
                 let q_cur = vs[V_Q_EXP]
-                let stage_f = stage_type.to_f64()
-                let lp_f = if lp24 { 1.0 } else { 0.0 }
                 if cut_cur != vs[V_LAST_CUT] || q_cur != vs[V_LAST_Q] ||
                     stage_f != vs[V_LAST_STAGE] || lp_f != vs[V_LAST_LP24] {
                     vs[V_LAST_CUT] = cut_cur
@@ -1624,13 +1656,12 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                     biq_design(stage_type, cut_cur, q_cur, 0.0, sr, mut vs, V_FILT_L)
                     biq_copy_coeffs(mut vs, V_FILT_R, V_FILT_L)
                     if lp24 {
-                        biq_design(0u64, cut_cur, q_cur, 0.0, sr, mut vs, V_FILT2_L)
-                        biq_copy_coeffs(mut vs, V_FILT2_R, V_FILT2_L)
+                        biq_copy_coeffs(mut vs, V_FILT2_L, V_FILT_L)
+                        biq_copy_coeffs(mut vs, V_FILT2_R, V_FILT_L)
                     }
                 }
                 let raw_l = 0.0
                 let raw_r = 0.0
-                let unison_n = vs[V_UNISON].to_u64()
                 let sub_inc = (base_f * 0.5 * pitch_mul) / sr
                 vs[V_PHSUB] = fract(vs[V_PHSUB] + sub_inc)
                 let sub_sig = if sub_level != 0.0 { std.f64.sin(TWO_PI * vs[V_PHSUB]) * sub_level } else { 0.0 }
@@ -1660,7 +1691,6 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                     raw_l += nz
                     raw_r += nz
                 }
-                let unorm = if unison_n > 1 { 1.0 / std.f64.sqrt(unison_n.to_f64()) } else { 1.0 }
                 raw_l *= unorm
                 raw_r *= unorm
                 if os_enabled {
@@ -1718,8 +1748,8 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                 let fl = biq_run(mut vs, V_FILT_L, raw_l)
                 let fr = biq_run(mut vs, V_FILT_R, raw_r)
                 vs[V_RELEASING] = if age >= vs[V_DUR] { 1.0 } else { 0.0 }
-                let env = synth_env_at(age, vs[V_DUR], vs[V_AF], vs[V_DF], vs[V_SUS], vs[V_RF]) *
-                    vs[V_AMP] * amp_mod * d.ex[i] * voice_expr_factor(vs, 0, age, V_EXPR_ACT, V_EXPR_FROM)
+                let env_base = if have_env { cached_env } else { synth_env_at(age, vs[V_DUR], vs[V_AF], vs[V_DF], vs[V_SUS], vs[V_RF]) }
+                let env = env_base * vs[V_AMP] * amp_mod * d.ex[i] * voice_expr_factor(vs, 0, age, V_EXPR_ACT, V_EXPR_FROM)
                 let out_l = (if lp24 { biq_run(mut vs, V_FILT2_L, fl) } else { fl }) * env * vs[V_GL] * pgl
                 let out_r = (if lp24 { biq_run(mut vs, V_FILT2_R, fr) } else { fr }) * env * vs[V_GR] * pgr
                 vs[V_LEVEL] = env
@@ -1895,15 +1925,21 @@ priv fn drum_steal_index(d: Device, at: u64) -> Option<u64> {
 
 priv fn drum_prune(mut d: Device) {
     let count = d.v.len() / D_STRIDE
-    let idx: u64 = 0
-    while idx < count {
-        let b = idx * D_STRIDE
-        if d.v[b + D_AGE] < d.v[b + D_LIFE] {
-            idx += 1
-        } else {
-            drum_remove(mut d, idx)
-            return drum_prune(mut d)
+    let write: u64 = 0
+    for read in 0..count {
+        let src = read * D_STRIDE
+        if d.v[src + D_AGE] < d.v[src + D_LIFE] {
+            if write != read {
+                let dst = write * D_STRIDE
+                for k in 0..D_STRIDE {
+                    d.v[dst + k] = d.v[src + k]
+                }
+            }
+            write += 1
         }
+    }
+    if write != count {
+        d.v.truncate(write * D_STRIDE)
     }
 }
 
@@ -1968,7 +2004,7 @@ priv fn drum_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64, 
     if a >= b_end { return }
     let sr = d.rate.to_f64()
     let ratios: [f64; 6] = [2.0, 3.01, 4.17, 5.43, 6.79, 8.21]
-    let bursts: [f64; 4] = [0.0, 0.009, 0.019, 0.030]
+    let burst_t: [f64; 4] = [0.0, 0.009 * sr, 0.019 * sr, 0.030 * sr]
     let count = d.v.len() / D_STRIDE
     let vi: u64 = 0
     while vi < count {
@@ -1980,6 +2016,11 @@ priv fn drum_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64, 
         let bF = bodyF * decay_scale
         let nF = ndF * decay_scale
         let mode = d.v[vb + D_MODE].to_u64()
+        let tone_on = d.v[vb + D_TONE_ON] != 0.0
+        let amp = d.v[vb + D_AMP]
+        let f0 = d.v[vb + D_F0]
+        let body_decay = if mode == 1 { bF * 0.6 } else { bF }
+        let sweep = if mode == 1 { 0.4 } else if mode == 4 { 0.5 } else { 1.0 }
         while i < b_end && age < life {
             let ns = lcg_step(d.v[vb + D_SEED])
             d.v[vb + D_SEED] = ns
@@ -1987,39 +2028,36 @@ priv fn drum_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64, 
             let s = 0.0
             if mode == 2 {
                 let env = 0.0
-                for k in 0..4 {
-                    let t = bursts[k] * sr
-                    if age >= t {
-                        env += (1.0 - k.to_f64() * 0.15) * std.f64.exp(-(age - t) / clap_tau)
+                for k in 0..4u64 {
+                    if age >= burst_t[k] {
+                        env += (1.0 - k.to_f64() * 0.15) * std.f64.exp(-(age - burst_t[k]) / clap_tau)
                     }
                 }
-                let fnv = if d.v[vb + D_TONE_ON] != 0.0 { biq_run(mut d.v, vb + D_TONE, n) } else { n }
+                let fnv = if tone_on { biq_run(mut d.v, vb + D_TONE, n) } else { n }
                 s = noise_amt * fnv * env
             } else if mode == 3 {
                 let tune = voice_bend_factor(d.v, vb, age, D_BEND_ACT, D_BEND_FROM)
-                let base = d.v[vb + D_F0] * 3.0 * tune
+                let base = f0 * 3.0 * tune
                 let metal = 0.0
-                for k in 0..6 {
+                for k in 0..6u64 {
                     let ph = d.v[vb + D_PHASES + k] + (base * ratios[k]) / sr
                     let ph2 = if ph >= 1.0 { ph - std.f64.floor(ph) } else { ph }
                     d.v[vb + D_PHASES + k] = ph2
                     metal += if ph2 < 0.5 { 1.0f64 } else { -1.0f64 }
                 }
                 metal /= 6.0
-                let fnv = if d.v[vb + D_TONE_ON] != 0.0 { biq_run(mut d.v, vb + D_TONE, n) } else { n }
+                let fnv = if tone_on { biq_run(mut d.v, vb + D_TONE, n) } else { n }
                 s = (metal * 0.7 + noise_amt * fnv) * std.f64.exp((-3.0 * age) / nF)
             } else {
-                let sweep = if mode == 1 { 0.4 } else if mode == 4 { 0.5 } else { 1.0 }
                 let tune = voice_bend_factor(d.v, vb, age, D_BEND_ACT, D_BEND_FROM)
-                let f = d.v[vb + D_F0] * (1.0 + sweep * std.f64.exp(-age / pdF)) * tune
+                let f = f0 * (1.0 + sweep * std.f64.exp(-age / pdF)) * tune
                 let ph = fract(d.v[vb + D_PH] + f / sr)
                 d.v[vb + D_PH] = ph
-                let body_decay = if mode == 1 { bF * 0.6 } else { bF }
-                let fnv = if d.v[vb + D_TONE_ON] != 0.0 { biq_run(mut d.v, vb + D_TONE, n) } else { n }
+                let fnv = if tone_on { biq_run(mut d.v, vb + D_TONE, n) } else { n }
                 s = std.f64.sin(TWO_PI * ph) * std.f64.exp((-3.0 * age) / body_decay) +
                     noise_amt * fnv * std.f64.exp((-3.0 * age) / nF)
             }
-            s *= d.v[vb + D_AMP] * voice_expr_factor(d.v, vb, age, D_EXPR_ACT, D_EXPR_FROM)
+            s *= amp * voice_expr_factor(d.v, vb, age, D_EXPR_ACT, D_EXPR_FROM)
             d.v[vb + D_LEVEL] = absf(s)
             d.v[vb + D_LAST_L] = s
             d.v[vb + D_LAST_R] = s

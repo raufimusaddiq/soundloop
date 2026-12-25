@@ -24,6 +24,11 @@ priv const STEP_TAP: u64 = 9
 priv const STEP_PUT: u64 = 10
 priv const STEP_INDEX: u64 = 11
 priv const STEP_LEAKY: u64 = 12
+priv const STEP_MODEL_SVF: u64 = 13
+priv const STEP_RESONATE: u64 = 14
+priv const STEP_WAVEGUIDE: u64 = 15
+priv const STEP_NOISE: u64 = 16
+priv const STEP_PINK: u64 = 17
 
 @derive(Copy)
 priv struct Inst {
@@ -46,6 +51,7 @@ priv struct Step {
     count: u64,
     x: u64,
     k: u64,
+    keep: u64,
 }
 
 @derive(Copy)
@@ -71,6 +77,7 @@ priv struct Svf {
     m2: u64,
     low: u64,
     gain: u64,
+    keep: u64,
 }
 
 @derive(Copy)
@@ -103,10 +110,11 @@ priv struct Plan {
     slots: u64,
     left: u64,
     right: u64,
+    frame_mask: u64,
 }
 
 priv fn no_plan() -> Plan {
-    Plan { ready: false, insts: [], steps: [], args: [], consts: [], release: [], writes: [], svfs: [], taps: [], lines: [], section: 0, prelude: 0, slots: 0, left: 0, right: 0 }
+    Plan { ready: false, insts: [], steps: [], args: [], consts: [], release: [], writes: [], svfs: [], taps: [], lines: [], section: 0, prelude: 0, slots: 0, left: 0, right: 0, frame_mask: 0 }
 }
 
 priv fn build_plan(functions: Vec<FunctionIr>, entry: u64, mode: Mode, state_count: u64, tables: u64, delays: Vec<DelaySpec>, params: Vec<ParamSpec>) -> Plan {
@@ -203,18 +211,44 @@ priv fn floors(g: Graph, params: Vec<ParamSpec>) -> Vec<f64> {
         } else if node.op == Cop.Mul || (node.op == Cop.Div && lo[b] > 0.0) {
             let near = if node.op == Cop.Mul { lo[b] } else { 1.0 / hi[b] }
             let far = if node.op == Cop.Mul { hi[b] } else { 1.0 / lo[b] }
-            let p = bounded(lo[a] * near, 0.0)
-            let q = bounded(lo[a] * far, 0.0)
-            let r = bounded(hi[a] * near, 0.0)
-            let s = bounded(hi[a] * far, 0.0)
-            low = std.f64.minimum(std.f64.minimum(p, q), std.f64.minimum(r, s))
-            high = std.f64.maximum(std.f64.maximum(p, q), std.f64.maximum(r, s))
+            let p0 = lo[a] * near
+            let q0 = lo[a] * far
+            let r0 = hi[a] * near
+            let s0 = hi[a] * far
+            if p0 != p0 || q0 != q0 || r0 != r0 || s0 != s0 {
+                low = -FAR
+                high = FAR
+            } else {
+                let p = bounded(p0, -FAR)
+                let q = bounded(q0, -FAR)
+                let r = bounded(r0, -FAR)
+                let s = bounded(s0, -FAR)
+                low = std.f64.minimum(std.f64.minimum(p, q), std.f64.minimum(r, s))
+                high = std.f64.maximum(std.f64.maximum(p, q), std.f64.maximum(r, s))
+            }
         } else if node.op == Cop.Fract {
             low = 0.0
             high = 1.0
         } else if node.op == Cop.Math && (node.aux == MATH_SIN || node.aux == MATH_COS) {
             low = -1.0
             high = 1.0
+        } else if node.op == Cop.Math && node.aux == MATH_ABS {
+            let al = std.f64.abs(lo[a])
+            let ah = std.f64.abs(hi[a])
+            low = if lo[a] <= 0.0 && hi[a] >= 0.0 { 0.0 } else { std.f64.minimum(al, ah) }
+            high = std.f64.maximum(al, ah)
+        } else if node.op == Cop.Math && node.aux == MATH_EXP {
+            low = std.f64.exp(lo[a])
+            high = std.f64.exp(hi[a])
+        } else if node.op == Cop.Math && node.aux == MATH_SQRT && lo[a] >= 0.0 {
+            low = std.f64.sqrt(lo[a])
+            high = std.f64.sqrt(hi[a])
+        } else if node.op == Cop.Math && node.aux == MATH_MIN {
+            low = std.f64.minimum(lo[a], lo[b])
+            high = std.f64.minimum(hi[a], hi[b])
+        } else if node.op == Cop.Math && node.aux == MATH_MAX {
+            low = std.f64.maximum(lo[a], lo[b])
+            high = std.f64.maximum(hi[a], hi[b])
         } else if node.op == Cop.Select {
             low = std.f64.minimum(lo[b], lo[c])
             high = std.f64.maximum(hi[b], hi[c])
@@ -376,7 +410,12 @@ priv fn batch_kind(g: Graph, comps: Components, c: u64, finals: Vec<u64>, delays
     let node = g.nodes[first]
     if size == 1 {
         if node.op == Cop.Prev { return if finals[node.aux] != first { 1 } else { 0 } }
-        if node.op == Cop.Model && node.pred == NONE && delays[node.aux2].max_samples >= 5 && (node.aux == MODEL_COUPLED_BODY || node.aux == MODEL_LADDER) { return 1 }
+        if node.op == Cop.Model && node.pred == NONE {
+            if (node.aux == MODEL_COUPLED_BODY || node.aux == MODEL_LADDER) && delays[node.aux2].max_samples >= 5 { return 1 }
+            if (node.aux == MODEL_SVF || node.aux == MODEL_WAVEGUIDE) && delays[node.aux2].max_samples >= 4 { return 1 }
+            if node.aux == MODEL_RESONATE && delays[node.aux2].max_samples >= 3 { return 1 }
+        }
+        if node.pred == NONE && (node.op == Cop.Noise || node.op == Cop.White || node.op == Cop.Pink) { return 1 }
         return if is_effectful(node.op) { 2 } else { 0 }
     }
     if size <= 4 {
@@ -620,6 +659,30 @@ priv fn plan_program(functions: Vec<FunctionIr>, entry: u64, mode: Mode, state_c
             }
         }
     }
+    let ext_used: Vec<bool> = Vec.filled<bool>(n, false)
+    ext_used[done.left] = true
+    ext_used[done.right] = true
+    for i in 0..state_count {
+        if finals[i] != initial[i] { ext_used[finals[i]] = true }
+    }
+    let frame_mask: u64 = 0u64
+    for i in 0..n {
+        if !live[i] { continue }
+        let node = g.nodes[i]
+        if node.op == Cop.Voice {
+            let fi = frame_index(node.aux)
+            if fi != NONE { frame_mask |= (1u64 << fi) }
+        } else if node.op == Cop.Adsr || node.op == Cop.ExpAdsr {
+            frame_mask |= (1u64 << F_AGE) | (1u64 << F_DUR)
+            ext_used[g.args[node.first + 3]] = true
+            if node.pred != NONE { ext_used[node.pred] = true }
+        }
+        value_deps(g, i, finals, mut deps)
+        let my_comp = comps.of[i]
+        for d in deps {
+            if comps.of[d] != my_comp { ext_used[d] = true }
+        }
+    }
     let insts: Vec<Inst> = []
     let steps: Vec<Step> = []
     let args: Vec<u64> = []
@@ -641,9 +704,11 @@ priv fn plan_program(functions: Vec<FunctionIr>, entry: u64, mode: Mode, state_c
             for id in members { if g.nodes[id].op == Cop.Prev { ordered.push(id) } }
             for id in members { if g.nodes[id].op != Cop.Prev { ordered.push(id) } }
             let first = insts.len()
+            let ord_ids: Vec<u64> = []
             for id in ordered {
                 let node = g.nodes[id]
                 if node.op == Cop.Const { continue }
+                ord_ids.push(id)
                 let at = args.len()
                 for i in 0..node.count { args.push(offset[g.args[node.first + i]]) }
                 let a: u64 = if node.count > 0 { args[at] } else { 0 }
@@ -669,18 +734,33 @@ priv fn plan_program(functions: Vec<FunctionIr>, entry: u64, mode: Mode, state_c
             }
             let count = insts.len() - first
             if count == 0 { continue }
-            let step = Step { kind: STEP_PURE, first: first, count: count, x: 0, k: 0 }
+            let step = Step { kind: STEP_PURE, first: first, count: count, x: 0, k: 0, keep: 0xffffffffffffffffu64 }
             if clustered[c] {
-                step = shape_of(insts, first, count, mut svfs)
+                step = shape_of(insts, first, count, ord_ids, ext_used, mut svfs)
                 let head = insts[first]
                 if count == 1 {
-                    if head.op == Cop.Model && head.pred == NONE && delays[head.aux2].max_samples >= 5 {
-                        if head.aux == MODEL_COUPLED_BODY { step = Step { kind: STEP_BODY, first: first, count: 1, x: 0, k: 0 } }
-                        if head.aux == MODEL_LADDER { step = Step { kind: STEP_LADDER, first: first, count: 1, x: 0, k: 0 } }
+                    if head.op == Cop.Model && head.pred == NONE {
+                        if delays[head.aux2].max_samples >= 5 {
+                            if head.aux == MODEL_COUPLED_BODY { step = Step { kind: STEP_BODY, first: first, count: 1, x: 0, k: 0, keep: 0xffffffffffffffffu64 } }
+                            if head.aux == MODEL_LADDER { step = Step { kind: STEP_LADDER, first: first, count: 1, x: 0, k: 0, keep: 0xffffffffffffffffu64 } }
+                        }
+                        if delays[head.aux2].max_samples >= 4 {
+                            if head.aux == MODEL_SVF { step = Step { kind: STEP_MODEL_SVF, first: first, count: 1, x: 0, k: 0, keep: 0xffffffffffffffffu64 } }
+                            if head.aux == MODEL_WAVEGUIDE { step = Step { kind: STEP_WAVEGUIDE, first: first, count: 1, x: 0, k: 0, keep: 0xffffffffffffffffu64 } }
+                        }
+                        if delays[head.aux2].max_samples >= 3 && head.aux == MODEL_RESONATE {
+                            step = Step { kind: STEP_RESONATE, first: first, count: 1, x: 0, k: 0, keep: 0xffffffffffffffffu64 }
+                        }
                     }
-                    if head.op == Cop.Tap { step = Step { kind: STEP_TAP, first: first, count: 1, x: 0, k: 0 } }
-                    if head.op == Cop.Put { step = Step { kind: STEP_PUT, first: first, count: 1, x: 0, k: 0 } }
-                    if head.op == Cop.Index { step = Step { kind: STEP_INDEX, first: first, count: 1, x: 0, k: 0 } }
+                    if head.pred == NONE && (head.op == Cop.Noise || head.op == Cop.White) {
+                        step = Step { kind: STEP_NOISE, first: first, count: 1, x: 0, k: 0, keep: 0xffffffffffffffffu64 }
+                    }
+                    if head.pred == NONE && head.op == Cop.Pink {
+                        step = Step { kind: STEP_PINK, first: first, count: 1, x: 0, k: 0, keep: 0xffffffffffffffffu64 }
+                    }
+                    if head.op == Cop.Tap { step = Step { kind: STEP_TAP, first: first, count: 1, x: 0, k: 0, keep: 0xffffffffffffffffu64 } }
+                    if head.op == Cop.Put { step = Step { kind: STEP_PUT, first: first, count: 1, x: 0, k: 0, keep: 0xffffffffffffffffu64 } }
+                    if head.op == Cop.Index { step = Step { kind: STEP_INDEX, first: first, count: 1, x: 0, k: 0, keep: 0xffffffffffffffffu64 } }
                 }
             }
             steps.push(step)
@@ -703,7 +783,7 @@ priv fn plan_program(functions: Vec<FunctionIr>, entry: u64, mode: Mode, state_c
     for i in 0..state_count {
         if finals[i] != initial[i] { writes.push(Pair { a: i, b: offset[finals[i]] }) }
     }
-    Plan { ready: true, insts: insts, steps: steps, args: args, consts: consts, release: release, writes: writes, svfs: svfs, taps: taps, lines: lines, section: section, prelude: prelude, slots: slots, left: offset[done.left], right: offset[done.right] }
+    Plan { ready: true, insts: insts, steps: steps, args: args, consts: consts, release: release, writes: writes, svfs: svfs, taps: taps, lines: lines, section: section, prelude: prelude, slots: slots, left: offset[done.left], right: offset[done.right], frame_mask: frame_mask }
 }
 
 priv fn other_operand(i: Inst, known: u64) -> u64 {
@@ -743,7 +823,11 @@ priv fn cascade_of(insts: Vec<Inst>, first: u64, count: u64) -> bool {
     p.a == held
 }
 
-priv fn svf_of(insts: Vec<Inst>, first: u64, count: u64, pl: Inst, pb: Inst) -> Option<Svf> {
+priv fn keep_bit(first: u64, at: u64, ord_ids: Vec<u64>, ext_used: Vec<bool>, bit: u64) -> u64 {
+    if ext_used[ord_ids[at - first]] { 1u64 << bit } else { 0u64 }
+}
+
+priv fn svf_of(insts: Vec<Inst>, first: u64, count: u64, pl: Inst, pb: Inst, at_pl: u64, at_pb: u64, ord_ids: Vec<u64>, ext_used: Vec<bool>) -> Option<Svf> {
     let at_l = slot_in(insts, first, count, pl.a)
     let at_b = slot_in(insts, first, count, pb.a)
     if at_l == NONE || at_b == NONE { return .None }
@@ -783,24 +867,43 @@ priv fn svf_of(insts: Vec<Inst>, first: u64, count: u64, pl: Inst, pb: Inst) -> 
         damp = other_operand(pull, pb.d)
     }
     if damp == NONE || !outside(insts, first, count, damp) { return .None }
-    .Some(Svf { pl: pl.aux, pb: pb.aux, held_low: pl.d, held_band: pb.d, source: t.a, damp: damp, divide: divide, low_first: low_first, pull: pull.d, t: t.d, hp: hp.d, m1: m1.d, band: band.d, m2: m2.d, low: low.d, gain: gain })
+    let keep = keep_bit(first, at_pl, ord_ids, ext_used, 0)
+        | keep_bit(first, at_pb, ord_ids, ext_used, 1)
+        | keep_bit(first, at_d, ord_ids, ext_used, 2)
+        | keep_bit(first, at_t, ord_ids, ext_used, 3)
+        | keep_bit(first, at_hp, ord_ids, ext_used, 4)
+        | keep_bit(first, at_m1, ord_ids, ext_used, 5)
+        | keep_bit(first, at_b, ord_ids, ext_used, 6)
+        | keep_bit(first, at_m2, ord_ids, ext_used, 7)
+        | keep_bit(first, at_l, ord_ids, ext_used, 8)
+    .Some(Svf { pl: pl.aux, pb: pb.aux, held_low: pl.d, held_band: pb.d, source: t.a, damp: damp, divide: divide, low_first: low_first, pull: pull.d, t: t.d, hp: hp.d, m1: m1.d, band: band.d, m2: m2.d, low: low.d, gain: gain, keep: keep })
 }
 
-priv fn shape_of(insts: Vec<Inst>, first: u64, count: u64, mut svfs: Vec<Svf>) -> Step {
-    let generic = Step { kind: STEP_CLUSTER, first: first, count: count, x: 0, k: 0 }
+priv fn step_keep_mask(ord_ids: Vec<u64>, ext_used: Vec<bool>) -> u64 {
+    if ord_ids.len() >= 64u64 { return 0xffffffffffffffffu64 }
+    let mask: u64 = 0u64
+    for i in 0..ord_ids.len() {
+        if ext_used[ord_ids[i]] { mask |= (1u64 << i) }
+    }
+    mask
+}
+
+priv fn shape_of(insts: Vec<Inst>, first: u64, count: u64, ord_ids: Vec<u64>, ext_used: Vec<bool>, mut svfs: Vec<Svf>) -> Step {
+    let generic = Step { kind: STEP_CLUSTER, first: first, count: count, x: 0, k: 0, keep: 0xffffffffffffffffu64 }
     let p = insts[first]
     if p.op != Cop.Prev || p.a == NONE { return generic }
-    if count == 1 { return Step { kind: STEP_SHIFT, first: first, count: count, x: 0, k: 0 } }
+    if count == 1 { return Step { kind: STEP_SHIFT, first: first, count: count, x: 0, k: 0, keep: 0xffffffffffffffffu64 } }
+    let keep = step_keep_mask(ord_ids, ext_used)
     let second = insts[first + 1]
     if count == 2 && second.op == Cop.Add && p.a == second.d {
         let x = other_operand(second, p.d)
-        if x != NONE && outside(insts, first, count, x) { return Step { kind: STEP_ACCUM, first: first, count: count, x: x, k: 0 } }
+        if x != NONE && outside(insts, first, count, x) { return Step { kind: STEP_ACCUM, first: first, count: count, x: x, k: 0, keep: keep } }
     }
     if count == 3 && second.op == Cop.Add {
         let f = insts[first + 2]
         let x = other_operand(second, p.d)
         if f.op == Cop.Fract && f.a == second.d && p.a == f.d && x != NONE && outside(insts, first, count, x) {
-            return Step { kind: STEP_PHASE, first: first, count: count, x: x, k: 0 }
+            return Step { kind: STEP_PHASE, first: first, count: count, x: x, k: 0, keep: keep }
         }
     }
     if count == 3 && second.op == Cop.Mul {
@@ -809,19 +912,19 @@ priv fn shape_of(insts: Vec<Inst>, first: u64, count: u64, mut svfs: Vec<Svf>) -
         if sum.op == Cop.Add && k != NONE && p.a == sum.d {
             let x = other_operand(sum, second.d)
             if x != NONE && outside(insts, first, count, x) && outside(insts, first, count, k) {
-                return Step { kind: STEP_LEAKY, first: first, count: count, x: x, k: k }
+                return Step { kind: STEP_LEAKY, first: first, count: count, x: x, k: k, keep: keep }
             }
         }
     }
-    if cascade_of(insts, first, count) { return Step { kind: STEP_ONEPOLE, first: first, count: count, x: 0, k: 0 } }
+    if cascade_of(insts, first, count) { return Step { kind: STEP_ONEPOLE, first: first, count: count, x: 0, k: 0, keep: keep } }
     if count == 9 && second.op == Cop.Prev && second.a != NONE {
-        let found = svf_of(insts, first, count, p, second)
+        let found = svf_of(insts, first, count, p, second, first, first + 1, ord_ids, ext_used)
         if found.is_none() {
-            found = svf_of(insts, first, count, second, p)
+            found = svf_of(insts, first, count, second, p, first + 1, first, ord_ids, ext_used)
         }
         if found is .Some(f) {
             svfs.push(f)
-            return Step { kind: STEP_SVF, first: first, count: count, x: svfs.len() - 1, k: 0 }
+            return Step { kind: STEP_SVF, first: first, count: count, x: svfs.len() - 1, k: 0, keep: 0xffffffffffffffffu64 }
         }
     }
     generic

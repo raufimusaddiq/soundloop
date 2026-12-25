@@ -4,6 +4,13 @@ pub const CONTROL_FRAMES: u64 = 128
 
 priv const MAX_TICK: u64 = timing.MAX_TICK
 priv const MAX_SAFE: u64 = timing.MAX_SAFE_INTEGER
+priv const EXP4_M1: f64 = 53.598150033144236
+priv const LN16: f64 = 2.772588722239781
+priv const FLAG_NORM: u8 = 1u8
+priv const FLAG_CTRL: u8 = 2u8
+priv const FLAG_BEND: u8 = 4u8
+priv const FLAG_GAIN: u8 = 8u8
+priv const FLAG_PAN: u8 = 16u8
 
 priv enum Fail {
     Msg { text: str },
@@ -79,6 +86,12 @@ pub struct CompiledLane {
 pub struct EventSchedule {
     pub lanes: Vec<CompiledLane>
     pub rate: u64
+    priv lane_curve: Vec<u8>
+    priv lane_flags: Vec<u8>
+    priv lane_is_device: Vec<bool>
+    priv device_lanes: Map<str, Vec<u64>>
+    priv target_lanes: Map<str, Vec<u64>>
+    priv inst_lanes: Map<str, Vec<u64>>
     priv cursors: Vec<u64>
     priv cc_last: Vec<Option<f64>>
     priv cc_end: Vec<u64>
@@ -195,7 +208,7 @@ priv fn json_ramp(r: CompiledRamp) -> std.json.Value {
 
 priv fn is_ramp_value(v: std.json.Value) -> bool {
     if !(v is .Object { .. }) { return false }
-    field(v, "from").is_some() || field(v, "to").is_some() || field(v, "ticks").is_some()
+    v.get_view("from").is_some() || v.get_view("to").is_some() || v.get_view("ticks").is_some()
 }
 
 priv fn parse_raw_ramp(v: std.json.Value, label: str, lo: f64, hi: f64) -> Result<RawRamp, Fail> {
@@ -234,9 +247,10 @@ priv fn compile_ramp(t: timing.Timing, note_at: u64, raw: RawRamp, label: str, r
 }
 
 priv fn utf16_len(s: str) -> u64 {
+    let bytes: [u8] = s
     let n: u64 = 0
-    for i in 0..s.len() {
-        let b = s.byte(i)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
         if (b & 192u8) != 128u8 {
             n += 1
             if b >= 240u8 { n += 1 }
@@ -465,7 +479,7 @@ priv fn NoteSchedule.query_fail(mut s: NoteSchedule, from: u64, until: u64) -> R
         }
         mut_i += 1
     }
-    s.cursor = lower_bound_notes(notes, until)
+    s.cursor = mut_i
     s.last_until = until
     s.has_window = true
     .Ok(out)
@@ -496,24 +510,29 @@ pub fn notes(t: timing.Timing, expanded_track: std.json.Value, rate: u64, from: 
 }
 
 priv fn curve_frames(points: Vec<GesturePoint>, shift: u64, from: u64, until: u64) -> Vec<u64> {
-    let frames: Vec<u64> = []
+    let out: Vec<u64> = []
     let base = (from / CONTROL_FRAMES) * CONTROL_FRAMES
     let mut_f = if base < from { base + CONTROL_FRAMES } else { base }
-    while mut_f < until {
-        frames.push(mut_f)
-        mut_f += CONTROL_FRAMES
+    let n = points.len()
+    let pi: u64 = loop (lo: u64 = 0, hi: u64 = n) {
+        if lo >= hi { break lo }
+        let mid = lo + (hi - lo) / 2
+        if points[mid].frame + shift < from { continue(mid + 1, hi) } else { continue(lo, mid) }
     }
-    for i in 0..points.len() {
-        let pf = points[i].frame + shift
-        if pf >= from && pf < until {
-            frames.push(pf)
+    while mut_f < until || (pi < n && points[pi].frame + shift < until) {
+        let has_p = pi < n && points[pi].frame + shift < until
+        let next_f: u64 = if mut_f < until && (!has_p || mut_f <= points[pi].frame + shift) {
+            let v = mut_f
+            mut_f += CONTROL_FRAMES
+            if has_p && points[pi].frame + shift == v { pi += 1 }
+            v
+        } else {
+            let v = points[pi].frame + shift
+            pi += 1
+            v
         }
-    }
-    frames.sort()
-    let out: Vec<u64> = []
-    for i in 0..frames.len() {
-        if i == 0 || frames[i] != frames[i - 1] {
-            out.push(frames[i])
+        if out.is_empty() || out[out.len() - 1] != next_f {
+            out.push(next_f)
         }
     }
     out
@@ -531,6 +550,7 @@ priv fn first_gesture(index: Vec<GestureIndex>, frame: u64) -> u64 {
 
 priv fn query_controls_fail(s: NoteSchedule, shift: u64, from: u64, until: u64) -> Result<Vec<signal.NoteControl>, Fail> {
     validate_window(from, until)?
+    if s.gestures.is_empty() { return .Ok([]) }
     let out: Vec<signal.NoteControl> = []
     for index in first_gesture(s.gestures, if from > shift { from - shift } else { 0u64 })..s.gestures.len() {
         let ni = s.gestures[index].note
@@ -572,11 +592,13 @@ priv fn query_controls_fail(s: NoteSchedule, shift: u64, from: u64, until: u64) 
             }
         }
     }
-    out.sort_by({ (a: signal.NoteControl, b: signal.NoteControl) -> std.Ordering =>
-        if a.offset < b.offset { .Less }
-        else if a.offset > b.offset { .Greater }
-        else { .Equal }
-    })
+    if out.len() > 1 {
+        out.sort_by({ (a: signal.NoteControl, b: signal.NoteControl) -> std.Ordering =>
+            if a.offset < b.offset { .Less }
+            else if a.offset > b.offset { .Greater }
+            else { .Equal }
+        })
+    }
     .Ok(out)
 }
 
@@ -776,64 +798,138 @@ priv fn parse_lane(t: timing.Timing, row: std.json.Value, index: u64, rate: u64)
     })
 }
 
+priv fn push_lane_idx(mut map: Map<str, Vec<u64>>, key: str, idx: u64) {
+    let list: Vec<u64> = match map.lookup(key) {
+        .Some(v) => v,
+        .None => Vec.new<u64>(),
+    }
+    list.push(idx)
+    map.insert(key.clone(), list)
+}
+
+priv fn curve_tag_of(curve: str) -> u8 {
+    if curve == "step" || curve == "hold" { 1u8 }
+    else if curve == "scurve" { 2u8 }
+    else if curve == "exp" { 3u8 }
+    else if curve == "log" { 4u8 }
+    else { 0u8 }
+}
+
+priv fn build_event_schedule(move lanes: Vec<CompiledLane>, rate: u64) -> EventSchedule {
+    let count = lanes.len()
+    let lane_curve: Vec<u8> = Vec.with_capacity<u8>(count)
+    let lane_flags: Vec<u8> = Vec.with_capacity<u8>(count)
+    let lane_is_device: Vec<bool> = Vec.with_capacity<bool>(count)
+    let device_lanes: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    let target_lanes: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    let inst_lanes: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    let cursors: Vec<u64> = Vec.filled(count, 0u64)
+    let cc_last: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(count)
+    let cc_end: Vec<u64> = Vec.filled(count, 0u64)
+    let cc_has_end: Vec<bool> = Vec.filled(count, false)
+    for i in 0..count {
+        let is_dev = lanes[i].target_kind == "device"
+        let is_ctrl = lanes[i].target_kind == "track" && is_track_control(lanes[i].parameter)
+        let flags: u8 = 0u8
+        if lanes[i].unit == "normalized" { flags = flags | FLAG_NORM }
+        if is_ctrl { flags = flags | FLAG_CTRL }
+        if lanes[i].parameter == "pitchBend" { flags = flags | FLAG_BEND }
+        else if lanes[i].parameter == "gainDb" { flags = flags | FLAG_GAIN }
+        else if lanes[i].parameter == "pan" { flags = flags | FLAG_PAN }
+        lane_curve.push(curve_tag_of(lanes[i].curve))
+        lane_flags.push(flags)
+        lane_is_device.push(is_dev)
+        cc_last.push(.None)
+        if is_dev {
+            push_lane_idx(mut device_lanes, lanes[i].device, i)
+        } else {
+            push_lane_idx(mut target_lanes, lanes[i].target_id, i)
+            if is_ctrl {
+                push_lane_idx(mut inst_lanes, lanes[i].target_id, i)
+            }
+        }
+    }
+    EventSchedule {
+        lanes,
+        rate,
+        lane_curve,
+        lane_flags,
+        lane_is_device,
+        device_lanes,
+        target_lanes,
+        inst_lanes,
+        cursors,
+        cc_last,
+        cc_end,
+        cc_has_end,
+    }
+}
+
+pub fn EventSchedule.for_node(es: EventSchedule, node_id: str, slot_ids: [str]) -> EventSchedule {
+    let keep: Vec<bool> = Vec.filled(es.lanes.len(), false)
+    let picked: Vec<CompiledLane> = Vec.new<CompiledLane>()
+    match es.target_lanes.get_view(node_id) {
+        .Some(list) => for i in 0..list.len() { keep[list[i]] = true },
+        .None => {},
+    }
+    match es.inst_lanes.get_view(node_id) {
+        .Some(list) => for i in 0..list.len() { keep[list[i]] = true },
+        .None => {},
+    }
+    for si in 0..slot_ids.len() {
+        match es.device_lanes.get_view(slot_ids[si]) {
+            .Some(list) => for i in 0..list.len() { keep[list[i]] = true },
+            .None => {},
+        }
+    }
+    for i in 0..es.lanes.len() {
+        if keep[i] {
+            picked.push(es.lanes[i].clone())
+        }
+    }
+    build_event_schedule(move picked, es.rate)
+}
+
 priv fn compile_events_fail(t: timing.Timing, score: std.json.Value, rate: u64) -> Result<EventSchedule, Fail> {
     validate_rate(rate)?
     if !(score is .Object { .. }) {
         return .Err(Fail.Msg { text: "Expected score object" })
     }
-    let rows: Vec<std.json.Value> = match field(score, "automation") {
-        .None => [],
+    let lanes: Vec<CompiledLane> = []
+    match score.get_view("automation") {
+        .None => {},
         .Some(v) => match v {
-            .Null => [],
+            .Null => {},
             .List { items } => {
-                let out: Vec<std.json.Value> = []
                 for i in 0..items.len() {
-                    out.push(items.get(i).clone())
+                    lanes.push(parse_lane(t, items[i], i, rate)?)
                 }
-                out
             }
             _ => return .Err(Fail.Msg { text: "Expected automation array" }),
         },
     }
-    let lanes: Vec<CompiledLane> = []
-    for i in 0..rows.len() {
-        let row = rows[i].clone()
-        lanes.push(parse_lane(t, row, i, rate)?)
-    }
-    let cursors: Vec<u64> = []
-    let cc_last: Vec<Option<f64>> = []
-    let cc_end: Vec<u64> = []
-    let cc_has_end: Vec<bool> = []
-    for _ in 0..lanes.len() {
-        cursors.push(0)
-        cc_last.push(.None)
-        cc_end.push(0)
-        cc_has_end.push(false)
-    }
-    .Ok(EventSchedule { lanes, rate, cursors, cc_last, cc_end, cc_has_end })
+    .Ok(build_event_schedule(move lanes, rate))
 }
 
-priv fn curve_u(curve: str, t: f64) -> f64 {
-    if curve == "scurve" {
+priv fn curve_u_tag(tag: u8, t: f64) -> f64 {
+    if tag == 2u8 {
         t * t * (3.0 - 2.0 * t)
-    } else if curve == "exp" {
-        (std.f64.exp(4.0 * t) - 1.0) / (std.f64.exp(4.0) - 1.0)
-    } else if curve == "log" {
-        std.f64.log1p(15.0 * t) / std.f64.ln(16.0)
+    } else if tag == 3u8 {
+        (std.f64.exp(4.0 * t) - 1.0) / EXP4_M1
+    } else if tag == 4u8 {
+        std.f64.log1p(15.0 * t) / LN16
     } else {
         t
     }
 }
 
-priv fn eval_lane(lane: CompiledLane, frame: u64, cur: u64) -> (Option<f64>, u64) {
-    let pts = lane.points
+priv fn eval_lane_tag(pts: [LanePoint], curve_tag: u8, frame: u64, cur: u64) -> (Option<f64>, u64) {
     let n = pts.len()
     if n == 0 { return (.None, 0) }
     let first = pts[0].frame
     if frame < first { return (.None, 0) }
     let last_idx = n - 1
-    let last_frame = pts[last_idx].frame
-    if frame >= last_frame { return (.Some(pts[last_idx].value), last_idx) }
+    if frame >= pts[last_idx].frame { return (.Some(pts[last_idx].value), last_idx) }
     let valid_cur = cur < last_idx && frame >= pts[cur].frame && frame < pts[cur + 1].frame
     let k: u64 = if valid_cur {
         cur
@@ -851,15 +947,18 @@ priv fn eval_lane(lane: CompiledLane, frame: u64, cur: u64) -> (Option<f64>, u64
         }
     }
     let a = pts[k]
-    if lane.curve == "step" || lane.curve == "hold" {
+    if curve_tag == 1u8 {
         return (.Some(a.value), k)
     }
     let b = pts[k + 1]
     if b.frame <= a.frame {
         return (.Some(b.value), k)
     }
+    if a.value == b.value {
+        return (.Some(a.value), k)
+    }
     let t = (frame - a.frame).to_f64() / (b.frame - a.frame).to_f64()
-    let u = curve_u(lane.curve, t)
+    let u = curve_u_tag(curve_tag, t)
     (.Some(a.value + (b.value - a.value) * u), k)
 }
 
@@ -867,11 +966,11 @@ priv fn js_round(x: f64) -> f64 {
     std.f64.floor(x + 0.5)
 }
 
-priv fn map_control_value(lane: CompiledLane, raw: f64) -> f64 {
-    let is_bend = lane.parameter == "pitchBend"
-    let lo = control_min(lane.parameter)
-    let hi = control_max(lane.parameter)
-    let mapped = if lane.unit == "normalized" { lo + raw * (hi - lo) } else { raw }
+priv fn map_control_value(flags: u8, raw: f64) -> f64 {
+    let is_bend = (flags & FLAG_BEND) != 0u8
+    let lo = if is_bend { -12.0 } else { 0.0 }
+    let hi = if is_bend { 12.0 } else { 127.0 }
+    let mapped = if (flags & FLAG_NORM) != 0u8 { lo + raw * (hi - lo) } else { raw }
     if is_bend {
         js_round(mapped * 1000.0) / 1000.0
     } else {
@@ -879,58 +978,44 @@ priv fn map_control_value(lane: CompiledLane, raw: f64) -> f64 {
     }
 }
 
-priv fn map_linear_value(lane: CompiledLane, raw: f64) -> f64 {
-    if lane.unit != "normalized" { return raw }
-    if lane.target_kind == "device" { return raw }
-    if lane.parameter == "gainDb" {
+priv fn map_linear_value(flags: u8, is_dev: bool, raw: f64) -> f64 {
+    if (flags & FLAG_NORM) == 0u8 || is_dev { return raw }
+    if (flags & FLAG_GAIN) != 0u8 {
         return -96.0 + raw * 120.0
     }
-    if lane.parameter == "pan" {
+    if (flags & FLAG_PAN) != 0u8 {
         return -1.0 + raw * 2.0
     }
     raw
 }
 
 priv fn control_frames(points: Vec<LanePoint>, shift: u64, from: u64, until: u64) -> Vec<u64> {
-    let frames: Vec<u64> = []
+    let out: Vec<u64> = []
     let base = (from / CONTROL_FRAMES) * CONTROL_FRAMES
     let mut_f = if base < from { base + CONTROL_FRAMES } else { base }
-    while mut_f < until {
-        frames.push(mut_f)
-        mut_f += CONTROL_FRAMES
+    let n = points.len()
+    let pi: u64 = loop (lo: u64 = 0, hi: u64 = n) {
+        if lo >= hi { break lo }
+        let mid = lo + (hi - lo) / 2
+        if points[mid].frame + shift < from { continue(mid + 1, hi) } else { continue(lo, mid) }
     }
-    for i in 0..points.len() {
-        let pf = points[i].frame + shift
-        if pf >= from && pf < until {
-            frames.push(pf)
+    while mut_f < until || (pi < n && points[pi].frame + shift < until) {
+        let has_p = pi < n && points[pi].frame + shift < until
+        let next_f: u64 = if mut_f < until && (!has_p || mut_f <= points[pi].frame + shift) {
+            let v = mut_f
+            mut_f += CONTROL_FRAMES
+            if has_p && points[pi].frame + shift == v { pi += 1 }
+            v
+        } else {
+            let v = points[pi].frame + shift
+            pi += 1
+            v
         }
-    }
-    frames.sort()
-    let out: Vec<u64> = []
-    for i in 0..frames.len() {
-        if i == 0 || frames[i] != frames[i - 1] {
-            out.push(frames[i])
+        if out.is_empty() || out[out.len() - 1] != next_f {
+            out.push(next_f)
         }
     }
     out
-}
-
-priv fn lane_matches(lane: CompiledLane, target_id: str) -> bool {
-    if lane.target_kind == "device" {
-        lane.device == target_id
-    } else {
-        lane.target_id == target_id
-    }
-}
-
-priv fn lane_in_scope(lane: CompiledLane, target_id: str, mode: str) -> bool {
-    if mode == "instrument" {
-        return is_control_lane(lane) && lane.target_id == target_id
-    }
-    if mode == "device" {
-        return lane.target_kind == "device" && lane.device == target_id
-    }
-    lane_matches(lane, target_id)
 }
 
 priv fn EventSchedule.query_fail(mut s: EventSchedule, target_id: str, shift: u64, from: u64, until: u64, mode: str) -> Result<Vec<signal.Automation>, Fail> {
@@ -938,29 +1023,54 @@ priv fn EventSchedule.query_fail(mut s: EventSchedule, target_id: str, shift: u6
     if target_id.is_empty() {
         return .Err(Fail.Msg { text: "target_id must not be empty" })
     }
-    let lanes = s.lanes
-    for i in 0..lanes.len() {
-        let lane = lanes[i]
-        if lane_in_scope(lane, target_id, mode) && lane.target_kind == "device" && lane.unit == "normalized" {
-            return .Err(Fail.Msg { text: "automation ${lane.index}: normalized device lanes require parameter metadata" })
+    let candidates: Vec<u64> = []
+    if mode == "instrument" {
+        match s.inst_lanes.get_view(target_id) {
+            .Some(list) => for k in 0..list.len() { candidates.push(list[k]) },
+            .None => return .Ok([]),
+        }
+    } else if mode == "device" {
+        match s.device_lanes.get_view(target_id) {
+            .Some(list) => for k in 0..list.len() { candidates.push(list[k]) },
+            .None => return .Ok([]),
+        }
+    } else {
+        match s.target_lanes.get_view(target_id) {
+            .Some(list) => for k in 0..list.len() { candidates.push(list[k]) },
+            .None => {},
+        }
+        match s.device_lanes.get_view(target_id) {
+            .Some(list) => for k in 0..list.len() { candidates.push(list[k]) },
+            .None => {},
+        }
+        if candidates.is_empty() { return .Ok([]) }
+    }
+    for ci in 0..candidates.len() {
+        let i = candidates[ci]
+        if s.lane_is_device[i] && (s.lane_flags[i] & FLAG_NORM) != 0u8 {
+            return .Err(Fail.Msg { text: "automation ${s.lanes[i].index}: normalized device lanes require parameter metadata" })
         }
     }
     let rows: Vec<Row> = []
-    for i in 0..lanes.len() {
-        let lane = lanes[i]
-        if !lane_in_scope(lane, target_id, mode) { continue }
-        if is_control_lane(lane) {
+    for ci in 0..candidates.len() {
+        let i = candidates[ci]
+        let curve_tag = s.lane_curve[i]
+        let flags = s.lane_flags[i]
+        let is_dev = s.lane_is_device[i]
+        let pts = s.lanes[i].points.view_of()
+        let p_len = pts.len()
+        if (flags & FLAG_CTRL) != 0u8 {
             let keep = s.cc_has_end[i] && from >= s.cc_end[i]
             let mut_last: Option<f64> = if keep { s.cc_last[i] } else { .None }
-            let frames = control_frames(lane.points, shift, from, until)
+            let frames = control_frames(s.lanes[i].points, shift, from, until)
             for fi in 0..frames.len() {
                 let f = frames[fi]
                 if f < shift { continue }
-                let res = eval_lane(lane, f - shift, s.cursors[i])
+                let res = eval_lane_tag(pts, curve_tag, f - shift, s.cursors[i])
                 let raw_opt = res.0
                 s.cursors[i] = res.1
                 if raw_opt is .Some(raw) {
-                    let q = map_control_value(lane, raw)
+                    let q = map_control_value(flags, raw)
                     let emit = if mut_last is .Some(last) { last != q } else { true }
                     if emit {
                         rows.push(Row { offset: f - from, lane: i, value: q })
@@ -972,14 +1082,30 @@ priv fn EventSchedule.query_fail(mut s: EventSchedule, target_id: str, shift: u6
             s.cc_end[i] = until
             s.cc_has_end[i] = true
         } else {
+            if p_len == 0 { continue }
             let mut_prev: Option<f64> = .None
             let mut_f = from
+            let cur = s.cursors[i]
             while mut_f < until {
-                let res = eval_lane(lane, mut_f, s.cursors[i])
-                let raw_opt = res.0
-                s.cursors[i] = res.1
-                if raw_opt is .Some(raw) {
-                    let mapped = map_linear_value(lane, raw)
+                if mut_f < pts[0].frame {
+                    mut_prev = .None
+                    mut_f = pts[0].frame
+                    cur = 0
+                    continue
+                }
+                if mut_f >= pts[p_len - 1].frame {
+                    let mapped = map_linear_value(flags, is_dev, pts[p_len - 1].value)
+                    let changed = if mut_prev is .Some(prev) { prev != mapped } else { true }
+                    if changed {
+                        rows.push(Row { offset: mut_f - from, lane: i, value: mapped })
+                    }
+                    cur = p_len - 1
+                    break
+                }
+                let res = eval_lane_tag(pts, curve_tag, mut_f, cur)
+                cur = res.1
+                if res.0 is .Some(raw) {
+                    let mapped = map_linear_value(flags, is_dev, raw)
                     let changed = if mut_prev is .Some(prev) { prev != mapped } else { true }
                     if changed {
                         rows.push(Row { offset: mut_f - from, lane: i, value: mapped })
@@ -988,25 +1114,33 @@ priv fn EventSchedule.query_fail(mut s: EventSchedule, target_id: str, shift: u6
                 } else {
                     mut_prev = .None
                 }
-                mut_f += 1
+                if curve_tag == 1u8 || pts[cur].value == pts[cur + 1].value {
+                    let next_f = pts[cur + 1].frame
+                    mut_f = if next_f > mut_f { next_f } else { mut_f + 1 }
+                } else {
+                    mut_f += 1
+                }
             }
+            s.cursors[i] = cur
         }
     }
-    rows.sort_by({ (a: Row, b: Row) -> std.Ordering =>
-        if a.offset < b.offset { .Less }
-        else if a.offset > b.offset { .Greater }
-        else if a.lane < b.lane { .Less }
-        else if a.lane > b.lane { .Greater }
-        else if a.value < b.value { .Less }
-        else if a.value > b.value { .Greater }
-        else { .Equal }
-    })
-    let out: Vec<signal.Automation> = []
+    if rows.len() > 1 {
+        rows.sort_by({ (a: Row, b: Row) -> std.Ordering =>
+            if a.offset < b.offset { .Less }
+            else if a.offset > b.offset { .Greater }
+            else if a.lane < b.lane { .Less }
+            else if a.lane > b.lane { .Greater }
+            else if a.value < b.value { .Less }
+            else if a.value > b.value { .Greater }
+            else { .Equal }
+        })
+    }
+    let out: Vec<signal.Automation> = Vec.with_capacity<signal.Automation>(rows.len())
     for i in 0..rows.len() {
         let r = rows[i]
         out.push(signal.Automation {
             offset: r.offset,
-            parameter: lanes[r.lane].parameter.clone(),
+            parameter: s.lanes[r.lane].parameter.clone(),
             value: r.value,
         })
     }

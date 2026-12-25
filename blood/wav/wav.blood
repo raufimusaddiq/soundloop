@@ -181,16 +181,95 @@ pub fn decode(data: [u8]) -> Result<Audio, str> {
         .Ok(p) => p,
         .Err(e) => return .Err(e),
     }
-    let step: u64 = parsed.bitDepth / 8
-    let frame_bytes: u64 = parsed.channels * step
-    let out: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(parsed.channels)
-    for c in 0..parsed.channels {
-        let ch: Vec<f32> = Vec.with_capacity<f32>(parsed.frames)
-        let base: u64 = parsed.dataOff + c * step
-        for f in 0..parsed.frames {
-            ch.push(sample_at(data, base + f * frame_bytes, parsed.formatTag, parsed.bitDepth))
+    let frames: u64 = parsed.frames
+    let channels: u64 = parsed.channels
+    let code: u16 = parsed.formatTag
+    let bits: u64 = parsed.bitDepth
+    let off: u64 = parsed.dataOff
+    let out: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(channels)
+    if code == 1u16 && bits == 16u64 && channels == 2u64 {
+        let ch0: Vec<f32> = Vec.with_capacity<f32>(frames)
+        let ch1: Vec<f32> = Vec.with_capacity<f32>(frames)
+        let scale: f64 = 1.0 / 32768.0
+        for f in 0..frames {
+            let at = off + f * 4u64
+            ch0.push((std.bytes.load_u16_le(data, at).to_i16().to_f64() * scale).to_f32())
+            ch1.push((std.bytes.load_u16_le(data, at + 2u64).to_i16().to_f64() * scale).to_f32())
         }
-        out.push(ch)
+        out.push(ch0)
+        out.push(ch1)
+        return .Ok(Audio { rate: parsed.rate, channels: out })
+    }
+    if code == 1u16 && bits == 16u64 && channels == 1u64 {
+        let ch0: Vec<f32> = Vec.with_capacity<f32>(frames)
+        let scale: f64 = 1.0 / 32768.0
+        for f in 0..frames {
+            let at = off + f * 2u64
+            ch0.push((std.bytes.load_u16_le(data, at).to_i16().to_f64() * scale).to_f32())
+        }
+        out.push(ch0)
+        return .Ok(Audio { rate: parsed.rate, channels: out })
+    }
+    if code == 1u16 && bits == 24u64 && channels == 2u64 {
+        let ch0: Vec<f32> = Vec.with_capacity<f32>(frames)
+        let ch1: Vec<f32> = Vec.with_capacity<f32>(frames)
+        let scale: f64 = 1.0 / 8388608.0
+        for f in 0..frames {
+            let at = off + f * 6u64
+            let r0: u32 = std.bytes.load_u24_le(data, at)
+            let v0: i32 = if (r0 & 0x800000u32) != 0u32 { r0.to_i32() - 0x1000000 } else { r0.to_i32() }
+            ch0.push((v0.to_f64() * scale).to_f32())
+            let r1: u32 = std.bytes.load_u24_le(data, at + 3u64)
+            let v1: i32 = if (r1 & 0x800000u32) != 0u32 { r1.to_i32() - 0x1000000 } else { r1.to_i32() }
+            ch1.push((v1.to_f64() * scale).to_f32())
+        }
+        out.push(ch0)
+        out.push(ch1)
+        return .Ok(Audio { rate: parsed.rate, channels: out })
+    }
+    if code == 1u16 && bits == 24u64 && channels == 1u64 {
+        let ch0: Vec<f32> = Vec.with_capacity<f32>(frames)
+        let scale: f64 = 1.0 / 8388608.0
+        for f in 0..frames {
+            let at = off + f * 3u64
+            let r0: u32 = std.bytes.load_u24_le(data, at)
+            let v0: i32 = if (r0 & 0x800000u32) != 0u32 { r0.to_i32() - 0x1000000 } else { r0.to_i32() }
+            ch0.push((v0.to_f64() * scale).to_f32())
+        }
+        out.push(ch0)
+        return .Ok(Audio { rate: parsed.rate, channels: out })
+    }
+    if code == 3u16 && bits == 32u64 && channels == 2u64 {
+        let ch0: Vec<f32> = Vec.with_capacity<f32>(frames)
+        let ch1: Vec<f32> = Vec.with_capacity<f32>(frames)
+        for f in 0..frames {
+            let at = off + f * 8u64
+            ch0.push(std.f32.from_bits(std.bytes.load_u32_le(data, at)))
+            ch1.push(std.f32.from_bits(std.bytes.load_u32_le(data, at + 4u64)))
+        }
+        out.push(ch0)
+        out.push(ch1)
+        return .Ok(Audio { rate: parsed.rate, channels: out })
+    }
+    if code == 3u16 && bits == 32u64 && channels == 1u64 {
+        let ch0: Vec<f32> = Vec.with_capacity<f32>(frames)
+        for f in 0..frames {
+            let at = off + f * 4u64
+            ch0.push(std.f32.from_bits(std.bytes.load_u32_le(data, at)))
+        }
+        out.push(ch0)
+        return .Ok(Audio { rate: parsed.rate, channels: out })
+    }
+    let step: u64 = bits / 8u64
+    for _c in 0..channels {
+        out.push(Vec.with_capacity<f32>(frames))
+    }
+    let at: u64 = off
+    for _f in 0..frames {
+        for c in 0..channels {
+            out[c].push(sample_at(data, at, code, bits))
+            at += step
+        }
     }
     .Ok(Audio { rate: parsed.rate, channels: out })
 }
@@ -294,13 +373,36 @@ pub fn encode(audio: Audio, format: str) -> Result<Vec<u8>, str> {
     let total: u64 = 44 + data_size + pad
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
     header_push(mut out, channel_count, audio.rate, pcm, align, bits, data_size, 36 + data_size + pad)
-    for f in 0..frames {
-        for c in audio.channels {
-            let x: f32 = c[f]
-            if pcm {
-                out.push_u24_le(quantize24(x))
-            } else {
-                out.push_u32_le(x.to_bits())
+    if pcm {
+        if channel_count == 2u64 {
+            for f in 0..frames {
+                out.push_u24_le(quantize24(audio.channels[0][f]))
+                out.push_u24_le(quantize24(audio.channels[1][f]))
+            }
+        } else if channel_count == 1u64 {
+            for f in 0..frames {
+                out.push_u24_le(quantize24(audio.channels[0][f]))
+            }
+        } else {
+            for f in 0..frames {
+                for c in 0..channel_count {
+                    out.push_u24_le(quantize24(audio.channels[c][f]))
+                }
+            }
+        }
+    } else if channel_count == 2u64 {
+        for f in 0..frames {
+            out.push_u32_le(audio.channels[0][f].to_bits())
+            out.push_u32_le(audio.channels[1][f].to_bits())
+        }
+    } else if channel_count == 1u64 {
+        for f in 0..frames {
+            out.push_u32_le(audio.channels[0][f].to_bits())
+        }
+    } else {
+        for f in 0..frames {
+            for c in 0..channel_count {
+                out.push_u32_le(audio.channels[c][f].to_bits())
             }
         }
     }

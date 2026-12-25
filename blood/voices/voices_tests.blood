@@ -374,3 +374,106 @@ test "native-synth-allocates-nothing-after-warm-up" {
     }
     assert std.perf.heap_allocs() == before
 }
+
+test "native-drum-hat-square-edges-match-direct-arithmetic" {
+    let rates: [u64; 3] = [44100, 48000, 96000]
+    for r in 0..3u64 {
+        let rate = rates[r]
+        let sr = rate.to_f64()
+        let d = expect_ok(open("stock.drum", std.json.Value.parse("{\"mode\":\"hat\",\"pitchHz\":500,\"noise\":0,\"noiseDecayMs\":120}")?, rate))
+        let block = signal.silence(8192)
+        let ns = Vec.new<signal.Note>()
+        ns.push(signal.Note { offset: 0, pitch: 36, velocity: 127, duration: 900 })
+        assert process(mut d, mut block, signal.Context { notes: ns }) is .Ok(_)
+        let ratios: [f64; 6] = [2.0, 3.01, 4.17, 5.43, 6.79, 8.21]
+        let phases: [f64; 6] = [0.0; 6]
+        let decay = (120.0 * sr) / 1000.0
+        let wrong = 0u64
+        for i in 0..8192u64 {
+            let metal = 0.0
+            for k in 0..6u64 {
+                let ph = phases[k] + (1500.0 * ratios[k]) / sr
+                phases[k] = if ph >= 1.0 { ph - std.f64.floor(ph) } else { ph }
+                metal += if phases[k] < 0.5 { 1.0f64 } else { -1.0f64 }
+            }
+            metal /= 6.0
+            let want = (metal * 0.7) * std.f64.exp((-3.0 * i.to_f64()) / decay)
+            if std.f32.to_bits(block.left[i]) != std.f32.to_bits(want.to_f32()) { wrong += 1 }
+        }
+        assert wrong == 0
+    }
+}
+
+test "native-drum-long-notes-match-direct-envelopes" {
+    let sr = 48000.0
+    let n = 40000u64
+    let modes = ["kick", "snare", "tom", "clap"]
+    for m in 0..4u64 {
+        let mode = modes[m].clone()
+        let d = expect_ok(open("stock.drum", std.json.Value.parse("{\"mode\":\"$mode\",\"pitchHz\":180,\"noise\":0,\"pitchDecayMs\":300,\"bodyDecayMs\":900,\"noiseDecayMs\":400}")?, 48000))
+        if m == 3 {
+            assert set_param(mut d, "noise", 1.0) is .Ok(_)
+        }
+        let block = signal.silence(n)
+        let ns = Vec.new<signal.Note>()
+        ns.push(signal.Note { offset: 0, pitch: 36, velocity: 127, duration: 900 })
+        assert process(mut d, mut block, signal.Context { notes: ns }) is .Ok(_)
+        let pitch_decay = (300.0 * sr) / 1000.0
+        let body: f64 = (900.0 * sr) / 1000.0
+        if m == 1 { body = body * 0.6f64 }
+        let sweep = if m == 1 { 0.4 } else if m == 2 { 0.5 } else { 1.0 }
+        let tau = 0.008 * sr
+        let bursts: [f64; 4] = [0.0, 0.009, 0.019, 0.030]
+        let seed = 7.0
+        let phase = 0.0
+        let wrong = 0u64
+        for i in 0..n {
+            let age = i.to_f64()
+            seed = lcg_step(seed)
+            let want = 0.0
+            if m == 3 {
+                let env = 0.0
+                for k in 0..4u64 {
+                    let start = bursts[k] * sr
+                    if age >= start { env += (1.0 - k.to_f64() * 0.15) * std.f64.exp(-(age - start) / tau) }
+                }
+                want = (seed / 2147483648.0 - 1.0) * env
+            } else {
+                phase = fract(phase + (180.0 * (1.0 + sweep * std.f64.exp(-age / pitch_decay))) / sr)
+                want = std.f64.sin(TWO_PI * phase) * std.f64.exp((-3.0 * age) / body)
+            }
+            if std.f32.to_bits(block.left[i]) != std.f32.to_bits(want.to_f32()) { wrong += 1 }
+        }
+        assert wrong == 0
+    }
+}
+
+test "native-synth-pitch-factors-match-direct-arithmetic" {
+    let sr = 48000.0
+    let n = 40000u64
+    let (d, block) = make_synth(r#"{"waveform":"square","cutoffHz":7000,"resonance":0,"attackS":0,"decayS":0,"sustain":1,"releaseS":0,"pitchEnvAmount":11.7,"pitchEnvDecayMs":2000,"lfoRate":5.3,"lfoDest":"pitch","lfoAmount":37}"#, n)?
+    let ns = Vec.new<signal.Note>()
+    ns.push(signal.Note { offset: 0, pitch: 61, velocity: 127, duration: 90000, detune: 0.37 })
+    assert process(mut d, mut block, signal.Context { notes: ns }) is .Ok(_)
+    let decay = (2000.0 * sr) / 1000.0
+    let cutoff = std.f64.pow(2.0, std.f64.log2(7000.0))
+    let q = std.f64.pow(2.0, std.f64.log2(0.707))
+    let filter: Vec<f64> = Vec.filled(9, 0.0f64)
+    biq_design(0, cutoff, q, 0.0, sr, mut filter.items.slice_mut(0, 9), 0)
+    let (gain, _) = note_pan_gains(0.0)
+    let f0 = note_hz(61)
+    let phase = fract(unison_phase_offset(0.0, 0))
+    let lfo_phase = 0.0
+    let wrong = 0u64
+    for i in 0..n {
+        let base = f0 * std.f64.pow(2.0, (11.7 * std.f64.exp(-i.to_f64() / decay)) / 12.0)
+        lfo_phase = fract(lfo_phase + 5.3 / sr)
+        let factor = std.f64.pow(2.0, 0.37 / 12.0)
+        factor = factor * std.f64.pow(2.0, (std.f64.sin(TWO_PI * lfo_phase) * 37.0) / 1200.0)
+        let dt = (base * factor) / sr
+        phase = fract(phase + dt)
+        let want = biq_run(mut filter.items.slice_mut(0, 9), 0, osc_wave(2, phase, dt, 0.5)) * gain
+        if std.f32.to_bits(block.left[i]) != std.f32.to_bits(want.to_f32()) { wrong += 1 }
+    }
+    assert wrong == 0
+}

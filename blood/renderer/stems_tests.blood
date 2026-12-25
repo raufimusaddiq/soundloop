@@ -191,3 +191,67 @@ test "native-stem-cache-is-bit-identical-on-1-3-and-8-threads" {
     }
     }
 }
+
+priv fn st_lanes(fader: u64, send: u64) -> str {
+    let base = st_score(StemEdit { pitch: 0, gain: 6, send: 0, master: 1, key: 1, bars: 1, solo: 0 })
+    let fader_lane = "{\"id\":\"lf\",\"target\":{\"kind\":\"track\",\"id\":\"t0\",\"parameter\":\"gainDb\"},\"unit\":\"dB\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":-$fader},{\"tick\":900,\"value\":-$fader}]}"
+    let send_lane = "{\"id\":\"ls\",\"target\":{\"kind\":\"send\",\"id\":\"s\",\"parameter\":\"gainDb\"},\"unit\":\"dB\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":-$send},{\"tick\":900,\"value\":-$send}]}"
+    let open = base[0..base.len() - 1]
+    "$open,\"automation\":[$fader_lane,$send_lane]}"
+}
+
+priv fn st_wet_plan() -> std.json.Value {
+    st_parse("{\"sampleRate\":48000,\"fromFrame\":0,\"untilFrame\":24000,\"frames\":24000,\"tap\":\"master\"}")
+}
+
+priv fn st_print(audio: Result<wav.Audio, str>) -> str {
+    let out = std.bytes.Bytes.new()
+    match audio {
+        .Ok(a) => st_bytes(a, mut out),
+        .Err(e) => out.push_str(e),
+    }
+    identity.digest(out.view_of())
+}
+
+test "native-stem-and-disk-caches-follow-fader-and-send-automation" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let disk = Disk { root: std.path.join(temp.path(), "nodes"), engine: "one", budget: NODE_CACHE_BYTES }
+        let stems = cache.StemCache.default()
+        let versions = [st_lanes(3, 3), st_lanes(18, 3), st_lanes(18, 24), st_lanes(3, 3)]
+        let sounds: Vec<str> = []
+        for i in 0..4u64 {
+            let text: str = versions[i].clone()
+            let score = st_parse(text)
+            let inputs = renderinputs.empty()
+            let cold = st_print(render(score, st_wet_plan(), inputs))
+            if i == 1 || i == 2 {
+                let handles: Vec<u64> = []
+                let ready = match prepare(score, st_wet_plan(), ["master"], [], inputs, false, mut handles) {
+                    .Ok(x) => x,
+                    .Err(_) => { assert false; return },
+                }
+                let lanes = plan_lanes(score, ready, mut stems)
+                for n in 0..lanes.len() {
+                    let id = ready.nodes[n].id
+                    if id == "t1" { assert lanes[n].hit }
+                    if id == "wet" { assert !lanes[n].hit }
+                    if i == 1 && (id == "mix" || id == "t2") { assert !lanes[n].hit }
+                }
+            }
+            assert st_print(render_cached(score, st_wet_plan(), inputs, mut stems)) == cold
+            let stolen: Vec<faults.Stolen> = []
+            assert st_print(render_reporting(score, st_wet_plan(), inputs, disk, mut stolen)) == cold
+            assert render(score, st_wet_plan(), inputs).is_ok()
+            sounds.push(cold)
+        }
+        assert sounds[0] != sounds[1]
+        assert sounds[1] != sounds[2]
+        assert sounds[0] == sounds[3]
+    }
+    }
+    }
+}

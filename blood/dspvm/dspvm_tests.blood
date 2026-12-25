@@ -671,3 +671,28 @@ test "native-only-audible-voices-count-as-stolen" {
     let (_, enough) = steals_of(4, "0.5")
     assert enough.len() == 0
 }
+
+test "native-nested-loop-work-is-counted-up-to-the-limit" {
+    let last = 0u64
+    let step = 0u64
+    let refused = ""
+    for n in 1..=64u64 {
+        let source = "function process(inL, inR, p, s, d, ctx) {\n  let x = inL\n  for (let i = 0; i < 64; i++) {\n    for (let j = 0; j < $n; j++) {\n      x = Math.sin(x + i * 0.1 + j * 0.2) * 0.9\n    }\n  }\n  return [x, x]\n}\n"
+        match dspvm.compile(source) {
+            .Ok(prog) => {
+                assert prog.per_frame_ops <= dspvm.MAX_SAMPLE_OPS
+                if last != 0 { step = prog.per_frame_ops - last }
+                last = prog.per_frame_ops
+            },
+            .Err(e) => {
+                assert e.kind == dspvm.ErrorKind.Limit
+                refused = dspvm.Error.text(e)
+                break
+            },
+        }
+    }
+    assert step >= 64 * 5
+    assert last + step > dspvm.MAX_SAMPLE_OPS
+    let estimate = last + step
+    assert refused.contains("~$estimate operations per sample (effect), limit is 50000")
+}

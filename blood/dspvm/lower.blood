@@ -62,10 +62,20 @@ priv struct Node {
     pred: u64,
 }
 
+@derive(Copy, Eq, Hash)
+priv struct NodeKey {
+    kind: u8,
+    op: u8,
+    aux: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
 priv struct Graph {
     nodes: Vec<Node>,
     args: Vec<u64>,
-    seen: Map<str, u64>,
+    seen: Map<NodeKey, u64>,
     steps: u64,
 }
 
@@ -107,7 +117,7 @@ priv fn g_emit(mut g: Graph, op: Cop, aux: u64, aux2: u64, imm: f64, args: [u64]
 }
 
 priv fn g_const(mut g: Graph, x: f64) -> u64 fails { Error } {
-    let key = "c ${x.to_bits()}"
+    let key = NodeKey { kind: 0u8, op: 0u8, aux: x.to_bits(), a: 0u64, b: 0u64, c: 0u64 }
     match g.seen.lookup(key) {
         .Some(id) => return id,
         .None => {},
@@ -127,7 +137,7 @@ priv fn g_val(g: Graph, id: u64) -> f64 {
 }
 
 priv fn g_leaf(mut g: Graph, op: Cop, aux: u64) -> u64 fails { Error } {
-    let key = "l ${cop_index(op)} ${aux}"
+    let key = NodeKey { kind: 1u8, op: cop_index(op).to_u8(), aux: aux, a: 0u64, b: 0u64, c: 0u64 }
     match g.seen.lookup(key) {
         .Some(id) => return id,
         .None => {},
@@ -224,8 +234,10 @@ priv fn g_pure(mut g: Graph, op: Cop, aux: u64, args: [u64]) -> u64 fails { Erro
         let z: f64 = if args.len() > 2 { g_val(g, args[2]) } else { 0.0 }
         return g_const(mut g, pure_value(op, aux, x, y, z))?
     }
-    let key = "p ${cop_index(op)} ${aux}"
-    for i in 0..args.len() { key.push(" ${args[i]}") }
+    let a0 = if args.len() > 0 { args[0] } else { NONE }
+    let a1 = if args.len() > 1 { args[1] } else { NONE }
+    let a2 = if args.len() > 2 { args[2] } else { NONE }
+    let key = NodeKey { kind: 2u8, op: cop_index(op).to_u8(), aux: aux, a: a0, b: a1, c: a2 }
     match g.seen.lookup(key) {
         .Some(id) => return id,
         .None => {},
@@ -715,21 +727,25 @@ priv fn lower_function(
         exits.push(Exit { cubes: cubes_dup(cur.cubes), left: zero, right: zero, pair: false, state: cur.state.clone() })
     }
     if exits.len() == 0 { fail refuse() }
+    let any_pair: bool = for e_idx in 0..exits.len() {
+        if exits[e_idx].pair { break true }
+    } else {
+        false
+    }
     let last = exits.len() - 1
     let left = exits[last].left
     let right = exits[last].right
-    let pair = exits[last].pair
     let out_state = exits[last].state.clone()
     let i = last
     while i > 0 {
         i -= 1
         let take = pred_node(mut g, exits[i].cubes)?
-        if take == NONE || exits[i].pair != pair { fail refuse() }
+        if take == NONE { fail refuse() }
         left = g_select(mut g, take, exits[i].left, left)?
         right = g_select(mut g, take, exits[i].right, right)?
         for k in 0..out_state.len() { out_state[k] = g_select(mut g, take, exits[i].state[k], out_state[k])? }
     }
-    Exit { cubes: cubes_dup(cubes), left: left, right: right, pair: pair, state: out_state }
+    Exit { cubes: cubes_dup(cubes), left: left, right: right, pair: any_pair, state: out_state }
 }
 
 priv fn lower_bin(mut g: Graph, mut f: Flow, op: Cop) fails { Error } {

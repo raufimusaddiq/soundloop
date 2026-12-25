@@ -17,3 +17,44 @@ test "native-parameter access preserves valid false and zero" {
     assert number(inputs, "absent", 1.0) == 1.0
     assert db(0.0) == 1.0
 }
+
+test "native-first-fault-simd-lanes-tail-and-precedence" {
+    let clean = silence(29)
+    assert first_fault(clean) is .None
+    let bad_vals: [f32; 3] = [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY]
+    for k in 0..3u64 {
+        let bad = bad_vals[k]
+        for idx in 0..29u64 {
+            let bl = silence(29)
+            bl.left[idx] = bad
+            match first_fault(bl) {
+                .Some(f) => { assert f.frame == idx; assert f.left },
+                .None => assert false,
+            }
+            let br = silence(29)
+            br.right[idx] = bad
+            match first_fault(br) {
+                .Some(f) => { assert f.frame == idx; assert !f.left },
+                .None => assert false,
+            }
+            let both = silence(29)
+            both.right[idx] = bad
+            both.left[idx] = bad
+            match first_fault(both) {
+                .Some(f) => { assert f.frame == idx; assert f.left },
+                .None => assert false,
+            }
+        }
+    }
+    let multi = silence(21)
+    multi.right[11] = std.f32.INFINITY
+    multi.left[19] = std.f32.NAN
+    match first_fault(multi) {
+        .Some(f) => { assert f.frame == 11; assert !f.left },
+        .None => assert false,
+    }
+    let extremes = silence(16)
+    extremes.left[0] = 3.4e38f32
+    extremes.right[7] = -3.4e38f32
+    assert first_fault(extremes) is .None
+}

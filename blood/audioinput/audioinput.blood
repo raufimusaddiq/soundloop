@@ -20,6 +20,13 @@ pub struct AssetEntry {
     pub bytes: Vec<u8>
 }
 
+pub struct PcmAsset {
+    pub key: str
+    pub rate: u64
+    pub left: Vec<f32>
+    pub right: Vec<f32>
+}
+
 pub struct AudioTrackStreamer {
     pub start: u64
     pub end: u64
@@ -827,12 +834,121 @@ pub fn compile_assets(track: std.json.Value, score: std.json.Value, rate: u64, a
     compile_core(parsed, rate, assets)
 }
 
+priv fn find_pcm_entry(entries: [PcmAsset], key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn resolve_pcm_entry(entries: [PcmAsset], aliases: [AssetAlias], asset: str) -> Option<u64> {
+    match find_pcm_entry(entries, asset) {
+        .Some(i) => return .Some(i),
+        .None => {},
+    }
+    for ai in 0..aliases.len() {
+        let a = aliases[ai]
+        if a.id == asset || a.hash == asset {
+            match find_pcm_entry(entries, a.hash) {
+                .Some(i) => return .Some(i),
+                .None => {},
+            }
+            match find_pcm_entry(entries, a.id) {
+                .Some(i) => return .Some(i),
+                .None => {},
+            }
+        }
+    }
+    .None
+}
+
+pub fn compile_pcms(track: std.json.Value, score: std.json.Value, rate: u64, assets: [PcmAsset]) -> Result<Option<AudioTrackStreamer>, str> {
+    validate_rate(rate)?
+    if assets.len() > MAX_ASSETS {
+        return .Err("assets map has more than ${MAX_ASSETS} entries")
+    }
+    for i in 0..assets.len() {
+        if assets[i].key.is_empty() {
+            return .Err("assets map keys must be non-empty")
+        }
+        if assets[i].rate < 1u64 {
+            return .Err("asset ${assets[i].key}: sample rate must be positive")
+        }
+        if assets[i].left.len() > MAX_SOURCE_FRAMES {
+            return .Err("asset ${assets[i].key}: source audio exceeds ${MAX_SOURCE_FRAMES} frames")
+        }
+        if !assets[i].right.is_empty() && assets[i].right.len() != assets[i].left.len() {
+            return .Err("asset ${assets[i].key}: channel lengths differ")
+        }
+    }
+    let parsed = parse_track(track, score)?
+    let has_unmuted = for ci in 0..parsed.clips.len() {
+        if !parsed.clips[ci].muted { break true }
+    } else {
+        false
+    }
+    if !has_unmuted {
+        return .Ok(.None)
+    }
+    let pcms: Vec<Pcm> = Vec.new()
+    let entry_pcm: Vec<i64> = Vec.filled(assets.len(), -1i64)
+    let info_map: Map<str, clips.AudioSourceInfo> = Map.new()
+    let unmuted: Vec<Unmuted> = Vec.new()
+    let total_pcm_frames: u64 = 0u64
+    for ci in 0..parsed.clips.len() {
+        if parsed.clips[ci].muted { continue }
+        let entry = match resolve_pcm_entry(assets, parsed.aliases.view_of(), parsed.clips[ci].asset) {
+            .Some(i) => i,
+            .None => return .Err("Missing audio asset ${parsed.clips[ci].asset} for clip ${parsed.clips[ci].id} on track ${parsed.track_id}"),
+        }
+        let eidx = entry
+        let pi = entry_pcm[eidx]
+        if pi < 0i64 {
+            let where = "asset ${parsed.clips[ci].asset}"
+            let src_rate = assets[eidx].rate
+            let left_src = assets[eidx].left.view_of()
+            let right_src = if assets[eidx].right.is_empty() { assets[eidx].left.view_of() } else { assets[eidx].right.view_of() }
+            let (left, right) = resample_pcm(left_src, right_src, src_rate, rate, where)?
+            let fr = left.len()
+            if total_pcm_frames + fr > MAX_TOTAL_FRAMES {
+                return .Err("decoded audio exceeds ${MAX_TOTAL_FRAMES} frames")
+            }
+            total_pcm_frames += fr
+            pcms.push(Pcm { left: left, right: right, source_rate: src_rate })
+            pi = (pcms.len() - 1u64).to_i64()
+            entry_pcm[eidx] = pi
+        }
+        let frames = pcms[pi.to_u64()].left.len()
+        let src_rate = pcms[pi.to_u64()].source_rate
+        info_map.insert(parsed.clips[ci].asset.clone(), clips.AudioSourceInfo { frames: frames.to_i64(), rate: src_rate.to_i64() })
+        let warp_info: Option<WarpInfo> = match parsed.clips[ci].warp {
+            .Some(w) => {
+                if w.mode == clips.WarpMode.None {
+                    Option.None
+                } else {
+                    let p = w.pitch_st ?? 0.0
+                    let formant = match w.formant_preserve {
+                        .Some(b) => b,
+                        .None => w.mode == clips.WarpMode.Vocal,
+                    }
+                    Option.Some(WarpInfo { mode: w.mode, pitch_st: p, formant: formant })
+                }
+            },
+            .None => Option.None,
+        }
+        unmuted.push(Unmuted { entry: entry, warp: warp_info })
+    }
+    if unmuted.len() == 0u64 {
+        return .Ok(.None)
+    }
+    finish_compile(parsed, rate, pcms, entry_pcm, unmuted, info_map)
+}
+
 priv fn compile_core(parsed: ParsedTrack, rate: u64, assets: [AssetEntry]) -> Result<Option<AudioTrackStreamer>, str> {
     let pcms: Vec<Pcm> = Vec.new()
-    let entry_pcm: Vec<i64> = Vec.new()
-    for _ in 0..assets.len() {
-        entry_pcm.push(-1i64)
-    }
+    let entry_pcm: Vec<i64> = Vec.filled(assets.len(), -1i64)
     let info_map: Map<str, clips.AudioSourceInfo> = Map.new()
     let unmuted: Vec<Unmuted> = Vec.new()
     let total_pcm_frames: u64 = 0u64
@@ -879,6 +995,17 @@ priv fn compile_core(parsed: ParsedTrack, rate: u64, assets: [AssetEntry]) -> Re
     if unmuted.len() == 0u64 {
         return .Ok(.None)
     }
+    finish_compile(parsed, rate, pcms, entry_pcm, unmuted, info_map)
+}
+
+priv fn finish_compile(
+    parsed: ParsedTrack,
+    rate: u64,
+    pcms: Vec<Pcm>,
+    entry_pcm: Vec<i64>,
+    unmuted: Vec<Unmuted>,
+    info_map: Map<str, clips.AudioSourceInfo>,
+) -> Result<Option<AudioTrackStreamer>, str> {
     let total_markers: u64 = 0u64
     for ci in 0..parsed.clips.len() {
         match parsed.clips[ci].warp {
@@ -1110,16 +1237,63 @@ pub fn AudioTrackStreamer.read(s: AudioTrackStreamer, from: u64, until: u64) -> 
         if hi <= lo {
             continue
         }
-        for f in lo..hi {
-            let src = clips.body_source_index(s.plan.placed[pi], f)
-            if src < 0i64 || src >= s.bodies[pi].left.len().to_i64() {
-                return .Err("audio clip ${s.plan.placed[pi].id}: source index out of range")
+        let p = s.plan.placed[pi]
+        let body_l = s.bodies[pi].left.view_of()
+        let body_r = s.bodies[pi].right.view_of()
+        if !p.reverse && p.fi == 0i64 && p.fo == 0i64 && p.ops.len() == 0u64 {
+            let src0 = clips.body_source_index(p, lo)
+            let count = (hi - lo).to_u64()
+            if src0 < 0i64 || src0.to_u64() + count > body_l.len() {
+                return .Err("audio clip ${p.id}: source index out of range")
             }
-            let e = clips.env_at(s.plan.placed[pi], f)
+            let oi0 = (lo - from_i).to_u64()
+            let si0 = src0.to_u64()
+            let g = p.gain
+            let k = 0u64
+            if g == 1.0f32 {
+                while k + 8u64 <= count {
+                    let dl = std.simd.f32x8.load_slice(left.view_of(), oi0 + k)
+                    let dr = std.simd.f32x8.load_slice(right.view_of(), oi0 + k)
+                    let sl = std.simd.f32x8.load_slice(body_l, si0 + k)
+                    let sr = std.simd.f32x8.load_slice(body_r, si0 + k)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.add(dl, sl), mut left, oi0 + k)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.add(dr, sr), mut right, oi0 + k)
+                    k += 8u64
+                }
+                while k < count {
+                    left[oi0 + k] = left[oi0 + k] + body_l[si0 + k]
+                    right[oi0 + k] = right[oi0 + k] + body_r[si0 + k]
+                    k += 1u64
+                }
+            } else {
+                let vg = std.simd.f32x8.splat(g)
+                while k + 8u64 <= count {
+                    let dl = std.simd.f32x8.load_slice(left.view_of(), oi0 + k)
+                    let dr = std.simd.f32x8.load_slice(right.view_of(), oi0 + k)
+                    let sl = std.simd.f32x8.load_slice(body_l, si0 + k)
+                    let sr = std.simd.f32x8.load_slice(body_r, si0 + k)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.add(dl, std.simd.f32x8.mul(sl, vg)), mut left, oi0 + k)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.add(dr, std.simd.f32x8.mul(sr, vg)), mut right, oi0 + k)
+                    k += 8u64
+                }
+                while k < count {
+                    left[oi0 + k] = left[oi0 + k] + body_l[si0 + k] * g
+                    right[oi0 + k] = right[oi0 + k] + body_r[si0 + k] * g
+                    k += 1u64
+                }
+            }
+            continue
+        }
+        for f in lo..hi {
+            let src = clips.body_source_index(p, f)
+            if src < 0i64 || src >= body_l.len().to_i64() {
+                return .Err("audio clip ${p.id}: source index out of range")
+            }
+            let e = clips.env_at(p, f)
             let oi = (f - from_i).to_u64()
             let si = src.to_u64()
-            left[oi] = left[oi] + s.bodies[pi].left[si] * e
-            right[oi] = right[oi] + s.bodies[pi].right[si] * e
+            left[oi] = left[oi] + body_l[si] * e
+            right[oi] = right[oi] + body_r[si] * e
         }
     }
     .Ok(signal.Block { left: left, right: right })
