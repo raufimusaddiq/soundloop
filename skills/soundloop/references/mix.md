@@ -79,7 +79,7 @@ keep sub/bass centered and verify mono compatibility and fold-down loss.
 7. Re-render the affected range with `bounce` (use `fromFrame`/`untilFrame`
    or `maxSeconds` to bound it) and re-measure with `inspect`/`compare`.
    A `bounce` with one `tap` executes only that tap's dependency closure, so
-   runtime faults and stolen-voice warnings outside it are not reported for that tap; `mix` and `review` still
+   runtime non-finite faults outside it are not reported for that tap; `mix` and `review` still
    render and meter the full graph, while multi-tap collection runs the union
    of its taps' closures. Never reuse approximate preview audio for delivery.
 
