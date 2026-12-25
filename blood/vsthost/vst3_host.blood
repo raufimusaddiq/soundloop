@@ -36,6 +36,7 @@ pub struct Host {
     ctrl: u64,
     midi: u64,
     module_inited: bool,
+    bundle_ref: u64,
     comp_init: bool,
     ctrl_init: bool,
     ctrl_separate: bool,
@@ -83,6 +84,7 @@ pub fn Host.new() -> Host {
         ctrl: 0u64,
         midi: 0u64,
         module_inited: false,
+        bundle_ref: 0u64,
         comp_init: false,
         ctrl_init: false,
         ctrl_separate: false,
@@ -640,12 +642,14 @@ pub fn close_binary(mut host: Host) needs { VstCall, VstSys, std.Unsafe } {
     }
     if host.lib != 0u64 {
         if host.module_inited {
-            let exit_sym: u64 = c_dlsym(host.lib, "ModuleExit")
+            let exit_sym: u64 = c_dlsym(host.lib, if std.os.macos() { "bundleExit" } else { "ModuleExit" })
             if exit_sym != 0u64 {
                 let _ = VstCall.u8_0(exit_sym)
             }
         }
         host.module_inited = false
+        mac_release(host.bundle_ref)
+        host.bundle_ref = 0u64
         let _ = VstSys.dlclose(host.lib)
         host.lib = 0u64
     }
@@ -664,6 +668,42 @@ pub fn close_binary(mut host: Host) needs { VstCall, VstSys, std.Unsafe } {
     host.last_latency = 0u32
 }
 
+priv fn mac_bundle_of(module: str) -> Option<str> {
+    let macos: str = std.path.parent(module) catch { std.NotFound { .. } => return .None }
+    if last_segment(macos) != "MacOS" { return .None }
+    let contents: str = std.path.parent(macos) catch { std.NotFound { .. } => return .None }
+    if last_segment(contents) != "Contents" { return .None }
+    let bundle: str = std.path.parent(contents) catch { std.NotFound { .. } => return .None }
+    .Some(bundle)
+}
+
+priv fn mac_bundle_ref(bundle: str) -> u64 needs { VstCall, VstSys, std.Unsafe } {
+    let core: u64 = c_dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    if core == 0u64 { return 0u64 }
+    let url_fn: u64 = c_dlsym(core, "CFURLCreateFromFileSystemRepresentation")
+    let bundle_fn: u64 = c_dlsym(core, "CFBundleCreate")
+    if url_fn == 0u64 || bundle_fn == 0u64 { return 0u64 }
+    let n: u64 = bundle.len
+    let bytes: u64 = VstSys.malloc(n + 1u64)
+    if bytes == 0u64 { return 0u64 }
+    for i in 0..n { st_u8(bytes + i, bundle.byte(i)) }
+    st_u8(bytes + n, 0u8)
+    let url: u64 = VstCall.u64_4(url_fn, 0u64, bytes, n, 1u64)
+    VstSys.free(bytes)
+    if url == 0u64 { return 0u64 }
+    let found: u64 = VstCall.u64_2(bundle_fn, 0u64, url)
+    mac_release(url)
+    found
+}
+
+priv fn mac_release(object: u64) needs { VstCall, VstSys } {
+    if object == 0u64 { return }
+    let core: u64 = c_dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    if core == 0u64 { return }
+    let release_fn: u64 = c_dlsym(core, "CFRelease")
+    if release_fn != 0u64 { let _ = VstCall.u64_1(release_fn, object) }
+}
+
 pub fn open_binary(mut host: Host, path: str) needs { VstCall, VstSys, std.Unsafe, std.sys.Fs } fails { HostErr } {
     if host.lib != 0u64 { return }
     if path.len == 0u64 { fail HostErr.make(.LoadFailed, "missing path") }
@@ -680,7 +720,7 @@ pub fn open_binary(mut host: Host, path: str) needs { VstCall, VstSys, std.Unsaf
         }
         let base: str = last_segment(full.clone())
         let stem: str = bundle_stem(base)
-        full = "${full}/Contents/x86_64-linux/${stem}.so"
+        full = if std.os.macos() { "${full}/Contents/MacOS/${stem}" } else { "${full}/Contents/x86_64-linux/${stem}.so" }
     }
     if has_nul(full) { fail HostErr.make(.LoadFailed, "dlopen failed: invalid path") }
     let handle: u64 = c_dlopen(full.clone())
@@ -694,15 +734,43 @@ pub fn open_binary(mut host: Host, path: str) needs { VstCall, VstSys, std.Unsaf
         let _ = VstSys.dlclose(handle)
         fail HostErr.make(.LoadFailed, "missing GetPluginFactory symbol")
     }
-    let entry_sym: u64 = c_dlsym(handle, "ModuleEntry")
-    if entry_sym != 0u64 {
-        if VstCall.u8_1(entry_sym, handle) == 0u8 {
+    if std.os.macos() {
+        let bundle_entry: u64 = c_dlsym(handle, "bundleEntry")
+        if bundle_entry == 0u64 {
             let _ = VstSys.dlclose(handle)
-            fail HostErr.make(.LoadFailed, "ModuleEntry failed")
+            fail HostErr.make(.LoadFailed, "missing bundleEntry symbol")
         }
+        let bundle: str = match mac_bundle_of(full.clone()) {
+            .Some(found) => found,
+            .None => {
+                let _ = VstSys.dlclose(handle)
+                fail HostErr.make(.LoadFailed, "a macOS VST3 module must be inside Contents/MacOS of its bundle")
+            },
+        }
+        let bundle_ref: u64 = mac_bundle_ref(bundle)
+        if bundle_ref == 0u64 {
+            let _ = VstSys.dlclose(handle)
+            fail HostErr.make(.LoadFailed, "could not open the VST3 bundle")
+        }
+        if VstCall.u8_1(bundle_entry, bundle_ref) == 0u8 {
+            mac_release(bundle_ref)
+            let _ = VstSys.dlclose(handle)
+            fail HostErr.make(.LoadFailed, "bundleEntry failed")
+        }
+        host.lib = handle
+        host.bundle_ref = bundle_ref
+        host.module_inited = true
+    } else {
+        let entry_sym: u64 = c_dlsym(handle, "ModuleEntry")
+        if entry_sym != 0u64 {
+            if VstCall.u8_1(entry_sym, handle) == 0u8 {
+                let _ = VstSys.dlclose(handle)
+                fail HostErr.make(.LoadFailed, "ModuleEntry failed")
+            }
+        }
+        host.lib = handle
+        host.module_inited = entry_sym != 0u64
     }
-    host.lib = handle
-    host.module_inited = entry_sym != 0u64
     let factory: u64 = VstCall.u64_0(get_factory_sym)
     if factory == 0u64 {
         close_binary(mut host)

@@ -1,0 +1,77 @@
+namespace faults
+
+priv const LIMITED_DB: f64 = 1.0
+
+priv fn number(value: std.json.Value, key: str) -> Option<f64> {
+    (value.get(key) ?? .Null).as_f64()
+}
+
+pub fn limiter_findings(telemetry: std.json.Value, grid: timing.Timing, rate: u64, origin: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Object { keys, values } = telemetry else { return out }
+    for i in 0..keys.len() {
+        let device = values.get(i).clone()
+        if (device.get("type") ?? .Null).as_str() != .Some("stock.limiter") { continue }
+        let windows = device.get("windows") ?? .Null
+        let rows = windows.get("rows") ?? .Null
+        let count = number(windows, "windows") ?? 0.0
+        if count <= 0.0 || !rows.is_array() { continue }
+        let limited = 0u64
+        let most = 0.0
+        let loud: Vec<f64> = []
+        let at: Vec<f64> = []
+        for r in 0..rows.len() {
+            let row = rows.at(r) ?? .Null
+            let db = (row.at(1) ?? .Null).as_f64() ?? 0.0
+            if db < LIMITED_DB { continue }
+            limited += 1
+            most = std.f64.max(most, db)
+            let time = (row.at(2) ?? .Null).as_f64() ?? 0.0
+            let slot = loud.len()
+            while slot > 0 && loud[slot - 1] < db { slot -= 1 }
+            if slot >= 3 { continue }
+            loud.push(db)
+            at.push(time)
+            let k = loud.len() - 1
+            while k > slot {
+                loud[k] = loud[k - 1]
+                at[k] = at[k - 1]
+                k -= 1
+            }
+            loud[slot] = db
+            at[slot] = time
+            if loud.len() > 3 {
+                loud.truncate(3)
+                at.truncate(3)
+            }
+        }
+        let share = limited.to_f64() / count
+        let row = judged("mix.limiter", share)
+        row.push("device", text(keys.get(i)))
+        row.push("maxReductionDb", real(most))
+        let places: Vec<std.json.Value> = []
+        let spots: str = ""
+        for k in 0..loud.len() {
+            let frame = origin + std.f64.floor(at[k] * rate.to_f64() / 1000.0).to_u64()
+            let found = place_value(grid, frame, rate)
+            found.push("reductionDb", real(loud[k]))
+            places.push(found.finish())
+            if k == 0 { spots = spot(grid, frame, rate) }
+        }
+        if limited > 0 {
+            let percent = std.f64.floor(share * 100.0 + 0.5).to_u64()
+            row.push("summary", text("The limiter takes off 1 dB or more in $percent% of the time, at most ${std.f64.floor(most * 10.0 + 0.5) / 10.0} dB, most at $spots."))
+        }
+        row.push("most", listed(places))
+        out.push(row.finish())
+    }
+    out
+}
+
+pub fn warned(items: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        if (items[i].get("status") ?? .Null).as_str() == .Some("warn") { out.push(items[i].clone()) }
+    }
+    out
+}

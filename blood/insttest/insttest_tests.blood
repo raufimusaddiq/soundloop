@@ -1,0 +1,151 @@
+namespace insttest
+
+priv const RATE: u64 = 48000
+
+priv struct Voice {
+    hz: f64
+    partials: Vec<f64>
+    vibrato_cents: f64 = 0.0
+    detune_right: f64 = 0.0
+    attack_s: f64 = 0.01
+    release_s: f64 = 0.05
+    decay_s: f64 = 0.0
+}
+
+priv fn channel(v: Voice, cents_off: f64, hold_s: f64, total_s: f64) -> Vec<f32> {
+    let frames = std.f64.floor(total_s * RATE.to_f64()).to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let phases: Vec<f64> = Vec.filled<f64>(v.partials.len(), 0.0)
+    for i in 0..frames {
+        let t = i.to_f64() / RATE.to_f64()
+        let bend = std.f64.pow(2.0, (cents_off + v.vibrato_cents * std.f64.sin(2.0 * std.f64.PI * 5.5 * t)) / 1200.0)
+        let level = std.f64.min(1.0, t / v.attack_s)
+        if v.decay_s > 0.0 { level *= std.f64.pow(10.0, -t / v.decay_s) }
+        if t > hold_s { level *= std.f64.max(0.0, 1.0 - (t - hold_s) / v.release_s) }
+        let sum = 0.0
+        for h in 0..v.partials.len() {
+            phases[h] = phases[h] + 2.0 * std.f64.PI * v.hz * (h + 1).to_f64() * bend / RATE.to_f64()
+            sum += v.partials[h] * std.f64.sin(phases[h])
+        }
+        out.push((sum * level * 0.2).to_f32())
+    }
+    out
+}
+
+priv fn measured(v: Voice, hold_s: f64, expected: f64) -> Note {
+    let total = hold_s + 0.5
+    let left = channel(v, 0.0, hold_s, total)
+    let right = channel(v, v.detune_right, hold_s, total)
+    measure(left.view_of(), right.view_of(), RATE, Slot { start: 0, off: std.f64.floor(hold_s * RATE.to_f64()).to_u64(), end: left.len(), expected_hz: expected })
+}
+
+test "native-tuning-low-note-with-missing-fundamental" {
+    let found = measured(Voice { hz: midi_hz(28.0) * std.f64.pow(2.0, 12.0 / 1200.0), partials: [0.0, 1.0, 0.8, 0.6, 0.4] }, 1.5, midi_hz(28.0))
+    assert std.f64.abs((found.cents ?? 999.0) - 12.0) < 2.0
+    assert found.unsteadiness <= PERIODIC
+}
+
+test "native-tuning-reads-the-centre-of-vibrato" {
+    let found = measured(Voice { hz: 440.0, partials: [1.0, 0.5, 0.25], vibrato_cents: 45.0 }, 2.0, 440.0)
+    assert std.f64.abs(found.cents ?? 999.0) < 4.0
+    assert found.vibrato_cents > 40.0
+}
+
+test "native-tuning-reports-an-octave-error" {
+    let found = measured(Voice { hz: 880.0, partials: [1.0, 0.3] }, 1.0, 440.0)
+    assert std.f64.abs((found.cents ?? 0.0) - 1200.0) < 5.0
+}
+
+test "native-weak-fundamental-keeps-its-octave-and-a-lone-partial-does-not" {
+    let weak = measured(Voice { hz: 700.0, partials: [0.08, 1.0, 0.03] }, 1.0, 700.0)
+    assert std.f64.abs(weak.cents ?? 999.0) < 3.0
+    let lone = measured(Voice { hz: 1760.0, partials: [1.0, 0.1], decay_s: 0.08, attack_s: 0.002 }, 0.5, 1760.0)
+    assert std.f64.abs(lone.cents ?? 999.0) < 5.0
+}
+
+test "native-a-pure-tone-has-no-noise-and-one-partial" {
+    let found = measured(Voice { hz: 110.0, partials: [1.0] }, 1.5, 110.0)
+    assert (found.between_db ?? 0.0) < -60.0
+    assert found.levels_db.len() == 8 && found.levels_db[0] == 0.0 && found.levels_db[1] < -60.0
+}
+
+test "native-inharmonic-struck-sound-reports-no-pitch-rather-than-an-octave-low" {
+    let frames = RATE * 3 / 2
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    for i in 0..frames {
+        let t = i.to_f64() / RATE.to_f64()
+        let turn = 2.0 * std.f64.PI * 140.0 * t
+        let sum = std.f64.sin(turn) + 0.9 * std.f64.sin(1.5 * turn) + 0.6 * std.f64.sin(2.0 * turn) + 0.4 * std.f64.sin(2.44 * turn)
+        out.push((0.2 * sum * std.f64.pow(10.0, -t / 0.6)).to_f32())
+    }
+    let found = measure(out.view_of(), out.view_of(), RATE, Slot { start: 0, off: RATE, end: frames, expected_hz: 140.0 })
+    assert found.cents is .None && !found.doubt.is_empty()
+}
+
+test "native-sample-and-hold-images-do-not-move-the-reading" {
+    let frames = RATE * 2
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let held = 0.0
+    for i in 0..frames {
+        if i % 5 == 0 { held = 0.3 * std.f64.sin(2.0 * std.f64.PI * 440.0 * i.to_f64() / RATE.to_f64()) }
+        out.push(held.to_f32())
+    }
+    let found = measure(out.view_of(), out.view_of(), RATE, Slot { start: 0, off: RATE * 3 / 2, end: frames, expected_hz: 440.0 })
+    assert std.f64.abs(found.cents ?? 999.0) < 1.0
+}
+
+test "native-short-note-is-measured" {
+    let found = measured(Voice { hz: 220.0, partials: [1.0, 0.4], attack_s: 0.002, release_s: 0.02 }, 0.06, 220.0)
+    assert !found.silent
+    assert std.f64.abs(found.cents ?? 999.0) < 8.0
+    assert found.attack_ms < 20.0
+}
+
+test "native-attack-release-and-decay-times" {
+    let slow = measured(Voice { hz: 330.0, partials: [1.0], attack_s: 0.2, release_s: 0.3 }, 1.2, 330.0)
+    assert slow.attack_ms > 80.0 && slow.attack_ms < 130.0
+    assert slow.release_ms > 260.0 && slow.release_ms < 310.0
+    assert !slow.decaying
+    let struck = measured(Voice { hz: 330.0, partials: [1.0], decay_s: 0.5 }, 1.5, 330.0)
+    assert struck.decaying
+    assert std.f64.abs((struck.decay_s ?? 0.0) - 0.5) < 0.06
+}
+
+test "native-still-unison-has-no-movement-and-detuned-has" {
+    let still = measured(Voice { hz: 262.0, partials: [1.0, 0.5] }, 1.5, 262.0)
+    assert (still.movement_db ?? 99.0) < 0.5
+    assert still.side_db < -60.0
+    let wide = measured(Voice { hz: 262.0, partials: [1.0, 0.5], detune_right: 9.0 }, 1.5, 262.0)
+    assert wide.side_db > -30.0
+}
+
+test "native-abrupt-end-is-a-click-and-a-release-is-not" {
+    let soft = measured(Voice { hz: 220.0, partials: [1.0], release_s: 0.05 }, 1.0, 220.0)
+    assert soft.end_step < 2.0
+    let cut = measured(Voice { hz: 220.3, partials: [1.0], release_s: 0.000001 }, 1.0, 220.0)
+    assert cut.end_step > 4.0
+}
+
+test "native-join-step-finds-a-phase-jump" {
+    let smooth = channel(Voice { hz: 220.0, partials: [1.0] }, 0.0, 2.0, 2.0)
+    assert join_step(smooth.view_of(), smooth.view_of(), RATE, 0, RATE, RATE * 2) < 1.5
+    let broken = smooth.clone()
+    for i in RATE..broken.len() { broken[i] = 0.0 - smooth[i] + 0.1 }
+    assert join_step(broken.view_of(), broken.view_of(), RATE, 0, RATE, RATE * 2) > 4.0
+}
+
+test "native-weak-odd-partials-do-not-read-an-octave-low" {
+    for midi in [64u64, 68, 71, 75] {
+        let hz = midi_hz(midi.to_f64())
+        let partials: Vec<f64> = []
+        for k in 1u64..=28 { partials.push(if k % 2 == 0 { 1.0 - k.to_f64() / 40.0 } else { 0.001 }) }
+        let found = measured(Voice { hz: hz * 0.5, partials }, 1.5, hz)
+        assert std.f64.abs(found.cents ?? 9999.0) < 5.0
+    }
+}
+
+test "native-beating-players-do-not-count-as-attack" {
+    let beating = measured(Voice { hz: 330.0, partials: [1.0, 0.4], detune_right: 3.0, attack_s: 0.05 }, 3.0, 330.0)
+    assert beating.attack_ms < 80.0
+}
+

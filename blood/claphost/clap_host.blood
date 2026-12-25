@@ -531,7 +531,7 @@ pub fn alloc_host_struct() -> u64 needs { ClapSys, std.Unsafe } {
     let name: str = "Soundloop CLAP Host"
     let vendor: str = "Soundloop"
     let url: str = "https://github.com/"
-    let version: str = "0.1.0"
+    let version: str = "0.2.0"
     let base_len: u64 = std.mem.size_of<ClapHost>()
     let total: u64 = base_len + name.len + 1u64 + vendor.len + 1u64 + url.len + 1u64 + version.len + 1u64
     let base: u64 = ClapSys.malloc(total)
@@ -630,6 +630,14 @@ pub fn close_binary(mut host: Host) needs { ClapCall, ClapSys, std.Unsafe } {
     host.ev_cap = 0u64
 }
 
+priv fn mac_bundle_of(module: str) -> Option<str> {
+    let macos: str = std.path.parent(module) catch { std.NotFound { .. } => return .None }
+    if !macos.ends_with("/Contents/MacOS") { return .None }
+    let bundle: str = macos[0u64..macos.len() - "/Contents/MacOS".len()].clone()
+    if !bundle.ends_with(".clap") { return .None }
+    .Some(bundle)
+}
+
 pub fn open_binary(mut host: Host, path: str) needs { ClapCall, ClapSys, std.Unsafe } fails { HostErr } {
     if host.lib != 0u64 { return }
     if path.len == 0u64 { fail HostErr.make(.LoadFailed, "missing path") }
@@ -646,7 +654,8 @@ pub fn open_binary(mut host: Host, path: str) needs { ClapCall, ClapSys, std.Uns
         let _ = ClapSys.dlclose(handle)
         fail HostErr.make(.LoadFailed, msg)
     }
-    if call_entry_init(entry.init, path) == 0u8 {
+    let init_path: str = if std.os.macos() { mac_bundle_of(path.clone()) ?? path.clone() } else { path.clone() }
+    if call_entry_init(entry.init, init_path) == 0u8 {
         let _ = ClapSys.dlclose(handle)
         fail HostErr.make(.LoadFailed, "clap_entry.init failed")
     }

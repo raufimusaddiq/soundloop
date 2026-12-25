@@ -1,0 +1,117 @@
+namespace faults
+
+priv fn pink(mut seed: u64) -> f64 {
+    seed = (seed * 48271 + 11) % 2147483647
+    seed.to_f64() / 1073741823.5 - 1.0
+}
+
+priv struct Material {
+    partials: Vec<f64>
+    vibrato_cents: f64 = 0.0
+    harmonics: u64 = 1
+    noise: f64 = 0.0
+    low: f64 = 0.0
+    high: f64 = 0.0
+}
+
+priv fn samples(m: Material, level: f64, start: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(FRAMES * SIZE * 2)
+    let seed = start
+    let phases: Vec<f64> = Vec.filled<f64>(m.partials.len() * m.harmonics, 0.0)
+    let fast = 0.0
+    let slow = 0.0
+    let up = if m.high > 0.0 { 1.0 - std.f64.exp(-2.0 * std.f64.PI * m.high / 48000.0) } else { 0.0 }
+    let down = if m.low > 0.0 { 1.0 - std.f64.exp(-2.0 * std.f64.PI * m.low / 48000.0) } else { 0.0 }
+    for i in 0..FRAMES * SIZE * 2 {
+        let t = i.to_f64() / 48000.0
+        let bend = std.f64.pow(2.0, m.vibrato_cents * std.f64.sin(2.0 * std.f64.PI * 5.5 * t) / 1200.0)
+        let sum = 0.0
+        for p in 0..m.partials.len() {
+            for h in 0..m.harmonics {
+                let k = p * m.harmonics + h
+                let hz = m.partials[p] * (h + 1).to_f64() * bend
+                if hz >= 20000.0 { continue }
+                phases[k] = phases[k] + hz / 48000.0
+                sum += std.f64.sin(2.0 * std.f64.PI * phases[k]) / (h + 1).to_f64()
+            }
+        }
+        sum /= std.f64.max(1.0, m.partials.len().to_f64())
+        let white = pink(mut seed)
+        fast += up * (white - fast)
+        slow += down * (white - slow)
+        let hiss = if m.low > 0.0 { fast - slow } else { white }
+        out.push((level * sum + m.noise * hiss).to_f32())
+    }
+    out
+}
+
+priv fn loud(audio: Vec<f32>) -> u64 {
+    let meter = Hiss.new(48000)
+    Hiss.push(mut meter, audio.view_of(), audio.view_of())
+    hiss_runs(Hiss.finish(mut meter), -36.0).len()
+}
+
+priv fn clean_material(mut t: std.Tape) -> Material {
+    let notes: Vec<f64> = []
+    let count = 1 + t.draw<u64>() % 6
+    for _ in 0..count { notes.push(110.0 * std.f64.pow(2.0, (t.draw<u64>() % 36).to_f64() / 12.0)) }
+    Material { partials: notes, vibrato_cents: (t.draw<u64>() % 40).to_f64(), harmonics: 1 + t.draw<u64>() % 8 }
+}
+
+test "native-hiss-stays-quiet-on-clean-tones-vibrato-and-dense-chords" {
+    assert loud(samples(Material { partials: [440.0] }, 0.3, 1)) == 0
+    assert loud(samples(Material { partials: [880.0], vibrato_cents: 50.0, harmonics: 16 }, 0.3, 1)) == 0
+    let chord: Vec<f64> = []
+    for step in [0u64, 4, 7, 11, 14, 17, 21, 24, 28, 31, 35, 38] { chord.push(130.81 * std.f64.pow(2.0, step.to_f64() / 12.0)) }
+    assert loud(samples(Material { partials: chord.clone(), harmonics: 10 }, 0.5, 1)) == 0
+    assert loud(samples(Material { partials: chord, vibrato_cents: 25.0, harmonics: 20 }, 0.5, 1)) == 0
+}
+
+test "native-hiss-finds-noise-beside-tones-and-names-its-band" {
+    let noisy = samples(Material { partials: [440.0, 554.37], harmonics: 6, noise: 0.08, low: 9000.0, high: 3500.0 }, 0.3, 7)
+    let meter = Hiss.new(48000)
+    Hiss.push(mut meter, noisy.view_of(), noisy.view_of())
+    let runs = hiss_runs(Hiss.finish(mut meter), -36.0)
+    assert !runs.is_empty()
+    assert runs[0].band >= 1
+    assert runs[0].from == 0 && runs[0].until == 2
+    let quiet = samples(Material { partials: [440.0], noise: 0.00002 }, 0.3, 7)
+    assert loud(quiet) == 0
+}
+
+test "generated-hiss-false-alarms-and-misses" (seed: u64) {
+    verify.property(seed: seed + 9, trials: 3) { mut t =>
+        let m = clean_material(mut t)
+        loud(samples(m, 0.3, 3)) == 0
+    }
+}
+
+priv fn voice_list(polyphony: u64, voices: Vec<dspvm.Steal>) -> Stolen {
+    Stolen { track: "pad", device: "i", polyphony, voices: voices.clone() }
+}
+
+test "native-stolen-voices-count-window-and-enough-polyphony" {
+    let found = voice_list(4, [
+        dspvm.Steal { frame: 48000, peak: 0.5, until: 96000 },
+        dspvm.Steal { frame: 48000, peak: 0.25, until: 96000 },
+        dspvm.Steal { frame: 72000, peak: 0.1, until: 80000 },
+        dspvm.Steal { frame: 200000, peak: 0.1, until: 201000 },
+    ])
+    let .Some(all) = summarize(found, 0, std.u64.MAX) else { assert false; return }
+    assert all.times == 4 && all.needed == 7
+    assert all.first.len() == 3 && all.first[0] == 48000
+    assert std.f64.abs(all.loudest_dbfs + 6.0206) < 0.001
+    let .Some(late) = summarize(found, 100000, std.u64.MAX) else { assert false; return }
+    assert late.times == 1 && late.needed == 5
+    assert summarize(found, 300000, std.u64.MAX).is_none()
+}
+
+test "native-limiter-says-how-much-how-often-and-where" {
+    let .Ok(telemetry) = try std.json.Value.parse("{\"lim\":{\"type\":\"stock.limiter\",\"windows\":{\"durationMs\":4000,\"windowMs\":1000,\"windows\":4,\"rows\":[[0,0.5,10,10],[1000,3.5,1500,1500],[2000,6.25,2500,2500]]}}}") else { assert false; return }
+    let .Ok(score) = try std.json.Value.parse("{\"bpm\":120}") else { assert false; return }
+    let .Ok(grid) = timing.parse(score) else { assert false; return }
+    let found = limiter_findings(telemetry, grid, 48000, 0)
+    assert found.len() == 1
+    assert warned(found).len() == 1
+    assert (found[0].get("summary") ?? .Null).as_str() == .Some("The limiter takes off 1 dB or more in 50% of the time, at most 6.3 dB, most at bar 2 (0:02.5).")
+}

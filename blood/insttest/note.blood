@@ -1,0 +1,197 @@
+namespace insttest
+
+pub const SILENT_DB: f64 = -60.0
+pub const PARTIALS: u64 = 8
+
+@derive(Copy)
+pub struct Slot {
+    pub start: u64
+    pub off: u64
+    pub end: u64
+    pub expected_hz: f64
+}
+
+pub struct Note {
+    pub silent: bool
+    pub decaying: bool
+    pub rms_db: f64
+    pub peak_db: f64
+    pub hz: Option<f64>
+    pub cents: Option<f64>
+    pub unsteadiness: f64
+    pub vibrato_cents: f64
+    pub onset_ms: f64
+    pub attack_ms: f64
+    pub decay_s: Option<f64>
+    pub release_ms: f64
+    pub release_cut: bool
+    pub movement_db: Option<f64>
+    pub side_db: f64
+    pub centroid_hz: f64
+    pub between_db: Option<f64>
+    pub levels_db: Vec<f64>
+    pub doubt: str
+    pub start_step: f64
+    pub end_step: f64
+}
+
+priv fn quiet() -> Note {
+    Note { silent: true, decaying: false, rms_db: -180.0, peak_db: -180.0, hz: .None, cents: .None, unsteadiness: 1.0, vibrato_cents: 0.0, onset_ms: 0.0, attack_ms: 0.0, decay_s: .None, release_ms: 0.0, release_cut: false, movement_db: .None, side_db: -120.0, centroid_hz: 0.0, between_db: .None, levels_db: [], doubt: "", start_step: 0.0, end_step: 0.0 }
+}
+
+priv fn mix_down(left: [f32], right: [f32]) -> Vec<f32> {
+    let same = 0.0
+    let opposite = 0.0
+    for i in 0..left.len() {
+        let l = left[i].to_f64()
+        let r = right[i].to_f64()
+        same += (l + r) * (l + r)
+        opposite += (l - r) * (l - r)
+    }
+    let out: Vec<f32> = Vec.with_capacity<f32>(left.len())
+    if opposite > same * 4.0 {
+        for i in 0..left.len() { out.push(left[i]) }
+    } else {
+        for i in 0..left.len() { out.push((left[i] + right[i]) * 0.5) }
+    }
+    out
+}
+
+priv fn side(left: [f32], right: [f32]) -> f64 {
+    let mid = 0.0
+    let wide = 0.0
+    for i in 0..left.len() {
+        let l = left[i].to_f64()
+        let r = right[i].to_f64()
+        mid += (l + r) * (l + r)
+        wide += (l - r) * (l - r)
+    }
+    std.f64.max(-120.0, 10.0 * std.f64.log10(std.f64.max(wide, 1.0e-30) / std.f64.max(mid, 1.0e-30)))
+}
+
+pub fn measure(left: [f32], right: [f32], rate: u64, slot: Slot) -> Note {
+    let end = std.num.min<u64>(slot.end, left.len())
+    let off = std.num.min<u64>(slot.off, end)
+    if off <= slot.start { return quiet() }
+    let l = left[slot.start..end]
+    let r = right[slot.start..end]
+    let held = off - slot.start
+    let top = peak(l, r, 0, l.len())
+    if db(top) < SILENT_DB { return quiet() }
+    let onset = 0u64
+    let floor = top * 0.001
+    while onset + 1 < l.len() && std.f64.max(std.f64.abs(l[onset].to_f64()), std.f64.abs(r[onset].to_f64())) < floor { onset += 1 }
+    let window_s = std.f64.max(0.008, 2.0 / std.f64.max(slot.expected_hz, 20.0))
+    let env = envelope(l, r, rate, window_s)
+    let per_ms = env.hop
+    let held_ms = held / per_ms
+    let loudest = highest(env.rms, 0, env.rms.len())
+    let held_top = highest(env.rms, 0, held_ms + 1)
+    let reference = if held_ms > 0 { quantile(env.rms[0..std.num.min<u64>(held_ms, env.rms.len())], 0.97) } else { loudest }
+    let onset_ms = onset / per_ms
+    let t90 = first_at_least(env.rms, 0, 0.9 * reference) ?? onset_ms
+    let held_span = env.rms[std.num.min<u64>(onset_ms, env.rms.len())..std.num.min<u64>(held_ms, env.rms.len())]
+    let closing = if held_ms > 60 { highest(env.rms, held_ms - 50, held_ms) } else { highest(env.rms, held_ms * 2 / 3, held_ms) }
+    let decaying = held_ms > 250 && closing < held_top * 0.18
+    let settled = if decaying || held_span.is_empty() { reference } else { quantile(held_span, 0.5) }
+    let near = first_at_least(env.rms, onset_ms, 0.5 * settled) ?? onset_ms
+    let top_at = first_at_least(env.rms, 0, loudest * 0.999) ?? 0
+    let decay: Option<f64> = .None
+    for i in top_at..env.rms.len() {
+        if env.rms[i] < loudest * 0.1 {
+            decay = .Some((i - top_at).to_f64() * per_ms.to_f64() / rate.to_f64())
+            break
+        }
+    }
+    let last = held_ms
+    let release_floor = loudest * 0.01
+    for i in held_ms..env.rms.len() {
+        if env.rms[i] >= release_floor { last = i + 1 }
+    }
+    let from = if decaying { std.num.min<u64>(onset + rate / 50, held) } else { std.num.min<u64>(t90 * per_ms + rate / 20, held) }
+    let shortest = std.num.min<u64>(rate / 12, held)
+    if held - from < shortest { from = std.num.max<u64>(onset, held - shortest) }
+    if from >= held { from = 0 }
+    let until = if decaying { std.num.min<u64>(held, from + rate) } else { std.num.min<u64>(held, from + rate * 2) }
+    let mono = mix_down(l[from..until], r[from..until])
+    let pitch = detect(mono, rate, .Some(slot.expected_hz))
+    let levels: Vec<f64> = []
+    let centroid = 0.0
+    let between: Option<f64> = .None
+    let found_hz: Option<f64> = .None
+    let found_cents: Option<f64> = .None
+    let unsteadiness = 1.0
+    let vibrato = 0.0
+    let doubt = "no repeating period"
+    if pitch is .Some(p) {
+        unsteadiness = p.unsteadiness
+        vibrato = p.vibrato_cents
+        doubt = if p.unsteadiness > PERIODIC {
+            "the waveform does not repeat steadily"
+        } else if harmonic_fit(mono.view_of(), rate, p.hz, decaying, p.vibrato_cents) < SURE {
+            "the partials are not one harmonic series with this period"
+        } else {
+            ""
+        }
+        if doubt.is_empty() { found_hz = .Some(p.hz) }
+    }
+    if spectrum(l[from..until], r[from..until], rate) is .Some(s) {
+        let spelled = found_hz ?? (strongest_hz(s, slot.expected_hz * 0.94, slot.expected_hz * 1.06) ?? slot.expected_hz)
+        let p = partials(s, spelled, PARTIALS)
+        levels = p.levels_db.clone()
+        centroid = p.centroid_hz
+        between = p.between_db
+    }
+    if found_hz is .Some(hz) { found_cents = .Some(cents(hz, slot.expected_hz)) }
+    let movement: Option<f64> = .None
+    if !decaying {
+        let wide = envelope(l, r, rate, std.f64.max(0.05, 4.0 / std.f64.max(slot.expected_hz, 20.0)))
+        let low = t90 + 60
+        let high = if held_ms > 60 { held_ms - 60 } else { 0 }
+        if high > low + 350 && high <= wide.rms.len() {
+            let body = wide.rms[low..high]
+            movement = .Some(db(quantile(body, 0.95)) - db(quantile(body, 0.05)))
+        }
+    }
+    let edge = rate / 1000
+    let steady_from = onset + rate / 200
+    let steady = largest_step(l, r, steady_from, std.num.min<u64>(held, steady_from + rate / 5))
+    let body_step = std.f64.max(steady, largest_step(l, r, from, until))
+    let start_step = largest_step(l, r, if onset > edge { onset - edge } else { 0 }, onset + 2)
+    let end_step = largest_step(l, r, held, l.len())
+    let reference_step = std.f64.max(body_step, top * 0.002)
+    Note {
+        silent: false,
+        decaying,
+        rms_db: db(rms(l, r, onset, held)),
+        peak_db: db(top),
+        hz: found_hz,
+        cents: found_cents,
+        unsteadiness,
+        vibrato_cents: vibrato,
+        onset_ms: onset.to_f64() * 1000.0 / rate.to_f64(),
+        attack_ms: (near - std.num.min<u64>(onset_ms, near)).to_f64(),
+        decay_s: decay,
+        release_ms: (last - held_ms).to_f64(),
+        release_cut: last >= env.rms.len(),
+        movement_db: movement,
+        side_db: side(l[from..until], r[from..until]),
+        centroid_hz: centroid,
+        between_db: between,
+        levels_db: levels,
+        doubt,
+        start_step: if start_step > 0.02 * top { start_step / reference_step } else { 0.0 },
+        end_step: if end_step > 0.02 * top { end_step / reference_step } else { 0.0 },
+    }
+}
+
+pub fn join_step(left: [f32], right: [f32], rate: u64, start: u64, join: u64, end: u64) -> f64 {
+    let gap = rate / 100
+    if join < start + gap * 6 || end < join + gap * 6 || end > left.len() { return 0.0 }
+    let around = largest_step(left, right, join - gap / 2, join + gap * 2)
+    let before = largest_step(left, right, join - gap * 5, join - gap)
+    let after = largest_step(left, right, join + gap * 3, std.num.min<u64>(end, join + gap * 8))
+    let steady = std.f64.max(std.f64.max(before, after), peak(left, right, start, end) * 0.002)
+    if steady <= 0.0 { return 0.0 }
+    around / steady
+}

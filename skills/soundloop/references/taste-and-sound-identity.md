@@ -3,8 +3,7 @@
 Technical correctness is not enough. Tracks built from the same default devices sound like
 the same demo with different tempos. This reference gives principles, not recipes: there
 are no per-genre presets or template songs. Every project designs its sounds from its own
-brief and authors or adapts at least one brief-specific `dsl` voice for its signature
-sound, probing it before arranging.
+brief and gives its signature sound a brief-specific design, probed before arranging.
 
 ## 1. Derive the sound from the brief
 
@@ -21,9 +20,14 @@ sound, probing it before arranging.
 
 ## 2. Design sounds, don't select them
 
-- **Signature sound:** every project authors or adapts at least one brief-specific `dsl`
-  voice for its signature sound, usually the hook, the low end or the drums, and probes it
-  across register and velocity. Build it from synthesis choices (oscillators, modulation,
+- **Recordings or PsychoScript:** for realistic acoustic instruments, prefer recordings
+  when the user allows external material (check the licence, ask before large downloads).
+  Use `dsl` for synths, textures, effects and special colours, or when no recordings are
+  allowed. Offer the user the choice; `guide acoustic` has the details.
+- **Signature sound:** every project gives at least one sound, usually the hook, the low
+  end or the drums, a brief-specific design and probes it across register and velocity.
+  With recordings, choose the instrument, articulation, dynamics and space for the brief.
+  With `dsl`, build it from synthesis choices (oscillators, modulation,
   filter movement, envelopes, saturation, space), not by trimming a default.
 - **Building blocks:** stock devices are designable synths, percussion and sample
   blocks if used (`stock.synth` with osc2/unison/sub/noise/filter env/LFO/pitch env;
@@ -132,8 +136,9 @@ sound, probing it before arranging.
 ## 9. Pre-delivery checklist
 
 - [ ] The brief's character is written down, and each role's sound has a reason.
-- [ ] At least one brief-specific `dsl` signature voice authored or adapted and probed
-      for this project; no device left at defaults without a reason.
+- [ ] At least one brief-specific signature sound (authored or adapted `dsl`, or chosen
+      and shaped recordings) probed for this project; the user was offered the choice for
+      realistic acoustic instruments; no device left at defaults without a reason.
 - [ ] No "too similar" pairs between roles, or against previous projects (`palette`).
 - [ ] Voicings and voice leading are deliberate; the melody has a motif, an answer and rests.
 - [ ] Velocity and timing vary where they should; the low end is tight.

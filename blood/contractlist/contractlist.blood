@@ -1,0 +1,547 @@
+namespace contractlist;
+
+pub struct Expected { tools: std.json.Value, devices: Vec<std.json.Value>, problems: Vec<str> }
+
+pub struct Announced { message: std.json.Value, problems: Vec<str> }
+
+pub fn value_hash(value: std.json.Value) -> str {
+    let text: str = value.encode()
+    std.enc.hex_32(std.crypto.sha256(text))
+}
+
+priv fn field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn or_null(value: Option<std.json.Value>) -> std.json.Value {
+    match value {
+        .Some(x) => x.clone(),
+        .None => .Null,
+    }
+}
+
+priv fn text_of(value: std.json.Value, key: str) -> str {
+    or_null(field(value, key)).as_str() ?? ""
+}
+
+priv fn keys_of(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match value {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() { out.push(keys[i].clone()) }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn items_of(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match value {
+        .List { items } => {
+            for i in 0..items.len() { out.push(items[i].clone()) }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn is_object(value: std.json.Value) -> bool {
+    match value {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn at_path(value: std.json.Value, path: Vec<str>) -> Option<std.json.Value> {
+    let current = value.clone()
+    for key in path {
+        let .Some(next) = field(current, key) else { return .None }
+        current = move next
+    }
+    .Some(current)
+}
+
+priv fn replaced(value: std.json.Value, path: Vec<str>, depth: u64, new: std.json.Value, after: str) -> Option<std.json.Value> {
+    if !is_object(value) { return .None }
+    let wanted = path[depth].clone()
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let present = field(value, wanted).is_some()
+    let last = depth + 1 == path.len()
+    if !present && !last { return .None }
+    let placed = present
+    for key in keys_of(value) {
+        let old = or_null(field(value, key))
+        keys.push(key.clone())
+        if key == wanted {
+            if last {
+                values.push(new.clone())
+            } else {
+                let .Some(inner) = replaced(old, path, depth + 1, new, after) else { return .None }
+                values.push(move inner)
+            }
+        } else {
+            values.push(move old)
+        }
+        if !present && key == after {
+            keys.push(wanted.clone())
+            values.push(new.clone())
+            placed = true
+        }
+    }
+    if !placed {
+        if !after.is_empty() { return .None }
+        keys.push(wanted.clone())
+        values.push(new.clone())
+    }
+    .Some(.Object { keys: move keys, values: move values })
+}
+
+priv fn types_of(schema: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if field(schema, "type") is .Some(t) {
+        if t.as_str() is .Some(one) {
+            out.push(one.clone())
+        } else {
+            for item in items_of(t) { out.push(item.as_str() ?? "") }
+        }
+    }
+    out
+}
+
+priv fn encoded(values: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for value in values { out.push(value.encode()) }
+    out
+}
+
+priv fn has_all(have: Vec<str>, wanted: Vec<str>) -> bool {
+    for value in wanted {
+        if !have.contains(value) { return false }
+    }
+    true
+}
+
+priv fn keeps_types(now: Vec<str>, was: Vec<str>) -> bool {
+    for kind in was {
+        if !now.contains(kind) && !(kind == "integer" && now.contains("number")) { return false }
+    }
+    !was.is_empty()
+}
+
+priv fn overlaps(seen: Vec<str>, place: str) -> bool {
+    for other in seen {
+        if other == place || other.starts_with("$place.") || place.starts_with("$other.") { return true }
+    }
+    false
+}
+
+priv fn narrowed_bound(old: std.json.Value, new: std.json.Value, key: str, lower: bool) -> bool {
+    let .Some(next) = field(new, key) else { return false }
+    let .Some(previous) = field(old, key) else { return true }
+    let .Some(a) = previous.as_f64() else { return previous.encode() != next.encode() }
+    let .Some(b) = next.as_f64() else { return true }
+    if lower { b > a } else { b < a }
+}
+
+priv fn open_object(schema: std.json.Value) -> bool {
+    match field(schema, "additionalProperties") {
+        .Some(x) => x.encode() != "false",
+        .None => true,
+    }
+}
+
+priv fn schema_rules(old: std.json.Value, new: std.json.Value, place: str, mut out: Vec<str>) {
+    if !is_object(old) || !is_object(new) {
+        if old.encode() != new.encode() { out.push("$place: changes a schema that is not an object") }
+        return
+    }
+    let old_properties = or_null(field(old, "properties"))
+    let new_properties = or_null(field(new, "properties"))
+    for name in keys_of(old_properties) {
+        if field(new_properties, name) is .Some(next) {
+            schema_rules(or_null(field(old_properties, name)), next, "$place.$name", mut out)
+        } else {
+            out.push("$place.$name: removes or renames an existing argument")
+        }
+    }
+    for name in keys_of(new_properties) {
+        if field(old_properties, name).is_none() && open_object(old) {
+            out.push("$place.$name: narrows an open object by typing a new name")
+        }
+    }
+    let keys = keys_of(new)
+    for key in keys_of(old) {
+        if !keys.contains(key) { keys.push(key.clone()) }
+    }
+    for key in keys {
+        if key == "description" || key == "properties" { continue }
+        let previous = field(old, key)
+        let next = field(new, key)
+        let before = or_null(field(old, key))
+        let after = or_null(field(new, key))
+        if key == "required" {
+            let listed = encoded(items_of(before))
+            for name in items_of(after) {
+                if !listed.contains(name.encode()) { out.push("$place: makes ${name.encode()} required") }
+            }
+        } else if key == "type" {
+            if next.is_none() { continue }
+            let now = types_of(new)
+            let was = types_of(old)
+            if !keeps_types(now, was) { out.push("$place: narrows the accepted type") }
+        } else if key == "enum" {
+            if next.is_none() { continue }
+            let now = encoded(items_of(after))
+            let was = encoded(items_of(before))
+            if was.is_empty() || !has_all(now, was) { out.push("$place: narrows the accepted values") }
+        } else if key == "minimum" || key == "exclusiveMinimum" || key == "minLength" || key == "minItems" || key == "minProperties" {
+            if narrowed_bound(old, new, key, true) { out.push("$place: narrows the range by $key") }
+        } else if key == "maximum" || key == "exclusiveMaximum" || key == "maxLength" || key == "maxItems" || key == "maxProperties" {
+            if narrowed_bound(old, new, key, false) { out.push("$place: narrows the range by $key") }
+        } else if key == "additionalProperties" {
+            if next.is_none() || after.encode() == "true" || before.encode() == "false" { continue }
+            if is_object(before) && is_object(after) {
+                schema_rules(before, after, "$place.*", mut out)
+            } else {
+                out.push("$place: narrows which other names are accepted")
+            }
+        } else if key == "items" {
+            if next.is_none() { continue }
+            if previous.is_some() {
+                schema_rules(before, after, "$place[]", mut out)
+            } else if after.encode() != "{}" {
+                out.push("$place: narrows the accepted items")
+            }
+        } else {
+            if next.is_none() && key != "default" { continue }
+            if previous.is_none() || next.is_none() || before.encode() != after.encode() {
+                out.push("$place: changes or adds the constraint $key")
+            }
+        }
+    }
+}
+
+priv fn tool_rules(old: std.json.Value, new: std.json.Value, place: str, mut out: Vec<str>) {
+    for key in keys_of(old) {
+        if field(new, key).is_none() {
+            out.push("$place: removes $key")
+            continue
+        }
+        let before = or_null(field(old, key))
+        let after = or_null(field(new, key))
+        if key == "inputSchema" {
+            schema_rules(before, after, "$place.inputSchema", mut out)
+        } else if key != "description" && before.encode() != after.encode() {
+            out.push("$place: changes $key")
+        }
+    }
+}
+
+priv fn named(list: std.json.Value, key: str, name: str) -> Option<std.json.Value> {
+    for item in items_of(list) {
+        if text_of(item, key) == name { return .Some(item.clone()) }
+    }
+    .None
+}
+
+priv fn param_rules(old: std.json.Value, new: std.json.Value, place: str, mut out: Vec<str>) {
+    for key in keys_of(old) {
+        if key == "min" || key == "max" {
+            if narrowed_bound(old, new, key, key == "min") { out.push("$place: narrows the range by $key") }
+            continue
+        }
+        if field(new, key).is_none() {
+            out.push("$place: removes $key")
+            continue
+        }
+        let before = or_null(field(old, key))
+        let after = or_null(field(new, key))
+        if key == "choices" {
+            let now = encoded(items_of(after))
+            if !has_all(now, encoded(items_of(before))) { out.push("$place: narrows the accepted values") }
+        } else if key != "description" && key != "unit" && before.encode() != after.encode() {
+            out.push("$place: changes $key")
+        }
+    }
+    for key in ["min", "max", "choices"] {
+        if field(old, key).is_none() && field(new, key).is_some() { out.push("$place: adds the constraint $key") }
+    }
+}
+
+priv fn device_rules(old: std.json.Value, new: std.json.Value, place: str, mut out: Vec<str>) {
+    for key in keys_of(old) {
+        if field(new, key).is_none() {
+            out.push("$place: removes $key")
+            continue
+        }
+        let before = or_null(field(old, key))
+        let after = or_null(field(new, key))
+        if key == "summary" || key == "note" || key == "source" {
+            if after.as_str().is_none() { out.push("$place.$key: is no longer text") }
+        } else if key == "params" || key == "presets" {
+            let label = if key == "params" { "name" } else { "id" }
+            for item in items_of(before) {
+                let name = text_of(item, label)
+                if named(after, label, name) is .Some(next) {
+                    if key == "params" { param_rules(item, next, "$place.$name", mut out) }
+                } else {
+                    out.push("$place.$name: removes or renames an existing entry of $key")
+                }
+            }
+        } else if before.encode() != after.encode() {
+            out.push("$place: changes $key")
+        }
+    }
+}
+
+priv fn recorded_item(discovery: std.json.Value, kind: str, name: str) -> Option<std.json.Value> {
+    if kind == "tool" { return field(or_null(field(discovery, "tools")), name) }
+    if kind == "device" { return named(or_null(field(discovery, "descriptors")), "id", name) }
+    .None
+}
+
+priv fn shipped_item(tools: std.json.Value, devices: Vec<std.json.Value>, kind: str, name: str) -> Option<std.json.Value> {
+    if kind == "tool" { return field(tools, name) }
+    for device in devices {
+        if text_of(device, "id") == name { return .Some(device.clone()) }
+    }
+    .None
+}
+
+pub fn check(discovery: std.json.Value, list: std.json.Value, app_tools: std.json.Value, app_devices: Vec<std.json.Value>) -> Expected {
+    let problems: Vec<str> = []
+    let tools = or_null(field(discovery, "tools"))
+    let devices = items_of(or_null(field(discovery, "descriptors")))
+    let seen: Vec<str> = []
+    let entries = items_of(or_null(field(list, "changes")))
+    if entries.is_empty() { problems.push("the change list is empty or unreadable") }
+    for entry in entries {
+        let kind = text_of(entry, "kind")
+        let name = text_of(entry, "name")
+        if kind == "server" || kind == "advice" || kind == "local" { continue }
+        let path: Vec<str> = []
+        for part in items_of(or_null(field(entry, "path"))) { path.push(part.as_str() ?? "") }
+        let dotted = std.text.join(path, ".")
+        let place = "$kind $name $dotted"
+        if path.is_empty() || text_of(entry, "reason").is_empty() {
+            problems.push("$place: needs a path and a reason")
+            continue
+        }
+        if overlaps(seen, place) {
+            problems.push("$place: is listed twice or overlaps another entry")
+            continue
+        }
+        seen.push(place.clone())
+        if field(entry, "value").is_none() {
+            problems.push("$place: has no value")
+            continue
+        }
+        let value = or_null(field(entry, "value"))
+        if recorded_item(discovery, kind, name).is_none() {
+            problems.push("$place: nothing of that name was recorded")
+            continue
+        }
+        let original = or_null(recorded_item(discovery, kind, name))
+        let current = match at_path(original, path) {
+            .Some(x) => value_hash(x),
+            .None => "absent",
+        }
+        if text_of(entry, "recorded") != current {
+            problems.push("$place: no longer matches the recorded value $current")
+            continue
+        }
+        if value_hash(value) == current {
+            problems.push("$place: lists no change")
+            continue
+        }
+        let after = text_of(entry, "after")
+        if kind == "tool" {
+            let full: Vec<str> = [name.clone()]
+            for part in path.clone() { full.push(part.clone()) }
+            if replaced(tools, full, 0, value, after) is .Some(next) {
+                tools = next.clone()
+            } else {
+                problems.push("$place: cannot be placed in the recorded contract")
+            }
+        } else {
+            for i in 0..devices.len() {
+                if text_of(devices[i], "id") != name { continue }
+                if replaced(devices[i], path, 0, value, after) is .Some(next) {
+                    devices[i] = next.clone()
+                } else {
+                    problems.push("$place: cannot be placed in the recorded contract")
+                }
+            }
+        }
+        let present = match shipped_item(app_tools, app_devices, kind, name) {
+            .Some(item) => match at_path(item, path) {
+                .Some(got) => got.encode() == value.encode(),
+                .None => false,
+            },
+            .None => false,
+        }
+        if !present { problems.push("$place: the listed change is not in the app") }
+    }
+    let recorded_tools = or_null(field(discovery, "tools"))
+    for name in keys_of(recorded_tools) {
+        tool_rules(or_null(field(recorded_tools, name)), or_null(field(tools, name)), "tool $name", mut problems)
+    }
+    let recorded_devices = items_of(or_null(field(discovery, "descriptors")))
+    for i in 0..recorded_devices.len() {
+        let id = text_of(recorded_devices[i], "id")
+        device_rules(recorded_devices[i], devices[i], "device $id", mut problems)
+    }
+    if tools.encode() != app_tools.encode() {
+        if std.text.join(keys_of(tools), ",") != std.text.join(keys_of(app_tools), ",") { problems.push("tools: the app has other names or another order") }
+        for name in keys_of(tools) {
+            if or_null(field(tools, name)).encode() != or_null(field(app_tools, name)).encode() { problems.push("tool $name: differs from the recording and the list") }
+        }
+    }
+    if devices.len() != app_devices.len() {
+        problems.push("devices: the app has another number of descriptors")
+    } else {
+        for i in 0..devices.len() {
+            let id = text_of(devices[i], "id")
+            if devices[i].encode() != app_devices[i].encode() { problems.push("device $id: differs from the recording and the list") }
+        }
+    }
+    Expected { tools: move tools, devices: move devices, problems: move problems }
+}
+
+pub fn check_instructions(list: std.json.Value, recorded: std.json.Value, app: std.json.Value) -> Announced {
+    let problems: Vec<str> = []
+    let message = recorded.clone()
+    let path: Vec<str> = ["result", "instructions"]
+    let listed = false
+    for entry in items_of(or_null(field(list, "changes"))) {
+        if text_of(entry, "kind") != "server" { continue }
+        if listed || text_of(entry, "name") != "instructions" || text_of(entry, "reason").is_empty() {
+            problems.push("server: only one entry, named instructions and with a reason, is accepted")
+            continue
+        }
+        listed = true
+        let value = or_null(field(entry, "value"))
+        if value.as_str().is_none() {
+            problems.push("server instructions: is no longer text")
+            continue
+        }
+        let current = match at_path(recorded, path) {
+            .Some(x) => value_hash(x),
+            .None => "absent",
+        }
+        if current == "absent" || text_of(entry, "recorded") != current {
+            problems.push("server instructions: no longer matches the recorded value $current")
+            continue
+        }
+        if value_hash(value) == current {
+            problems.push("server instructions: lists no change")
+            continue
+        }
+        if replaced(message, path, 0, value, "") is .Some(next) {
+            message = next.clone()
+        } else {
+            problems.push("server instructions: cannot be placed in the recorded contract")
+        }
+        if or_null(at_path(app, path)).encode() != value.encode() { problems.push("server instructions: the listed change is not in the app") }
+    }
+    if message.encode() != app.encode() { problems.push("server: the reply differs from the recording and the list") }
+    Announced { message: move message, problems: move problems }
+}
+
+priv fn advised_value(value: std.json.Value, from: Vec<str>, to: Vec<str>) -> std.json.Value {
+    match value {
+        .Str { .. } => {
+            let hash = value_hash(value)
+            for i in 0..from.len() {
+                if from[i] == hash { return .Str { value: to[i].clone() } }
+            }
+            value.clone()
+        }
+        .List { .. } => {
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for item in items_of(value) { items.push(advised_value(item, from, to)) }
+            .List { items: move items }
+        }
+        .Object { .. } => {
+            let keys: buf<str> = std.buf.new<str>()
+            let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for key in keys_of(value) {
+                keys.push(key.clone())
+                values.push(advised_value(or_null(field(value, key)), from, to))
+            }
+            .Object { keys: move keys, values: move values }
+        }
+        _ => value.clone(),
+    }
+}
+
+pub fn advised(list: std.json.Value, recorded: std.json.Value) -> std.json.Value {
+    let from: Vec<str> = []
+    let to: Vec<str> = []
+    for entry in items_of(or_null(field(list, "changes"))) {
+        if text_of(entry, "kind") != "advice" || text_of(entry, "reason").is_empty() { continue }
+        from.push(text_of(entry, "recorded"))
+        to.push(text_of(entry, "value"))
+    }
+    advised_value(recorded, from, to)
+}
+
+priv fn collect_hashes(value: std.json.Value, mut out: Vec<str>) {
+    match value {
+        .Str { .. } => out.push(value_hash(value)),
+        .List { .. } => {
+            for item in items_of(value) { collect_hashes(item, mut out) }
+        }
+        .Object { .. } => {
+            for key in keys_of(value) { collect_hashes(or_null(field(value, key)), mut out) }
+        }
+        _ => {}
+    }
+}
+
+pub fn stale_advice(list: std.json.Value, recordings: Vec<std.json.Value>) -> Vec<str> {
+    let hashes: Vec<str> = []
+    for recording in recordings { collect_hashes(recording, mut hashes) }
+    let problems: Vec<str> = []
+    for entry in items_of(or_null(field(list, "changes"))) {
+        if text_of(entry, "kind") != "advice" { continue }
+        let name = text_of(entry, "name")
+        let recorded = text_of(entry, "recorded")
+        if text_of(entry, "reason").is_empty() || text_of(entry, "value").is_empty() { problems.push("advice $name: needs a value and a reason") }
+        if !hashes.contains(recorded) { problems.push("advice $name: no longer matches any recorded value") }
+        if value_hash(or_null(field(entry, "value"))) == recorded { problems.push("advice $name: lists no change") }
+    }
+    problems
+}
+
+pub fn check_local(list: std.json.Value, recorded_count: u64, forms: std.json.Value) -> Vec<str> {
+    let problems: Vec<str> = []
+    let shipped = items_of(forms)
+    let added: Vec<str> = []
+    for entry in items_of(or_null(field(list, "changes"))) {
+        if text_of(entry, "kind") != "local" { continue }
+        let name = text_of(entry, "name")
+        let value = text_of(entry, "value")
+        if name.is_empty() || !value.starts_with("$name ") || text_of(entry, "recorded") != "absent" || text_of(entry, "reason").is_empty() {
+            problems.push("local $name: only a new command with its usage line and a reason is accepted")
+            continue
+        }
+        if added.contains(value) {
+            problems.push("local $name: is listed twice")
+            continue
+        }
+        let present = false
+        for form in shipped {
+            if (form.as_str() ?? "") == value { present = true }
+        }
+        if !present { problems.push("local $name: the listed change is not in the app") }
+        added.push(value)
+    }
+    if shipped.len() != recorded_count + added.len() { problems.push("local: the app has commands that are neither recorded nor listed, or one is missing") }
+    problems
+}

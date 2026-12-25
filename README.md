@@ -66,9 +66,13 @@ assets, not paths; local-only `new`, `import`, `unpack`,
 Design sound from the brief after discovering capabilities, not from memory.
 Read `capabilities`, `guide design`, `guide instruments` and the
 [taste and sound identity playbook](skills/soundloop/references/taste-and-sound-identity.md).
-Every project authors or adapts at least one brief-specific `dsl` voice for
-its signature sound (usually the hook, low end or drums) and probes it across
-register and velocity before arranging. Start from this copyable starter and
+For realistic acoustic instruments, prefer recordings when the user allows
+external material: check the licence and ask before large downloads. Use `dsl`
+(PsychoScript) for synths, textures, effects and special colours, or when no
+recordings are allowed. Offer the user the choice; `guide acoustic` has the
+details.
+Probe the signature sound (usually the hook, low end or drums) across register
+and velocity before arranging. For a `dsl` voice, start from this copyable starter and
 trim it to the brief (`lab` lists modeling primitives,
 [DSP primitives](docs/dsp.md) documents the syntax; return
 `[left,right]` from `voice` for stereo):
@@ -121,6 +125,8 @@ before claiming how they sound; presence is not tested quality.
 Inline `gen/` names are generated samples, not filesystem paths; `#include` is
 rejected. Inline SFZ can reference imported sample IDs or hashes. Use
 `import SESSION file.sfz` locally or `sfz.import` for project-backed text.
+`import-instrument SESSION FOLDER...` builds the SFZ from a folder of WAV/FLAC
+recordings, and `probe` with `test` measures any instrument over its range.
 For SF2/SF3, use the [local conversion commands](REFERENCE.md#discover-instruments-before-arranging).
 
 Use external samples, banks, plugins or downloads only when the brief or user
@@ -154,8 +160,10 @@ Brief: [duration, style, mood, intended use, and any delivery constraints]
 Use Soundloop's MCP tools or the `soundloop` command.
 Cold start with capabilities, guide design, guide instruments, workflow,
 describe and lab. Check tool schemas and capabilities before guessing. Design
-first: author or adapt at least one brief-specific dsl voice for the hook, low
-end or drums and probe it; read built-in patches for technique and use stock FX
+first. For realistic acoustic instruments prefer recordings if I allow external
+material: check the licence, ask me before large downloads and offer me the
+choice. For synths, textures, effects and special colours author or adapt a
+brief-specific dsl voice. Probe the sounds; read built-in patches for technique and use stock FX
 for mix and master. Generated SFZ presets stock.keys, stock.kit,
 stock.strings, stock.winds, stock.brass and inline gen/ SFZ use generated
 samples, not recordings; use them as references or placeholders only when the

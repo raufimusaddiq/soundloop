@@ -48,7 +48,7 @@ priv fn remember(mut host: publication.Host, move material: str, move inputs: re
     }
 }
 
-pub fn call(mut host: publication.Host, home: str, name: str, args: std.json.Value, blocks: cache.BlockCache) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
+pub fn call(mut host: publication.Host, home: str, name: str, args: std.json.Value, blocks: cache.BlockCache) -> Result<std.json.Value, str> needs { std.sys.Fs, std.tasks.Tasks, plugrun.Plugins } {
     if name != "plan" && name != "phase" && name != "bounce" { return .Err("UNKNOWN_COMMAND: Unknown command $name") }
     let session = text(args, "session")
     let head = store.head(home, session)?
@@ -67,7 +67,7 @@ pub fn call(mut host: publication.Host, home: str, name: str, args: std.json.Val
     if name == "phase" {
         let inputs = renderinputs.collect(home, dir, score, 48000)?
         let bar = value(args, "bar").as_u64() ?? 0
-        let result = offline.phase(score, revision, inputs, text(args, "a"), text(args, "b"), bar)?
+        let result = offline.phase(score, revision, inputs, text(args, "a"), text(args, "b"), bar, home.clone())?
         progress.record(dir, revision, .None, "phase", .Bool { value: true })?
         return .Ok(result)
     }
@@ -92,7 +92,7 @@ pub fn call_parallel(mut host: publication.Host, home: str, name: str, args: std
     let plan = planner.bounce_plan_memo(score, plan_args(args), inputs, mut host.dsl)?
     let bounce_warnings: Vec<str> = planner.mix_warnings(home.clone(), score.clone())
     if value(args, "verifyCache").as_bool() == .Some(true) { planner.assert_deterministic(home.clone(), score.clone())? }
-    let result = offline.bounce_parallel(mut host, dir, revision, score, plan, args, inputs)?
+    let result = offline.bounce_parallel(mut host, home.clone(), dir, revision, score, plan, args, inputs)?
     remember(mut host, move material, move inputs)
     .Ok(with_warnings(bounce_warnings, merge("blockCache", cataloghost.block_stats(blocks), result)))
 }

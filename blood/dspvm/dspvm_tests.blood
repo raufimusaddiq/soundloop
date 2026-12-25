@@ -647,3 +647,27 @@ test "native-dspvm-models-and-limit-errors" {
         .Err(e) => { std.test.fail_msg("resonate compile: ${dspvm.Error.text(e)}"); assert false },
     }
 }
+
+priv fn steals_of(poly: u64, release: str) -> (Vec<f64>, Vec<dspvm.Steal>) {
+    let source = "const polyphony = ${poly}\nfunction voice(v,p,s,d){ return Math.sin(v.age*v.freq*6.28318)*0.2*(v.gate > 0 ? 1 : ${release}) }"
+    let empty: (Vec<f64>, Vec<dspvm.Steal>) = ([], [])
+    let .Ok(program) = dspvm.compile(source) else { return empty }
+    let .Ok(inst) = dspvm.Program.instantiate(program, .Null) else { return empty }
+    dspvm.Instance.set_clock(mut inst, 1000)
+    let events: Vec<dspvm.Event> = []
+    for i in 0..4u64 { events.push(dspvm.Event.note(i * 2000, 60.0 + i.to_f64(), 100.0, 1000)) }
+    let silent: Vec<f64> = Vec.filled<f64>(9000, 0.0)
+    let .Ok(audio) = dspvm.Instance.process(mut inst, silent.clone(), silent, events) else { return empty }
+    (audio.left.clone(), dspvm.Instance.steals(inst))
+}
+
+test "native-only-audible-voices-count-as-stolen" {
+    let (_, held) = steals_of(1, "0.5")
+    assert held.len() == 3
+    assert held[0].frame == 3000 && held[0].peak > 0.09 && held[0].peak < 0.11
+    assert held[0].until > held[0].frame
+    let (_, faded) = steals_of(1, "0")
+    assert faded.len() == 0
+    let (_, enough) = steals_of(4, "0.5")
+    assert enough.len() == 0
+}

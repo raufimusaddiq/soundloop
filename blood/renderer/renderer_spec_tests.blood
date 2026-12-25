@@ -39,7 +39,7 @@ priv fn rs_score(choice: u64) -> std.json.Value {
     if choice == 0u64 { parse(multi_track_score_json()) } else { parse(delay_score_json()) }
 }
 
-priv fn rs_render_threads(seed_plan: Vec<u64>) -> str needs { std.tasks.Tasks, plugrun.Plugins } {
+priv fn rs_render_threads(seed_plan: Vec<u64>) -> str needs { std.tasks.Tasks, plugrun.Plugins, std.sys.Fs } {
     let choice: u64 = seed_plan[0]
     let threads: u64 = if seed_plan[1] == 0u64 { 1u64 } else if seed_plan[1] == 1u64 { 3u64 } else { 8u64 }
     let from: u64 = seed_plan[2]
@@ -54,6 +54,7 @@ priv fn rs_render_threads(seed_plan: Vec<u64>) -> str needs { std.tasks.Tasks, p
 }
 
 test "native-render-threads-1-3-8-equal-one-pass-bits-and-telemetry" {
+    provide { std.sys.SystemFs } {
     provide { plugrun.Unavailable } {
     provide { std.tasks.PoolTasks } {
         verify.compare<Vec<u64>, str>(
@@ -71,6 +72,7 @@ test "native-render-threads-1-3-8-equal-one-pass-bits-and-telemetry" {
                 rs_render_threads(one)
             },
         )
+    }
     }
     }
 }

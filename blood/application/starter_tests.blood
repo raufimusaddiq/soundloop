@@ -1,0 +1,85 @@
+namespace application
+
+priv fn noisy_score() -> str {
+    "const tone = `const polyphony = 4\nconst state = { ph: 0 }\nfunction voice(v, p, s, d) {\n  s.ph = fract(s.ph + v.freq / v.sr)\n  return 0.2 * Math.sin(6.2831853 * s.ph) * adsr(v, 0.01, 0.1, 1, 0.05)\n}\n`\nconst noise = `const polyphony = 4\nconst state = { ph: 0 }\nfunction voice(v, p, s, d) {\n  return 0.012 * whiteNoise() * adsr(v, 0.01, 0.1, 1, 0.05)\n}\n`\nconst long = (id, pitch) => ({ id, length: 15360, notes: [{ id: id + 'n', at: 0, duration: 15360, pitch, velocity: 100 }] })\nreturn { version: 1, bpm: 96, sections: [{ id: 'a', name: 'A', role: 'verse', startBar: 1 }, { id: 'b', name: 'B', role: 'outro', startBar: 4 }], patterns: [long('p', 57), long('q', 60)], tracks: [{ id: 'pad', name: 'Pad', clips: [{ pattern: 'p', at: 0, repeats: 1, transpose: 0 }] }, { id: 'fan', name: 'Fan', clips: [{ pattern: 'q', at: 0, repeats: 1, transpose: 0 }] }], devices: [{ id: 't', type: 'dsl', params: {}, source: tone }, { id: 'n', type: 'dsl', params: {}, source: noise }], chains: [{ id: 'cp', owner: 'pad', order: ['t'] }, { id: 'cf', owner: 'fan', order: ['n'] }] }"
+}
+
+priv fn named(rows: std.json.Value, id: str) -> std.json.Value {
+    for i in 0..rows.len() {
+        if text_at(rows.at(i) ?? .Null, "id") == id { return (rows.at(i) ?? .Null).clone() }
+    }
+    .Null
+}
+
+priv fn member(value: std.json.Value, key: str) -> std.json.Value { (value.get(key) ?? .Null).clone() }
+
+test "native-application-the-starter-score-opens-bounces-and-takes-plain-json" {
+    provide { plugrun.Unavailable } {
+        provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.Tasks.Deterministic } {
+            provide { Operations } {
+                let dir = std.r#test.TempDir.new()?
+                let temporary: str = dir.path()
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let root: str = std.sys.Fs.resolve(temporary)?
+                std.sys.Env.Test.set("SOUNDLOOP_HOME", std.path.join(root, "home"))
+                let score: str = text_at(ok(["guide", "starter"]), "score")
+                let (code, out, _) = cli(["help", "new"])
+                assert code == 0 && out.contains(score)
+                let file: str = put(root, "starter.js", std.bytes.of_str(score))
+                let session: str = text_at(ok(["new", file]), "session")
+                let checked = ok(["preflight", "{\"session\":\"${session}\"}"])
+                assert member(checked, "checks").len() > 0
+                assert text_at(ok(["bounce", "{\"session\":\"${session}\"}"]), "id").len() == 64
+                let plain = "{\"version\":1,\"bpm\":100,\"patterns\":[],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[]}],\"devices\":[],\"chains\":[]}"
+                let written: str = put(root, "song.json", std.bytes.of_str(plain))
+                assert text_at(ok(["new", written.clone()]), "session").len() > 0
+                assert text_at(ok(["new", "@${written}"]), "session").len() > 0
+                assert refused(["new", "{\"bpm\":100}"]).contains("tracks array")
+                assert text_at(ok(["guide", "workflow"]), "command") == "workflow"
+                assert text_at(ok(["guide", "schema"]), "command") == "schema"
+                let voice = "const polyphony = 1\nconst state = { ph: 0 }\nfunction voice(v, p, s, d) {\n  s.ph = fract(s.ph + v.freq / v.sr)\n  return 0.2 * Math.sin(6.2831853 * s.ph)\n}\n"
+                let script: str = put(root, "voice.js", std.bytes.of_str(voice))
+                let probed = ok(["probe", script, "{\"session\":\"${session}\",\"notes\":[{\"id\":\"n\",\"pitch\":69,\"velocity\":100,\"at\":0,\"duration\":960}]}"])
+                assert member(probed, "levels").is_object()
+            }
+        }
+    }
+}
+
+test "native-application-review-findings-name-the-hiss-and-its-source" {
+    provide { plugrun.Unavailable } {
+        provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.Tasks.Deterministic } {
+            provide { Operations } {
+                let dir = std.r#test.TempDir.new()?
+                let temporary: str = dir.path()
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let root: str = std.sys.Fs.resolve(temporary)?
+                std.sys.Env.Test.set("SOUNDLOOP_HOME", std.path.join(root, "home"))
+                let file: str = put(root, "noisy.js", std.bytes.of_str(noisy_score()))
+                let session: str = text_at(ok(["new", file]), "session")
+                let whole: str = text_at(ok(["bounce", "{\"session\":\"${session}\"}"]), "id")
+                let head: str = text_at(ok(["status", "{\"session\":\"${session}\"}"]), "revision")
+                let _ = ok(["edit", "{\"session\":\"${session}\",\"base\":\"${head}\",\"requestId\":\"quiet\",\"replace\":[{\"kind\":\"track\",\"id\":\"fan\",\"name\":\"Fan\",\"gainDb\":-60,\"clips\":[{\"pattern\":\"q\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"])
+                let review = ok(["review", "{\"session\":\"${session}\",\"audio\":\"${whole}\",\"textOnly\":true}"])
+                assert text_at(named(member(review, "findings"), "hiss"), "priority") == "investigate"
+                let first = member(review, "hiss").at(0) ?? .Null
+                let call = member(first, "nameSource")
+                assert text_at(call, "tool") == "mix"
+                let mixed = ok(["mix", member(call, "arguments").encode()])
+                assert text_at(member(mixed, "hiss").at(0) ?? .Null, "loudestSource") == "fan"
+                let quieted: str = text_at(ok(["status", "{\"session\":\"${session}\"}"]), "revision")
+                let _ = ok(["edit", "{\"session\":\"${session}\",\"base\":\"${quieted}\",\"requestId\":\"back\",\"replace\":[{\"kind\":\"track\",\"id\":\"fan\",\"name\":\"Fan\",\"clips\":[{\"pattern\":\"q\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"])
+
+                let part: str = text_at(ok(["bounce", "{\"session\":\"${session}\",\"untilFrame\":240000}"]), "id")
+                let early = ok(["review", "{\"session\":\"${session}\",\"audio\":\"${part}\",\"textOnly\":true}"])
+                assert member(early, "hiss").len() > 0
+
+                let tapped: str = text_at(ok(["bounce", "{\"session\":\"${session}\",\"tap\":\"fan\",\"fromFrame\":120000}"]), "id")
+                let alone = ok(["review", "{\"session\":\"${session}\",\"audio\":\"${tapped}\",\"textOnly\":true}"])
+                let row = member(alone, "hiss").at(0) ?? .Null
+                assert text_at(row, "loudestSource") == "fan"
+                assert (member(member(row, "from"), "timeS").as_f64() ?? 0.0) >= 2.4
+            }
+        }
+    }
+}
