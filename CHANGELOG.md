@@ -7,16 +7,36 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Soundloop is now one native program written in Blood.
+## [0.2.0] - 2026-12-25
+
+Soundloop is now one native program written in Blood, with new tools for
+designing sounds.
 
 ### Added
 
+- `probe` with `test` plays an instrument over its whole range and reports
+  tuning, attack, level, noise, clicks, cut-off voices and cost.
+- `import-instrument SESSION FOLDER` turns a folder of recordings into a tuned,
+  levelled and looped instrument. Recordings whose note is uncertain are left
+  out and listed.
+- Warnings for hiss, for voices cut off by the polyphony limit and for a limiter
+  that works too hard. Each is a measurement, not a verdict.
+- `new song.json` opens a plain JSON score. `help new` and `guide starter` show
+  a complete starter score.
 - Guide topics `acoustic`, `resonance`, `envelopes`, `budget` and `sections`:
   measured behaviour of the DSP functions with tested example instruments. The
   full tables are in [docs/dsp.md](docs/dsp.md).
 
 ### Changed
 
+- `mix` on a short passage renders tracks in parallel and keeps their audio. On
+  a five-minute orchestral score an identical call is answered at once, and
+  another window takes about a tenth of the time. A first call still takes about
+  as long as a bounce up to that point.
+- Multisamplers load only the recordings their notes can reach. The limit for
+  loaded recordings is now 1 GiB.
+- `review` lists its warnings in the findings, accepts partial renders and gives
+  the `mix` call that names the source of a hiss.
 - The guidance now prefers recordings for realistic acoustic instruments when
   the user allows them, and `dsl` for synths, textures and special colours.
 - The CLI, MCP server, renderer, analysis, CLAP and VST3 hosts are native. The
@@ -72,4 +92,5 @@ First release of the Soundloop agent-native audio workstation.
   enforcing a studio-quality bar across sound design, effects, mixing,
   mastering and spatial/stereo spacing.
 
+[0.2.0]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.0
 [0.1.0]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.1.0
