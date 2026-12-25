@@ -14,8 +14,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
   partners), in the original order. Latency, alignment, tail, choke and freeze
   planning still use the full graph, and the output is bit-identical to 0.2.1.
   Recordings used only by nodes outside that closure are still validated
-  (existence, hash, format, decode and clip-compile checks) but decoded audio
-  is not retained. Omitted DSL devices are still compiled and checked (source,
+  (existence, hash, format and decode, plus clip-compile checks where the full
+  graph would compile them) and charged to the input budget; their decoded
+  clip, sampler and IR audio is not kept for rendering, while DSL table assets
+  are still collected. Omitted DSL devices are still compiled and checked (source,
   params, operation limit, polyphony) but create no voices or state and are
   never run. Runtime non-finite audio faults and stolen-voice warnings cover
   only the nodes that feed the tap; structural, device, sidechain and input
