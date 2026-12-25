@@ -127,8 +127,9 @@ rejected. Inline SFZ can reference imported sample IDs or hashes. Use
 `import SESSION file.sfz` locally or `sfz.import` for project-backed text.
 `import-instrument SESSION FOLDER...` builds the SFZ from a folder of WAV/FLAC
 recordings (levelled velocity layers, smooth `amp_veltrack`, and tuning only
-where partials or drum modes agree; uncertain tuning is reported in
-`tuningLeftAlone`), and `probe` with `test` measures any instrument over its range.
+where the periodicity measurement agrees with a harmonic check or drum modes
+agree; uncertain tuning is reported in `tuningLeftAlone`), and `probe` with
+`test` measures any instrument over its range.
 For SF2/SF3, use the [local conversion commands](REFERENCE.md#discover-instruments-before-arranging).
 
 Use external samples, banks, plugins or downloads only when the brief or user
