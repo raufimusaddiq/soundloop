@@ -456,7 +456,21 @@ priv struct Estimate {
 }
 
 priv fn estimate_of(take: Take, nominal: f64) -> Option<Estimate> {
-    if insttest.harmonic_tuning(take.peaks.view_of(), nominal) is .Some(cents) { return .Some(Estimate { cents, drum: false }) }
+    let guide: Option<f64> = if take.periodic {
+        match take.hz {
+            .Some(hz) => if std.f64.abs(insttest.cents(hz, nominal)) <= 200.0 { .Some(hz) } else { .None },
+            .None => .None,
+        }
+    } else { .None }
+    let harmonic = insttest.harmonic_tuning_guided(take.peaks.view_of(), nominal, guide)
+    if harmonic is .Some(cents) {
+        let octave_away = std.f64.abs(cents) >= 1000.0
+        let measured_near = false
+        if take.periodic && take.hz is .Some(hz) {
+            if std.f64.abs(insttest.cents(hz, nominal)) <= 200.0 { measured_near = true }
+        }
+        if !(octave_away && measured_near) { return .Some(Estimate { cents, drum: false }) }
+    }
     let drum = if take.kind == .Sustain {
         insttest.drum_tuning(take.peaks.view_of(), nominal)
     } else {
