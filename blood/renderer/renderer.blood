@@ -1048,8 +1048,8 @@ priv fn open_device(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
     .Ok(OpenedDev { dev: dev, plugin_params: info.params, identity: info.identity, bank: 0 })
 }
 
-priv fn open_inactive_native(ins: InsertDef, rate: u64, latency: u64) -> Result<OpenedDev, str> {
-    let dev = rack.open_inactive(ins.kind, ins.params, rate, latency)?
+priv fn open_inactive_native(ins: InsertDef, rate: u64) -> Result<OpenedDev, str> {
+    let dev = rack.open_inactive(ins.kind, ins.params, rate)?
     .Ok(OpenedDev { dev: dev, plugin_params: Vec.new<plugrun.ParamSpec>(), identity: "", bank: 0 })
 }
 
@@ -1095,7 +1095,7 @@ priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
             if !std.f32.is_finite(pcm.left[i]) { return .Err("sampler.set_sample: sample contains a non-finite value") }
             if pcm.right.len() != 0u64 && !std.f32.is_finite(pcm.right[i]) { return .Err("sampler.set_sample: sample contains a non-finite value") }
         }
-        return open_inactive_native(ins, rate, latency)
+        return open_inactive_native(ins, rate)
     }
     if !active && ins.kind == "stock.convolver" {
         let ii = ir_slot(inputs, ins.id)?
@@ -1112,10 +1112,10 @@ priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
                 }
             }
         }
-        return open_inactive_native(ins, rate, latency)
+        return open_inactive_native(ins, rate)
     }
     if !active && ins.kind != "stock.multisampler" {
-        return open_inactive_native(ins, rate, latency)
+        return open_inactive_native(ins, rate)
     }
     let dev = rack.open_with_latency(ins.kind, ins.params, rate, latency)?
     let mdev = dev
@@ -1128,8 +1128,8 @@ priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
             if sample.rate != rate {
                 return .Err("UNSUPPORTED: stock.sampler ${ins.id} sample rate must match session rate")
             }
-            let left: Vec<f32> = if active { clone_f32(pcm.left) } else { Vec.filled(1u64, 0.0f32) }
-            let right: Vec<f32> = if active { clone_f32(pcm.right) } else { Vec.filled(1u64, 0.0f32) }
+            let left: Vec<f32> = clone_f32(pcm.left)
+            let right: Vec<f32> = clone_f32(pcm.right)
             rack.set_sample(mut mdev, move left, move right)?
         } else {
             let name = if sample.name.is_empty() { "sample" } else { sample.name.clone() }
@@ -1167,8 +1167,8 @@ priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
         let ii = ir_slot(inputs, ins.id)?
         let ir = inputs.irs[ii]
         if !ir.builtin {
-            let left: Vec<f32> = if active { clone_f32(inputs.pcms[ir.pcm].left) } else { Vec.filled(1u64, 0.0f32) }
-            let right: Vec<f32> = if active { clone_f32(inputs.pcms[ir.pcm].right) } else { Vec.filled(1u64, 0.0f32) }
+            let left: Vec<f32> = clone_f32(inputs.pcms[ir.pcm].left)
+            let right: Vec<f32> = clone_f32(inputs.pcms[ir.pcm].right)
             rack.set_ir(mut mdev, left, right)?
         }
     }
