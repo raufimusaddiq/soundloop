@@ -411,19 +411,10 @@ test "native-renderinputs-collect-active-skips-other-recordings-but-validates-th
         let ir_b = put_asset(dir, mono_wav(48000u64, 0.6f32, 5000u64).view_of()) ?? ""
         let assets = "{\"id\":\"${clip_a}\",\"hash\":\"${clip_a}\",\"meta\":{\"role\":\"sample\"}},{\"id\":\"${clip_b}\",\"hash\":\"${clip_b}\",\"meta\":{\"role\":\"sample\"}},{\"id\":\"${smp_a}\",\"hash\":\"${smp_a}\",\"meta\":{\"role\":\"sample\"}},{\"id\":\"${smp_b}\",\"hash\":\"${smp_b}\",\"meta\":{\"role\":\"sample\"}},{\"id\":\"${ir_a}\",\"hash\":\"${ir_a}\",\"meta\":{\"role\":\"sample\"}},{\"id\":\"${ir_b}\",\"hash\":\"${ir_b}\",\"meta\":{\"role\":\"sample\"}}"
         let score = parse("{\"version\":1,\"bpm\":120,\"assets\":[${assets}],\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[],\"audioClips\":[{\"id\":\"ca\",\"asset\":\"${clip_a}\",\"anchor\":{\"frame\":0}}]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[],\"audioClips\":[{\"id\":\"cb\",\"asset\":\"${clip_b}\",\"anchor\":{\"frame\":0}}]}],\"devices\":[{\"id\":\"sa\",\"type\":\"stock.sampler\",\"asset\":\"${smp_a}\",\"params\":{}},{\"id\":\"sb\",\"type\":\"stock.sampler\",\"asset\":\"${smp_b}\",\"params\":{}},{\"id\":\"ma\",\"type\":\"stock.multisampler\",\"sfz\":\"<region> sample=${smp_a} lokey=60 hikey=60\",\"params\":{}},{\"id\":\"mb\",\"type\":\"stock.multisampler\",\"sfz\":\"<region> sample=${smp_b} lokey=60 hikey=60\",\"params\":{}},{\"id\":\"va\",\"type\":\"stock.convolver\",\"asset\":\"${ir_a}\",\"params\":{}},{\"id\":\"vb\",\"type\":\"stock.convolver\",\"asset\":\"${ir_b}\",\"params\":{}}],\"chains\":[{\"id\":\"ca\",\"owner\":\"ta\",\"order\":[\"sa\",\"ma\",\"va\"]},{\"id\":\"cb\",\"owner\":\"tb\",\"order\":[\"sb\",\"mb\",\"vb\"]}]}")
-        let all = match collect_all(dir, dir, score, 48000u64) {
-            .Ok(v) => v,
-            .Err(e) => { std.test.fail_msg("all: ${e}"); return },
-        }
         let active = match collect_active(dir, dir, score, 48000u64, ["ta"]) {
             .Ok(v) => v,
             .Err(e) => { std.test.fail_msg("active: ${e}"); return },
         }
-        assert active.memory_bytes > 0u64
-        assert active.memory_bytes < all.memory_bytes
-        let meta_b = asset_meta_index(active, clip_b) ?? 999u64
-        assert meta_b < active.asset_meta.len()
-        assert active.asset_meta[meta_b].frames == 50000u64
         let both = match collect_active(dir, dir, score, 48000u64, ["ta", "tb"]) {
             .Ok(v) => v,
             .Err(e) => { std.test.fail_msg("both: ${e}"); return },
@@ -432,8 +423,17 @@ test "native-renderinputs-collect-active-skips-other-recordings-but-validates-th
             .Ok(v) => v,
             .Err(e) => { std.test.fail_msg("selective: ${e}"); return },
         }
+        assert active.memory_bytes > 0u64
+        assert active.memory_bytes == selective.memory_bytes
         assert both.memory_bytes == selective.memory_bytes
-        assert both.memory_bytes > active.memory_bytes
+        let selective_frames: u64 = 0u64
+        for i in 0..selective.pcms.len() { selective_frames += selective.pcms[i].left.len() + selective.pcms[i].right.len() }
+        let active_frames: u64 = 0u64
+        for i in 0..active.pcms.len() { active_frames += active.pcms[i].left.len() + active.pcms[i].right.len() }
+        assert active_frames < selective_frames
+        let meta_b = asset_meta_index(active, clip_b) ?? 999u64
+        assert meta_b < active.asset_meta.len()
+        assert active.asset_meta[meta_b].frames == 50000u64
         let missing = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         let bad = parse("{\"version\":1,\"bpm\":120,\"assets\":[],\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[],\"audioClips\":[{\"id\":\"cb\",\"asset\":\"${missing}\",\"anchor\":{\"frame\":0}}]}]}")
         let all_bad = match collect_all(dir, dir, bad, 48000u64) { .Ok(_) => "", .Err(e) => e }
@@ -553,5 +553,84 @@ test "native-renderinputs-collect-active-validates-and-skips-inactive-clips" {
         assert active.assets.len() == 0u64
         assert asset_meta_index(active, ok_hash).is_some()
         assert active.clips_validated
+    }
+}
+test "native-renderinputs-collect-active-skips-silent-track-clip-compile" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let slow_hash = put_asset(dir, mono_wav(1000u64, 0.5f32, 8u64).view_of()) ?? ""
+        let muted = parse("{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${slow_hash}\",\"hash\":\"${slow_hash}\",\"meta\":{\"role\":\"sample\"}}],\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[]},{\"id\":\"tb\",\"name\":\"B\",\"mute\":true,\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${slow_hash}\",\"anchor\":{\"frame\":0}}]}]}")
+        assert collect_active(dir, dir, muted, 48000u64, ["ta"]) is .Ok(_)
+        let soloed = parse("{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${slow_hash}\",\"hash\":\"${slow_hash}\",\"meta\":{\"role\":\"sample\"}}],\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"solo\":true,\"clips\":[]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${slow_hash}\",\"anchor\":{\"frame\":0}}]}]}")
+        assert collect_active(dir, dir, soloed, 48000u64, ["ta"]) is .Ok(_)
+    }
+}
+
+test "native-renderinputs-collect-active-charges-inactive-clips-like-full" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let clip_hash = put_asset(dir, mono_wav(48000u64, 0.25f32, 50000u64).view_of()) ?? ""
+        let score = parse("{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${clip_hash}\",\"hash\":\"${clip_hash}\",\"meta\":{\"role\":\"sample\"}}],\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${clip_hash}\",\"anchor\":{\"frame\":0}}]}],\"devices\":[{\"id\":\"smp\",\"type\":\"stock.sampler\",\"asset\":\"${clip_hash}\",\"params\":{}}],\"chains\":[{\"id\":\"cb\",\"owner\":\"tb\",\"order\":[\"smp\"]}]}")
+        let all = match collect_all(dir, dir, score, 48000u64) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); return } }
+        let active = match collect_active(dir, dir, score, 48000u64, ["ta"]) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); return } }
+        assert all.memory_bytes == active.memory_bytes
+        assert active.assets.len() == 0u64
+        assert asset_meta_index(active, clip_hash).is_some()
+        let active_frames: u64 = 0u64
+        for i in 0..active.pcms.len() { active_frames += active.pcms[i].left.len() + active.pcms[i].right.len() }
+        assert active_frames < 100u64
+    }
+}
+
+test "native-renderinputs-collect-active-inactive-sampler-meta-frames" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let sample_hash = put_asset(dir, mono_wav(48000u64, 0.25f32, 50000u64).view_of()) ?? ""
+        let score = parse("{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${sample_hash}\",\"hash\":\"${sample_hash}\",\"meta\":{\"role\":\"sample\"}}],\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[]}],\"devices\":[{\"id\":\"conv\",\"type\":\"stock.convolver\",\"asset\":\"${sample_hash}\",\"params\":{}},{\"id\":\"s1\",\"type\":\"stock.sampler\",\"asset\":\"${sample_hash}\",\"params\":{}},{\"id\":\"s2\",\"type\":\"stock.sampler\",\"asset\":\"${sample_hash}\",\"params\":{}}],\"chains\":[{\"id\":\"cb\",\"owner\":\"tb\",\"order\":[\"conv\",\"s1\",\"s2\"]}]}")
+        let all = match collect_all(dir, dir, score, 48000u64) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); return } }
+        let active = match collect_active(dir, dir, score, 48000u64, ["ta"]) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); return } }
+        assert all.memory_bytes == active.memory_bytes
+        let meta_all = asset_meta_index(all, sample_hash) ?? 999u64
+        assert meta_all < all.asset_meta.len() && all.asset_meta[meta_all].frames == 50000u64
+        let meta = asset_meta_index(active, sample_hash) ?? 999u64
+        assert meta < active.asset_meta.len() && active.asset_meta[meta].frames == 50000u64
+        for i in 0..active.sample_meta.len() {
+            assert active.sample_meta[i].frames == 50000u64
+        }
+        assert active.sample_meta.len() == 2u64
+    }
+}
+
+test "native-renderinputs-collect-active-builtin-ir-shares-pcm-in-both-orders" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let orders: [str; 2] = ["inactive-first", "active-first"]
+        for oi in 0..orders.len() {
+            let dev_inactive = "{\"id\":\"conv_b\",\"type\":\"stock.convolver\",\"params\":{\"preset\":\"concert_hall\",\"decayTrimS\":4}}"
+            let dev_active = "{\"id\":\"conv_a\",\"type\":\"stock.convolver\",\"params\":{\"preset\":\"concert_hall\",\"decayTrimS\":4}}"
+            let devices = if orders[oi] == "inactive-first" { "${dev_inactive},${dev_active}" } else { "${dev_active},${dev_inactive}" }
+            let score = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[]}],\"devices\":[${devices}],\"chains\":[{\"id\":\"ca\",\"owner\":\"ta\",\"order\":[\"conv_a\"]},{\"id\":\"cb\",\"owner\":\"tb\",\"order\":[\"conv_b\"]}]}")
+            let all = match collect_all(dir, dir, score, 48000u64) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); continue } }
+            let active = match collect_active(dir, dir, score, 48000u64, ["ta"]) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); continue } }
+            assert all.memory_bytes == active.memory_bytes
+            let ia = ir_index(all, "conv_a") ?? 999u64
+            let ib = ir_index(active, "conv_a") ?? 999u64
+            assert ia < all.irs.len() && ib < active.irs.len()
+            let all_pcm = all.pcms[all.irs[ia].pcm]
+            let active_pcm = active.pcms[active.irs[ib].pcm]
+            assert active_pcm.left.len() == all_pcm.left.len()
+            assert active_pcm.right.len() == all_pcm.right.len()
+            assert active_pcm.left.len() > 1000u64
+            assert std.f32.to_bits(active_pcm.left[0]) == std.f32.to_bits(all_pcm.left[0])
+            assert std.f32.to_bits(active_pcm.left[123]) == std.f32.to_bits(all_pcm.left[123])
+        }
     }
 }

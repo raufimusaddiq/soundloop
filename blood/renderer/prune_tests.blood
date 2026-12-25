@@ -307,6 +307,29 @@ test "native-tap-pruning-covers-partial-windows" {
         assert zf.is_ok() == zp.is_ok()
     }
 }
+test "native-tap-pruning-accepts-silent-track-malformed-clips" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { plugrun.Unavailable } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let slow = pr_put(dir, pr_wav(1000u64, 0.5f32, 8u64).view_of())
+        let flags: [str; 2] = ["\"mute\":true", "\"solo\":false"]
+        for fi in 0..flags.len() {
+            let good_flag = if fi == 1u64 { "\"solo\":true," } else { "" }
+            let score = "{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${slow}\",\"hash\":\"${slow}\",\"meta\":{\"role\":\"sample\"}}],\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"good\",\"name\":\"G\",${good_flag}\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"bad\",\"name\":\"B\",${flags[fi]},\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${slow}\",\"anchor\":{\"frame\":0}}]}],\"devices\":[{\"id\":\"sg\",\"type\":\"stock.synth\",\"params\":{}}],\"chains\":[{\"id\":\"cg\",\"owner\":\"good\",\"order\":[\"sg\"]}]}"
+            let plan = pr_plan("good", 512u64)
+            let all_inputs = match renderinputs.collect_all(dir, dir, parse(score), 48000u64) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); continue } }
+            let active_inputs = match renderinputs.collect_active(dir, dir, parse(score), 48000u64, ["good"]) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); continue } }
+            let full = match pr_render_inputs(score, plan, "good", all_inputs, false) { .Ok(a) => a, .Err(e) => { std.test.fail_msg(e); continue } }
+            let pruned = match pr_render_inputs(score, plan, "good", active_inputs, true) { .Ok(a) => a, .Err(e) => { std.test.fail_msg(e); continue } }
+            assert pr_energy(pruned) > 0.0
+            if !pr_same(full, pruned) { std.test.fail_msg("silent-track pruned render differs") }
+        }
+    }
+    }
+}
+
 priv fn pr_wav(rate: u64, value: f32, frames: u64) -> Vec<u8> {
     let xs: Vec<f32> = Vec.with_capacity<f32>(frames)
     for i in 0..frames {
