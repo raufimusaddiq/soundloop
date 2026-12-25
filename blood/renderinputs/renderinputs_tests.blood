@@ -496,6 +496,62 @@ test "native-renderinputs-collect-active-skips-inactive-builtin-ir" {
         let score = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[]}],\"devices\":[{\"id\":\"conv\",\"type\":\"stock.convolver\",\"params\":{\"preset\":\"concert_hall\",\"decayTrimS\":4}}],\"chains\":[{\"id\":\"cb\",\"owner\":\"tb\",\"order\":[\"conv\"]}]}")
         let all = match collect_all(dir, dir, score, 48000u64) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); return } }
         let active = match collect_active(dir, dir, score, 48000u64, ["ta"]) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); return } }
-        assert all.memory_bytes > active.memory_bytes + 5_000_000u64
+        assert all.memory_bytes == active.memory_bytes
+        let all_frames: u64 = 0u64
+        for i in 0..all.pcms.len() { all_frames += all.pcms[i].left.len() + all.pcms[i].right.len() }
+        let active_frames: u64 = 0u64
+        for i in 0..active.pcms.len() { active_frames += active.pcms[i].left.len() + active.pcms[i].right.len() }
+        assert active_frames < all_frames
+    }
+}
+test "native-renderinputs-collect-active-refuses-non-finite-sampler-and-multisampler-pcm" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let nan_chans: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+        let nan_xs: Vec<f32> = Vec.filled<f32>(64u64, std.f32.NAN)
+        nan_chans.push(nan_xs)
+        let nan_bytes = match wav.encode(wav.Audio { rate: 48000u64, channels: nan_chans }, "float32") { .Ok(b) => b, .Err(_) => { std.test.fail_msg("nan wav"); return } }
+        let nan_hash = put_asset(dir, nan_bytes.view_of()) ?? ""
+        let smp_score = parse("{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${nan_hash}\",\"hash\":\"${nan_hash}\",\"meta\":{\"role\":\"sample\"}}],\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[]}],\"devices\":[{\"id\":\"smp\",\"type\":\"stock.sampler\",\"asset\":\"${nan_hash}\",\"params\":{}}],\"chains\":[{\"id\":\"cb\",\"owner\":\"tb\",\"order\":[\"smp\"]}]}")
+        let smp_err = match collect_active(dir, dir, smp_score, 48000u64, ["ta"]) { .Ok(_) => "", .Err(e) => e }
+        assert smp_err.contains("sampler.set_sample: sample contains a non-finite value")
+        let ms_score = parse("{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${nan_hash}\",\"hash\":\"${nan_hash}\",\"meta\":{\"role\":\"sample\"}}],\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"ms\",\"type\":\"stock.multisampler\",\"sfz\":\"<region> sample=${nan_hash} lokey=0 hikey=127 pitch_keycenter=60\",\"params\":{}}],\"chains\":[{\"id\":\"cb\",\"owner\":\"tb\",\"order\":[\"ms\"]}]}")
+        let ms_err = match collect_active(dir, dir, ms_score, 48000u64, ["ta"]) { .Ok(_) => "", .Err(e) => e }
+        assert ms_err.contains("sampler.add_sample: sample contains a non-finite value")
+    }
+}
+
+test "native-renderinputs-collect-active-charges-inactive-recording-budget" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let wav_hash = put_asset(dir, mono_wav(48000u64, 0.25f32, 50000u64).view_of()) ?? ""
+        let score = parse("{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${wav_hash}\",\"hash\":\"${wav_hash}\",\"meta\":{\"role\":\"sample\"}}],\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[]}],\"devices\":[{\"id\":\"smp\",\"type\":\"stock.sampler\",\"asset\":\"${wav_hash}\",\"params\":{}},{\"id\":\"conv\",\"type\":\"stock.convolver\",\"asset\":\"${wav_hash}\",\"params\":{}}],\"chains\":[{\"id\":\"cb\",\"owner\":\"tb\",\"order\":[\"smp\",\"conv\"]}]}")
+        let all = match collect_all(dir, dir, score, 48000u64) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); return } }
+        let active = match collect_active(dir, dir, score, 48000u64, ["ta"]) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); return } }
+        assert all.memory_bytes == active.memory_bytes
+        let active_frames: u64 = 0u64
+        for i in 0..active.pcms.len() { active_frames += active.pcms[i].left.len() + active.pcms[i].right.len() }
+        assert active_frames < 100u64
+    }
+}
+test "native-renderinputs-collect-active-validates-and-skips-inactive-clips" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let slow_hash = put_asset(dir, mono_wav(1000u64, 0.5f32, 8u64).view_of()) ?? ""
+        let bad = parse("{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${slow_hash}\",\"hash\":\"${slow_hash}\",\"meta\":{\"role\":\"sample\"}}],\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${slow_hash}\",\"anchor\":{\"frame\":0}}]}]}")
+        let err = match collect_active(dir, dir, bad, 48000u64, ["ta"]) { .Ok(_) => "", .Err(e) => e }
+        assert err.contains("resample ratio")
+        let ok_hash = put_asset(dir, mono_wav(48000u64, 0.5f32, 100u64).view_of()) ?? ""
+        let good = parse("{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${ok_hash}\",\"hash\":\"${ok_hash}\",\"meta\":{\"role\":\"sample\"}}],\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${ok_hash}\",\"anchor\":{\"frame\":0}}]}]}")
+        let active = match collect_active(dir, dir, good, 48000u64, ["ta"]) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); return } }
+        assert active.assets.len() == 0u64
+        assert asset_meta_index(active, ok_hash).is_some()
+        assert active.clips_validated
     }
 }

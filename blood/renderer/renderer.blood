@@ -1064,6 +1064,13 @@ priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
         if sample.rate != rate {
             return .Err("UNSUPPORTED: stock.sampler ${ins.id} sample rate must match session rate")
         }
+        let pcm = inputs.pcms[sample.pcm]
+        if pcm.left.len() == 0u64 { return .Err("sampler.set_sample: sample is empty") }
+        if pcm.right.len() != 0u64 && pcm.right.len() != pcm.left.len() { return .Err("sampler.set_sample: stereo channels differ in length") }
+        for i in 0..pcm.left.len() {
+            if !std.f32.is_finite(pcm.left[i]) { return .Err("sampler.set_sample: sample contains a non-finite value") }
+            if pcm.right.len() != 0u64 && !std.f32.is_finite(pcm.right[i]) { return .Err("sampler.set_sample: sample contains a non-finite value") }
+        }
         let dev = rack.open_inactive(ins.kind, ins.params, rate, latency)?
         return .Ok(OpenedDev { dev: dev, plugin_params: Vec.new<plugrun.ParamSpec>(), identity: "", bank: 0 })
     }
@@ -1119,6 +1126,14 @@ priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
             let name = if sample.name.is_empty() { "sample" } else { sample.name.clone() }
             let srate = sample.rate
             if sample.bank == 0 {
+                if !active {
+                    if pcm.left.len() == 0u64 { return .Err("sampler.add_sample: sample is empty") }
+                    if pcm.right.len() != 0u64 && pcm.right.len() != pcm.left.len() { return .Err("sampler.add_sample: stereo channels differ in length") }
+                    for i in 0..pcm.left.len() {
+                        if !std.f32.is_finite(pcm.left[i]) { return .Err("sampler.add_sample: sample contains a non-finite value") }
+                        if pcm.right.len() != 0u64 && !std.f32.is_finite(pcm.right[i]) { return .Err("sampler.add_sample: sample contains a non-finite value") }
+                    }
+                }
                 let left: Vec<f32> = if active { clone_f32(pcm.left) } else { Vec.filled(1u64, 0.0f32) }
                 let right: Vec<f32> = if active { clone_f32(pcm.right) } else { Vec.filled(1u64, 0.0f32) }
                 rack.add_sample(mut mdev, name, move left, move right, srate)?
@@ -1219,7 +1234,7 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
                         },
                         .None => false,
                     }
-                    if has_audio_clips {
+                    if has_audio_clips && (active || !inputs.clips_validated) {
                         let compiled = compile_track_audio(track, score, rate, inputs)?
                         if active { mut_audio = compiled }
                     }
@@ -3400,7 +3415,7 @@ priv fn groups_intersect(a: [u64], b: [u64]) -> bool {
 
 priv fn input_choke_groups(graph: view std.json.Value, inputs: renderinputs.Inputs) -> Vec<renderinputs.ChokeGroup> {
     let out: Vec<renderinputs.ChokeGroup> = Vec.new<renderinputs.ChokeGroup>()
-    let owner: Map<str, str> = Map.new<str, str>()
+    let owners: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
     match graph.get_view("nodes") {
         .Some(nv) => match nv {
             .List { items } => {
@@ -3412,7 +3427,18 @@ priv fn input_choke_groups(graph: view std.json.Value, inputs: renderinputs.Inpu
                             .List { items: ins } => {
                                 for ii in 0..ins.len() {
                                     let did = get_str(ins.get(ii), "id", "")
-                                    if !did.is_empty() { owner.insert(did, nid.clone()) }
+                                    if did.is_empty() { continue }
+                                    match owners.lookup(did) {
+                                        .Some(prev) => {
+                                            let next = prev
+                                            if !vec_has_id(next, nid) { next.push(nid.clone()) }
+                                            owners.insert(did, next)
+                                        },
+                                        .None => {
+                                            let next: Vec<str> = [nid.clone()]
+                                            owners.insert(did, next)
+                                        },
+                                    }
                                 }
                             },
                             _ => {},
@@ -3427,7 +3453,7 @@ priv fn input_choke_groups(graph: view std.json.Value, inputs: renderinputs.Inpu
     }
     for si in 0..inputs.samples.len() {
         let sid = inputs.samples[si].id
-        let .Some(node_id) = owner.lookup(sid) else { continue }
+        let .Some(owner_list) = owners.lookup(sid) else { continue }
         let .Some(regions) = inputs.samples[si].regions else { continue }
         let groups: Vec<u64> = Vec.new<u64>()
         match regions {
@@ -3449,7 +3475,9 @@ priv fn input_choke_groups(graph: view std.json.Value, inputs: renderinputs.Inpu
             _ => {},
         }
         if groups.len() > 0 {
-            out.push(renderinputs.ChokeGroup { node: node_id.clone(), groups: groups })
+            for oi in 0..owner_list.len() {
+                out.push(renderinputs.ChokeGroup { node: owner_list[oi].clone(), groups: groups.clone() })
+            }
         }
     }
     out
@@ -3520,7 +3548,9 @@ pub fn tap_closure(score_value: std.json.Value, rate: u64, tap: str) -> Result<V
     let graph = routing.graph_with(score_value, opts)?
     let root = tap_root(graph, tap)?
     let m = mixgraph.prepare(graph, score_value, rate)?
-    mixgraph.closure(m, [root])
+    let included = mixgraph.closure(m, [root])?
+    if omitted_dsl(graph, included) { return .Ok(Vec.new<str>()) }
+    .Ok(included)
 }
 
 pub fn tap_nodes(score_value: std.json.Value, rate: u64, tap: str, groups: Vec<renderinputs.ChokeGroup>) -> Result<Vec<str>, str> {
@@ -3528,7 +3558,57 @@ pub fn tap_nodes(score_value: std.json.Value, rate: u64, tap: str, groups: Vec<r
     let graph = routing.graph_with(score_value, opts)?
     let root = tap_root(graph, tap)?
     let m = mixgraph.prepare(graph, score_value, rate)?
-    closure_nodes(m, [root], groups)
+    let included = closure_nodes(m, [root], groups)?
+    if omitted_dsl(graph, included) { return .Ok(Vec.new<str>()) }
+    .Ok(included)
+}
+
+priv fn sidechain_device_ids(graph: view std.json.Value) -> Set<str> {
+    let out: Set<str> = Set.new<str>()
+    match graph.get_view("edges") {
+        .Some(ev) => match ev {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let e = items.get(i)
+                    if get_str(e, "via", "") == "sidechain" {
+                        let d = get_str(e, "device", "")
+                        if !d.is_empty() { let _ = out.insert(d) }
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn omitted_dsl(graph: view std.json.Value, included: Vec<str>) -> bool {
+    match graph.get_view("nodes") {
+        .Some(nv) => match nv {
+            .List { items } => {
+                for ni in 0..items.len() {
+                    let node = items.get(ni)
+                    let nid = get_str(node, "id", "")
+                    if vec_has_id(included, nid) { continue }
+                    match node.get_view("inserts") {
+                        .Some(iv) => match iv {
+                            .List { items: ins } => {
+                                for ii in 0..ins.len() {
+                                    if get_str(ins.get(ii), "type", "") == "dsl" { return true }
+                                }
+                            },
+                            _ => {},
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    false
 }
 
 priv fn all_samplers_included(graph: view std.json.Value, included: Vec<str>) -> bool {
@@ -3662,21 +3742,23 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], 
         }
         match final_opt {
             .Some(included) => {
-                let want: Set<str> = Set.new<str>()
-                for ii in 0..included.len() { let _ = want.insert(included[ii].clone()) }
-                let mask: Vec<bool> = Vec.with_capacity<bool>(order.len())
-                let all_on = true
-                for oi in 0..order.len() {
-                    let on = want.contains(order[oi])
-                    mask.push(on)
-                    if !on { all_on = false }
-                }
-                if !all_on && included.len() > 0 {
-                    match mixgraph.restrict(mut mut_m, included) {
-                        .Ok(_) => {
-                            for i in 0..mask.len() { exec.push(mask[i]) }
-                        },
-                        .Err(_) => { exec.clear() },
+                if !omitted_dsl(graph, included) {
+                    let want: Set<str> = Set.new<str>()
+                    for ii in 0..included.len() { let _ = want.insert(included[ii].clone()) }
+                    let mask: Vec<bool> = Vec.with_capacity<bool>(order.len())
+                    let all_on = true
+                    for oi in 0..order.len() {
+                        let on = want.contains(order[oi])
+                        mask.push(on)
+                        if !on { all_on = false }
+                    }
+                    if !all_on && included.len() > 0 {
+                        match mixgraph.restrict(mut mut_m, included) {
+                            .Ok(_) => {
+                                for i in 0..mask.len() { exec.push(mask[i]) }
+                            },
+                            .Err(_) => { exec.clear() },
+                        }
                     }
                 }
             },
@@ -3710,6 +3792,15 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], 
             }
         }
         if !found { return .Err("tap: no plugin output bus aux:${at.device}#${at.bus}") }
+    }
+    let sc_ids = sidechain_device_ids(graph)
+    for ni in 0..nodes.len() {
+        for si in 0..nodes[ni].slots.len() {
+            let slot = nodes[ni].slots[si]
+            if sc_ids.contains(slot.id) && !rack.supports_sidechain_device(slot.dev) {
+                return .Err("DEVICE: rack.process: sidechain is unsupported for ${slot.kind}")
+            }
+        }
     }
     let schedule_score = map_device_automation(score_value, nodes)?
     let mut_ev = match schedule.compile_events(tm, schedule_score, rate) {
@@ -4074,7 +4165,7 @@ priv fn collect_inner(score_value: std.json.Value, plan: std.json.Value, taps: [
 
 priv fn collect_lanes(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, allow_prune: bool, mut stems: cache.StemCache, mut stolen: Vec<faults.Stolen>) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { plugrun.Plugins } {
     let handles: Vec<u64> = Vec.new<u64>()
-    let keep_stem_cache = stems.budget() > 0 && get_str(plan, "tap", "master") == "master"
+    let keep_stem_cache = stems.budget() > 0
     let allow = allow_prune && !keep_stem_cache
     let ready = match prepare_retained(score_value, plan, taps, inputs, want_tel, mut handles, allow) {
         .Ok(r) => r,
@@ -4115,7 +4206,7 @@ priv fn collect_threads(score_value: std.json.Value, plan: std.json.Value, taps:
 
 priv fn collect_lanes_threads(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, threads: u64, mut stems: cache.StemCache, disk: Disk, mut stolen: Vec<faults.Stolen>) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let handles: Vec<u64> = Vec.new<u64>()
-    let keep_stem_cache = stems.budget() > 0 && get_str(plan, "tap", "master") == "master"
+    let keep_stem_cache = stems.budget() > 0
     let allow_prune = !want_tel && !Disk.enabled(disk) && !keep_stem_cache
     let ready = match prepare_retained(score_value, plan, taps, inputs, want_tel, mut handles, allow_prune) {
         .Ok(r) => r,

@@ -39,6 +39,13 @@ priv fn window(plan: std.json.Value) -> std.json.Value {
     }
 }
 
+priv fn tap_of(plan: std.json.Value) -> str {
+    match plan.get_view("tap") {
+        .Some(v) => v.as_str() ?? "master",
+        .None => "master",
+    }
+}
+
 priv layer Engine(inputs: renderinputs.Inputs): publication.Render needs { plugrun.Plugins } {
     fn run(score: std.json.Value, plan: std.json.Value, args: std.json.Value, pass: publication.Pass, mut stems: cache.StemCache) -> Result<publication.Rendered, str> {
         if (args.get("onNonFinite") ?? .Null).as_str() == .Some("contain") {
@@ -48,7 +55,12 @@ priv layer Engine(inputs: renderinputs.Inputs): publication.Render needs { plugr
         let shown = window(plan)
         let stolen: Vec<faults.Stolen> = []
         let audio = match pass {
-            .Cached => renderer.render_cached_reporting(score, shown, inputs, mut stems, mut stolen)?,
+            .Cached => if tap_of(shown) == "master" {
+                renderer.render_cached_reporting(score, shown, inputs, mut stems, mut stolen)?
+            } else {
+                let none = cache.StemCache.new(0)
+                renderer.render_cached_reporting(score, shown, inputs, mut none, mut stolen)?
+            },
             .Bypass => renderer.render(score, shown, inputs)?,
         }
         .Ok(publication.Rendered { audio, stolen })
@@ -64,7 +76,12 @@ priv layer ParallelEngine(inputs: renderinputs.Inputs): publication.Render needs
         let shown = window(plan)
         let stolen: Vec<faults.Stolen> = []
         let audio = match pass {
-            .Cached => renderer.render_parallel_cached(score, shown, inputs, mut stems, mut stolen)?,
+            .Cached => if tap_of(shown) == "master" {
+                renderer.render_parallel_cached(score, shown, inputs, mut stems, mut stolen)?
+            } else {
+                let none = cache.StemCache.new(0)
+                renderer.render_parallel_cached(score, shown, inputs, mut none, mut stolen)?
+            },
             .Bypass => renderer.render_parallel(score, shown, inputs)?,
         }
         .Ok(publication.Rendered { audio, stolen })

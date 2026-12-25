@@ -161,7 +161,7 @@ test "native-tap-pruning-matches-full-on-generated-graphs" {
     }
 }
 
-test "native-tap-pruning-does-not-write-stem-cache-and-repeats-identically" {
+test "native-tap-pruning-keeps-stem-cache-when-enabled-and-repeats-identically" {
     provide { plugrun.Unavailable } {
         let score = parse(pr_base_score())
         let plan = parse(pr_plan("t1", 2048u64))
@@ -172,7 +172,7 @@ test "native-tap-pruning-does-not-write-stem-cache-and-repeats-identically" {
             .Err(e) => { std.test.fail_msg(e); return },
         }
         assert pr_energy(first) > 0.0
-        assert stems.resident_bytes() == 0u64
+        assert stems.resident_bytes() > 0u64
         let second = match render_cached(score, plan, inputs, mut stems) {
             .Ok(a) => a,
             .Err(e) => { std.test.fail_msg(e); return },
@@ -399,5 +399,117 @@ test "native-tap-pruning-covers-solo-and-muted-tracks" {
             let q = match pr_render(score, p, tap, "{}", true) { .Ok(a)=>a, .Err(e)=>{ std.test.fail_msg(e); continue } }
             assert pr_same(f, q)
         }
+    }
+}
+priv fn pr_render_stolen(score_text: str, plan_text: str, tap: str, args_text: str, allow: bool) -> Result<(wav.Audio, Vec<faults.Stolen>), str> needs { plugrun.Plugins } {
+    let score = parse(score_text)
+    let plan = parse(plan_text)
+    let inputs = args_inputs(parse(args_text), 48000u64)
+    let handles: Vec<u64> = Vec.new<u64>()
+    let ready = match prepare(score, plan, [tap.clone()], [], inputs, false, mut handles, allow) {
+        .Ok(r) => r,
+        .Err(e) => { close_handles(handles); return .Err(e) },
+    }
+    let stems = cache.StemCache.new(0)
+    let stolen: Vec<faults.Stolen> = []
+    let res = collect_ready(score, mut ready, inputs, 1u64, mut stems, mut stolen)
+    close_handles(handles)
+    match res {
+        .Ok(pair) => {
+            let (audio, _) = single(pair)?
+            .Ok((audio, stolen))
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+test "native-tap-pruning-validates-inactive-sampler-params-and-finite-pcm" {
+    provide { plugrun.Unavailable } {
+        let score_bad_param = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pg\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"good\",\"name\":\"G\",\"clips\":[{\"pattern\":\"pg\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"bad\",\"name\":\"B\",\"clips\":[{\"pattern\":\"pg\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"sg\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"sb\",\"type\":\"stock.sampler\",\"params\":{\"maxVoices\":0}}],\"chains\":[{\"id\":\"cg\",\"owner\":\"good\",\"order\":[\"sg\"]},{\"id\":\"cb\",\"owner\":\"bad\",\"order\":[\"sb\"]}]}"
+        let args = "{\"samples\":{\"sb\":{\"generator\":{\"frames\":64,\"value\":0.5}}}}"
+        let plan = pr_plan("good", 512u64)
+        match pr_render(score_bad_param.clone(), plan, "good", args, true) {
+            .Err(e) => assert e.contains("sampler.open: parameter maxVoices out of range"),
+            .Ok(_) => std.test.fail_msg("pruned render accepted invalid inactive sampler param"),
+        }
+        assert pr_render(score_bad_param, plan, "good", args, false).is_err()
+        let score_nan = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pg\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"good\",\"name\":\"G\",\"clips\":[{\"pattern\":\"pg\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"bad\",\"name\":\"B\",\"clips\":[{\"pattern\":\"pg\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"sg\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"sb\",\"type\":\"stock.sampler\",\"params\":{}}],\"chains\":[{\"id\":\"cg\",\"owner\":\"good\",\"order\":[\"sg\"]},{\"id\":\"cb\",\"owner\":\"bad\",\"order\":[\"sb\"]}]}"
+        let nan_args = "{\"samples\":{\"sb\":{\"generator\":{\"frames\":64,\"value\":1e39}}}}"
+        match pr_render(score_nan.clone(), plan, "good", nan_args, true) {
+            .Err(e) => assert e.contains("sampler.set_sample: sample contains a non-finite value"),
+            .Ok(_) => std.test.fail_msg("pruned render accepted non-finite inactive sampler PCM"),
+        }
+        assert pr_render(score_nan, plan, "good", nan_args, false).is_err()
+        let score_ms = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pg\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"good\",\"name\":\"G\",\"clips\":[{\"pattern\":\"pg\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"bad\",\"name\":\"B\",\"clips\":[{\"pattern\":\"pg\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"sg\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"msb\",\"type\":\"stock.multisampler\",\"params\":{}}],\"chains\":[{\"id\":\"cg\",\"owner\":\"good\",\"order\":[\"sg\"]},{\"id\":\"cb\",\"owner\":\"bad\",\"order\":[\"msb\"]}]}"
+        let ms_args = "{\"samples\":{\"msb\":{\"name\":\"s\",\"generator\":{\"frames\":64,\"value\":1e39},\"regions\":[{\"sample\":\"s\",\"lokey\":60,\"hikey\":60}]}}}"
+        match pr_render(score_ms.clone(), plan, "good", ms_args, true) {
+            .Err(e) => assert e.contains("sampler.add_sample: sample contains a non-finite value"),
+            .Ok(_) => std.test.fail_msg("pruned render accepted non-finite inactive multisampler PCM"),
+        }
+        assert pr_render(score_ms, plan, "good", ms_args, false).is_err()
+    }
+}
+
+test "native-tap-pruning-refuses-inactive-sidechain-unsupported-device" {
+    provide { plugrun.Unavailable } {
+        let score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"good\",\"name\":\"G\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"bad\",\"name\":\"B\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"sg\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"d\",\"type\":\"stock.delay\",\"params\":{},\"key\":{\"track\":\"good\",\"tap\":\"postFader\"}}],\"chains\":[{\"id\":\"cg\",\"owner\":\"good\",\"order\":[\"sg\"]},{\"id\":\"cb\",\"owner\":\"bad\",\"order\":[\"d\"]}]}"
+        let plan = pr_plan("good", 512u64)
+        match pr_render(score.clone(), plan, "good", "{}", true) {
+            .Err(e) => assert e.contains("sidechain is unsupported for stock.delay"),
+            .Ok(_) => std.test.fail_msg("pruned render accepted unsupported inactive sidechain device"),
+        }
+        assert pr_render(score, plan, "good", "{}", false).is_err()
+    }
+}
+
+test "native-tap-pruning-keeps-stolen-voice-warnings-with-omitted-dsl" {
+    provide { plugrun.Unavailable } {
+        let score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":30,\"pitch\":60,\"velocity\":100},{\"id\":\"b\",\"at\":40,\"duration\":30,\"pitch\":64,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t1\",\"name\":\"T1\",\"output\":\"b1\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"t2\",\"name\":\"T2\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"buses\":[{\"id\":\"b1\",\"name\":\"B1\",\"output\":\"premaster\"}],\"devices\":[{\"id\":\"s1\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"d2\",\"type\":\"dsl\",\"params\":{},\"source\":\"const polyphony = 1\\nfunction voice(v,p,s,d){ return Math.sin(v.age*v.freq*6.28318)*0.2*(v.gate > 0 ? 1 : 0.5) }\"}],\"chains\":[{\"id\":\"c1\",\"owner\":\"t1\",\"order\":[\"s1\"]},{\"id\":\"c2\",\"owner\":\"t2\",\"order\":[\"d2\"]}]}"
+        let plan = pr_plan("b1", 2048u64)
+        let full = match pr_render_stolen(score.clone(), plan.clone(), "b1", "{}", false) {
+            .Ok(x) => x,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let pruned = match pr_render_stolen(score.clone(), plan.clone(), "b1", "{}", true) {
+            .Ok(x) => x,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert pr_same(full.0, pruned.0)
+        assert full.1.len() > 0u64
+        assert pruned.1.len() == full.1.len()
+        let score_v = parse(score)
+        let plan_v = parse(plan)
+        let handles: Vec<u64> = Vec.new<u64>()
+        let ready = match prepare(score_v, plan_v, ["b1"], [], args_inputs(parse("{}"), 48000u64), false, mut handles, true) {
+            .Ok(r) => r,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert !mixgraph.pruned(ready.mixer)
+        close_handles(handles)
+    }
+}
+
+test "native-tap-pruning-covers-frozen-track" {
+    provide { plugrun.Unavailable } {
+        let score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"fz\",\"name\":\"FZ\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}],\"frozen\":{\"chain\":null,\"sampler\":\"s\",\"asset\":\"${A64}\",\"pattern\":\"p\",\"endTick\":200,\"bakedTailMs\":500,\"clips\":[]}}],\"devices\":[{\"id\":\"s1\",\"type\":\"stock.synth\",\"params\":{}}],\"chains\":[{\"id\":\"c1\",\"owner\":\"fz\",\"order\":[\"s1\"]}]}"
+        let taps: [str; 2] = ["fz", "master"]
+        for i in 0..taps.len() {
+            let tap = taps[i]
+            let plan = pr_plan(tap, 1024u64)
+            let full = match pr_render(score, plan, tap, "{}", false) { .Ok(a)=>a, .Err(e)=>{ std.test.fail_msg(e); continue } }
+            let pruned = match pr_render(score, plan, tap, "{}", true) { .Ok(a)=>a, .Err(e)=>{ std.test.fail_msg(e); continue } }
+            assert pr_energy(full) > 0.0
+            assert pr_same(full, pruned)
+        }
+    }
+}
+
+test "native-tap-pruning-shared-multisampler-choke-owners" {
+    provide { plugrun.Unavailable } {
+        let score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pa\",\"length\":3840,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]},{\"id\":\"pc\",\"length\":3840,\"notes\":[{\"id\":\"c\",\"at\":10,\"duration\":240,\"pitch\":62,\"velocity\":100}]}],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[{\"pattern\":\"pa\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"b\",\"name\":\"B\",\"clips\":[{\"pattern\":\"pa\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"c\",\"name\":\"C\",\"gainDb\":12,\"clips\":[{\"pattern\":\"pc\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"ms\",\"type\":\"stock.multisampler\",\"params\":{}},{\"id\":\"msc\",\"type\":\"stock.multisampler\",\"params\":{}}],\"chains\":[{\"id\":\"ca\",\"owner\":\"a\",\"order\":[\"ms\"]},{\"id\":\"cb\",\"owner\":\"b\",\"order\":[\"ms\"]},{\"id\":\"cc\",\"owner\":\"c\",\"order\":[\"msc\"]}]}"
+        let args = "{\"samples\":{\"ms\":{\"name\":\"s\",\"generator\":{\"frames\":16,\"value\":0.4},\"regions\":[{\"sample\":\"s\",\"lokey\":60,\"hikey\":60,\"group\":1,\"offBy\":2,\"offTime\":0.002,\"loopMode\":\"loop_continuous\",\"loopStart\":1,\"loopEnd\":12,\"ampeg\":{\"release\":0.01}}]},\"msc\":{\"name\":\"sc\",\"generator\":{\"frames\":16,\"value\":3e38},\"regions\":[{\"sample\":\"sc\",\"lokey\":62,\"hikey\":62,\"group\":2,\"offBy\":1,\"offTime\":0.002,\"loopMode\":\"loop_continuous\",\"loopStart\":1,\"loopEnd\":12,\"ampeg\":{\"release\":0.01}}]}}}"
+        let plan = pr_plan("a", 1024u64)
+        assert pr_render(score.clone(), plan, "a", args, true).is_err()
+        assert pr_render(score, plan, "a", args, false).is_err()
     }
 }
