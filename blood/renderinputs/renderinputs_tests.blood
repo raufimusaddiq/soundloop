@@ -398,3 +398,54 @@ test "native-renderinputs-joined-samples-end-at-their-own-file" {
         assert end2 == end0
     }
 }
+test "native-renderinputs-collect-active-skips-other-recordings-but-validates-them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let clip_a = put_asset(dir, mono_wav(48000u64, 0.3f32, 50000u64).view_of()) ?? ""
+        let clip_b = put_asset(dir, mono_wav(48000u64, 0.2f32, 50000u64).view_of()) ?? ""
+        let smp_a = put_asset(dir, mono_wav(48000u64, 0.4f32, 50000u64).view_of()) ?? ""
+        let smp_b = put_asset(dir, mono_wav(48000u64, 0.1f32, 50000u64).view_of()) ?? ""
+        let ir_a = put_asset(dir, mono_wav(48000u64, 0.5f32, 5000u64).view_of()) ?? ""
+        let ir_b = put_asset(dir, mono_wav(48000u64, 0.6f32, 5000u64).view_of()) ?? ""
+        let assets = "{\"id\":\"${clip_a}\",\"hash\":\"${clip_a}\",\"meta\":{\"role\":\"sample\"}},{\"id\":\"${clip_b}\",\"hash\":\"${clip_b}\",\"meta\":{\"role\":\"sample\"}},{\"id\":\"${smp_a}\",\"hash\":\"${smp_a}\",\"meta\":{\"role\":\"sample\"}},{\"id\":\"${smp_b}\",\"hash\":\"${smp_b}\",\"meta\":{\"role\":\"sample\"}},{\"id\":\"${ir_a}\",\"hash\":\"${ir_a}\",\"meta\":{\"role\":\"sample\"}},{\"id\":\"${ir_b}\",\"hash\":\"${ir_b}\",\"meta\":{\"role\":\"sample\"}}"
+        let score = parse("{\"version\":1,\"bpm\":120,\"assets\":[${assets}],\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[],\"audioClips\":[{\"id\":\"ca\",\"asset\":\"${clip_a}\",\"anchor\":{\"frame\":0}}]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[],\"audioClips\":[{\"id\":\"cb\",\"asset\":\"${clip_b}\",\"anchor\":{\"frame\":0}}]}],\"devices\":[{\"id\":\"sa\",\"type\":\"stock.sampler\",\"asset\":\"${smp_a}\",\"params\":{}},{\"id\":\"sb\",\"type\":\"stock.sampler\",\"asset\":\"${smp_b}\",\"params\":{}},{\"id\":\"ma\",\"type\":\"stock.multisampler\",\"sfz\":\"<region> sample=${smp_a} lokey=60 hikey=60\",\"params\":{}},{\"id\":\"mb\",\"type\":\"stock.multisampler\",\"sfz\":\"<region> sample=${smp_b} lokey=60 hikey=60\",\"params\":{}},{\"id\":\"va\",\"type\":\"stock.convolver\",\"asset\":\"${ir_a}\",\"params\":{}},{\"id\":\"vb\",\"type\":\"stock.convolver\",\"asset\":\"${ir_b}\",\"params\":{}}],\"chains\":[{\"id\":\"ca\",\"owner\":\"ta\",\"order\":[\"sa\",\"ma\",\"va\"]},{\"id\":\"cb\",\"owner\":\"tb\",\"order\":[\"sb\",\"mb\",\"vb\"]}]}")
+        let all = match collect_all(dir, dir, score, 48000u64) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg("all: ${e}"); return },
+        }
+        let active = match collect_active(dir, dir, score, 48000u64, ["ta"]) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg("active: ${e}"); return },
+        }
+        assert active.memory_bytes > 0u64
+        assert active.memory_bytes < all.memory_bytes
+        let meta_b = asset_meta_index(active, clip_b) ?? 999u64
+        assert meta_b < active.asset_meta.len()
+        assert active.asset_meta[meta_b].frames == 50000u64
+        let both = match collect_active(dir, dir, score, 48000u64, ["ta", "tb"]) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg("both: ${e}"); return },
+        }
+        let selective = match collect(dir, dir, score, 48000u64) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg("selective: ${e}"); return },
+        }
+        assert both.memory_bytes == selective.memory_bytes
+        assert both.memory_bytes > active.memory_bytes
+        let missing = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let bad = parse("{\"version\":1,\"bpm\":120,\"assets\":[],\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[],\"audioClips\":[{\"id\":\"cb\",\"asset\":\"${missing}\",\"anchor\":{\"frame\":0}}]}]}")
+        let all_bad = match collect_all(dir, dir, bad, 48000u64) { .Ok(_) => "", .Err(e) => e }
+        let active_bad = match collect_active(dir, dir, bad, 48000u64, ["ta"]) { .Ok(_) => "", .Err(e) => e }
+        assert all_bad.len() > 0u64
+        assert active_bad == all_bad
+        let junk_bytes: Vec<u8> = Vec.filled<u8>(40u64, 7u8)
+        let junk_hash = put_asset(dir, junk_bytes.view_of()) ?? ""
+        let bad_sample = parse("{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${smp_a}\",\"hash\":\"${smp_a}\",\"meta\":{\"role\":\"sample\"}},{\"id\":\"${junk_hash}\",\"hash\":\"${junk_hash}\",\"meta\":{\"role\":\"sample\"}}],\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[]}],\"devices\":[{\"id\":\"sa\",\"type\":\"stock.sampler\",\"asset\":\"${smp_a}\",\"params\":{}},{\"id\":\"sb\",\"type\":\"stock.sampler\",\"asset\":\"${junk_hash}\",\"params\":{}}],\"chains\":[{\"id\":\"ca\",\"owner\":\"ta\",\"order\":[\"sa\"]},{\"id\":\"cb\",\"owner\":\"tb\",\"order\":[\"sb\"]}]}")
+        let all_junk = match collect_all(dir, dir, bad_sample, 48000u64) { .Ok(_) => "", .Err(e) => e }
+        let active_junk = match collect_active(dir, dir, bad_sample, 48000u64, ["ta"]) { .Ok(_) => "", .Err(e) => e }
+        assert all_junk.starts_with("BAD_AUDIO")
+        assert active_junk.starts_with("BAD_AUDIO")
+    }
+}

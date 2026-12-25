@@ -998,8 +998,8 @@ priv struct OpenedDev {
     bank: u64,
 }
 
-priv fn open_device(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, score: view std.json.Value, latency: u64, mut handles: Vec<u64>, mut dsl_cache: DslCache) -> Result<OpenedDev, str> needs { plugrun.Plugins } {
-    if ins.kind != "plugin" { return open_native(ins, rate, inputs, score, latency, mut dsl_cache) }
+priv fn open_device(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, score: view std.json.Value, latency: u64, mut handles: Vec<u64>, mut dsl_cache: DslCache, active: bool) -> Result<OpenedDev, str> needs { plugrun.Plugins } {
+    if ins.kind != "plugin" { return open_native(ins, rate, inputs, score, latency, mut dsl_cache, active) }
     let pvals: Vec<plugrun.ParamValue> = Vec.new<plugrun.ParamValue>()
     match ins.params {
         .Object { keys, values } => {
@@ -1039,7 +1039,7 @@ priv fn open_device(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
     .Ok(OpenedDev { dev: dev, plugin_params: info.params, identity: info.identity, bank: 0 })
 }
 
-priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, score: view std.json.Value, latency: u64, mut dsl_cache: DslCache) -> Result<OpenedDev, str> {
+priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, score: view std.json.Value, latency: u64, mut dsl_cache: DslCache, active: bool) -> Result<OpenedDev, str> {
     if ins.kind == "dsl" {
         let dev = resolve_dsl_device(ins, rate, inputs, score, mut dsl_cache)?
         return .Ok(OpenedDev { dev: dev, plugin_params: Vec.new<plugrun.ParamSpec>(), identity: "", bank: 0 })
@@ -1061,15 +1061,15 @@ priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
             if sample.rate != rate {
                 return .Err("UNSUPPORTED: stock.sampler ${ins.id} sample rate must match session rate")
             }
-            let left = clone_f32(pcm.left)
-            let right = clone_f32(pcm.right)
+            let left: Vec<f32> = if active { clone_f32(pcm.left) } else { Vec.filled(1u64, 0.0f32) }
+            let right: Vec<f32> = if active { clone_f32(pcm.right) } else { Vec.filled(1u64, 0.0f32) }
             rack.set_sample(mut mdev, move left, move right)?
         } else {
             let name = if sample.name.is_empty() { "sample" } else { sample.name.clone() }
             let srate = sample.rate
             if sample.bank == 0 {
-                let left = clone_f32(pcm.left)
-                let right = clone_f32(pcm.right)
+                let left: Vec<f32> = if active { clone_f32(pcm.left) } else { Vec.filled(1u64, 0.0f32) }
+                let right: Vec<f32> = if active { clone_f32(pcm.right) } else { Vec.filled(1u64, 0.0f32) }
                 rack.add_sample(mut mdev, name, move left, move right, srate)?
             } else if sample.bank >= inputs.banks.len() {
                 return .Err("MISSING_INPUT: device ${ins.id} has no decoded sample bound")
@@ -1098,8 +1098,8 @@ priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
             if ir.pcm >= inputs.pcms.len() {
                 return .Err("MISSING_INPUT: convolver device ${ins.id} has no decoded impulse response bound")
             }
-            let left = clone_f32(inputs.pcms[ir.pcm].left)
-            let right = clone_f32(inputs.pcms[ir.pcm].right)
+            let left: Vec<f32> = if active { clone_f32(inputs.pcms[ir.pcm].left) } else { Vec.filled(1u64, 0.0f32) }
+            let right: Vec<f32> = if active { clone_f32(inputs.pcms[ir.pcm].right) } else { Vec.filled(1u64, 0.0f32) }
             rack.set_ir(mut mdev, left, right)?
         }
     }
@@ -1122,7 +1122,7 @@ priv fn stock_insert(kind: str, params: std.json.Value, id: str) -> InsertDef {
     }
 }
 
-priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, expanded: view std.json.Value, tm: timing.Timing, rate: u64, inputs: renderinputs.Inputs, mut handles: Vec<u64>, mut dsl_cache: DslCache) -> Result<NodeState, str> needs { plugrun.Plugins } {
+priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, expanded: view std.json.Value, tm: timing.Timing, rate: u64, inputs: renderinputs.Inputs, mut handles: Vec<u64>, mut dsl_cache: DslCache, active: bool) -> Result<NodeState, str> needs { plugrun.Plugins } {
     let nodes_v = match graph.get_view("nodes") { .Some(x) => x, .None => return .Err("renderer: graph has no nodes") }
     let node = match find_item_by_id(nodes_v, id) {
         .Some(x) => x,
@@ -1157,7 +1157,7 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
         }
     }
     let mut_audio: Option<audioinput.AudioTrackStreamer> = .None
-    if kind == "track" && (!silent || det_src) {
+    if kind == "track" && (!silent || det_src) && active {
         match score.get_view("tracks") {
             .Some(tracks_v) => match find_item_by_id(tracks_v, id) {
                 .Some(track) => {
@@ -1184,7 +1184,7 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
     let mut_has_instrument = false
     let shared: Vec<u64> = Vec.with_capacity<u64>(inserts.len())
     for i in 0..inserts.len() {
-        let od = open_device(inserts[i], rate, inputs, score, ms_to_frames(inserts[i].latency_ms, rate), mut handles, mut dsl_cache)?
+        let od = open_device(inserts[i], rate, inputs, score, ms_to_frames(inserts[i].latency_ms, rate), mut handles, mut dsl_cache, active)?
         shared.push(od.bank)
         if rack.is_device_instrument(od.dev) { mut_has_instrument = true }
         opened.push(.Some(od.dev))
@@ -1197,7 +1197,7 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
     if runs_source2 && !mut_has_instrument {
         let ikind = default_instrument(id)
         let fallback = stock_insert(ikind, empty_object(), "${id}:default")
-        let dev = open_device(fallback, rate, inputs, score, 0, mut handles, mut dsl_cache)?.dev
+        let dev = open_device(fallback, rate, inputs, score, 0, mut handles, mut dsl_cache, active)?.dev
         slots.push(Slot {
             bank: 0,
             id: "${id}:default",
@@ -1227,7 +1227,7 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
         let is_src = runs_source2 && !mut_source_assigned && rack.is_device_instrument(dev)
         if is_src { mut_source_assigned = true }
         let det_dev: Option<rack.Device> = if det_src && !rack.is_device_instrument(dev) {
-            .Some(open_device(ins, rate, inputs, score, ms_to_frames(ins.latency_ms, rate), mut handles, mut dsl_cache)?.dev)
+            .Some(open_device(ins, rate, inputs, score, ms_to_frames(ins.latency_ms, rate), mut handles, mut dsl_cache, active)?.dev)
         } else {
             .None
         }
@@ -1290,10 +1290,11 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
     })
 }
 
-priv fn build_nodes(order: Vec<str>, graph: std.json.Value, score: std.json.Value, expanded: std.json.Value, tm: timing.Timing, rate: u64, inputs: renderinputs.Inputs, mut handles: Vec<u64>, mut dsl_cache: DslCache) -> Result<Vec<NodeState>, str> needs { plugrun.Plugins } {
+priv fn build_nodes(order: Vec<str>, graph: std.json.Value, score: std.json.Value, expanded: std.json.Value, tm: timing.Timing, rate: u64, inputs: renderinputs.Inputs, mut handles: Vec<u64>, mut dsl_cache: DslCache, exec: Vec<bool>) -> Result<Vec<NodeState>, str> needs { plugrun.Plugins } {
     let out: Vec<NodeState> = Vec.with_capacity<NodeState>(order.len())
     for i in 0..order.len() {
-        let node = build_node(order[i].clone(), graph, score, expanded, tm, rate, inputs, mut handles, mut dsl_cache)?
+        let active = exec.len() == 0 || exec[i]
+        let node = build_node(order[i].clone(), graph, score, expanded, tm, rate, inputs, mut handles, mut dsl_cache, active)?
         out.push(node)
     }
     .Ok(out)
@@ -2218,7 +2219,7 @@ pub fn render(score_value: std.json.Value, plan: std.json.Value, inputs: renderi
 pub fn render_contained(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs) -> Result<(wav.Audio, Vec<NonFinite>), str> needs { plugrun.Plugins } {
     let tap = get_str(plan, "tap", "master")
     let handles: Vec<u64> = Vec.new<u64>()
-    let ready = match prepare(score_value, plan, [tap], [], inputs, false, mut handles) {
+    let ready = match prepare(score_value, plan, [tap], [], inputs, false, mut handles, true) {
         .Ok(r) => r,
         .Err(e) => { close_handles(handles); return .Err(e) },
     }
@@ -2875,6 +2876,7 @@ priv fn mix_serial_lanes(
         }
         let slot_linear = 0u64
         for ni in 0..nodes.len() {
+            if !mixgraph.executing(mixer, ni) { continue }
             let node_id = nodes[ni].id.clone()
             let block = match mixgraph.input(mut mixer, node_id, n) {
                 .Ok(v) => v,
@@ -3139,6 +3141,7 @@ priv fn mix_lanes(
             .Some(x) => x,
             .None => return .None,
         }
+        if !mixgraph.executing(mixer, ni) { continue }
         let keys: Vec<Option<signal.Block>> = []
         let slot_ids: Vec<str> = Vec.with_capacity<str>(node.slots.len())
         for si in 0..node.slots.len() {
@@ -3327,7 +3330,146 @@ priv fn parse_aux_tap(tap: str) -> Option<(str, u64)> {
     .Some((device, bus))
 }
 
-priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], inserts: [Insert], inputs: renderinputs.Inputs, want_tel: bool, mut handles: Vec<u64>) -> Result<Prepared, str> needs { plugrun.Plugins } {
+priv fn vec_has_id(xs: Vec<str>, id: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == id { return true }
+    }
+    false
+}
+
+priv fn groups_intersect(a: [u64], b: [u64]) -> bool {
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            if a[i] == b[j] { return true }
+        }
+    }
+    false
+}
+
+priv fn input_choke_groups(graph: view std.json.Value, inputs: renderinputs.Inputs) -> Vec<renderinputs.ChokeGroup> {
+    let out: Vec<renderinputs.ChokeGroup> = Vec.new<renderinputs.ChokeGroup>()
+    let owner: Map<str, str> = Map.new<str, str>()
+    match graph.get_view("nodes") {
+        .Some(nv) => match nv {
+            .List { items } => {
+                for ni in 0..items.len() {
+                    let node = items.get(ni)
+                    let nid = get_str(node, "id", "")
+                    match node.get_view("inserts") {
+                        .Some(iv) => match iv {
+                            .List { items: ins } => {
+                                for ii in 0..ins.len() {
+                                    let did = get_str(ins.get(ii), "id", "")
+                                    if !did.is_empty() { owner.insert(did, nid.clone()) }
+                                }
+                            },
+                            _ => {},
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    for si in 0..inputs.samples.len() {
+        let sid = inputs.samples[si].id
+        let .Some(node_id) = owner.lookup(sid) else { continue }
+        let .Some(regions) = inputs.samples[si].regions else { continue }
+        let groups: Vec<u64> = Vec.new<u64>()
+        match regions {
+            .List { items } => {
+                for ri in 0..items.len() {
+                    let reg = items.get(ri)
+                    let g = get_f64(reg, "group", 0.0)
+                    let o = get_f64(reg, "offBy", 0.0)
+                    if g > 0.0 {
+                        let v = g.to_u64()
+                        if !groups.contains(v) { groups.push(v) }
+                    }
+                    if o > 0.0 {
+                        let v = o.to_u64()
+                        if !groups.contains(v) { groups.push(v) }
+                    }
+                }
+            },
+            _ => {},
+        }
+        if groups.len() > 0 {
+            out.push(renderinputs.ChokeGroup { node: node_id.clone(), groups: groups })
+        }
+    }
+    out
+}
+
+priv fn closure_nodes(m: mixgraph.Mixer, roots: Vec<str>, groups: Vec<renderinputs.ChokeGroup>) -> Result<Vec<str>, str> {
+    let all_roots: Vec<str> = roots.clone()
+    let included = mixgraph.closure(m, all_roots.view_of())?
+    let done = false
+    while !done {
+        let extra: Vec<str> = Vec.new<str>()
+        for i in 0..groups.len() {
+            if groups[i].groups.len() == 0 || !vec_has_id(included, groups[i].node) { continue }
+            for j in 0..groups.len() {
+                if i == j || groups[j].groups.len() == 0 || vec_has_id(included, groups[j].node) { continue }
+                if !groups_intersect(groups[i].groups.view_of(), groups[j].groups.view_of()) { continue }
+                if !vec_has_id(extra, groups[j].node) { extra.push(groups[j].node.clone()) }
+            }
+        }
+        if extra.len() == 0 { break }
+        for i in 0..extra.len() {
+            if !vec_has_id(all_roots, extra[i]) { all_roots.push(extra[i].clone()) }
+        }
+        included = mixgraph.closure(m, all_roots.view_of())?
+    }
+    .Ok(included)
+}
+
+pub fn tap_closure(score_value: std.json.Value, rate: u64, tap: str) -> Result<Vec<str>, str> {
+    let opts = routing.Options { sample_rate: rate.to_f64(), plugins: Vec.new<routing.PluginEntry>(), ir_frames: Vec.new<routing.IrFrames>() }
+    let graph = routing.graph_with(score_value, opts)?
+    let m = mixgraph.prepare(graph, score_value, rate)?
+    mixgraph.closure(m, [tap.clone()])
+}
+
+pub fn tap_nodes(score_value: std.json.Value, rate: u64, tap: str, groups: Vec<renderinputs.ChokeGroup>) -> Result<Vec<str>, str> {
+    let opts = routing.Options { sample_rate: rate.to_f64(), plugins: Vec.new<routing.PluginEntry>(), ir_frames: Vec.new<routing.IrFrames>() }
+    let graph = routing.graph_with(score_value, opts)?
+    let m = mixgraph.prepare(graph, score_value, rate)?
+    closure_nodes(m, [tap.clone()], groups)
+}
+
+priv fn all_samplers_included(graph: view std.json.Value, included: Vec<str>) -> bool {
+    match graph.get_view("nodes") {
+        .Some(nv) => match nv {
+            .List { items } => {
+                for ni in 0..items.len() {
+                    let node = items.get(ni)
+                    let nid = get_str(node, "id", "")
+                    let has_ms = false
+                    match node.get_view("inserts") {
+                        .Some(iv) => match iv {
+                            .List { items: ins } => {
+                                for ii in 0..ins.len() {
+                                    if get_str(ins.get(ii), "type", "") == "stock.multisampler" { has_ms = true }
+                                }
+                            },
+                            _ => {},
+                        },
+                        .None => {},
+                    }
+                    if has_ms && !vec_has_id(included, nid) { return false }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    true
+}
+
+priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], inserts: [Insert], inputs: renderinputs.Inputs, want_tel: bool, mut handles: Vec<u64>, allow_prune: bool = false) -> Result<Prepared, str> needs { plugrun.Plugins } {
     let pl = parse_plan(plan)?
     let rate = pl.rate
     let frames = pl.frames
@@ -3406,12 +3548,56 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], 
         windows.push(Window { node: tap_id, probe: false, first_raw: pl.from + latency, frames })
     }
     let order = mixgraph.order(mut_m)
+    let exec: Vec<bool> = Vec.new<bool>()
+    if allow_prune && (windows.len() > 0 || inserts.len() > 0) {
+        let roots: Vec<str> = Vec.new<str>()
+        for wi in 0..windows.len() {
+            if !vec_has_id(roots, windows[wi].node) { roots.push(windows[wi].node.clone()) }
+        }
+        for ii in 0..inserts.len() {
+            if !vec_has_id(roots, inserts[ii].node) { roots.push(inserts[ii].node.clone()) }
+        }
+        let base_included = match closure_nodes(mut_m, roots.clone(), Vec.new<renderinputs.ChokeGroup>()) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<str>(),
+        }
+        let final_opt: Option<Vec<str>> = if base_included.len() > 0 && all_samplers_included(graph, base_included) {
+            .Some(base_included)
+        } else {
+            match closure_nodes(mut_m, roots, input_choke_groups(graph, inputs)) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        match final_opt {
+            .Some(included) => {
+                let want: Set<str> = Set.new<str>()
+                for ii in 0..included.len() { let _ = want.insert(included[ii].clone()) }
+                let mask: Vec<bool> = Vec.with_capacity<bool>(order.len())
+                let all_on = true
+                for oi in 0..order.len() {
+                    let on = want.contains(order[oi])
+                    mask.push(on)
+                    if !on { all_on = false }
+                }
+                if !all_on && included.len() > 0 {
+                    match mixgraph.restrict(mut mut_m, included) {
+                        .Ok(_) => {
+                            for i in 0..mask.len() { exec.push(mask[i]) }
+                        },
+                        .Err(_) => { exec.clear() },
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
     let dsl_cache = dsl_cache_new()
     let dsl_bytes = graph_dsl_bytes(graph, mut dsl_cache)?
     if mem_add(output_bytes, dsl_bytes) > MAX_OUTPUT_BYTES || mem_add(mem_add(output_bytes, inputs.memory_bytes), dsl_bytes) > MAX_RENDER_BYTES {
         return .Err(mem_error("dsl devices"))
     }
-    let nodes = build_nodes(order, graph, score_value, expanded, tm, rate, inputs, mut handles, mut dsl_cache)?
+    let nodes = build_nodes(order, graph, score_value, expanded, tm, rate, inputs, mut handles, mut dsl_cache, exec)?
     let plugin_bytes = mem_mul(handles.len(), PLUGIN_INSTANCE_BYTES)
     if mem_add(mem_add(output_bytes, dsl_bytes), plugin_bytes) > MAX_OUTPUT_BYTES || mem_add(mem_add(mem_add(output_bytes, inputs.memory_bytes), dsl_bytes), plugin_bytes) > MAX_RENDER_BYTES {
         return .Err(mem_error("plugin devices"))
@@ -3717,7 +3903,8 @@ priv fn run_threads(score_value: std.json.Value, mut ready: Prepared, inputs: re
 
 pub fn stream_stored(score_value: std.json.Value, plan: std.json.Value, taps: [str], inserts: [Insert], inputs: renderinputs.Inputs, want_tel: bool, disk: Disk, mut stolen: Vec<faults.Stolen>, sink: (u64, [f32], [f32]) -> ()) -> Result<Option<std.json.Value>, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let handles: Vec<u64> = Vec.new<u64>()
-    let ready = match prepare(score_value, plan, taps, inserts, inputs, want_tel, mut handles) {
+    let allow_prune = !want_tel && !Disk.enabled(disk)
+    let ready = match prepare(score_value, plan, taps, inserts, inputs, want_tel, mut handles, allow_prune) {
         .Ok(r) => r,
         .Err(e) => { close_handles(handles); return .Err(e) },
     }
@@ -3752,7 +3939,7 @@ pub fn stream(score_value: std.json.Value, plan: std.json.Value, taps: [str], in
 
 pub fn stream_reporting(score_value: std.json.Value, plan: std.json.Value, taps: [str], inserts: [Insert], inputs: renderinputs.Inputs, want_tel: bool, mut stolen: Vec<faults.Stolen>, sink: (u64, [f32], [f32]) -> ()) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
     let handles: Vec<u64> = Vec.new<u64>()
-    let ready = match prepare(score_value, plan, taps, inserts, inputs, want_tel, mut handles) {
+    let ready = match prepare(score_value, plan, taps, inserts, inputs, want_tel, mut handles, !want_tel) {
         .Ok(r) => r,
         .Err(e) => { close_handles(handles); return .Err(e) },
     }
@@ -3767,8 +3954,8 @@ priv fn buffers(count: u64, frames: u64) -> Vec<Vec<f32>> {
     out
 }
 
-priv fn prepare_retained(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, mut handles: Vec<u64>) -> Result<Prepared, str> needs { plugrun.Plugins } {
-    let ready = prepare(score_value, plan, taps, [], inputs, want_tel, mut handles)?
+priv fn prepare_retained(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, mut handles: Vec<u64>, allow_prune: bool) -> Result<Prepared, str> needs { plugrun.Plugins } {
+    let ready = prepare(score_value, plan, taps, [], inputs, want_tel, mut handles, allow_prune)?
     let retained = mem_mul(ready.base.plan_frames * 8u64, taps.len())
     if retained > MAX_OUTPUT_BYTES || mem_add(retained, inputs.memory_bytes) > MAX_RENDER_BYTES {
         return .Err(mem_error("retained nodes"))
@@ -3791,12 +3978,12 @@ priv fn audios(mut left: Vec<Vec<f32>>, mut right: Vec<Vec<f32>>, rate: u64, fra
 priv fn collect_inner(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { plugrun.Plugins } {
     let stems = cache.StemCache.new(0)
     let stolen: Vec<faults.Stolen> = []
-    collect_lanes(score_value, plan, taps, inputs, want_tel, mut stems, mut stolen)
+    collect_lanes(score_value, plan, taps, inputs, want_tel, !want_tel, mut stems, mut stolen)
 }
 
-priv fn collect_lanes(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, mut stems: cache.StemCache, mut stolen: Vec<faults.Stolen>) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { plugrun.Plugins } {
+priv fn collect_lanes(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, allow_prune: bool, mut stems: cache.StemCache, mut stolen: Vec<faults.Stolen>) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { plugrun.Plugins } {
     let handles: Vec<u64> = Vec.new<u64>()
-    let ready = match prepare_retained(score_value, plan, taps, inputs, want_tel, mut handles) {
+    let ready = match prepare_retained(score_value, plan, taps, inputs, want_tel, mut handles, allow_prune) {
         .Ok(r) => r,
         .Err(e) => { close_handles(handles); return .Err(e) },
     }
@@ -3835,7 +4022,8 @@ priv fn collect_threads(score_value: std.json.Value, plan: std.json.Value, taps:
 
 priv fn collect_lanes_threads(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, threads: u64, mut stems: cache.StemCache, disk: Disk, mut stolen: Vec<faults.Stolen>) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let handles: Vec<u64> = Vec.new<u64>()
-    let ready = match prepare_retained(score_value, plan, taps, inputs, want_tel, mut handles) {
+    let allow_prune = !want_tel && !Disk.enabled(disk)
+    let ready = match prepare_retained(score_value, plan, taps, inputs, want_tel, mut handles, allow_prune) {
         .Ok(r) => r,
         .Err(e) => { close_handles(handles); return .Err(e) },
     }
@@ -3868,7 +4056,7 @@ priv fn collect_lanes_threads(score_value: std.json.Value, plan: std.json.Value,
         .None => {
             close_handles(handles)
             settle(mut reels, disk, false)
-            return collect_lanes(score_value, plan, taps, inputs, want_tel, mut stems, mut stolen)
+            return collect_lanes(score_value, plan, taps, inputs, want_tel, allow_prune, mut stems, mut stolen)
         },
     }
     settle(mut reels, disk, true)
@@ -3923,7 +4111,7 @@ priv fn holds(mut ready: Prepared, device: str) -> Option<u64> {
 
 pub fn capture(score_value: std.json.Value, plan: std.json.Value, taps: [str], device: str, inputs: renderinputs.Inputs) -> Result<Captured, str> needs { plugrun.Plugins } {
     let handles: Vec<u64> = Vec.new<u64>()
-    let ready = match prepare_retained(score_value, plan, taps, inputs, true, mut handles) {
+    let ready = match prepare_retained(score_value, plan, taps, inputs, true, mut handles, false) {
         .Ok(r) => r,
         .Err(e) => { close_handles(handles); return .Err(e) },
     }
@@ -3993,7 +4181,7 @@ pub fn replay(mut capture: Capture, score_value: std.json.Value, plan: std.json.
     let last = inserts.len() - 1
     if inserts[last].id != capture.device || inserts[last].kind != "stock.limiter" || inserts[last].keyed || device_has_automation(score_value, capture.device) { return .Ok(.None) }
     let empty_dsl = dsl_cache_new()
-    let dev = open_native(inserts[last], rate, inputs, score_value, ms_to_frames(inserts[last].latency_ms, rate), mut empty_dsl)?.dev
+    let dev = open_native(inserts[last], rate, inputs, score_value, ms_to_frames(inserts[last].latency_ms, rate), mut empty_dsl, true)?.dev
     if rack.latency(dev) != rack.latency(capture.ready.nodes[0].slots[0].dev) { return .Ok(.None) }
     capture.ready.nodes[0].slots[0].dev = dev
     capture.ready.nodes[0].slots[0].params = inserts[last].params.clone()
@@ -4434,6 +4622,7 @@ priv fn stem_keys(score_value: std.json.Value, ready: Prepared, span: u64) -> Ve
 
 priv fn plan_lanes(score_value: std.json.Value, ready: Prepared, mut stems: cache.StemCache) -> Vec<Lane> {
     let lanes: Vec<Lane> = []
+    if mixgraph.pruned(ready.mixer) { return lanes }
     if stems.budget() == 0 || ready.base.want { return lanes }
     let keys = stem_keys(score_value, ready, ready.end)
     stems.begin()
@@ -4499,7 +4688,7 @@ pub fn render_cached(score_value: std.json.Value, plan: std.json.Value, inputs: 
 
 pub fn render_cached_reporting(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, mut stems: cache.StemCache, mut stolen: Vec<faults.Stolen>) -> Result<wav.Audio, str> needs { plugrun.Plugins } {
     let tap = get_str(plan, "tap", "master")
-    let (audio, _) = single(collect_lanes(score_value, plan, [tap], inputs, false, mut stems, mut stolen)?)?
+    let (audio, _) = single(collect_lanes(score_value, plan, [tap], inputs, false, true, mut stems, mut stolen)?)?
     .Ok(audio)
 }
 

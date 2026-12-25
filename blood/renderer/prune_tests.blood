@@ -1,0 +1,182 @@
+namespace renderer
+
+priv fn pr_plan(tap: str, until: u64) -> str {
+    "{\"sampleRate\":48000,\"fromFrame\":0,\"untilFrame\":${until},\"frames\":${until},\"blockFrames\":256,\"tap\":\"${tap}\"}"
+}
+
+priv fn pr_args() -> str {
+    "{\"samples\":{\"ms1\":{\"name\":\"s1\",\"generator\":{\"frames\":16,\"value\":0.4},\"regions\":[{\"sample\":\"s1\",\"lokey\":60,\"hikey\":60,\"group\":1,\"offBy\":2,\"offTime\":0.002,\"loopMode\":\"loop_continuous\",\"loopStart\":1,\"loopEnd\":12,\"ampeg\":{\"release\":0.01}}]},\"ms2\":{\"name\":\"s2\",\"generator\":{\"frames\":16,\"value\":0.25},\"regions\":[{\"sample\":\"s2\",\"lokey\":62,\"hikey\":62,\"group\":2,\"offBy\":1,\"offTime\":0.002,\"loopMode\":\"loop_continuous\",\"loopStart\":1,\"loopEnd\":12,\"ampeg\":{\"release\":0.01}}]}}}"
+}
+
+priv fn pr_score(t1_gain: u64, t2_gain: u64, send_gain: u64, p1: u64, p2: u64, auto_end: u64, look_ms: u64, ratio: u64) -> str {
+    let g1 = -(t1_gain.to_f64() / 2.0)
+    let g2 = -(t2_gain.to_f64() / 2.0)
+    let sg = -(send_gain.to_f64() / 2.0)
+    let ae = -(auto_end.to_f64() / 2.0)
+    let lk = 1.0 + (look_ms % 4u64).to_f64()
+    let rt = 2.0 + (ratio % 6u64).to_f64()
+    let pat = "{\"id\":\"p1\",\"length\":3840,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":480,\"pitch\":${p1},\"velocity\":100},{\"id\":\"b\",\"at\":300,\"duration\":240,\"pitch\":${p1 + 12u64},\"velocity\":90}]}"
+    let pat2 = "{\"id\":\"p2\",\"length\":3840,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":360,\"pitch\":${p2},\"velocity\":100}]}"
+    let pc1 = "{\"id\":\"pc1\",\"length\":3840,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}"
+    let pc2 = "{\"id\":\"pc2\",\"length\":3840,\"notes\":[{\"id\":\"a\",\"at\":30,\"duration\":240,\"pitch\":62,\"velocity\":100}]}"
+    let t1 = "{\"id\":\"t1\",\"name\":\"T1\",\"output\":\"b1\",\"gainDb\":${g1},\"pan\":-0.2,\"clips\":[{\"pattern\":\"p1\",\"at\":0,\"repeats\":1,\"transpose\":0}]}"
+    let t2 = "{\"id\":\"t2\",\"name\":\"T2\",\"output\":\"b1\",\"gainDb\":${g2},\"pan\":0.25,\"clips\":[{\"pattern\":\"p2\",\"at\":0,\"repeats\":1,\"transpose\":0}]}"
+    let c1 = "{\"id\":\"c1\",\"name\":\"C1\",\"output\":\"b1\",\"gainDb\":-6,\"clips\":[{\"pattern\":\"pc1\",\"at\":0,\"repeats\":1,\"transpose\":0}]}"
+    let c2 = "{\"id\":\"c2\",\"name\":\"C2\",\"output\":\"b1\",\"gainDb\":-6,\"clips\":[{\"pattern\":\"pc2\",\"at\":0,\"repeats\":1,\"transpose\":0}]}"
+    let buses = "{\"id\":\"b1\",\"name\":\"B1\",\"output\":\"b2\",\"gainDb\":-1},{\"id\":\"b2\",\"name\":\"B2\",\"output\":\"premaster\",\"gainDb\":0}"
+    let rets = "{\"id\":\"rv\",\"output\":\"premaster\",\"gainDb\":-2}"
+    let sends = "{\"id\":\"s-rv\",\"from\":\"t1\",\"to\":\"rv\",\"tap\":\"postFader\",\"gainDb\":${sg}},{\"id\":\"s-rv2\",\"from\":\"t2\",\"to\":\"rv\",\"tap\":\"postFader\",\"gainDb\":-10}"
+    let devices = "{\"id\":\"syn1\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"syn2\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"lim1\",\"type\":\"stock.limiter\",\"params\":{\"lookaheadMs\":${lk}}},{\"id\":\"comp\",\"type\":\"stock.compressor\",\"params\":{\"ratio\":${rt}},\"key\":{\"track\":\"t1\",\"tap\":\"postFader\"}},{\"id\":\"rev\",\"type\":\"stock.reverb\",\"params\":{\"mix\":1,\"decayS\":0.4}},{\"id\":\"eqb\",\"type\":\"stock.eq\",\"params\":{\"bellGainDb\":2}},{\"id\":\"eqm\",\"type\":\"stock.eq\",\"params\":{}},{\"id\":\"ms1\",\"type\":\"stock.multisampler\",\"params\":{}},{\"id\":\"ms2\",\"type\":\"stock.multisampler\",\"params\":{}}"
+    let chains = "{\"id\":\"c-t1\",\"owner\":\"t1\",\"order\":[\"syn1\",\"lim1\"]},{\"id\":\"c-t2\",\"owner\":\"t2\",\"order\":[\"syn2\",\"comp\"]},{\"id\":\"c-c1\",\"owner\":\"c1\",\"order\":[\"ms1\"]},{\"id\":\"c-c2\",\"owner\":\"c2\",\"order\":[\"ms2\"]},{\"id\":\"c-rv\",\"owner\":\"rv\",\"order\":[\"rev\"]},{\"id\":\"c-b1\",\"owner\":\"b1\",\"order\":[\"eqb\"]},{\"id\":\"c-master\",\"owner\":\"master\",\"order\":[\"eqm\"]}"
+    let automation = "{\"id\":\"a-t1\",\"target\":{\"kind\":\"track\",\"id\":\"t1\",\"parameter\":\"gainDb\"},\"unit\":\"dB\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":${g1}},{\"tick\":1920,\"value\":${ae}}]},{\"id\":\"a-send\",\"target\":{\"kind\":\"send\",\"id\":\"s-rv\",\"parameter\":\"gainDb\"},\"unit\":\"dB\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":${sg}},{\"tick\":1920,\"value\":-20}]}"
+    "{\"version\":1,\"bpm\":120,\"patterns\":[${pat},${pat2},${pc1},${pc2}],\"tracks\":[${t1},${t2},${c1},${c2}],\"buses\":[${buses}],\"returns\":[${rets}],\"sends\":[${sends}],\"devices\":[${devices}],\"chains\":[${chains}],\"automation\":[${automation}]}"
+}
+
+priv fn pr_base_score() -> str {
+    pr_score(4, 2, 16, 48, 55, 12, 2, 4)
+}
+
+priv fn pr_render(score_text: str, plan_text: str, tap: str, args_text: str, allow: bool) -> Result<wav.Audio, str> needs { plugrun.Plugins } {
+    let score = parse(score_text)
+    let plan = parse(plan_text)
+    let inputs = args_inputs(parse(args_text), 48000u64)
+    let handles: Vec<u64> = Vec.new<u64>()
+    let ready = match prepare(score, plan, [tap.clone()], [], inputs, false, mut handles, allow) {
+        .Ok(r) => r,
+        .Err(e) => { close_handles(handles); return .Err(e) },
+    }
+    let stems = cache.StemCache.new(0)
+    let stolen: Vec<faults.Stolen> = []
+    let res = collect_ready(score, mut ready, inputs, 1u64, mut stems, mut stolen)
+    close_handles(handles)
+    match res {
+        .Ok(pair) => {
+            let (audio, _) = single(pair)?
+            .Ok(audio)
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn pr_same(a: wav.Audio, b: wav.Audio) -> bool {
+    if a.rate != b.rate || a.channels.len() != b.channels.len() { return false }
+    for ch in 0..a.channels.len() {
+        if a.channels[ch].len() != b.channels[ch].len() { return false }
+        for i in 0..a.channels[ch].len() {
+            if std.f32.to_bits(a.channels[ch][i]) != std.f32.to_bits(b.channels[ch][i]) { return false }
+        }
+    }
+    true
+}
+
+priv fn pr_energy(a: wav.Audio) -> f64 {
+    let e: f64 = 0.0
+    for ch in 0..a.channels.len() {
+        for i in 0..a.channels[ch].len() { e += std.f64.abs(a.channels[ch][i].to_f64()) }
+    }
+    e
+}
+
+priv fn pr_digest(score_text: str, plan_text: str, tap: str, args_text: str, allow: bool) -> str needs { plugrun.Plugins } {
+    match pr_render(score_text, plan_text, tap, args_text, allow) {
+        .Ok(audio) => {
+            let out = std.bytes.Bytes.new()
+            out.push_u64(audio.rate)
+            out.push_u64(audio.channels.len())
+            for ch in 0..audio.channels.len() {
+                out.push_u64(audio.channels[ch].len())
+                for i in 0..audio.channels[ch].len() { out.push_u32_le(std.f32.to_bits(audio.channels[ch][i])) }
+            }
+            identity.digest(out.view_of())
+        },
+        .Err(e) => "err:${e}",
+    }
+}
+
+test "native-tap-pruning-equals-full-graph-bits-for-every-tap" {
+    provide { plugrun.Unavailable } {
+        let score = pr_base_score()
+        let args = pr_args()
+        let taps: [str; 9] = ["t1", "t2", "c1", "c2", "b1", "b2", "rv", "premaster", "master"]
+        let seen = 0u64
+        for i in 0..taps.len() {
+            let tap = taps[i]
+            let plan = pr_plan(tap, 2048u64)
+            let full = match pr_render(score, plan, tap, args, false) {
+                .Ok(a) => a,
+                .Err(e) => { std.test.fail_msg("${tap} full: ${e}"); continue },
+            }
+            let pruned = match pr_render(score, plan, tap, args, true) {
+                .Ok(a) => a,
+                .Err(e) => { std.test.fail_msg("${tap} pruned: ${e}"); continue },
+            }
+            if pr_energy(full) <= 0.0 { std.test.fail_msg("${tap}: silent full render") }
+            if !pr_same(full, pruned) { std.test.fail_msg("${tap}: pruned render differs from full graph") }
+            seen += 1u64
+        }
+        assert seen == taps.len()
+    }
+}
+
+test "native-tap-pruning-skips-nodes-outside-closure-but-keeps-full-validation" {
+    provide { plugrun.Unavailable } {
+        let score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pg\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]},{\"id\":\"pb\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"good\",\"name\":\"Good\",\"clips\":[{\"pattern\":\"pg\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"bad\",\"name\":\"Bad\",\"gainDb\":12,\"clips\":[{\"pattern\":\"pb\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"sg\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"sb\",\"type\":\"stock.sampler\",\"params\":{}}],\"chains\":[{\"id\":\"cg\",\"owner\":\"good\",\"order\":[\"sg\"]},{\"id\":\"cb\",\"owner\":\"bad\",\"order\":[\"sb\"]}]}"
+        let args = "{\"samples\":{\"sb\":{\"generator\":{\"frames\":64,\"value\":3e38}}}}"
+        let plan = pr_plan("good", 512u64)
+        let pruned = match pr_render(score.clone(), plan.clone(), "good", args.clone(), true) {
+            .Ok(a) => a,
+            .Err(e) => { std.test.fail_msg("pruned tap: ${e}"); return },
+        }
+        assert pr_energy(pruned) > 0.0
+        let full = pr_render(score.clone(), plan.clone(), "good", args.clone(), false)
+        assert full.is_err()
+        let missing = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pg\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]},{\"id\":\"pb\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"good\",\"name\":\"Good\",\"clips\":[{\"pattern\":\"pg\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"bad\",\"name\":\"Bad\",\"clips\":[{\"pattern\":\"pb\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"sg\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"sb\",\"type\":\"stock.sampler\",\"params\":{}}],\"chains\":[{\"id\":\"cg\",\"owner\":\"good\",\"order\":[\"sg\"]},{\"id\":\"cb\",\"owner\":\"bad\",\"order\":[\"sb\"]}]}"
+        let refused = pr_render(missing, plan.clone(), "good", "{}", true)
+        assert refused.is_err()
+    }
+}
+
+test "native-tap-pruning-matches-full-on-generated-graphs" {
+    provide { plugrun.Unavailable } {
+        verify.compare<Vec<u64>, str>(
+            verify.TrialOptions { seed: 827u64, trials: 10u64, name: "tap-prune-compare" },
+            { mut t: std.Tape =>
+                [t.uint_span(0, 8), t.uint_span(0, 12), t.uint_span(0, 12), t.uint_span(0, 15), t.uint_span(0, 12), t.uint_span(0, 12), t.uint_span(0, 12), t.uint_span(0, 4), t.uint_span(0, 6)]
+            },
+            { p: Vec<u64> =>
+                let taps: [str; 9] = ["t1", "t2", "c1", "c2", "b1", "b2", "rv", "premaster", "master"]
+                let tap = taps[p[0]].clone()
+                let score = pr_score(p[1], p[2], p[3], 48 + p[4], 55 + p[5], p[6], p[7], p[8])
+                let plan = pr_plan(tap.clone(), 1024u64)
+                pr_digest(score, plan, tap, pr_args(), true)
+            },
+            { p: Vec<u64> =>
+                let taps: [str; 9] = ["t1", "t2", "c1", "c2", "b1", "b2", "rv", "premaster", "master"]
+                let tap = taps[p[0]].clone()
+                let score = pr_score(p[1], p[2], p[3], 48 + p[4], 55 + p[5], p[6], p[7], p[8])
+                let plan = pr_plan(tap.clone(), 1024u64)
+                pr_digest(score, plan, tap, pr_args(), false)
+            },
+        )
+    }
+}
+
+test "native-tap-pruning-does-not-write-stem-cache-and-repeats-identically" {
+    provide { plugrun.Unavailable } {
+        let score = parse(pr_base_score())
+        let plan = parse(pr_plan("t1", 2048u64))
+        let inputs = args_inputs(parse(pr_args()), 48000u64)
+        let stems = cache.StemCache.default()
+        let first = match render_cached(score.clone(), plan.clone(), inputs, mut stems) {
+            .Ok(a) => a,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert pr_energy(first) > 0.0
+        assert stems.resident_bytes() == 0u64
+        let second = match render_cached(score, plan, inputs, mut stems) {
+            .Ok(a) => a,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert pr_same(first, second)
+    }
+}
