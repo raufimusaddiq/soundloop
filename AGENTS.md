@@ -19,7 +19,7 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 
 - `tools/blood-deps --fetch` stages the pinned packages in `blood/pkg`. Run it once.
 - `tools/build-blood` builds the app and both plugin hosts into `artifacts/`. Rebuild them together: an old host beside a new app gives misleading results.
-- `tools/check-blood` runs every test, check and lint. While working, run `blood test PACKAGE/` from `blood/`.
+- `tools/check-blood` runs every test, check and lint. `--release` repeats the tests in the optimized build; only publishing runs it. While working, run `blood test PACKAGE/` from `blood/`.
 - `tools/check-candidate` tests the finished program. Set `SOUNDLOOP_PEER` to a v0.1.0 binary to add the rollback tests.
 - The Blood version is set in `blood/workspace.blood`. After changing it, run `tools/release-versions --check` and update `THIRD_PARTY.md`.
 
