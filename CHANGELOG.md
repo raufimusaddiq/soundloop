@@ -7,8 +7,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-25
+
 ### Changed
 
+- Most songs render about a fifth to a quarter faster, with about the same
+  memory or less. In our test songs the audio is identical to 0.2.0.
 - Some custom PsychoScript instruments and effects that rendered before are now
   refused with a `limit` error. Loops written inside `{ }` blocks, nested loops
   included, were not fully counted against the limit of 50000 operations per
@@ -102,5 +106,6 @@ First release of the Soundloop agent-native audio workstation.
   enforcing a studio-quality bar across sound design, effects, mixing,
   mastering and spatial/stereo spacing.
 
+[0.2.1]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.1
 [0.2.0]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.0
 [0.1.0]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.1.0
