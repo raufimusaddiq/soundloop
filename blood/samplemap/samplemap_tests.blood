@@ -316,13 +316,28 @@ test "native-a-key-with-one-layer-uses-it-over-all-velocities" {
     let takes: Vec<Take> = []
     takes.push(steady_take("s_C4_v2.wav", stack_tone(261.63, 2.0, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
     takes.push(steady_take("s_E4_v1.wav", stack_tone(329.63, 2.0, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    takes.push(steady_take("s_G4_v1.wav", stack_tone(392.0, 2.0, 0.05, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    takes.push(steady_take("s_G4_v2.wav", stack_tone(392.0, 2.0, 0.4, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
     let none: Vec<str> = []
     let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
     let inst = parsed_sfz(built)
-    assert inst.regions.len() == 2
+    assert inst.regions.len() == 4
+    let single_c = 0u64
+    let single_e = 0u64
+    let pair_g = 0u64
     for i in 0..inst.regions.len() {
-        assert inst.regions[i].lovel == 0 && inst.regions[i].hivel == 127
+        let r = inst.regions[i]
+        if r.keycenter == 60 {
+            single_c += 1
+            assert r.lovel == 0 && r.hivel == 127
+        } else if r.keycenter == 64 {
+            single_e += 1
+            assert r.lovel == 0 && r.hivel == 127
+        } else if r.keycenter == 67 {
+            pair_g += 1
+        }
     }
+    assert single_c == 1 && single_e == 1 && pair_g == 2
 }
 
 test "native-tuning-uses-agreeing-partials-and-leaves-disagreement-alone" {
