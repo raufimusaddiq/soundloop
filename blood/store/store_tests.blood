@@ -697,17 +697,17 @@ test "native-verify-store-commit-order-and-undo" {
 }
 
 priv fn run_flock_check(dir: str) -> str needs { std.sys.Process } {
-    let cmd: std.sys.Command = std.sys.command("/usr/bin/flock")
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/perl")
     cmd.stdout = std.sys.Stream.Null
     cmd.stderr = std.sys.Stream.Null
-    std.sys.arg(mut cmd, "-n")
+    std.sys.arg(mut cmd, "-e")
+    std.sys.arg(mut cmd, "use Fcntl qw(:flock); open(my $$f, '<', $$ARGV[0]) or exit 2; exit(flock($$f, LOCK_EX | LOCK_NB) ? 0 : 1)")
     std.sys.arg(mut cmd, dir)
-    std.sys.arg(mut cmd, "/bin/true")
     std.sys.in_dir(mut cmd, "/")
     std.sys.timeout(mut cmd, 10_000_000_000u64)
     let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { kind, .. } => return "ioerror" }
     match out.status {
-        std.sys.Exit.Code { code } => if code == 0u8 { "free" } else { "busy" },
+        std.sys.Exit.Code { code } => if code == 0u8 { "free" } else if code == 1u8 { "busy" } else { "exit ${code}" },
         _ => "noncode",
     }
 }

@@ -49,5 +49,15 @@ jobs:
         run: |
           targets=()
           for manifest in */package.blood; do targets+=("${manifest%package.blood}"); done
-          BLOOD_TEST_ALL_REACHING=1 blood test "${targets[@]}"
+          BLOOD_TEST_ALL_REACHING=1 blood test --slowest 25 "${targets[@]}"
           blood check "${targets[@]}"
+      - name: Download the pinned legacy macOS release for the rollback drill
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o legacy.tar.gz https://github.com/raufimusaddiq/soundloop/releases/download/v0.1.0/soundloop-0.1.0-macos-arm64.tar.gz
+          echo '935ea9eeeb59f041b71911ae8771ae09e392e405af71ff995a075eba56d0fcc2  legacy.tar.gz' | shasum -a 256 -c -
+          mkdir legacy
+          tar -xzf legacy.tar.gz -C legacy
+          echo "SOUNDLOOP_PEER=$RUNNER_TEMP/legacy/soundloop-0.1.0-macos-arm64/soundloop" >> "$GITHUB_ENV"
+      - name: Build and verify the standalone Blood executable
+        run: tools/check-candidate

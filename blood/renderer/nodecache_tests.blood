@@ -80,8 +80,40 @@ test "native-node-cache-windows-equal-fresh-renders-bit-for-bit" {
         let _ = nc_same("shorter from a longer entry", score, 1000, 70001, disk)
         let _ = nc_same("block aligned shorter", score, 0, 65536, disk)
         assert nc_entries(root) == 3
+    }
+    }
+    }
+}
+
+test "native-node-cache-longer-windows-render-again" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "nodes")
+        let disk = Disk { root: root.clone(), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = nc_score(60, 8, false)
+        let _ = nc_same("long first", score, 30000, 150000, disk)
+        assert nc_entries(root) == 3
         let _ = nc_same("longer renders again", score, 90000, 200000, disk)
         let _ = nc_same("then hits", score, 90000, 200000, disk)
+        assert nc_entries(root) == 3
+    }
+    }
+    }
+}
+
+test "native-node-cache-edits-and-engines-do-not-share-entries" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "nodes")
+        let disk = Disk { root: root.clone(), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = nc_score(60, 8, false)
+        let _ = nc_same("long first", score, 30000, 150000, disk)
         assert nc_entries(root) == 3
         let _ = nc_same("edited note", nc_score(62, 8, false), 30000, 150000, disk)
         assert nc_entries(root) == 6

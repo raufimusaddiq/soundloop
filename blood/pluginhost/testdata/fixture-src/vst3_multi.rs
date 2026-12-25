@@ -512,3 +512,18 @@ pub unsafe extern "system" fn ModuleEntry(_module: *mut c_void) -> u8 { 1 }
 #[cfg(all(not(windows), not(any(target_os = "macos", soundloop_macos_check))))]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn ModuleExit() -> u8 { 1 }
+#[cfg(any(target_os = "macos", soundloop_macos_check))]
+static BUNDLE_ENTERED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[cfg(any(target_os = "macos", soundloop_macos_check))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bundleEntry(bundle: *mut c_void) -> u8 {
+    if bundle.is_null() { return 0; }
+    BUNDLE_ENTERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    1
+}
+#[cfg(any(target_os = "macos", soundloop_macos_check))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bundleExit() -> u8 {
+    if BUNDLE_ENTERED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) <= 0 { std::process::abort(); }
+    1
+}

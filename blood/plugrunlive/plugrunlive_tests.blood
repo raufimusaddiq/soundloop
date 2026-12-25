@@ -41,7 +41,7 @@ priv fn t_digest_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
     .Ok(identity.digest(bytes.view_of()))
 }
 
-priv fn t_inventory(home: str, root: str, clap_dir: str, vst3_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+priv fn t_inventory(home: str, root: str, clap_dir: str, vst3_dir: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
     let dg: str = t_digest_file(std.path.join(clap_dir.clone(), "testgain.clap"))?
     let ds: str = t_digest_file(std.path.join(clap_dir.clone(), "testsynth.clap"))?
     let gain = std.json.object()
@@ -107,7 +107,7 @@ priv fn t_inventory(home: str, root: str, clap_dir: str, vst3_dir: str) -> Resul
     mob.push("count", std.json.Value.from_u64(3u64))
     mp.push("audioOutBuses", mob.finish())
     multi.push("ports", mp.finish())
-    let vst_path: str = std.path.join(std.path.join(std.path.join(std.path.join(vst3_dir.clone(), "testgain.vst3"), "Contents"), "x86_64-linux"), "testgain.so")
+    let vst_path: str = scanhost.vst3_module(std.path.join(vst3_dir.clone(), "testgain.vst3"))
     let dv: str = match t_digest_file(vst_path.clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
     let vst = std.json.object()
     vst.push("id", .Str { value: "vst3:534c5333544741494e00000100000001" })
@@ -130,7 +130,7 @@ priv fn t_inventory(home: str, root: str, clap_dir: str, vst3_dir: str) -> Resul
     vp.push("audioOutBuses", vob.finish())
     vst.push("ports", vp.finish())
     let vst_multi_dir: str = std.path.join(std.path.join(root.clone(), "fixtures"), "vst3-multi-valid")
-    let vst_multi_path: str = std.path.join(std.path.join(std.path.join(std.path.join(vst_multi_dir.clone(), "testmulti.vst3"), "Contents"), "x86_64-linux"), "testmulti.so")
+    let vst_multi_path: str = scanhost.vst3_module(std.path.join(vst_multi_dir.clone(), "testmulti.vst3"))
     let dvm: str = match t_digest_file(vst_multi_path.clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
     let vm = std.json.object()
     vm.push("id", .Str { value: "vst3:534c53344d554c544900000100000003" })
@@ -176,7 +176,7 @@ priv fn t_inventory(home: str, root: str, clap_dir: str, vst3_dir: str) -> Resul
     .Ok(())
 }
 
-priv fn t_home_setup(temp: std.r#test.TempDir, root: str) -> Result<str, str> needs { std.sys.Fs } {
+priv fn t_home_setup(temp: std.r#test.TempDir, root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
     let home: str = temp.path()
     try { std.sys.Fs.make_dir_all(std.path.join(home.clone(), "plugins"))? } catch { std.sys.IoError { .. } => return .Err("mkdir") }
     try { std.sys.Fs.make_dir_all(std.path.join(home.clone(), "plugins-build"))? } catch { std.sys.IoError { .. } => return .Err("mkdir") }
@@ -396,7 +396,7 @@ test "native-plugrun-vst3-multi-outputs-sidechain-controller" {
             .Err(e) => { std.test.fail_msg(e); return },
         }
         let vst_multi_dir: str = std.path.join(std.path.join(root.clone(), "fixtures"), "vst3-multi-valid")
-        let plugin_path: str = std.path.join(std.path.join(std.path.join(std.path.join(vst_multi_dir.clone(), "testmulti.vst3"), "Contents"), "x86_64-linux"), "testmulti.so")
+        let plugin_path: str = scanhost.vst3_module(std.path.join(vst_multi_dir.clone(), "testmulti.vst3"))
         let program: str = std.path.join(std.path.join(home.clone(), "plugins-build"), "vst3-host")
         let roots_vec: Vec<str> = Vec.new<str>()
         roots_vec.push(vst_multi_dir.clone())

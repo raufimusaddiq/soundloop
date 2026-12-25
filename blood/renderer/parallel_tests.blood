@@ -183,9 +183,7 @@ test "native-parallel-independent-tracks-and-custom-dsl" {
     }
 }
 
-test "native-parallel-nested-buses-pre-and-post-sends" {
-    provide { std.sys.SystemFs } {
-    provide { plugrun.Unavailable } {
+priv fn pl_nested_score() -> str {
     let tracks: Vec<str> = [pl_track("t0", "inner", ""), pl_track("t1", "inner", ""), pl_track("t2", "outer", ""), pl_track("t3", "premaster", "")]
     let buses = "{\"id\":\"inner\",\"name\":\"I\",\"output\":\"outer\",\"gainDb\":-3},{\"id\":\"outer\",\"name\":\"O\",\"output\":\"premaster\"}"
     let returns = "{\"id\":\"wet\",\"output\":\"premaster\"},{\"id\":\"echo\",\"output\":\"premaster\"}"
@@ -203,11 +201,37 @@ test "native-parallel-nested-buses-pre-and-post-sends" {
     chains.push(pl_chain("echo", "\"dl\""))
     chains.push(pl_chain("outer", "\"lm\""))
     let automation = "{\"id\":\"a0\",\"target\":{\"kind\":\"track\",\"id\":\"t1\",\"parameter\":\"gainDb\"},\"unit\":\"dB\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":-24},{\"tick\":1900,\"value\":0}]},{\"id\":\"a1\",\"target\":{\"kind\":\"send\",\"id\":\"s0\",\"parameter\":\"gainDb\"},\"unit\":\"dB\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":0},{\"tick\":1900,\"value\":-30}]},{\"id\":\"a2\",\"device\":\"dl\",\"parameter\":\"feedback\",\"unit\":\"native\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":0.1},{\"tick\":1900,\"value\":0.6}]}"
-    let score = pl_score(pl_join(tracks), buses, returns, sends, pl_join(devices), pl_join(chains), automation)
+    pl_score(pl_join(tracks), buses, returns, sends, pl_join(devices), pl_join(chains), automation)
+}
+
+test "native-parallel-nested-buses-pre-and-post-sends" {
+    provide { std.sys.SystemFs } {
+    provide { plugrun.Unavailable } {
+    let score = pl_nested_score()
     provide { std.tasks.PoolTasks } {
         check_pl_same("buses", score, "{}", 50000, "master")
-        check_pl_nodes("buses nodes", score, "{}", 3001, 20000)
+    }
+    }
+    }
+}
+
+test "native-parallel-nested-buses-tapped-at-a-bus" {
+    provide { std.sys.SystemFs } {
+    provide { plugrun.Unavailable } {
+    let score = pl_nested_score()
+    provide { std.tasks.PoolTasks } {
         check_pl_same("bus tap", score, "{}", 50000, "outer")
+    }
+    }
+    }
+}
+
+test "native-parallel-nested-buses-each-node-alone" {
+    provide { std.sys.SystemFs } {
+    provide { plugrun.Unavailable } {
+    let score = pl_nested_score()
+    provide { std.tasks.PoolTasks } {
+        check_pl_nodes("buses nodes", score, "{}", 3001, 20000)
     }
     }
     }
