@@ -415,3 +415,47 @@ test "native-true-peak-kernel-equals-direct-sum" {
         std.f64.to_bits(direct_true_peak(x.view_of()))
     })
 }
+
+test "native-non-finite-samples-do-not-hide-peaks-or-clips" {
+    let none: Vec<f32> = []
+    let lost_peak = 0u64
+    let lost_clip = 0u64
+    for lane in 0..8u64 {
+        let x: Vec<f32> = Vec.filled(24, 0.0f32)
+        x[lane] = 1.5f32
+        x[8 + lane] = std.f32.NAN
+        if sample_peak(x, none) != 1.5 { lost_peak += 1 }
+        if sample_peak(none_like(24), x) != 1.5 { lost_peak += 1 }
+    }
+    for at in 1..8u64 {
+        let y: Vec<f32> = Vec.filled(8, 0.0f32)
+        y[0] = std.f32.NAN
+        y[at] = -2.0f32
+        if clip_count(y, none) != 1 { lost_clip += 1 }
+        if clip_count(none_like(8), y) != 1 { lost_clip += 1 }
+    }
+    assert lost_peak == 0
+    assert lost_clip == 0
+}
+
+test "native-non-finite-samples-do-not-hide-the-true-peak" {
+    let none: Vec<f32> = []
+    let hidden = 0u64
+    for at in 0..64u64 {
+        let clean: Vec<f32> = Vec.filled(512, 0.0f32)
+        for i in 0..512u64 { clean[i] = 0.015625f32 }
+        clean[200 + at] = 0.875f32
+        clean[201 + at] = 0.875f32
+        let x: Vec<f32> = clean.clone()
+        x[248 + at] = std.f32.NAN
+        x[249 + at] = std.f32.NAN
+        let want = true_peak(clean, none)
+        assert want > 1.0
+        if true_peak(x, none) != want { hidden += 1 }
+    }
+    assert hidden == 0
+}
+
+priv fn none_like(n: u64) -> Vec<f32> {
+    Vec.filled(n, 0.0f32)
+}

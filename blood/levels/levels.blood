@@ -537,7 +537,7 @@ priv fn sample_peak_amp(left: [f32], right: [f32], n: u64) -> f64 {
     let pv = std.simd.f32x8.splat(0.0f32)
     let i: u64 = 0
     while i + 8u64 <= n {
-        pv = std.simd.f32x8.max(pv, std.simd.f32x8.abs(std.simd.f32x8.load_slice(left, i)))
+        pv = std.simd.f32x8.max(std.simd.f32x8.abs(std.simd.f32x8.load_slice(left, i)), pv)
         i += 8u64
     }
     let peak = std.simd.f32x8.reduce_max(pv).to_f64()
@@ -550,7 +550,7 @@ priv fn sample_peak_amp(left: [f32], right: [f32], n: u64) -> f64 {
         let pvr = std.simd.f32x8.splat(peak.to_f32())
         let j: u64 = 0
         while j + 8u64 <= n {
-            pvr = std.simd.f32x8.max(pvr, std.simd.f32x8.abs(std.simd.f32x8.load_slice(right, j)))
+            pvr = std.simd.f32x8.max(std.simd.f32x8.abs(std.simd.f32x8.load_slice(right, j)), pvr)
             j += 8u64
         }
         let rp = std.simd.f32x8.reduce_max(pvr).to_f64()
@@ -664,7 +664,7 @@ priv fn scan_peak(work: [f64], from: u64, until: u64, floor: f64) -> f64 {
         let li = start
         let lim = stop + 31u64
         while li + 4u64 <= lim {
-            lv = std.simd.f64x4.max(lv, std.simd.f64x4.abs(std.simd.f64x4.load_slice(work, li)))
+            lv = std.simd.f64x4.max(std.simd.f64x4.abs(std.simd.f64x4.load_slice(work, li)), lv)
             li += 4u64
         }
         let loudest = std.simd.f64x4.reduce_max(lv)
@@ -688,9 +688,11 @@ priv fn scan_peak(work: [f64], from: u64, until: u64, floor: f64) -> f64 {
                 second = std.simd.f64x4.add(second, std.simd.f64x4.mul(std.simd.f64x4.splat(TRUE_PEAK_P2[j]), v))
                 third = std.simd.f64x4.add(third, std.simd.f64x4.mul(std.simd.f64x4.splat(TRUE_PEAK_P3[j]), v))
             }
-            let high = std.simd.f64x4.max(std.simd.f64x4.abs(first), std.simd.f64x4.max(std.simd.f64x4.abs(second), std.simd.f64x4.abs(third)))
-            let top = std.simd.f64x4.reduce_max(high)
-            if top > peak { peak = top }
+            let zero = std.simd.f64x4.splat(0.0)
+            let high = std.simd.f64x4.max(first, std.simd.f64x4.max(second, third))
+            let low = std.simd.f64x4.min(first, std.simd.f64x4.min(second, third))
+            let tops = std.simd.f64x4.to_array(std.simd.f64x4.max(high, zero - low))
+            for k in 0..4u64 { if tops[k] > peak { peak = tops[k] } }
             c += 4
         }
         while c < stop {
@@ -703,8 +705,9 @@ priv fn scan_peak(work: [f64], from: u64, until: u64, floor: f64) -> f64 {
                 y2 += TRUE_PEAK_P2[j] * w
                 y3 += TRUE_PEAK_P3[j] * w
             }
-            let a = std.f64.max(abs_f64(y1), std.f64.max(abs_f64(y2), abs_f64(y3)))
-            if a > peak { peak = a }
+            if abs_f64(y1) > peak { peak = abs_f64(y1) }
+            if abs_f64(y2) > peak { peak = abs_f64(y2) }
+            if abs_f64(y3) > peak { peak = abs_f64(y3) }
             c += 1
         }
         start = stop
@@ -765,7 +768,7 @@ pub fn clip_count(left: [f32], right: [f32]) -> u64 {
     let count: u64 = 0
     let i: u64 = 0
     while i + 8u64 <= n {
-        let a = std.simd.f32x8.abs(std.simd.f32x8.load_slice(left, i))
+        let a = std.simd.f32x8.max(std.simd.f32x8.abs(std.simd.f32x8.load_slice(left, i)), std.simd.f32x8.splat(0.0f32))
         if std.simd.f32x8.reduce_max(a) > 1.0f32 {
             let lanes = std.simd.f32x8.to_array(a)
             for k in 0..8u64 { if lanes[k] > 1.0f32 { count += 1u64 } }
@@ -779,7 +782,7 @@ pub fn clip_count(left: [f32], right: [f32]) -> u64 {
     if right.len() != 0 {
         let j: u64 = 0
         while j + 8u64 <= n {
-            let a = std.simd.f32x8.abs(std.simd.f32x8.load_slice(right, j))
+            let a = std.simd.f32x8.max(std.simd.f32x8.abs(std.simd.f32x8.load_slice(right, j)), std.simd.f32x8.splat(0.0f32))
             if std.simd.f32x8.reduce_max(a) > 1.0f32 {
                 let lanes = std.simd.f32x8.to_array(a)
                 for k in 0..8u64 { if lanes[k] > 1.0f32 { count += 1u64 } }
