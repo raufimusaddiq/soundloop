@@ -96,6 +96,7 @@ test "native-cli-transcripts" {
         let cases = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/boundaries.json")?)?
         let query = cases.get("request")?.as_str() ?? ""
         std.sys.write_text(std.path.join(home, "query.json"), query)?
+        let version = std.sys.Fs.read_text("../../VERSION")?.trim()
         let rows = cases.get("cli")?
         assert rows.len() == 11
         for i in 0..rows.len() {
@@ -105,7 +106,13 @@ test "native-cli-transcripts" {
             for j in 0..args.len() { argv.push(args.at(j)?.as_str() ?? "") }
             let out = if argv.contains("--stdin") { command(home, argv, query)? } else { command(home, argv, "")? }
             let expected = row.get("exitCode")?.as_u64() ?? 255
-            let stdout = row.get("stdout")?.as_str() ?? ""
+            let recorded = row.get("stdout")?.as_str() ?? ""
+            let stdout = if i < 3 {
+                assert recorded.contains("0.1.0")
+                recorded.replace("0.1.0", version)
+            } else {
+                recorded
+            }
             let stderr = row.get("stderr")?.as_str() ?? ""
             assert out.status == std.sys.Exit.Code { code: expected.to_u8() }
             assert out.stdout == stdout
