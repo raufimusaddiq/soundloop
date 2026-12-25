@@ -15,13 +15,14 @@ and the project uses [Semantic Versioning](https://semver.org/).
   planning still use the full graph, and the output is bit-identical to 0.2.1.
   Recordings used only by nodes outside that closure are still validated
   (existence, hash, format, decode and clip-compile checks) but decoded audio
-  is not retained. Runtime non-finite audio faults in nodes outside the
-  closure are not reported for that tap; structural, device, sidechain and
-  input validation still covers the whole score, and scores with an omitted
-  DSL instrument keep the full graph so stolen-voice warnings match. Telemetry
-  and node-cache paths still render the full graph; stem-cache paths keep the
-  full graph when the cache is active; multi-tap collection renders the union
-  of its taps' closures.
+  is not retained. Omitted DSL devices are still compiled and checked (source,
+  params, operation limit, polyphony) but create no voices or state and are
+  never run. Runtime non-finite audio faults and stolen-voice warnings cover
+  only the nodes that feed the tap; structural, device, sidechain and input
+  validation still covers the whole score. Telemetry and node-cache paths
+  still render the full graph; stem-cache paths keep the full graph when the
+  cache is active; multi-tap collection renders the union of its taps'
+  closures.
 
 ## [0.2.1] - 2026-12-25
 
