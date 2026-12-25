@@ -9,22 +9,28 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- `bounce` with a single `tap` now renders only the nodes that tap depends on
-  (its audio inputs, sends into it, active sidechain sources and choke-group
-  partners), in the original order. Latency, alignment, tail, choke and freeze
-  planning still use the full graph, and the output is bit-identical to 0.2.1.
-  Recordings used only by nodes outside that closure are still validated
-  (existence, hash, format and decode, plus clip-compile checks where the full
-  graph would compile them) and charged to the input budget; their decoded
-  clip, sampler and IR audio is not kept for rendering, while DSL table assets
-  are still collected. Omitted DSL devices are still compiled and checked (source,
-  params, operation limit, polyphony) but create no voices or state and are
-  never run. Runtime non-finite audio faults and stolen-voice warnings cover
-  only the nodes that feed the tap; structural, device, sidechain and input
-  validation still covers the whole score. Telemetry and node-cache paths
-  still render the full graph; stem-cache paths keep the full graph when the
-  cache is active; multi-tap collection renders the union of its taps'
-  closures.
+- `bounce` with `tap` renders only what that track, bus or return needs, so
+  exporting one instrument is much faster: in our test songs a flute took 5
+  seconds instead of 60. The audio is identical to 0.2.1. A part that needs
+  most of the song, such as a shared reverb, gains little.
+- The whole score is still checked, so a broken script or missing recording in
+  another track is refused as before. Non-finite audio and cut-off voices are
+  now reported only for the parts that feed the tap.
+- `import-instrument` leaves out more quiet, noisy layers, because raising them
+  would add hiss. `leftOut` now lists every one with its reason.
+
+### Fixed
+
+- Imported instruments go smoothly from soft to loud. Before, recordings with
+  very different loudness could jump by about 30 dB between two neighbouring
+  velocities. A layer that cannot be raised without hiss stays quieter and is
+  listed in `leftQuiet`. Instruments imported earlier do not change.
+- `import-instrument` no longer retunes recordings on weak evidence. It corrects
+  a note only when two measurements agree within 12 cents; otherwise the tuning
+  is left alone and listed in `tuningLeftAlone`.
+- All recordings of one drum get the same tuning correction. A recording
+  measured more than 100 cents from its given note is not corrected; it is
+  reported with a `--note` hint.
 
 ## [0.2.1] - 2026-12-25
 

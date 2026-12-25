@@ -11,7 +11,7 @@ priv fn tone(hz: f64, seconds: f64, amplitude: f64, swell: f64) -> wav.Audio {
         let bend = std.f64.pow(2.0, 20.0 * std.f64.sin(2.0 * std.f64.PI * 5.3 * t) / 1200.0)
         phase += 2.0 * std.f64.PI * hz * bend / RATE.to_f64()
         let level = std.f64.min(1.0, t / 0.05) * std.f64.min(1.0, (seconds - t) / 0.2) * (1.0 + swell * t / seconds)
-        out.push(((std.f64.sin(phase) + 0.4 * std.f64.sin(2.0 * phase)) * level * amplitude).to_f32())
+        out.push(((std.f64.sin(phase) + 0.4 * std.f64.sin(2.0 * phase) + 0.25 * std.f64.sin(3.0 * phase)) * level * amplitude).to_f32())
     }
     let channels: Vec<Vec<f32>> = []
     channels.push(out)
@@ -184,4 +184,629 @@ test "native-the-same-input-gives-the-same-instrument" {
     let second = match assemble(mut two, mut other) { .Ok(v) => v, .Err(_) => assert false }
     assert first.sfz == second.sfz
     assert first.sfz.contains("lovel=0 hivel=63") && first.sfz.contains("lovel=64 hivel=127")
+}
+
+priv fn stack_tone(hz: f64, seconds: f64, amplitude: f64, cents: [f64; 6], weights: [f64; 6]) -> wav.Audio {
+    let frames = std.f64.floor(seconds * RATE.to_f64()).to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    for i in 0..frames {
+        let t = i.to_f64() / RATE.to_f64()
+        let level = std.f64.min(1.0, t / 0.02) * std.f64.min(1.0, (seconds - t) / 0.1)
+        let sum = 0.0
+        for k in 0..6 {
+            let f = hz * (k + 1).to_f64() * std.f64.pow(2.0, cents[k] / 1200.0)
+            sum += weights[k] * std.f64.sin(2.0 * std.f64.PI * f * t)
+        }
+        out.push((sum * level * amplitude).to_f32())
+    }
+    let channels: Vec<Vec<f32>> = []
+    channels.push(out)
+    wav.Audio { rate: RATE, channels }
+}
+
+priv fn steady_take(file: str, move audio: wav.Audio) -> Take needs { std.test.Asserts } {
+    match take(file, recognise(file, "Vib"), move audio) {
+        .Ok(found) => found,
+        .Err(reason) => {
+            std.test.fail_msg(reason)
+            assert false
+        },
+    }
+}
+
+priv fn drum_signal(file: str, hz: f64, cents: [f64; 3], amps: [f64; 3], extra_ratio: f64, extra_amp: f64, ring: f64, note: u64, given: bool, kind: Option<Kind>, seconds: f64) -> Take needs { std.test.Asserts } {
+    let frames = std.f64.floor(seconds * RATE.to_f64()).to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let ratios: [f64; 3] = [1.0, 1.5, 2.0]
+    for i in 0..frames {
+        let t = i.to_f64() / RATE.to_f64()
+        let level = std.f64.min(1.0, t / 0.002) * if kind is .Some(.Sustain) { std.f64.min(1.0, (seconds - t) / 0.1) } else { std.f64.pow(10.0, 0.0 - t / ring) }
+        let sum = 0.0
+        for m in 0..3 {
+            let scale = std.f64.pow(2.0, cents[m] / 1200.0)
+            sum += amps[m] * std.f64.sin(2.0 * std.f64.PI * hz * ratios[m] * scale * t)
+        }
+        if extra_amp > 0.0 { sum += extra_amp * std.f64.sin(2.0 * std.f64.PI * hz * extra_ratio * t) }
+        out.push((0.2 * sum * level).to_f32())
+    }
+    let channels: Vec<Vec<f32>> = []
+    channels.push(out)
+    let tags = recognise(file, "Hit")
+    tags.note = .Some(note)
+    tags.given = given
+    if kind is .Some(k) { tags.kind = .Some(k) }
+    match take(file, tags, wav.Audio { rate: RATE, channels }) {
+        .Ok(found) => found,
+        .Err(reason) => {
+            std.test.fail_msg(reason)
+            assert false
+        },
+    }
+}
+
+priv fn drum_take(file: str, hz: f64, cents: [f64; 3], amps: [f64; 3], ring: f64, note: u64, given: bool, kind: Option<Kind>, seconds: f64) -> Take needs { std.test.Asserts } {
+    drum_signal(file, hz, cents, amps, 0.0, 0.0, ring, note, given, kind, seconds)
+}
+
+priv fn parsed_sfz(built: Instrument) -> sfz.Instrument needs { std.test.Asserts } {
+    match sfz.parse(built.sfz) {
+        .Ok(value) => value,
+        .Err(reason) => {
+            std.test.fail_msg(reason)
+            assert false
+        },
+    }
+}
+
+priv fn gain_db_at(inst: sfz.Instrument, midi: u64, velocity: f64) -> f64 {
+    let total = 0.0
+    for i in 0..inst.regions.len() {
+        let r = inst.regions[i]
+        if midi < r.lokey || midi > r.hikey || velocity < r.lovel.to_f64() || velocity > r.hivel.to_f64() { continue }
+        let vel_norm = velocity / 127.0
+        let vel_gain = (1.0 - r.amp_veltrack) + r.amp_veltrack * vel_norm
+        total += std.f64.pow(10.0, r.volume_db / 20.0) * vel_gain
+    }
+    20.0 * std.f64.log10(std.f64.max(total, 1.0e-12))
+}
+
+priv fn audible_db_at(inst: sfz.Instrument, midi: u64, velocity: f64, loud_soft: f64, loud_loud: f64) -> f64 {
+    let total = 0.0
+    for i in 0..inst.regions.len() {
+        let r = inst.regions[i]
+        if midi < r.lokey || midi > r.hikey || velocity < r.lovel.to_f64() || velocity > r.hivel.to_f64() { continue }
+        let loud = if r.lovel == 0 { loud_soft } else { loud_loud }
+        let vel_norm = velocity / 127.0
+        let vel_gain = (1.0 - r.amp_veltrack) + r.amp_veltrack * vel_norm
+        total += std.f64.pow(10.0, (r.volume_db + loud) / 20.0) * vel_gain
+    }
+    20.0 * std.f64.log10(std.f64.max(total, 1.0e-12))
+}
+
+test "native-dynamic-layers-have-one-level-and-a-smooth-velocity-range" {
+    let wide: Vec<Take> = []
+    wide.push(steady_take("p_C4_v1.wav", stack_tone(261.63, 2.0, 0.02, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    wide.push(steady_take("p_C4_v2.wav", stack_tone(261.63, 2.0, 0.4, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    let loud_soft = wide[0].loud_db
+    let loud_loud = wide[1].loud_db
+    let none: Vec<str> = []
+    let built = match assemble(mut wide, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(built)
+    assert inst.regions.len() == 2
+    let soft_region = if inst.regions[0].lovel == 0 { inst.regions[0] } else { inst.regions[1] }
+    let loud_region = if inst.regions[0].lovel == 0 { inst.regions[1] } else { inst.regions[0] }
+    assert std.f64.abs((soft_region.volume_db + loud_soft) - (loud_region.volume_db + loud_loud)) < 0.01
+    let previous = audible_db_at(inst, 60, 1.0, loud_soft, loud_loud)
+    for v in 2u64..=127 {
+        let here = audible_db_at(inst, 60, v.to_f64(), loud_soft, loud_loud)
+        assert here >= previous - 1.0e-6
+        assert here - previous <= 3.0
+        previous = here
+    }
+    let span = audible_db_at(inst, 60, 127.0, loud_soft, loud_loud) - audible_db_at(inst, 60, 1.0, loud_soft, loud_loud)
+    assert span >= 20.0 && span <= 30.0
+    let narrow: Vec<Take> = []
+    narrow.push(steady_take("q_E4_v1.wav", stack_tone(329.63, 2.0, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    narrow.push(steady_take("q_E4_v2.wav", stack_tone(329.63, 2.0, 0.25, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    let n1 = narrow[0].loud_db
+    let n2 = narrow[1].loud_db
+    let empty: Vec<str> = []
+    let near = match assemble(mut narrow, mut empty) { .Ok(value) => value, .Err(_) => assert false }
+    let near_inst = parsed_sfz(near)
+    let near_span = audible_db_at(near_inst, 64, 127.0, n1, n2) - audible_db_at(near_inst, 64, 1.0, n1, n2)
+    assert near_span >= 13.5 && near_span <= 14.5
+}
+
+test "native-a-key-with-one-layer-uses-it-over-all-velocities" {
+    let takes: Vec<Take> = []
+    takes.push(steady_take("s_C4_v2.wav", stack_tone(261.63, 2.0, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    takes.push(steady_take("s_E4_v1.wav", stack_tone(329.63, 2.0, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    takes.push(steady_take("s_G4_v1.wav", stack_tone(392.0, 2.0, 0.05, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    takes.push(steady_take("s_G4_v2.wav", stack_tone(392.0, 2.0, 0.4, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    let none: Vec<str> = []
+    let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(built)
+    assert inst.regions.len() == 4
+    let single_c = 0u64
+    let single_e = 0u64
+    let pair_g = 0u64
+    for i in 0..inst.regions.len() {
+        let r = inst.regions[i]
+        if r.keycenter == 60 {
+            single_c += 1
+            assert r.lovel == 0 && r.hivel == 127
+        } else if r.keycenter == 64 {
+            single_e += 1
+            assert r.lovel == 0 && r.hivel == 127
+        } else if r.keycenter == 67 {
+            pair_g += 1
+        }
+    }
+    assert single_c == 1 && single_e == 1 && pair_g == 2
+}
+
+test "native-tuning-uses-supported-periodicity-and-leaves-disagreement-alone" {
+    let good: Vec<Take> = []
+    good.push(steady_take("t_C4_v1.wav", stack_tone(261.63, 2.0, 0.2, [25.0, 25.0, 25.0, 25.0, 25.0, 25.0], [1.0, 0.7, 0.5, 0.4, 0.3, 0.2])))
+    let none: Vec<str> = []
+    let built = match assemble(mut good, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(built)
+    assert std.f64.abs(inst.regions[0].tune + 25.0) < 2.0
+    assert built.report.encode().contains("cents, corrected")
+    let bad: Vec<Take> = []
+    bad.push(steady_take("u_C4_v1.wav", stack_tone(261.63, 2.0, 0.2, [0.0, 50.0, -40.0, 45.0, -35.0, 40.0], [1.0, 0.7, 0.5, 0.4, 0.3, 0.2])))
+    bad[0].tags.given = true
+    let empty: Vec<str> = []
+    let left = match assemble(mut bad, mut empty) { .Ok(value) => value, .Err(_) => assert false }
+    let left_inst = parsed_sfz(left)
+    assert std.f64.abs(left_inst.regions[0].tune) < 1.0
+    assert left.report.encode().contains("tuning left alone")
+    let calm: Vec<Take> = []
+    calm.push(steady_take("v_C4_v1.wav", stack_tone(261.63, 2.0, 0.2, [3.0, -4.0, 5.0, -2.0, 4.0, -3.0], [1.0, 0.7, 0.5, 0.4, 0.3, 0.2])))
+    let no: Vec<str> = []
+    let in_tune = match assemble(mut calm, mut no) { .Ok(value) => value, .Err(_) => assert false }
+    let in_tune_inst = parsed_sfz(in_tune)
+    assert std.f64.abs(in_tune_inst.regions[0].tune) < 5.0
+    assert !in_tune.report.encode().contains("cents, corrected")
+}
+
+test "native-in-tune-tremolo-stays-at-zero" {
+    let takes: Vec<Take> = []
+    takes.push(steady_take("trem_C3_v1.wav", stack_tone(130.81, 2.0, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.7, 0.5, 0.4, 0.3, 0.2])))
+    let nominal = insttest.midi_hz(48.0)
+    takes[0].hz = .Some(nominal * std.f64.pow(2.0, -30.0 / 1200.0))
+    takes[0].periodic = true
+    let none: Vec<str> = []
+    let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    assert std.f64.abs(parsed_sfz(built).regions[0].tune) < 1.0
+    let report = built.report.encode()
+    assert report.contains("tuning left alone") && report.contains("periodicity -30 cents") && report.contains("harmonic check")
+}
+
+test "native-octave-away-harmonic-tones-are-not-drums" {
+    let takes: Vec<Take> = []
+    takes.push(steady_take("Tone_C3.wav", stack_tone(130.81, 2.0, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.7, 0.5, 0.4, 0.3, 0.2])))
+    takes[0].tags.note = .Some(60)
+    takes[0].tags.given = true
+    takes.push(steady_take("Tone_C5.wav", stack_tone(523.25, 2.0, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.8, 0.03, 0.7, 0.5, 0.0])))
+    takes[1].tags.note = .Some(60)
+    takes[1].tags.given = true
+    let none: Vec<str> = []
+    let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(built)
+    assert inst.regions.len() == 2
+    for i in 0..2 { assert std.f64.abs(inst.regions[i].tune) < 1.0 }
+    let report = built.report.encode()
+    assert report.contains("Tone_C3.wav: measured -1200 cents") && report.contains("Tone_C5.wav: measured +1200 cents")
+    assert !report.contains("cents, corrected")
+}
+
+test "native-drum-sharing-does-not-touch-pitched-neighbours" {
+    let takes: Vec<Take> = []
+    takes.push(drum_take("Mix_C4_v1.wav", 261.63, [50.0, 50.0, 50.0], [1.0, 0.6, 0.4], 0.4, 60, true, .Some(.Sustain), 2.0))
+    takes.push(steady_take("Mix_C4_v2.wav", stack_tone(261.63, 2.0, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.7, 0.5, 0.4, 0.3, 0.2])))
+    let nominal = insttest.midi_hz(60.0)
+    takes[1].hz = .Some(nominal * std.f64.pow(2.0, 30.0 / 1200.0))
+    takes[1].periodic = true
+    takes.push(steady_take("Mix_C4_v3.wav", stack_tone(261.63, 2.0, 0.2, [25.0, 25.0, 25.0, 25.0, 25.0, 25.0], [1.0, 0.7, 0.5, 0.4, 0.3, 0.2])))
+    let none: Vec<str> = []
+    let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(built)
+    assert inst.regions.len() == 3
+    let drum = false
+    let alone = false
+    let pitched = false
+    for i in 0..inst.regions.len() {
+        let tune = inst.regions[i].tune
+        if std.f64.abs(tune + 50.0) < 3.0 { drum = true }
+        if std.f64.abs(tune) < 1.0 { alone = true }
+        if std.f64.abs(tune + 25.0) < 3.0 { pitched = true }
+    }
+    assert drum && alone && pitched
+    let report = built.report.encode()
+    assert report.contains("Mix_C4_v2.wav: tuning left alone (periodicity +30 cents, harmonic check +0 cents)")
+    assert !report.contains("Mix_C4_v2.wav: 50 cents")
+    assert report.contains("Mix_C4_v3.wav: 25 cents, corrected")
+}
+
+priv fn noise_tone(seconds: f64, amplitude: f64, seed: u64) -> wav.Audio {
+    let frames = std.f64.floor(seconds * RATE.to_f64()).to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let state = seed
+    for i in 0..frames {
+        state = (state * 1664525u64 + 1013904223u64) % 4294967296u64
+        let noise = state.to_f64() / 4294967296.0 * 2.0 - 1.0
+        let t = i.to_f64() / RATE.to_f64()
+        let level = std.f64.min(1.0, t / 0.002) * std.f64.pow(10.0, 0.0 - t / 0.25)
+        out.push((noise * level * amplitude).to_f32())
+    }
+    let channels: Vec<Vec<f32>> = []
+    channels.push(out)
+    wav.Audio { rate: RATE, channels }
+}
+
+priv fn tune_at(inst: sfz.Instrument, midi: u64) -> f64 {
+    for i in 0..inst.regions.len() {
+        if inst.regions[i].keycenter == midi { return inst.regions[i].tune }
+    }
+    999.0
+}
+
+test "native-drums-share-one-mode-fit-and-report-weak-or-far-notes" {
+    let hit: Vec<Take> = []
+    hit.push(drum_take("Timpani1_Hit_v1.wav", 92.5, [52.0, 52.0, 52.0], [1.0, 0.15, 0.08], 0.4, 42, true, .None, 2.0))
+    hit.push(drum_take("Timpani1_Hit_v2.wav", 92.5, [52.0, 52.0, 52.0], [1.0, 0.12, 0.06], 0.4, 42, true, .None, 2.0))
+    let none: Vec<str> = []
+    let built = match assemble(mut hit, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(built)
+    assert inst.regions.len() == 2
+    for i in 0..2 { assert std.f64.abs(inst.regions[i].tune + 52.0) < 3.0 }
+    let weak: Vec<Take> = []
+    weak.push(drum_take("Timpani2_Hit_v1.wav", 116.54, [20.0, 60.0, 60.0], [0.5, 1.0, 0.7], 0.4, 46, true, .None, 2.0))
+    let no: Vec<str> = []
+    let weak_built = match assemble(mut weak, mut no) { .Ok(value) => value, .Err(_) => assert false }
+    let weak_inst = parsed_sfz(weak_built)
+    assert std.f64.abs(weak_inst.regions[0].tune + 46.6) < 2.0
+    let conflict: Vec<Take> = []
+    conflict.push(drum_take("Timpani3_Hit_v1.wav", 138.59, [10.0, 10.0, 10.0], [1.0, 0.6, 0.4], 0.4, 49, true, .None, 2.0))
+    conflict.push(drum_take("Timpani3_Hit_v2.wav", 138.59, [80.0, 80.0, 80.0], [1.0, 0.6, 0.4], 0.4, 49, true, .None, 2.0))
+    let empty: Vec<str> = []
+    let conflict_built = match assemble(mut conflict, mut empty) { .Ok(value) => value, .Err(_) => assert false }
+    let conflict_inst = parsed_sfz(conflict_built)
+    for i in 0..2 { assert std.f64.abs(conflict_inst.regions[i].tune) < 1.0 }
+    assert conflict_built.report.encode().contains("disagree")
+    let roll: Vec<Take> = []
+    roll.push(drum_take("Timpani2_Roll_v1.wav", 116.54, [155.0, 155.0, 155.0], [1.0, 0.7, 0.5], 0.4, 46, true, .Some(.Sustain), 2.0))
+    let other: Vec<str> = []
+    let roll_built = match assemble(mut roll, mut other) { .Ok(value) => value, .Err(_) => assert false }
+    let roll_inst = parsed_sfz(roll_built)
+    assert std.f64.abs(roll_inst.regions[0].tune) < 1.0
+    let report = roll_built.report.encode()
+    assert report.contains("measured +155 cents") && report.contains("--note")
+}
+
+test "native-by-name-drums-and-separate-drums-with-one-note" {
+    let by_name: Vec<Take> = []
+    by_name.push(drum_take("Timpani1_Roll_F#2_v3.wav", 92.5, [30.0, 30.0, 30.0], [1.0, 0.7, 0.5], 0.4, 42, false, .Some(.Sustain), 2.0))
+    let none: Vec<str> = []
+    let built = match assemble(mut by_name, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(built)
+    assert inst.regions[0].keycenter == 42 && inst.regions[0].lovel == 0 && inst.regions[0].hivel == 127
+    assert std.f64.abs(inst.regions[0].tune + 30.0) < 4.0
+    assert built.report.encode().contains("cents, corrected")
+    assert !built.report.encode().contains("octave(s) above")
+    let two: Vec<Take> = []
+    two.push(drum_take("DrumA_Hit_C2.wav", 65.41, [40.0, 40.0, 40.0], [1.0, 0.6, 0.4], 0.4, 36, true, .None, 2.0))
+    two.push(drum_take("DrumB_Hit_C2.wav", 65.41, [-50.0, -50.0, -50.0], [1.0, 0.6, 0.4], 0.4, 36, true, .None, 2.0))
+    let empty: Vec<str> = []
+    let pair = match assemble(mut two, mut empty) { .Ok(value) => value, .Err(_) => assert false }
+    let pair_inst = parsed_sfz(pair)
+    let first: f64 = 999.0
+    let second: f64 = 999.0
+    for i in 0..pair_inst.regions.len() {
+        let tune = pair_inst.regions[i].tune
+        if first > 900.0 { first = tune } else if second > 900.0 { second = tune }
+    }
+    assert (std.f64.abs(first + 40.0) < 4.0 && std.f64.abs(second - 50.0) < 4.0) || (std.f64.abs(second + 40.0) < 4.0 && std.f64.abs(first - 50.0) < 4.0)
+    assert !pair.report.encode().contains("disagree")
+}
+
+test "native-weak-drum-mode-is-not-classified-as-pitched" {
+    let takes: Vec<Take> = []
+    takes.push(drum_take("Drum_Hit_v1.wav", 138.59, [0.0, 0.0, 0.0], [1.0, 0.0707, 0.316], 0.4, 49, true, .None, 2.0))
+    takes.push(drum_take("Drum_Hit_v2.wav", 138.59, [60.0, 60.0, 60.0], [1.0, 0.0707, 0.316], 0.4, 49, true, .None, 2.0))
+    let none: Vec<str> = []
+    let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(built)
+    for i in 0..inst.regions.len() { assert std.f64.abs(inst.regions[i].tune) < 1.0 }
+    assert built.report.encode().contains("disagree")
+}
+
+test "native-drum-mode-fit-is-weighted-by-strength" {
+    let peaks: Vec<insttest.Peak> = []
+    let nominal = 100.0
+    let ratios: [f64; 3] = [1.0, 1.5, 2.0]
+    let cents: [f64; 3] = [70.0, 40.0, 40.0]
+    let powers: [f64; 3] = [1.0, 0.8, 0.7]
+    for i in 0..3 {
+        peaks.push(insttest.Peak { hz: nominal * ratios[i] * std.f64.pow(2.0, cents[i] / 1200.0), power: powers[i] })
+    }
+    let est = insttest.drum_tuning(peaks.view_of(), nominal) ?? 999.0
+    assert std.f64.abs(est - 40.0) < 0.5
+    let roll: Vec<insttest.Peak> = []
+    let e3 = 164.81
+    let rcents: [f64; 3] = [55.4, 13.8, -1.0]
+    let rpowers: [f64; 3] = [62643.0, 26066.0, 5390.0]
+    for i in 0..3 {
+        roll.push(insttest.Peak { hz: e3 * ratios[i] * std.f64.pow(2.0, rcents[i] / 1200.0), power: rpowers[i] })
+    }
+    let roll_est = insttest.drum_tuning(roll.view_of(), e3) ?? 999.0
+    assert std.f64.abs(roll_est - 11.26) < 0.2
+}
+
+test "native-noise-recording-is-left-alone" {
+    let audio = noise_tone(1.0, 0.25, 3)
+    assert insttest.tuning_peaks(audio.channels[0].view_of(), audio.channels[0].view_of(), RATE).is_empty()
+    let takes: Vec<Take> = []
+    takes.push(taken("Noise_Hit_C3.wav", noise_tone(1.0, 0.25, 3)))
+    let none: Vec<str> = []
+    let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(built)
+    assert std.f64.abs(inst.regions[0].tune) < 1.0
+    assert built.report.encode().contains("tuning left alone")
+}
+
+test "native-tuning-reports-over-100-cents" {
+    let far: Vec<Take> = []
+    far.push(steady_take("far_C4_v1.wav", stack_tone(261.63, 1.5, 0.2, [130.0, 130.0, 130.0, 130.0, 130.0, 130.0], [1.0, 0.7, 0.5, 0.4, 0.3, 0.2])))
+    far[0].tags.given = true
+    let no: Vec<str> = []
+    let far_built = match assemble(mut far, mut no) { .Ok(value) => value, .Err(_) => assert false }
+    assert std.f64.abs(parsed_sfz(far_built).regions[0].tune) < 1.0
+    let far_report = far_built.report.encode()
+    assert far_report.contains("measured +130 cents") && far_report.contains("--note")
+}
+
+test "native-three-layers-cover-velocities-and-share-level" {
+    let takes: Vec<Take> = []
+    takes.push(steady_take("tri_C4_v1.wav", stack_tone(261.63, 2.0, 0.05, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    takes.push(steady_take("tri_C4_v2.wav", stack_tone(261.63, 2.0, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    takes.push(steady_take("tri_C4_v3.wav", stack_tone(261.63, 2.0, 0.8, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    let loud1 = takes[0].loud_db
+    let loud2 = takes[1].loud_db
+    let loud3 = takes[2].loud_db
+    let none: Vec<str> = []
+    let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(built)
+    assert inst.regions.len() == 3
+    let first = inst.regions[0]
+    let second = inst.regions[1]
+    let third = inst.regions[2]
+    assert first.lovel == 0 && first.hivel == 42
+    assert second.lovel == 43 && second.hivel == 84
+    assert third.lovel == 85 && third.hivel == 127
+    let target1 = first.volume_db + loud1
+    let target2 = second.volume_db + loud2
+    let target3 = third.volume_db + loud3
+    assert std.f64.abs(target1 - target2) < 0.01 && std.f64.abs(target2 - target3) < 0.01
+}
+
+test "native-verify-levels-and-veltrack-ranges" {
+    verify.property(name: "import_levels", seed: 91u64, trials: 96u64) { mut t =>
+        let d = (std.Draw.draw<u64>(mut t) % 5000u64).to_f64() / 100.0
+        let r = dynamic_range(d)
+        if r < 14.0 || r > 30.0 { return false }
+        if std.f64.abs(r - std.num.min<f64>(30.0, std.num.max<f64>(14.0, d))) > 1.0e-9 { return false }
+        let a = veltrack_percent(r) / 100.0
+        if a < 0.0 || a > 1.0 { return false }
+        let first = 20.0 * std.f64.log10((1.0 - a) + a * 1.0 / 127.0)
+        let previous = first
+        for v in 2u64..=127 {
+            let here = 20.0 * std.f64.log10((1.0 - a) + a * v.to_f64() / 127.0)
+            if here < previous - 1.0e-9 || here - previous > 3.0 { return false }
+            previous = here
+        }
+        if std.f64.abs(previous - first - r) > 0.05 { return false }
+        true
+    }
+}
+priv fn am_tone(hz: f64, seconds: f64, amplitude: f64, cents: f64, depth: f64, rate: f64) -> wav.Audio {
+    let frames = std.f64.floor(seconds * RATE.to_f64()).to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let weights: [f64; 6] = [1.0, 0.7, 0.5, 0.4, 0.3, 0.2]
+    for i in 0..frames {
+        let t = i.to_f64() / RATE.to_f64()
+        let level = std.f64.min(1.0, t / 0.02) * std.f64.min(1.0, (seconds - t) / 0.1)
+        let sum = 0.0
+        for k in 0..6 {
+            let order = (k + 1).to_f64()
+            let f = hz * order * std.f64.pow(2.0, cents / 1200.0)
+            let beta = (depth / 1200.0 * std.f64.ln(2.0)) * f / rate
+            let phase = 2.0 * std.f64.PI * f * t + beta * std.f64.sin(2.0 * std.f64.PI * rate * t)
+            let am = 1.0 + 0.8 * std.f64.sin(2.0 * std.f64.PI * rate * t + 0.7 * order)
+            sum += weights[k] * std.f64.sin(phase) * am
+        }
+        out.push((sum * level * amplitude).to_f32())
+    }
+    let channels: Vec<Vec<f32>> = []
+    channels.push(out)
+    wav.Audio { rate: RATE, channels }
+}
+
+priv fn colored_noise(seconds: f64, amplitude: f64, seed: u64, smoothing: f64) -> wav.Audio {
+    let frames = std.f64.floor(seconds * RATE.to_f64()).to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let state = seed
+    let filtered = 0.0
+    for i in 0..frames {
+        state = (state * 1664525u64 + 1013904223u64) % 4294967296u64
+        let white = state.to_f64() / 4294967296.0 * 2.0 - 1.0
+        filtered += smoothing * (white - filtered)
+        let t = i.to_f64() / RATE.to_f64()
+        let level = std.f64.min(1.0, t / 0.002) * std.f64.pow(10.0, 0.0 - t / 0.5)
+        out.push((filtered * level * amplitude).to_f32())
+    }
+    let channels: Vec<Vec<f32>> = []
+    channels.push(out)
+    wav.Audio { rate: RATE, channels }
+}
+
+test "native-colored-noise-is-left-alone" {
+    for seed in 1u64..=8 {
+        let audio = colored_noise(1.0, 0.25, seed, 0.08)
+        let peaks = insttest.tuning_peaks(audio.channels[0].view_of(), audio.channels[0].view_of(), RATE)
+        assert insttest.drum_tuning(peaks.view_of(), insttest.midi_hz(48.0)).is_none()
+        assert insttest.drum_tuning_attack(peaks.view_of(), peaks.view_of(), insttest.midi_hz(48.0)).is_none()
+        let takes: Vec<Take> = []
+        takes.push(taken("Color_Hit_C3.wav", colored_noise(1.0, 0.25, seed, 0.08)))
+        let none: Vec<str> = []
+        let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
+        assert std.f64.abs(parsed_sfz(built).regions[0].tune) < 1.0
+        assert built.report.encode().contains("tuning left alone")
+    }
+}
+
+test "native-drums-weight-all-modes-and-keep-numeric-drum-names-apart" {
+    let anchor: Vec<Take> = []
+    let root2 = std.f64.sqrt(0.5)
+    let root8 = std.f64.sqrt(0.8)
+    anchor.push(drum_take("Anchor_Hit_v1.wav", 138.59, [20.0, 60.0, 80.0], [root2, 1.0, root8], 0.4, 49, true, .None, 2.0))
+    let none: Vec<str> = []
+    let anchor_built = match assemble(mut anchor, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let anchor_tune = parsed_sfz(anchor_built).regions[0].tune
+    assert std.f64.abs(anchor_tune + 46.7) < 1.0
+    assert std.f64.abs(anchor_tune + 20.0) > 10.0
+    let pair: Vec<Take> = []
+    pair.push(drum_take("Pair_susvib_C3.wav", 130.81, [0.0, 35.0, 75.0], [1.0, 1.0, 1.0], 0.4, 48, true, .None, 2.0))
+    let no: Vec<str> = []
+    let pair_built = match assemble(mut pair, mut no) { .Ok(value) => value, .Err(_) => assert false }
+    let pair_tune = parsed_sfz(pair_built).regions[0].tune
+    assert std.f64.abs(pair_tune + 36.7) < 1.0
+    let two: Vec<Take> = []
+    two.push(drum_take("Drum_1_Hit_C2.wav", 65.41, [40.0, 40.0, 40.0], [1.0, 0.6, 0.4], 0.4, 36, true, .None, 2.0))
+    two.push(drum_take("Drum_2_Hit_C2.wav", 65.41, [-50.0, -50.0, -50.0], [1.0, 0.6, 0.4], 0.4, 36, true, .None, 2.0))
+    let empty: Vec<str> = []
+    let pair_drums = match assemble(mut two, mut empty) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(pair_drums)
+    let first: f64 = 999.0
+    let second: f64 = 999.0
+    for i in 0..inst.regions.len() {
+        let tune = inst.regions[i].tune
+        if first > 900.0 { first = tune } else if second > 900.0 { second = tune }
+    }
+    assert (std.f64.abs(first + 40.0) < 4.0 && std.f64.abs(second - 50.0) < 4.0) || (std.f64.abs(second + 40.0) < 4.0 && std.f64.abs(first - 50.0) < 4.0)
+    assert !pair_drums.report.encode().contains("disagree")
+}
+
+test "native-vibrato-with-amplitude-modulation-keeps-its-centre" {
+    let c4: Vec<Take> = []
+    c4.push(steady_take("Vib_susvib_C4_v1.wav", am_tone(261.63, 2.5, 0.2, 30.0, 40.0, 5.5)))
+    let none: Vec<str> = []
+    let c4_built = match assemble(mut c4, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    assert std.f64.abs(parsed_sfz(c4_built).regions[0].tune + 30.0) < 6.0
+    let a4: Vec<Take> = []
+    a4.push(steady_take("Vib_susvib_A4_v1.wav", am_tone(440.0, 2.5, 0.2, 25.0, 60.0, 6.0)))
+    let no: Vec<str> = []
+    let a4_built = match assemble(mut a4, mut no) { .Ok(value) => value, .Err(_) => assert false }
+    assert std.f64.abs(parsed_sfz(a4_built).regions[0].tune + 25.0) < 6.0
+}
+
+test "native-octave-up-is-reported-when-the-nominal-candidate-fails" {
+    let takes: Vec<Take> = []
+    takes.push(steady_take("Oct_C4_v1.wav", stack_tone(523.25, 2.0, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.8, 0.03, 0.7, 0.5, 0.0])))
+    takes[0].tags.note = .Some(60)
+    takes[0].tags.given = true
+    let none: Vec<str> = []
+    let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    assert std.f64.abs(parsed_sfz(built).regions[0].tune) < 1.0
+    let report = built.report.encode()
+    assert report.contains("measured +1200 cents") && report.contains("--note")
+}
+
+test "native-drum-mode-search-avoids-nearby-unrelated-modes" {
+    let peaks: Vec<insttest.Peak> = []
+    let nominal = 138.59
+    let ratios: [f64; 3] = [1.0, 1.5, 2.0]
+    let cents: [f64; 3] = [-56.7, 22.9, 26.1]
+    let powers: [f64; 3] = [51723.0, 6384.0, 185.0]
+    for i in 0..3 {
+        peaks.push(insttest.Peak { hz: nominal * ratios[i] * std.f64.pow(2.0, cents[i] / 1200.0), power: powers[i], prominence: 20.0 })
+    }
+    peaks.push(insttest.Peak { hz: nominal * 2.0 * std.f64.pow(2.0, -247.0 / 1200.0), power: 10000.0, prominence: 20.0 })
+    let est = insttest.drum_tuning(peaks.view_of(), nominal) ?? 999.0
+    assert std.f64.abs(est - 23.0) < 5.0
+}
+
+test "native-report-lists-every-left-out-recording" {
+    let takes: Vec<Take> = []
+    takes.push(steady_take("keep_C4.wav", stack_tone(261.63, 1.5, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    for i in 0..13u64 {
+        let bad = taken("extra$i.wav", tone(261.63, 0.4, 0.2, 0.0))
+        bad.tags.note = .Some(200)
+        bad.tags.given = true
+        takes.push(bad)
+    }
+    let none: Vec<str> = []
+    let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let report = built.report.encode()
+    for i in 0..13u64 { assert report.contains("extra$i.wav: pitch is outside the MIDI range") }
+    assert !report.contains("and 1 more")
+}
+
+test "native-noisy-layer-left-out-names-the-remaining-layer" {
+    let takes: Vec<Take> = []
+    let quiet = steady_take("layer_C4_v1.wav", stack_tone(261.63, 1.5, 0.002, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1]))
+    quiet.snr_db = 10.0
+    takes.push(quiet)
+    takes.push(steady_take("layer_C4_v2.wav", stack_tone(261.63, 1.5, 0.4, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    takes.push(steady_take("layer_D4_v1.wav", stack_tone(293.66, 1.5, 0.4, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    let none: Vec<str> = []
+    let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let report = built.report.encode()
+    assert report.contains("layer_C4_v1.wav: quiet and noisy")
+    assert report.contains("remaining recording at that key covers a wider velocity range")
+    assert !report.contains("so the neighbouring recording is stretched over its keys")
+    let inst = parsed_sfz(built)
+    assert inst.regions.len() == 2
+    let c4 = 0u64
+    for i in 0..inst.regions.len() {
+        if inst.regions[i].keycenter == 60 {
+            c4 += 1
+            assert inst.regions[i].lovel == 0 && inst.regions[i].hivel == 127
+        }
+    }
+    assert c4 == 1
+    let lost: Vec<Take> = []
+    let alone = steady_take("alone_C4_v1.wav", stack_tone(261.63, 1.5, 0.002, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1]))
+    alone.snr_db = 10.0
+    lost.push(alone)
+    lost.push(steady_take("alone_D4_v1.wav", stack_tone(293.66, 1.5, 0.4, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    let no: Vec<str> = []
+    let gone = match assemble(mut lost, mut no) { .Ok(value) => value, .Err(_) => assert false }
+    let lost_report = gone.report.encode()
+    assert lost_report.contains("alone_C4_v1.wav: quiet and noisy")
+    assert lost_report.contains("so the neighbouring recording is stretched over its keys")
+}
+
+test "native-drum-with-upper-partial-still-uses-its-modes" {
+    let takes: Vec<Take> = []
+    takes.push(drum_signal("TimpaniA_sus_C3.wav", 130.81, [50.0, 50.0, 50.0], [1.0, 0.6, 0.4], 3.0, 0.1, 0.4, 48, true, .Some(.Sustain), 2.0))
+    let none: Vec<str> = []
+    let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(built)
+    assert std.f64.abs(inst.regions[0].tune + 50.0) < 4.0
+    let report = built.report.encode()
+    assert report.contains("50 cents, corrected")
+    assert !report.contains("--note") && !report.contains("measured -1150")
+}
+
+test "native-by-name-harmonic-octave-below-still-shifts-to-its-measured-note" {
+    let takes: Vec<Take> = []
+    takes.push(steady_take("Below_C4_v1.wav", stack_tone(130.81, 2.0, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.7, 0.5, 0.4, 0.3, 0.2])))
+    let none: Vec<str> = []
+    let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let inst = parsed_sfz(built)
+    assert inst.regions[0].keycenter == 48
+    assert std.f64.abs(inst.regions[0].tune) < 1.0
+    assert built.report.encode().contains("1 octave(s) above")
 }
