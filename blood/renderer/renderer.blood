@@ -1032,9 +1032,17 @@ priv fn open_device(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
         params: pvals,
     }
     let handle: u64 = plugrun.Plugins.open(spec)?
-    handles.push(handle)
-    let info: plugrun.Info = plugrun.Plugins.info(handle)?
+    let info: plugrun.Info = match plugrun.Plugins.info(handle) {
+        .Ok(v) => v,
+        .Err(e) => { plugrun.Plugins.close(handle); return .Err(e) },
+    }
     let instrument: bool = info.kind == "instrument"
+    if !active {
+        plugrun.Plugins.close(handle)
+        let dev: rack.Device = rack.open_plugin(0u64, info.latency, instrument, info.sidechain, info.out_buses, info.params.len())
+        return .Ok(OpenedDev { dev: dev, plugin_params: info.params, identity: info.identity, bank: 0 })
+    }
+    handles.push(handle)
     let dev: rack.Device = rack.open_plugin(handle, info.latency, instrument, info.sidechain, info.out_buses, info.params.len())
     .Ok(OpenedDev { dev: dev, plugin_params: info.params, identity: info.identity, bank: 0 })
 }
@@ -1042,6 +1050,49 @@ priv fn open_device(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
 priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, score: view std.json.Value, latency: u64, mut dsl_cache: DslCache, active: bool) -> Result<OpenedDev, str> {
     if ins.kind == "dsl" {
         let dev = resolve_dsl_device(ins, rate, inputs, score, mut dsl_cache)?
+        return .Ok(OpenedDev { dev: dev, plugin_params: Vec.new<plugrun.ParamSpec>(), identity: "", bank: 0 })
+    }
+    if !active && ins.kind == "stock.sampler" {
+        let si = match find_sample(inputs, ins.id) {
+            .Some(x) => x,
+            .None => return .Err("MISSING_INPUT: device ${ins.id} has no decoded sample bound"),
+        }
+        let sample = inputs.samples[si]
+        if sample.pcm >= inputs.pcms.len() {
+            return .Err("MISSING_INPUT: device ${ins.id} has no decoded sample bound")
+        }
+        if sample.rate != rate {
+            return .Err("UNSUPPORTED: stock.sampler ${ins.id} sample rate must match session rate")
+        }
+        let dev = rack.open_inactive(ins.kind, ins.params, rate, latency)?
+        return .Ok(OpenedDev { dev: dev, plugin_params: Vec.new<plugrun.ParamSpec>(), identity: "", bank: 0 })
+    }
+    if !active && ins.kind == "stock.convolver" {
+        let ii = match find_ir(inputs, ins.id) {
+            .Some(x) => x,
+            .None => return .Err("MISSING_INPUT: convolver device ${ins.id} has no decoded impulse response bound"),
+        }
+        let ir = inputs.irs[ii]
+        if !ir.builtin {
+            if ir.pcm >= inputs.pcms.len() {
+                return .Err("MISSING_INPUT: convolver device ${ins.id} has no decoded impulse response bound")
+            }
+            let left = inputs.pcms[ir.pcm].left
+            let right = inputs.pcms[ir.pcm].right
+            if left.len() == 0u64 || left.len() != right.len() {
+                return .Err("convolver IR channels must be non-empty and equal length")
+            }
+            for i in 0..left.len() {
+                if !std.f32.is_finite(left[i]) || !std.f32.is_finite(right[i]) {
+                    return .Err("convolver IR contains non-finite samples")
+                }
+            }
+        }
+        let dev = rack.open_inactive(ins.kind, ins.params, rate, latency)?
+        return .Ok(OpenedDev { dev: dev, plugin_params: Vec.new<plugrun.ParamSpec>(), identity: "", bank: 0 })
+    }
+    if !active && ins.kind != "stock.multisampler" {
+        let dev = rack.open_inactive(ins.kind, ins.params, rate, latency)?
         return .Ok(OpenedDev { dev: dev, plugin_params: Vec.new<plugrun.ParamSpec>(), identity: "", bank: 0 })
     }
     let dev = rack.open_with_latency(ins.kind, ins.params, rate, latency)?
@@ -1157,7 +1208,7 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
         }
     }
     let mut_audio: Option<audioinput.AudioTrackStreamer> = .None
-    if kind == "track" && (!silent || det_src) && active {
+    if kind == "track" && (!silent || det_src) {
         match score.get_view("tracks") {
             .Some(tracks_v) => match find_item_by_id(tracks_v, id) {
                 .Some(track) => {
@@ -1169,7 +1220,8 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
                         .None => false,
                     }
                     if has_audio_clips {
-                        mut_audio = compile_track_audio(track, score, rate, inputs)?
+                        let compiled = compile_track_audio(track, score, rate, inputs)?
+                        if active { mut_audio = compiled }
                     }
                 },
                 .None => {},
@@ -3426,18 +3478,57 @@ priv fn closure_nodes(m: mixgraph.Mixer, roots: Vec<str>, groups: Vec<renderinpu
     .Ok(included)
 }
 
+priv fn tap_root(graph: view std.json.Value, tap: str) -> Result<str, str> {
+    if !tap.starts_with("aux:") { return .Ok(tap.clone()) }
+    let (device, bus) = match parse_aux_tap(tap) {
+        .Some(v) => v,
+        .None => return .Err("tap: no plugin output bus ${tap}"),
+    }
+    let _ = bus
+    let found: str = ""
+    match graph.get_view("nodes") {
+        .Some(nv) => match nv {
+            .List { items } => {
+                for ni in 0..items.len() {
+                    let node = items.get(ni)
+                    let nid = get_str(node, "id", "")
+                    match node.get_view("inserts") {
+                        .Some(iv) => match iv {
+                            .List { items: ins } => {
+                                for ii in 0..ins.len() {
+                                    if get_str(ins.get(ii), "id", "") == device && get_str(ins.get(ii), "type", "") == "plugin" {
+                                        found = nid.clone()
+                                    }
+                                }
+                            },
+                            _ => {},
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    if found.is_empty() { return .Err("tap: no plugin output bus ${tap}") }
+    .Ok(found)
+}
+
 pub fn tap_closure(score_value: std.json.Value, rate: u64, tap: str) -> Result<Vec<str>, str> {
     let opts = routing.Options { sample_rate: rate.to_f64(), plugins: Vec.new<routing.PluginEntry>(), ir_frames: Vec.new<routing.IrFrames>() }
     let graph = routing.graph_with(score_value, opts)?
+    let root = tap_root(graph, tap)?
     let m = mixgraph.prepare(graph, score_value, rate)?
-    mixgraph.closure(m, [tap.clone()])
+    mixgraph.closure(m, [root])
 }
 
 pub fn tap_nodes(score_value: std.json.Value, rate: u64, tap: str, groups: Vec<renderinputs.ChokeGroup>) -> Result<Vec<str>, str> {
     let opts = routing.Options { sample_rate: rate.to_f64(), plugins: Vec.new<routing.PluginEntry>(), ir_frames: Vec.new<routing.IrFrames>() }
     let graph = routing.graph_with(score_value, opts)?
+    let root = tap_root(graph, tap)?
     let m = mixgraph.prepare(graph, score_value, rate)?
-    closure_nodes(m, [tap.clone()], groups)
+    closure_nodes(m, [root], groups)
 }
 
 priv fn all_samplers_included(graph: view std.json.Value, included: Vec<str>) -> bool {
@@ -3983,7 +4074,9 @@ priv fn collect_inner(score_value: std.json.Value, plan: std.json.Value, taps: [
 
 priv fn collect_lanes(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, allow_prune: bool, mut stems: cache.StemCache, mut stolen: Vec<faults.Stolen>) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { plugrun.Plugins } {
     let handles: Vec<u64> = Vec.new<u64>()
-    let ready = match prepare_retained(score_value, plan, taps, inputs, want_tel, mut handles, allow_prune) {
+    let keep_stem_cache = stems.budget() > 0 && get_str(plan, "tap", "master") == "master"
+    let allow = allow_prune && !keep_stem_cache
+    let ready = match prepare_retained(score_value, plan, taps, inputs, want_tel, mut handles, allow) {
         .Ok(r) => r,
         .Err(e) => { close_handles(handles); return .Err(e) },
     }
@@ -4022,7 +4115,8 @@ priv fn collect_threads(score_value: std.json.Value, plan: std.json.Value, taps:
 
 priv fn collect_lanes_threads(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, threads: u64, mut stems: cache.StemCache, disk: Disk, mut stolen: Vec<faults.Stolen>) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let handles: Vec<u64> = Vec.new<u64>()
-    let allow_prune = !want_tel && !Disk.enabled(disk)
+    let keep_stem_cache = stems.budget() > 0 && get_str(plan, "tap", "master") == "master"
+    let allow_prune = !want_tel && !Disk.enabled(disk) && !keep_stem_cache
     let ready = match prepare_retained(score_value, plan, taps, inputs, want_tel, mut handles, allow_prune) {
         .Ok(r) => r,
         .Err(e) => { close_handles(handles); return .Err(e) },

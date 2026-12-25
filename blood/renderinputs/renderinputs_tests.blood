@@ -449,3 +449,53 @@ test "native-renderinputs-collect-active-skips-other-recordings-but-validates-th
         assert active_junk.starts_with("BAD_AUDIO")
     }
 }
+
+test "native-renderinputs-collect-active-refuses-header-valid-broken-recordings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let flac: Vec<u8> = Vec.filled<u8>(42u64, 0u8)
+        flac[0] = 102u8
+        flac[1] = 76u8
+        flac[2] = 97u8
+        flac[3] = 67u8
+        flac[4] = 128u8
+        flac[7] = 34u8
+        flac[18] = 11u8
+        flac[19] = 184u8
+        flac[20] = 0u8
+        flac[25] = 8u8
+        let flac_hash = put_asset(dir, flac.view_of()) ?? ""
+        let clip_score = parse("{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${flac_hash}\",\"hash\":\"${flac_hash}\",\"meta\":{\"role\":\"sample\"}}],\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${flac_hash}\",\"anchor\":{\"frame\":0}}]}]}")
+        let all_clip = match collect_all(dir, dir, clip_score, 48000u64) { .Ok(_) => "", .Err(e) => e }
+        let active_clip = match collect_active(dir, dir, clip_score, 48000u64, ["ta"]) { .Ok(_) => "", .Err(e) => e }
+        assert all_clip.starts_with("BAD_AUDIO")
+        assert active_clip == all_clip
+        let smp_score = parse("{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${flac_hash}\",\"hash\":\"${flac_hash}\",\"meta\":{\"role\":\"sample\"}}],\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[]}],\"devices\":[{\"id\":\"smp\",\"type\":\"stock.sampler\",\"asset\":\"${flac_hash}\",\"params\":{}}],\"chains\":[{\"id\":\"cb\",\"owner\":\"tb\",\"order\":[\"smp\"]}]}")
+        let all_smp = match collect_all(dir, dir, smp_score, 48000u64) { .Ok(_) => "", .Err(e) => e }
+        let active_smp = match collect_active(dir, dir, smp_score, 48000u64, ["ta"]) { .Ok(_) => "", .Err(e) => e }
+        assert all_smp.contains("BAD_AUDIO")
+        assert active_smp == all_smp
+        let nan_chans: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+        let nan_xs: Vec<f32> = Vec.filled<f32>(4u64, std.f32.NAN)
+        nan_chans.push(nan_xs)
+        let nan_bytes = match wav.encode(wav.Audio { rate: 48000u64, channels: nan_chans }, "float32") { .Ok(b) => b, .Err(_) => { std.test.fail_msg("nan wav"); return } }
+        let nan_hash = put_asset(dir, nan_bytes.view_of()) ?? ""
+        let ir_score = parse("{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${nan_hash}\",\"hash\":\"${nan_hash}\",\"meta\":{\"role\":\"sample\"}}],\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[]}],\"devices\":[{\"id\":\"conv\",\"type\":\"stock.convolver\",\"asset\":\"${nan_hash}\",\"params\":{}}],\"chains\":[{\"id\":\"cb\",\"owner\":\"tb\",\"order\":[\"conv\"]}]}")
+        let active_ir = match collect_active(dir, dir, ir_score, 48000u64, ["ta"]) { .Ok(_) => "", .Err(e) => e }
+        assert active_ir.contains("convolver IR contains non-finite samples")
+    }
+}
+
+test "native-renderinputs-collect-active-skips-inactive-builtin-ir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let score = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"ta\",\"name\":\"A\",\"clips\":[]},{\"id\":\"tb\",\"name\":\"B\",\"clips\":[]}],\"devices\":[{\"id\":\"conv\",\"type\":\"stock.convolver\",\"params\":{\"preset\":\"concert_hall\",\"decayTrimS\":4}}],\"chains\":[{\"id\":\"cb\",\"owner\":\"tb\",\"order\":[\"conv\"]}]}")
+        let all = match collect_all(dir, dir, score, 48000u64) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); return } }
+        let active = match collect_active(dir, dir, score, 48000u64, ["ta"]) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); return } }
+        assert all.memory_bytes > active.memory_bytes + 5_000_000u64
+    }
+}
