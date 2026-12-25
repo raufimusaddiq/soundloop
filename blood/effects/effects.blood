@@ -431,53 +431,37 @@ priv fn process_range(mut d: Device, mut block: signal.Block, ctx: signal.Contex
         let mono = d.p[3] != 0.0
         let inv_l = d.p[4] != 0.0
         let inv_r = d.p[5] != 0.0
-        let sl = (if inv_l { -trim } else { trim }).to_f32()
-        let sr_g = (if inv_r { -trim } else { trim }).to_f32()
-        let peak_v = std.simd.f32x8.splat(d.st[0].to_f32())
+        let gl = std.simd.f64x4.splat(if inv_l { -trim } else { trim })
+        let gr = std.simd.f64x4.splat(if inv_r { -trim } else { trim })
+        let half = std.simd.f64x4.splat(0.5)
+        let wide = std.simd.f64x4.splat(width)
+        let peak = d.st[0]
         let mut_i = from
-        if !mono && width == 1.0 {
-            let gl = std.simd.f32x8.splat(sl)
-            let gr = std.simd.f32x8.splat(sr_g)
-            while mut_i + 8u64 <= to {
-                let lx = std.simd.f32x8.mul(std.simd.f32x8.load_slice(block.left, mut_i), gl)
-                let ly = std.simd.f32x8.mul(std.simd.f32x8.load_slice(block.right, mut_i), gr)
-                std.simd.f32x8.store_slice(lx, mut block.left, mut_i)
-                std.simd.f32x8.store_slice(ly, mut block.right, mut_i)
-                peak_v = std.simd.f32x8.max(peak_v, std.simd.f32x8.max(std.simd.f32x8.abs(lx), std.simd.f32x8.abs(ly)))
-                mut_i += 8u64
+        while mut_i + 4u64 <= to {
+            let x = std.simd.f64x4.from_array([block.left[mut_i].to_f64(), block.left[mut_i + 1u64].to_f64(), block.left[mut_i + 2u64].to_f64(), block.left[mut_i + 3u64].to_f64()])
+            let y = std.simd.f64x4.from_array([block.right[mut_i].to_f64(), block.right[mut_i + 1u64].to_f64(), block.right[mut_i + 2u64].to_f64(), block.right[mut_i + 3u64].to_f64()])
+            let ox = x
+            let oy = y
+            if mono {
+                ox = std.simd.f64x4.mul(std.simd.f64x4.add(x, y), half)
+                oy = ox
+            } else if width != 1.0 {
+                let m = std.simd.f64x4.mul(std.simd.f64x4.add(x, y), half)
+                let s = std.simd.f64x4.mul(std.simd.f64x4.mul(std.simd.f64x4.sub(x, y), half), wide)
+                ox = std.simd.f64x4.add(m, s)
+                oy = std.simd.f64x4.sub(m, s)
             }
-        } else if mono {
-            let gl = std.simd.f32x8.splat((0.5 * (if inv_l { -trim } else { trim })).to_f32())
-            let gr = std.simd.f32x8.splat((0.5 * (if inv_r { -trim } else { trim })).to_f32())
-            while mut_i + 8u64 <= to {
-                let sum = std.simd.f32x8.add(std.simd.f32x8.load_slice(block.left, mut_i), std.simd.f32x8.load_slice(block.right, mut_i))
-                let lx = std.simd.f32x8.mul(sum, gl)
-                let ly = std.simd.f32x8.mul(sum, gr)
-                std.simd.f32x8.store_slice(lx, mut block.left, mut_i)
-                std.simd.f32x8.store_slice(ly, mut block.right, mut_i)
-                peak_v = std.simd.f32x8.max(peak_v, std.simd.f32x8.max(std.simd.f32x8.abs(lx), std.simd.f32x8.abs(ly)))
-                mut_i += 8u64
+            let lx = std.simd.f64x4.to_array(std.simd.f64x4.mul(ox, gl))
+            let ly = std.simd.f64x4.to_array(std.simd.f64x4.mul(oy, gr))
+            for k in 0..4u64 {
+                block.left[mut_i + k] = lx[k].to_f32()
+                block.right[mut_i + k] = ly[k].to_f32()
+                let level = std.f64.max(std.f64.abs(lx[k]), std.f64.abs(ly[k]))
+                if level > peak { peak = level }
             }
-        } else {
-            let a_f = (0.5 * (1.0 + width)).to_f32()
-            let b_f = (0.5 * (1.0 - width)).to_f32()
-            let av = std.simd.f32x8.splat(a_f)
-            let bv = std.simd.f32x8.splat(b_f)
-            let gl = std.simd.f32x8.splat(sl)
-            let gr = std.simd.f32x8.splat(sr_g)
-            while mut_i + 8u64 <= to {
-                let x = std.simd.f32x8.load_slice(block.left, mut_i)
-                let y = std.simd.f32x8.load_slice(block.right, mut_i)
-                let lx = std.simd.f32x8.mul(std.simd.f32x8.add(std.simd.f32x8.mul(x, av), std.simd.f32x8.mul(y, bv)), gl)
-                let ly = std.simd.f32x8.mul(std.simd.f32x8.add(std.simd.f32x8.mul(x, bv), std.simd.f32x8.mul(y, av)), gr)
-                std.simd.f32x8.store_slice(lx, mut block.left, mut_i)
-                std.simd.f32x8.store_slice(ly, mut block.right, mut_i)
-                peak_v = std.simd.f32x8.max(peak_v, std.simd.f32x8.max(std.simd.f32x8.abs(lx), std.simd.f32x8.abs(ly)))
-                mut_i += 8u64
-            }
+            mut_i += 4u64
         }
-        let max_p = std.simd.f32x8.reduce_max(peak_v).to_f64()
-        if max_p > d.st[0] { d.st[0] = max_p }
+        d.st[0] = peak
         for i in mut_i..to {
             let x = block.left[i].to_f64()
             let y = block.right[i].to_f64()

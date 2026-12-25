@@ -920,3 +920,49 @@ test "native-eq-kernel-ifft-matches-dct" {
         assert close(blk.left[i].to_f64(), blk.right[i].to_f64(), 1e-6)
     }
 }
+
+test "native-gain-rounds-once-and-ignores-block-size" {
+    let settings = ["{\"trimDb\":24,\"width\":1.7}", "{\"trimDb\":-7.3,\"mono\":true,\"invertR\":true}", "{\"trimDb\":11.1,\"invertL\":true}"]
+    let n = 37u64
+    for c in 0..3u64 {
+        let text: str = settings[c].clone()
+        let whole = ok_device("stock.gain", text, 48000)
+        let single = ok_device("stock.gain", settings[c].clone(), 48000)
+        let b = signal.silence(n)
+        for i in 0..n {
+            b.left[i] = (-0.984375 + 0.0537 * i.to_f64()).to_f32()
+            b.right[i] = (0.671875 - 0.0291 * i.to_f64()).to_f32()
+        }
+        let x: Vec<f32> = b.left.clone()
+        let y: Vec<f32> = b.right.clone()
+        must(process(mut whole, mut b, signal.Context {}))
+        let wrong = 0u64
+        for i in 0..n {
+            let one = signal.silence(1)
+            one.left[0] = x[i]
+            one.right[0] = y[i]
+            must(process(mut single, mut one, signal.Context {}))
+            let l = x[i].to_f64()
+            let r = y[i].to_f64()
+            let wl = l
+            let wr = r
+            if c == 0 {
+                let m = (l + r) / 2.0
+                let s = ((l - r) / 2.0) * 1.7
+                wl = (m + s) * std.f64.pow(10.0, 24.0 / 20.0)
+                wr = (m - s) * std.f64.pow(10.0, 24.0 / 20.0)
+            } else if c == 1 {
+                let g = std.f64.pow(10.0, -7.3 / 20.0)
+                wl = ((l + r) / 2.0) * g
+                wr = -((l + r) / 2.0) * g
+            } else {
+                let g = std.f64.pow(10.0, 11.1 / 20.0)
+                wl = -l * g
+                wr = r * g
+            }
+            if std.f32.to_bits(b.left[i]) != std.f32.to_bits(wl.to_f32()) || std.f32.to_bits(b.right[i]) != std.f32.to_bits(wr.to_f32()) { wrong += 1 }
+            if std.f32.to_bits(b.left[i]) != std.f32.to_bits(one.left[0]) || std.f32.to_bits(b.right[i]) != std.f32.to_bits(one.right[0]) { wrong += 1 }
+        }
+        assert wrong == 0
+    }
+}
