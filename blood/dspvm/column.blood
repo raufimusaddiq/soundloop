@@ -994,7 +994,6 @@ priv fn column_block_f32_into(mut inst: Instance, mut left: [f32], mut right: [f
     let sorted = events_sorted(events)
     let ev_i: u64 = 0
     let pos: u64 = 0
-    let empty_sc: Vec<f64> = []
     while pos < frames {
         while auto_i < inst.columns.auto_buf.len() && inst.columns.auto_buf[auto_i].offset <= pos {
             let idx = inst.columns.auto_buf[auto_i].index
@@ -1027,17 +1026,13 @@ priv fn column_block_f32_into(mut inst: Instance, mut left: [f32], mut right: [f
             inst.columns.in_l[f] = left[pos + f].to_f64()
             inst.columns.in_r[f] = right[pos + f].to_f64()
         }
-        if effect && has_sc_l {
-            for f in 0..len { inst.columns.sc_l[f] = side_left[pos + f].to_f64() }
-        }
-        if effect && has_sc_r {
-            for f in 0..len { inst.columns.sc_r[f] = side_right[pos + f].to_f64() }
+        if effect {
+            for f in 0..len { inst.columns.sc_l[f] = if has_sc_l { side_left[pos + f].to_f64() } else { 0.0 } }
+            for f in 0..len { inst.columns.sc_r[f] = if has_sc_r { side_right[pos + f].to_f64() } else { 0.0 } }
         }
         let src = Sources { sr: sr, bpm: bpm, controls: inst.controls, start: 0 }
         if effect {
-            let sc_l = if has_sc_l { inst.columns.sc_l } else { empty_sc }
-            let sc_r = if has_sc_r { inst.columns.sc_r } else { empty_sc }
-            run_rest(inst.program, len, mut inst.columns, src, inst.params, mut inst.main, inst.columns.in_l, inst.columns.in_r, sc_l, sc_r)?
+            run_rest(inst.program, len, mut inst.columns, src, inst.params, mut inst.main, inst.columns.in_l, inst.columns.in_r, inst.columns.sc_l, inst.columns.sc_r)?
             store_state(inst.program.plan, len, inst.columns.regs, mut inst.main)
             let l = inst.program.plan.left
             let r = inst.program.plan.right

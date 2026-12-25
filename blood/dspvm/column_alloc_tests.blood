@@ -88,3 +88,29 @@ test "native-dspvm-process-f32-into-does-not-allocate" {
         }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn keyed_effect_without_allocating(mut inst: Instance, mut left: [f32], mut right: [f32], side: [f32], empty_ev: [Event], empty_auto: [ParamEvent]) fails { Error } {
+    match Instance.process_f32_into(mut inst, mut left, mut right, side, side, empty_ev, empty_auto) {
+        .Ok(()) => {},
+        .Err(e) => fail e,
+    }
+}
+
+test "native-dspvm-keyed-effect-does-not-allocate" {
+    let prog = match compile("const state = { a: 0 }\nfunction process(inL, inR, p, s, d, ctx) {\n  s.a = s.a + (Math.abs(ctx.sidechainL) - s.a) * 0.01\n  return [inL * (1 - s.a), inR * (1 - s.a)]\n}\n") {
+        .Ok(p) => p,
+        .Err(e) => { assert Error.text(e) == ""; return },
+    }
+    let inst = match Program.instantiate(prog, .Null) { .Ok(i) => i, .Err(e) => { assert Error.text(e) == ""; return } }
+    assert Instance.uses_columns(inst)
+    let left: Vec<f32> = Vec.filled<f32>(512, 0.1f32)
+    let right: Vec<f32> = Vec.filled<f32>(512, 0.1f32)
+    let side: Vec<f32> = Vec.filled<f32>(512, 0.3f32)
+    let ev: [Event] = []
+    let au: [ParamEvent] = []
+    assert Instance.process_f32_into(mut inst, mut left.items.slice_mut(0, 512), mut right.items.slice_mut(0, 512), side.view_of(), side.view_of(), ev, au).is_ok()
+    let done = try { keyed_effect_without_allocating(mut inst, mut left.items.slice_mut(0, 512), mut right.items.slice_mut(0, 512), side.view_of(), ev, au)?; true } catch { Error { .. } => false }
+    assert done
+    assert left[511] < 0.1f32 && left[511] > 0.0f32
+}
