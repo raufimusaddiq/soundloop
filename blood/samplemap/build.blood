@@ -46,6 +46,14 @@ priv fn slow_start(rises: [f64], short: bool) -> Option<str> {
     .Some("$late of ${rises.len()} long recordings take ${rounded(SLOW_START_S * 1000.0)} ms or more to come within 6 dB of their level (middle ${rounded(middle * 1000.0)} ms, slowest ${rounded(worst * 1000.0)} ms): $remedy, or start long notes that much earlier")
 }
 
+priv fn drum_estimate(take: Take, nominal: f64) -> Option<f64> {
+    if take.kind == .Sustain {
+        insttest.drum_tuning(take.peaks.view_of(), nominal)
+    } else {
+        insttest.drum_tuning_attack(take.peaks.view_of(), take.attack.view_of(), nominal)
+    }
+}
+
 priv fn octave_shift(takes: [Take]) -> Option<i64> {
     let shifts: Vec<f64> = []
     for i in 0..takes.len() {
@@ -54,7 +62,10 @@ priv fn octave_shift(takes: [Take]) -> Option<i64> {
             if takes[i].hz is .Some(hz) {
                 let apart = insttest.hz_midi(hz) - n.to_f64()
                 let octaves = std.f64.floor(apart / 12.0 + 0.5)
-                if std.f64.abs(apart - octaves * 12.0) < 0.6 { shifts.push(octaves) }
+                if std.f64.abs(apart - octaves * 12.0) < 0.6 {
+                    let drum = drum_estimate(takes[i], insttest.midi_hz(n.to_f64())) is .Some(_)
+                    if !(drum && !has_peak_near(takes[i], hz)) { shifts.push(octaves) }
+                }
             }
         }
     }
@@ -483,13 +494,14 @@ priv fn estimate_of(take: Take, nominal: f64, mut left_alone: Vec<str>) -> Optio
         .Some(hz) => periodicity is .Some(_) && insttest.cents(hz, nominal) < -100.0 && has_peak_near(take, hz),
         .None => false,
     }
-    let enough = if checked is .Some(check) { check.count >= 3 } else { false }
-    if !(periodicity is .Some(_) && (fundamental || enough)) {
-        let drum = if take.kind == .Sustain {
-            insttest.drum_tuning(take.peaks.view_of(), nominal)
-        } else {
-            insttest.drum_tuning_attack(take.peaks.view_of(), take.attack.view_of(), nominal)
+    let agrees = false
+    if periodicity is .Some(p) {
+        if checked is .Some(check) {
+            agrees = check.count >= 3 && std.f64.abs(p - check.cents) <= 12.0
         }
+    }
+    if !(periodicity is .Some(_) && (fundamental || agrees)) {
+        let drum = drum_estimate(take, nominal)
         if drum is .Some(cents) { return .Some(Estimate { cents, drum: true, alone: false }) }
     }
     let .Some(p) = periodicity else { return .None }
@@ -536,7 +548,6 @@ priv fn resolve_tuning(takes: [Take], mut placed: Vec<Placed>, mut tuned: Vec<st
             if !same_group(takes, placed[i].take, placed[j].take) || placed[j].midi != placed[i].midi { continue }
             if estimates[j] is .Some(other) && other.drum { supported.push(other.cents) }
         }
-        if supported.is_empty() { continue }
         let shared = insttest.median(supported.view_of())
         let least = insttest.quantile(supported.view_of(), 0.0)
         let most = insttest.quantile(supported.view_of(), 1.0)
