@@ -834,3 +834,89 @@ test "native-verify-effects-saturation-any-block-size-equals-one-pass" {
         fx_split_ok("stock.saturation", "{\"mode\":\"tube\",\"driveDb\":6,\"mix\":1,\"oversample\":1}", mut t)
     }
 }
+
+priv fn eq_build_kernel_dct_ref(mag: [f64]) -> Vec<f64> {
+    let M = 1024u64
+    let N = 2049u64
+    let h_out = zeros(N)
+    let ib = i0_series(8.6)
+    for k in 0..=M {
+        let mut_s = 0.5 * mag[0]
+        for b in 1..8192u64 {
+            mut_s += mag[b] * std.f64.cos((std.f64.PI * b.to_f64() * k.to_f64()) / 8192.0)
+        }
+        mut_s += 0.5 * mag[8192] * std.f64.cos(std.f64.PI * k.to_f64())
+        let half = mut_s / 8192.0
+        let kf = k.to_f64() / M.to_f64()
+        let arg = 1.0 - kf * kf
+        let kv = i0_series(8.6 * std.f64.sqrt(if arg > 0.0 { arg } else { 0.0 })) / ib
+        let hval = half * kv
+        h_out[M - k] = hval
+        h_out[M + k] = hval
+    }
+    let mut_dc = 0.0
+    for n in 0..N { mut_dc += h_out[n] }
+    if std.f64.abs(mut_dc) > 1e-9 && mag[0] > 1e-9 {
+        let scale = mag[0] / mut_dc
+        for n in 0..N { h_out[n] *= scale }
+    }
+    for n in 0..N { h_out[n] = flushv(h_out[n]) }
+    h_out
+}
+
+test "native-eq-kernel-ifft-matches-dct" {
+    let p8192 = spectral.fft_plan_pow2(8192u64)
+    let p16384 = spectral.fft_plan_pow2(16384u64)
+    let z_im = zeros(8193u64)
+    let y_k = zeros(16384u64)
+    let t_re = zeros(8192u64)
+    let t_im = zeros(8192u64)
+    let dev_st = ok_device(
+        "stock.eq",
+        "{\"phaseMode\":\"linear\",\"hpHz\":80,\"hpSlope\":24,\"lpHz\":12000,\"lpSlope\":24,\"band1Type\":\"bell\",\"band1Hz\":1000,\"band1GainDb\":6,\"band1Q\":1.5}",
+        48000u64,
+    )
+    let mag_st = zeros(8193u64)
+    eq_fill_mag(dev_st.p, 48000.0, 0u64, mut mag_st)
+    let got_st = zeros(2049u64)
+    eq_build_kernel_from_mag(mag_st, mut got_st, z_im, mut y_k, mut t_re, mut t_im, p8192, p16384)
+    let ref_st = eq_build_kernel_dct_ref(mag_st)
+    for n in 0..2049u64 {
+        assert close(got_st[n], ref_st[n], 1e-12)
+    }
+    verify.compare<(f64, f64), bool>(
+        verify.TrialOptions { seed: 504u64, trials: 4u64, name: "eq_kernel_ifft_vs_dct" },
+        { mut t: std.Tape =>
+            let hz = 120.0 + (t.pick(6000u64).to_f64())
+            let gain = -12.0 + (t.pick(25u64).to_f64())
+            (hz, gain)
+        },
+        { pair =>
+            let (hz, gain) = pair
+            let mode_json = "{\"phaseMode\":\"linear\",\"band1Type\":\"bell\",\"band1Hz\":${hz},\"band1GainDb\":${gain},\"band1Q\":1.2,\"band2Type\":\"lowShelf\",\"band2Hz\":300,\"band2GainDb\":-3,\"band2Channel\":\"side\"}"
+            let d = ok_device("stock.eq", mode_json, 48000u64)
+            let mag = zeros(8193u64)
+            eq_fill_mag(d.p, 48000.0, 1u64, mut mag)
+            let got = zeros(2049u64)
+            eq_build_kernel_from_mag(mag, mut got, z_im, mut y_k, mut t_re, mut t_im, p8192, p16384)
+            let expected = eq_build_kernel_dct_ref(mag)
+            for n in 0..2049u64 {
+                if !close(got[n], expected[n], 1e-12) { return false }
+            }
+            true
+        },
+        { _ => true },
+    )
+    let dev_ms = ok_device(
+        "stock.eq",
+        "{\"phaseMode\":\"linear\",\"band1Type\":\"bell\",\"band1Hz\":800,\"band1GainDb\":6,\"band1Channel\":\"mid\",\"band2Type\":\"highShelf\",\"band2Hz\":4000,\"band2GainDb\":-6,\"band2Channel\":\"side\"}",
+        48000u64,
+    )
+    let blk = signal.silence(2048u64)
+    blk.left[0] = 1.0
+    blk.right[0] = 1.0
+    assert fx_run_block(mut dev_ms, mut blk)
+    for i in 0..2048u64 {
+        assert close(blk.left[i].to_f64(), blk.right[i].to_f64(), 1e-6)
+    }
+}

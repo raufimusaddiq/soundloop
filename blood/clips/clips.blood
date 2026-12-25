@@ -130,10 +130,12 @@ priv fn tick_of(anchor: Anchor) -> Option<i64> {
     }
 }
 
+const EXP4_M1: f64 = 53.598150033144236
+
 pub fn fade_shape(curve: FadeCurve, t: f64) -> f64 {
     match curve {
         .Linear => t,
-        .Exp => (std.f64.exp(4.0 * t) - 1.0) / (std.f64.exp(4.0) - 1.0),
+        .Exp => (std.f64.exp(4.0 * t) - 1.0) / EXP4_M1,
         .EqualPower => std.f64.sin((std.f64.PI / 2.0) * t),
     }
 }
@@ -248,18 +250,11 @@ pub fn clip_warp_map_checked(
         for i in 0u64..n {
             idx.push(i)
         }
-        let i: u64 = 1u64
-        while i < n {
-            let cur: u64 = idx[i]
-            let key: f64 = markers[cur].source_sec
-            let j: u64 = i
-            while j > 0u64 && markers[idx[j - 1u64]].source_sec > key {
-                idx[j] = idx[j - 1u64]
-                j -= 1u64
-            }
-            idx[j] = cur
-            i += 1u64
-        }
+        idx.sort_by({ (a: u64, b: u64) -> std.Ordering =>
+            let ka = markers[a].source_sec
+            let kb = markers[b].source_sec
+            if ka < kb { .Less } else if ka > kb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        })
         let tick0: i64 = match tick_of(clip.anchor) {
             .Some(t) => t,
             .None => {
@@ -332,8 +327,7 @@ pub fn clip_warp_map_checked(
         let last: u64 = knots.len() - 1u64
         let prev: Knot = knots[last]
         if src > prev.src && dst > prev.dst && dst < out_frames {
-            let capped: i64 = if out_frames - 1 < dst { out_frames - 1 } else { dst }
-            knots.push(Knot { src, dst: capped })
+            knots.push(Knot { src, dst })
         }
     }
     knots.push(Knot { src: in_len, dst: out_frames })
@@ -371,15 +365,83 @@ pub fn env_at(p: Placed, frame: i64) -> f32 {
         if frame < op.lo || frame >= op.hi {
             continue
         }
-        let t: f64 = ((frame - op.from).to_f64() + 0.5) / op.len.to_f64()
         if op.duck {
-            e = 0.0
-        } else {
-            let arg: f64 = if op.dir == 1 { t } else { 1.0 - t }
-            e = (e * fade_shape(op.curve, arg)).to_f32().to_f64()
+            return 0.0f32
         }
+        let t: f64 = ((frame - op.from).to_f64() + 0.5) / op.len.to_f64()
+        let arg: f64 = if op.dir == 1 { t } else { 1.0 - t }
+        e = (e * fade_shape(op.curve, arg)).to_f32().to_f64()
     }
     e.to_f32()
+}
+
+pub fn apply_env(p: Placed, start_frame: i64, mut left: [f32], mut right: [f32]) {
+    let n = left.len()
+    if n == 0 { return }
+    let end_frame = start_frame + n.to_i64()
+    if p.fi == 0 && p.fo == 0 && p.ops.len() == 0u64 {
+        if p.gain == 1.0f32 { return }
+        let vg = std.simd.f32x8.splat(p.gain)
+        let i: u64 = 0
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(left, i), vg), mut left, i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(right, i), vg), mut right, i)
+            i += 8
+        }
+        while i < n {
+            left[i] = left[i] * p.gain
+            right[i] = right[i] * p.gain
+            i += 1
+        }
+        return
+    }
+    let has_fade = start_frame < p.start + p.fi || end_frame > p.start + p.out_frames - p.fo
+    let has_op = false
+    let full_duck = for op in p.ops.view_of() {
+        if end_frame <= op.lo || start_frame >= op.hi { continue }
+        if op.duck && start_frame >= op.lo && end_frame <= op.hi {
+            break true
+        }
+        has_op = true
+    } else {
+        false
+    }
+    if full_duck {
+        let z = std.simd.f32x8.splat(0.0f32)
+        let i: u64 = 0
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(z, mut left, i)
+            std.simd.f32x8.store_slice(z, mut right, i)
+            i += 8
+        }
+        while i < n {
+            left[i] = 0.0f32
+            right[i] = 0.0f32
+            i += 1
+        }
+        return
+    }
+    if !has_fade && !has_op {
+        if p.gain == 1.0f32 { return }
+        let vg = std.simd.f32x8.splat(p.gain)
+        let i: u64 = 0
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(left, i), vg), mut left, i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(right, i), vg), mut right, i)
+            i += 8
+        }
+        while i < n {
+            left[i] = left[i] * p.gain
+            right[i] = right[i] * p.gain
+            i += 1
+        }
+        return
+    }
+    for i in 0..n {
+        let e = env_at(p, start_frame + i.to_i64())
+        left[i] = left[i] * e
+        right[i] = right[i] * e
+    }
 }
 
 priv fn higher_lane_order(al: i64, ao: i64, bl: i64, bo: i64) -> bool {
@@ -422,6 +484,9 @@ priv fn resolve_overlaps(mut placed: Vec<Placed>, order: [u64], sr: i64) {
             let a_lane: i64 = placed[ai].lane
             let a_order: i64 = placed[ai].order
             let b_start: i64 = placed[bi].start
+            if b_start >= a_end {
+                break
+            }
             let b_end: i64 = placed[bi].end
             let b_lane: i64 = placed[bi].lane
             let b_order: i64 = placed[bi].order
@@ -567,26 +632,15 @@ pub fn plan_audio_track(
     for i in 0u64..count {
         sorted.push(i)
     }
-    let i: u64 = 1u64
-    while i < count {
-        let cur: u64 = sorted[i]
-        let cp_start: i64 = placed[cur].start
-        let cp_order: i64 = placed[cur].order
-        let j: u64 = i
-        while j > 0u64 {
-            let pj: u64 = sorted[j - 1u64]
-            let prev_start: i64 = placed[pj].start
-            let prev_order: i64 = placed[pj].order
-            if prev_start > cp_start || (prev_start == cp_start && prev_order > cp_order) {
-                sorted[j] = sorted[j - 1u64]
-                j -= 1u64
-            } else {
-                break
-            }
-        }
-        sorted[j] = cur
-        i += 1u64
-    }
+    sorted.sort_by({ (a: u64, b: u64) -> std.Ordering =>
+        let sa = placed[a].start
+        let sb = placed[b].start
+        if sa < sb { .Less }
+        else if sa > sb { .Greater }
+        else if placed[a].order < placed[b].order { .Less }
+        else if placed[a].order > placed[b].order { .Greater }
+        else { .Equal }
+    })
     resolve_overlaps(mut placed, sorted.view_of(), sr)
     let start: i64 = placed[0u64].start
     let end: i64 = placed[0u64].end
@@ -598,9 +652,5 @@ pub fn plan_audio_track(
             end = p.end
         }
     }
-    let ro: Vec<u64> = Vec.new()
-    for idx in sorted.view_of() {
-        ro.push(idx)
-    }
-    .Ok(Option.Some(AudioPlan { placed, render_order: ro, start, end }))
+    .Ok(Option.Some(AudioPlan { placed, render_order: sorted, start, end }))
 }

@@ -105,8 +105,17 @@ priv struct ChannelState {
     hy2: f64
     lufs_ring: Vec<f64>
     lufs_sum: f64
+    lufs_acc: f64
+    lufs_pos: u64
+    lufs_fill: u64
+    lufs_nhops: u64
     st_ring: Vec<f64>
     st_sum: f64
+    st_acc: f64
+    st_pos: u64
+    st_fill: u64
+    st_nhops: u64
+    hop_mode: bool
 }
 
 priv fn empty_channel() -> ChannelState {
@@ -114,20 +123,34 @@ priv fn empty_channel() -> ChannelState {
         sx1: 0.0, sx2: 0.0, sy1: 0.0, sy2: 0.0,
         hx1: 0.0, hx2: 0.0, hy1: 0.0, hy2: 0.0,
         lufs_ring: Vec.new<f64>(), lufs_sum: 0.0,
+        lufs_acc: 0.0, lufs_pos: 0, lufs_fill: 0, lufs_nhops: 0,
         st_ring: Vec.new<f64>(), st_sum: 0.0,
+        st_acc: 0.0, st_pos: 0, st_fill: 0, st_nhops: 0,
+        hop_mode: false,
     }
 }
 
-priv fn init_channel(mut s: ChannelState, block: u64, st_block: u64) {
+priv fn init_channel(mut s: ChannelState, block: u64, hop: u64, st_block: u64, st_hop: u64) {
     if s.lufs_ring.len() == 0 {
-        s.lufs_ring = Vec.filled(block, 0.0)
-        s.st_ring = Vec.filled(st_block, 0.0)
+        if hop > 0u64 && st_hop > 0u64 && block % hop == 0u64 && st_block % st_hop == 0u64 {
+            let nl = block / hop
+            let ns = st_block / st_hop
+            s.lufs_ring = Vec.filled(nl, 0.0)
+            s.st_ring = Vec.filled(ns, 0.0)
+            s.lufs_nhops = nl
+            s.st_nhops = ns
+            s.hop_mode = true
+        } else {
+            s.lufs_ring = Vec.filled(block, 0.0)
+            s.st_ring = Vec.filled(st_block, 0.0)
+            s.hop_mode = false
+        }
     }
 }
 
 priv fn feed_channel(
     mut s: ChannelState, x: f64, k: u64,
-    block: u64, st_block: u64,
+    block: u64, hop: u64, st_block: u64, st_hop: u64,
     shelf: levels.KWeightingStage, hp: levels.KWeightingStage,
 ) {
     let sv = shelf.b0 * x + shelf.b1 * s.sx1 + shelf.b2 * s.sx2 - shelf.a1 * s.sy1 - shelf.a2 * s.sy2
@@ -141,6 +164,33 @@ priv fn feed_channel(
     s.hy2 = s.hy1
     s.hy1 = y
     let sq = y * y
+    if s.hop_mode {
+        s.lufs_acc += sq
+        s.lufs_fill += 1u64
+        if s.lufs_fill == hop {
+            s.lufs_ring[s.lufs_pos] = s.lufs_acc
+            s.lufs_pos += 1u64
+            if s.lufs_pos == s.lufs_nhops { s.lufs_pos = 0u64 }
+            let lsum: f64 = 0.0
+            for j in 0..s.lufs_nhops { lsum += s.lufs_ring[j] }
+            s.lufs_sum = lsum
+            s.lufs_acc = 0.0
+            s.lufs_fill = 0u64
+        }
+        s.st_acc += sq
+        s.st_fill += 1u64
+        if s.st_fill == st_hop {
+            s.st_ring[s.st_pos] = s.st_acc
+            s.st_pos += 1u64
+            if s.st_pos == s.st_nhops { s.st_pos = 0u64 }
+            let ssum: f64 = 0.0
+            for j in 0..s.st_nhops { ssum += s.st_ring[j] }
+            s.st_sum = ssum
+            s.st_acc = 0.0
+            s.st_fill = 0u64
+        }
+        return
+    }
     let slot = k % block
     s.lufs_sum += sq - s.lufs_ring[slot]
     s.lufs_ring[slot] = sq
@@ -230,15 +280,24 @@ pub fn TelemetryAcc.add(mut a: TelemetryAcc, telemetry: std.json.Value) -> Resul
 pub fn TelemetryAcc.merge_device(mut a: TelemetryAcc, telemetry: std.json.Value) -> Result<(), str> {
     match telemetry {
         .Object { keys: ks, values: vs } => {
-            let blocks = (telemetry.get("blocks") ?? .Null).as_u64() ?? 0u64
-            let active = (telemetry.get("activeBlocks") ?? .Null).as_u64() ?? 0u64
-            match (telemetry.get("type") ?? .Null).as_str() {
-                .Some(t) => { if t.len() > 0 && a.type_name.len() == 0 { a.type_name = t } },
+            let blocks = match telemetry.get_view("blocks") {
+                .Some(b) => b.as_u64() ?? 0u64,
+                .None => 0u64,
+            }
+            let active = match telemetry.get_view("activeBlocks") {
+                .Some(b) => b.as_u64() ?? 0u64,
+                .None => 0u64,
+            }
+            match telemetry.get_view("type") {
+                .Some(tv) => match tv.as_str() {
+                    .Some(t) => { if t.len() > 0 && a.type_name.len() == 0 { a.type_name = t } },
+                    .None => {},
+                },
                 .None => {},
             }
-            let max_obj = telemetry.get("max") ?? .Null
-            match max_obj {
-                .Object { keys: mks, values: mvs } => {
+            match telemetry.get_view("max") {
+                .Some(max_obj) => match max_obj {
+                    .Object { keys: mks, values: mvs } => {
                     let mcount = std.num.min<u64>(mks.len(), mvs.len())
                     for i in 0..mcount {
                         let k: str = mks[i].clone()
@@ -262,9 +321,11 @@ pub fn TelemetryAcc.merge_device(mut a: TelemetryAcc, telemetry: std.json.Value)
                     }
                 },
                 .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+            },
+            .None => {},
             }
-            let mean_obj = telemetry.get("mean") ?? .Null
-            match mean_obj {
+            match telemetry.get_view("mean") {
+                .Some(mean_obj) => match mean_obj {
                 .Object { keys: mks, values: mvs } => {
                     let mcount = std.num.min<u64>(mks.len(), mvs.len())
                     for i in 0..mcount {
@@ -289,6 +350,8 @@ pub fn TelemetryAcc.merge_device(mut a: TelemetryAcc, telemetry: std.json.Value)
                     }
                 },
                 .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+                },
+                .None => {},
             }
             let _ = ks
             let _ = vs
@@ -566,8 +629,8 @@ pub fn push(mut m: Meter, block: signal.Block) -> Result<(), str> {
         return .Err(msg)
     }
     if m.kw_on {
-        init_channel(mut m.left_state, m.lufs_block, m.st_block)
-        if chans == 2u64 { init_channel(mut m.right_state, m.lufs_block, m.st_block) }
+        init_channel(mut m.left_state, m.lufs_block, m.lufs_hop, m.st_block, m.st_hop)
+        if chans == 2u64 { init_channel(mut m.right_state, m.lufs_block, m.lufs_hop, m.st_block, m.st_hop) }
     }
     let _ = m.tp_left.push(block.left.view_of()) ?? ()
     if chans == 2u64 {
@@ -589,7 +652,7 @@ pub fn push(mut m: Meter, block: signal.Block) -> Result<(), str> {
         if ax > 1.0 { m.clip_count += 1 }
         m.sum_squares += x * x
         m.sample_count += 1
-        if kw_on { feed_channel(mut m.left_state, x, k, lufs_block, st_block, shelf, hp) }
+        if kw_on { feed_channel(mut m.left_state, x, k, lufs_block, lufs_hop, st_block, st_hop, shelf, hp) }
         if chans == 2u64 {
             let xr = block.right[i].to_f64()
             let axr = abs_f64(xr)
@@ -597,7 +660,7 @@ pub fn push(mut m: Meter, block: signal.Block) -> Result<(), str> {
             if axr > 1.0 { m.clip_count += 1 }
             m.sum_squares += xr * xr
             m.sample_count += 1
-            if kw_on { feed_channel(mut m.right_state, xr, k, lufs_block, st_block, shelf, hp) }
+            if kw_on { feed_channel(mut m.right_state, xr, k, lufs_block, lufs_hop, st_block, st_hop, shelf, hp) }
         }
         if kw_on && k + 1u64 >= lufs_block && (k + 1u64 - lufs_block) % lufs_hop == 0u64 {
             let p = m.left_state.lufs_sum

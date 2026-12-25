@@ -92,18 +92,27 @@ priv fn jis_null(v: std.json.Value) -> bool {
     v is .Null
 }
 
+priv const NIL: std.json.Value = .Null
+
+priv fn jfield_view(v: std.json.Value, key: str, nil: std.json.Value) -> view std.json.Value from { v, nil } {
+    match std.json.Value.get_view(v, key) {
+        .Some(x) => x,
+        .None => nil,
+    }
+}
+
 priv fn jtype(v: std.json.Value) -> str {
-    jstr_of(jfield(v, "type"))
+    jstr_of(jfield_view(v, "type", NIL))
 }
 
 priv fn jname(v: std.json.Value) -> str {
-    jstr_of(jfield(v, "name"))
+    jstr_of(jfield_view(v, "name", NIL))
 }
 
 priv fn jloc_line(v: std.json.Value) -> u64 {
-    let loc = jfield(v, "loc")
-    let start = jfield(loc, "start")
-    let x = jfield(start, "line")
+    let loc = jfield_view(v, "loc", NIL)
+    let start = jfield_view(loc, "start", NIL)
+    let x = jfield_view(start, "line", NIL)
     match x {
         .Number { .. } => jnum_of(x).to_u64(),
         .Null | .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => 1,
@@ -111,9 +120,9 @@ priv fn jloc_line(v: std.json.Value) -> u64 {
 }
 
 priv fn jloc_col(v: std.json.Value) -> u64 {
-    let loc = jfield(v, "loc")
-    let start = jfield(loc, "start")
-    let x = jfield(start, "column")
+    let loc = jfield_view(v, "loc", NIL)
+    let start = jfield_view(loc, "start", NIL)
+    let x = jfield_view(start, "column", NIL)
     match x {
         .Number { .. } => jnum_of(x).to_u64() + 1,
         .Null | .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => 1,

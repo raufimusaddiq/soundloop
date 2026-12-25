@@ -9,6 +9,14 @@ priv fn voice_without_allocating(mut inst: Instance, src: Sources, len: u64, lef
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn process_f32_without_allocating(mut inst: Instance, mut left: [f32], mut right: [f32], empty_sc: [f32], empty_ev: [Event], empty_auto: [ParamEvent]) fails { Error } {
+    match Instance.process_f32_into(mut inst, mut left, mut right, empty_sc, empty_sc, empty_ev, empty_auto) {
+        .Ok(()) => {},
+        .Err(e) => fail e,
+    }
+}
+
 test "native-dspvm-columns-do-not-allocate-per-block" {
     provide { std.sys.SystemFs } {
         let zero: Vec<f64> = Vec.filled<f64>(BLOCK, 0.0)
@@ -35,6 +43,44 @@ test "native-dspvm-columns-do-not-allocate-per-block" {
                 let src = Sources { sr: inst.sample_rate, bpm: inst.bpm, controls: inst.controls, start: 0 }
                 let done: bool = try {
                     voice_without_allocating(mut inst, src, BLOCK, zero, zero)?
+                    true
+                } catch { Error { .. } => false }
+                assert done
+            }
+        }
+    }
+}
+
+test "native-dspvm-process-f32-into-does-not-allocate" {
+    provide { std.sys.SystemFs } {
+        let zero: Vec<f64> = Vec.filled<f64>(BLOCK, 0.0)
+        let left: Vec<f32> = Vec.filled<f32>(BLOCK, 0.0f32)
+        let right: Vec<f32> = Vec.filled<f32>(BLOCK, 0.0f32)
+        let empty_sc: [f32] = []
+        let empty_ev: [Event] = []
+        let empty_auto: [ParamEvent] = []
+        for name in ["bowed_string", "nylon_guitar", "morph_wavetable", "blown_flute", "formant_vox", "supersaw_pad"] {
+            let source = catalog.patch_source(name) ?? ""
+            let prog = match compile(source) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    assert Error.text(e) == ""
+                    return
+                },
+            }
+            let inst = match Program.instantiate(prog, .Null) {
+                .Ok(i) => i,
+                .Err(e) => {
+                    assert Error.text(e) == ""
+                    return
+                },
+            }
+            assert Instance.uses_columns(inst)
+            let warm = Instance.process(mut inst, zero, zero, [Event.note(0, 48.0, 100.0, 96000), Event.note(0, 60.0, 100.0, 96000)])
+            assert warm.is_ok()
+            for _block in 0..8 {
+                let done: bool = try {
+                    process_f32_without_allocating(mut inst, mut left.items.slice_mut(0u64, BLOCK), mut right.items.slice_mut(0u64, BLOCK), empty_sc, empty_ev, empty_auto)?
                     true
                 } catch { Error { .. } => false }
                 assert done

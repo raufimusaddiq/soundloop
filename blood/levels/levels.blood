@@ -127,11 +127,81 @@ priv fn k_block_powers(left: [f32], right: [f32], rate: u64, block: u64, hop: u6
         .Some(k) => k,
         .None => return .None,
     }
-    let pl = weighted_prefix(left, n, kw)
     let stereo = right.len() != 0
-    let pr = if stereo { weighted_prefix(right, n, kw) } else { Vec.filled(0, 0.0) }
     let powers: Vec<f64> = Vec.with_capacity((n / hop) + 1)
     let block_f = block.to_f64()
+    if n < block { return .Some(powers) }
+    if block % hop == 0u64 {
+        let nhops = block / hop
+        let ring: Vec<f64> = Vec.filled(nhops, 0.0)
+        let shelf = kw.shelf
+        let hp = kw.hp
+        let lsx1: f64 = 0.0
+        let lsx2: f64 = 0.0
+        let lsy1: f64 = 0.0
+        let lsy2: f64 = 0.0
+        let lhx1: f64 = 0.0
+        let lhx2: f64 = 0.0
+        let lhy1: f64 = 0.0
+        let lhy2: f64 = 0.0
+        let rsx1: f64 = 0.0
+        let rsx2: f64 = 0.0
+        let rsy1: f64 = 0.0
+        let rsy2: f64 = 0.0
+        let rhx1: f64 = 0.0
+        let rhx2: f64 = 0.0
+        let rhy1: f64 = 0.0
+        let rhy2: f64 = 0.0
+        let hop_sum: f64 = 0.0
+        let hop_fill: u64 = 0
+        let rpos: u64 = 0
+        let hops_seen: u64 = 0
+        for i in 0..n {
+            let lv = left[i].to_f64()
+            let ls = shelf.b0 * lv + shelf.b1 * lsx1 + shelf.b2 * lsx2 - shelf.a1 * lsy1 - shelf.a2 * lsy2
+            lsx2 = lsx1
+            lsx1 = lv
+            lsy2 = lsy1
+            lsy1 = ls
+            let lh = hp.b0 * ls + hp.b1 * lhx1 + hp.b2 * lhx2 - hp.a1 * lhy1 - hp.a2 * lhy2
+            lhx2 = lhx1
+            lhx1 = ls
+            lhy2 = lhy1
+            lhy1 = lh
+            hop_sum += lh * lh
+            if stereo {
+                let rv = right[i].to_f64()
+                let rs = shelf.b0 * rv + shelf.b1 * rsx1 + shelf.b2 * rsx2 - shelf.a1 * rsy1 - shelf.a2 * rsy2
+                rsx2 = rsx1
+                rsx1 = rv
+                rsy2 = rsy1
+                rsy1 = rs
+                let rh = hp.b0 * rs + hp.b1 * rhx1 + hp.b2 * rhx2 - hp.a1 * rhy1 - hp.a2 * rhy2
+                rhx2 = rhx1
+                rhx1 = rs
+                rhy2 = rhy1
+                rhy1 = rh
+                hop_sum += rh * rh
+            }
+            hop_fill += 1u64
+            if hop_fill == hop {
+                ring[rpos] = hop_sum
+                rpos += 1u64
+                if rpos == nhops { rpos = 0u64 }
+                hops_seen += 1u64
+                if hops_seen >= nhops {
+                    let win_sum: f64 = 0.0
+                    for j in 0..nhops { win_sum += ring[j] }
+                    powers.push(win_sum / block_f)
+                }
+                hop_sum = 0.0
+                hop_fill = 0u64
+            }
+        }
+        return .Some(powers)
+    }
+    let pl = weighted_prefix(left, n, kw)
+    let pr = if stereo { weighted_prefix(right, n, kw) } else { Vec.filled(0, 0.0) }
     let s: u64 = 0
     while s + block <= n {
         let e = s + block
@@ -267,9 +337,11 @@ pub fn LoudnessMeter.push(mut m: LoudnessMeter, left: [f32], right: [f32]) {
             m.head += 1
         }
         if m.count == m.next {
-            if m.head > 0 && m.head == m.marks.len() {
-                m.marks.clear()
-                m.head = 0
+            if m.head >= 16u64 {
+                let rem = m.marks.len() - m.head
+                for j in 0..rem { m.marks[j] = m.marks[m.head + j] }
+                m.marks.truncate(rem)
+                m.head = 0u64
             }
             m.marks.push(Mark { at: m.count, left: left_sum, right: right_sum })
             m.next += m.hop
@@ -367,63 +439,64 @@ pub fn lra_or_null(left: [f32], right: [f32], rate: u64) -> Option<f64> {
         .None => return .None,
     }
     let z_abs = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
-    let abs_count: u64 = 0
+    let abs_vals: Vec<f64> = Vec.with_capacity(powers.len())
     let sum: f64 = 0.0
     for i in 0..powers.len() {
         let p = powers[i]
         if std.f64.is_finite(p) && p >= z_abs {
-            abs_count += 1
+            abs_vals.push(p)
             sum += p
         }
     }
-    if abs_count < 2 { return .None }
-    let mean = sum / abs_count.to_f64()
+    if abs_vals.len() < 2 { return .None }
+    let mean = sum / abs_vals.len().to_f64()
     let rel_db = to_l(mean) - 20.0
-    let gated_count: u64 = 0
-    for i in 0..powers.len() {
-        let p = powers[i]
-        if std.f64.is_finite(p) && p >= z_abs && to_l(p) >= rel_db { gated_count += 1 }
+    let gated: Vec<f64> = Vec.with_capacity(abs_vals.len())
+    for i in 0..abs_vals.len() {
+        let l = to_l(abs_vals[i])
+        if l >= rel_db { gated.push(l) }
     }
-    if gated_count < 2 { return .None }
-    .Some(lra_from_powers(powers.view_of()))
+    if gated.len() < 2 { return .None }
+    gated.sort()
+    let len = gated.len()
+    let i10 = std.num.min(len - 1, std.f64.floor(0.1 * len.to_f64()).to_u64())
+    let i95 = std.num.min(len - 1, std.f64.floor(0.95 * len.to_f64()).to_u64())
+    let v = gated[i95] - gated[i10]
+    .Some(if v > 0.0 && std.f64.is_finite(v) { r3(v) } else { 0.0 })
 }
 
-priv fn bessel_i0(x: f64) -> f64 {
-    let s: f64 = 1.0
-    let t: f64 = 1.0
-    let x2 = x * x
-    for k in 1..60u64 {
-        let kf = k.to_f64()
-        t *= x2 / (4.0 * kf * kf)
-        s += t
-    }
-    s
-}
+priv const TRUE_PEAK_BOUND: f64 = 2.389791450590195 + 1e-9
+priv const TRUE_PEAK_P0: [f64; 32] = [
+    -9.117163225773903e-20, 1.0979403053225835e-18, -9.236680199810343e-19, -2.267931354220529e-18, -3.2253401645958346e-18, 1.874396751821827e-17, -7.668744912370122e-18, 1.0766512134267748e-17,
+    -1.4383190742690255e-17, 1.8393667467706485e-17, -2.2615041933069503e-17, 2.6818301825933056e-17, -3.0746925701877163e-17, 3.4140505074588457e-17, -3.676061814749343e-17, 3.8415708625826015e-17,
+    1.0, 3.8415708625826015e-17, -3.676061814749343e-17, 3.4140505074588457e-17, -3.0746925701877163e-17, 2.6818301825933056e-17, -2.2615041933069503e-17, 1.8393667467706485e-17,
+    -1.4383190742690255e-17, 1.0766512134267748e-17, -7.668744912370122e-18, 1.874396751821827e-17, -3.2253401645958346e-18, -2.267931354220529e-18, -9.236680199810343e-19, 1.0979403053225835e-18,
+]
+priv const TRUE_PEAK_P1: [f64; 32] = [
+    -5.2179635713549926e-05, 0.0001889478017829263, -0.0004680608743835356, 0.0009692796696451685, -0.0017955832542103601, 0.00307578115116955, -0.004968717651996886, 0.007671901638279063,
+    -0.011440286951918403, 0.016627336728418148, -0.02377658601222841, 0.033838163050104585, -0.04874182484288081, 0.07322948083464052, -0.12297549675540434, 0.29765536477656074,
+    0.8995181953612217, -0.17599743435584372, 0.0928724370389059, -0.05926186704378426, 0.04049345828687977, -0.02835691610510348, 0.019910836484760122, -0.013828596488189014,
+    0.009403882407671168, -0.006204769420572225, 0.003934369601517138, -0.0023697913449544448, 0.001334387300575926, -0.0006850423326894328, 0.00030624326317654267, -0.00010691232543575856,
+]
+priv const TRUE_PEAK_P2: [f64; 32] = [
+    -0.00010830366783104224, 0.00034314840926054395, -0.0008046022613031962, 0.0016133649540041033, -0.0029238149761883483, 0.004928025119273807, -0.00786278511400058, 0.012024402955224956,
+    -0.017800990124693127, 0.025743207256238687, -0.03672366363685788, 0.05232242530958795, -0.07588762435084508, 0.11615368815077737, -0.20533607851582952, 0.6343196004931815,
+    0.6343196004931815, -0.20533607851582952, 0.11615368815077737, -0.07588762435084508, 0.05232242530958795, -0.03672366363685788, 0.025743207256238687, -0.017800990124693127,
+    0.012024402955224956, -0.00786278511400058, 0.004928025119273807, -0.0029238149761883483, 0.0016133649540041033, -0.0008046022613031962, 0.00034314840926054395, -0.00010830366783104224,
+]
+priv const TRUE_PEAK_P3: [f64; 32] = [
+    -0.00010691232543575851, 0.0003062432631765425, -0.0006850423326894324, 0.001334387300575925, -0.0023697913449544435, 0.003934369601517136, -0.006204769420572222, 0.009403882407671163,
+    -0.013828596488189007, 0.01991083648476011, -0.028356916105103467, 0.04049345828687975, -0.05926186704378423, 0.09287243703890585, -0.17599743435584364, 0.8995181953612212,
+    0.29765536477656057, -0.12297549675540427, 0.07322948083464048, -0.04874182484288078, 0.033838163050104564, -0.023776586012228398, 0.016627336728418138, -0.011440286951918396,
+    0.007671901638279059, -0.004968717651996884, 0.0030757811511695483, -0.0017955832542103593, 0.000969279669645168, -0.00046806087438353537, 0.0001889478017829262, -5.21796357135499e-05,
+]
 
 priv fn true_peak_phases() -> Vec<f64> {
-    let out: Vec<f64> = Vec.filled(128, 0.0)
-    let beta = 8.0
-    let half = 16.0
-    let i0b = bessel_i0(beta)
-    let pi = std.f64.PI
-    for p in 0..4u64 {
-        let base = p * 32
-        let pf = p.to_f64()
-        let sum: f64 = 0.0
-        for j in 0..32u64 {
-            let d = -pf / 4.0 - (j.to_f64() - 16.0)
-            let sinc = if d == 0.0 { 1.0 } else { std.f64.sin(pi * d) / (pi * d) }
-            let r = d / half
-            let ar = abs_f64(r)
-            let win = if ar <= 1.0 {
-                bessel_i0(beta * std.f64.sqrt(1.0 - r * r)) / i0b
-            } else { 0.0 }
-            let h = sinc * win
-            out[base + j] = h
-            sum += h
-        }
-        for j in 0..32u64 { out[base + j] /= sum }
-    }
+    let out: Vec<f64> = Vec.with_capacity(128u64)
+    for i in 0..32u64 { out.push(TRUE_PEAK_P0[i]) }
+    for i in 0..32u64 { out.push(TRUE_PEAK_P1[i]) }
+    for i in 0..32u64 { out.push(TRUE_PEAK_P2[i]) }
+    for i in 0..32u64 { out.push(TRUE_PEAK_P3[i]) }
     out
 }
 
@@ -461,15 +534,31 @@ pub fn dbtp(peak: f64) -> Option<f64> {
 }
 
 priv fn sample_peak_amp(left: [f32], right: [f32], n: u64) -> f64 {
-    let peak: f64 = 0.0
-    for i in 0..n {
+    let pv = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0
+    while i + 8u64 <= n {
+        pv = std.simd.f32x8.max(pv, std.simd.f32x8.abs(std.simd.f32x8.load_slice(left, i)))
+        i += 8u64
+    }
+    let peak = std.simd.f32x8.reduce_max(pv).to_f64()
+    while i < n {
         let a = abs_f64(left[i].to_f64())
         if a > peak { peak = a }
+        i += 1u64
     }
     if right.len() != 0 {
-        for i in 0..n {
-            let a = abs_f64(right[i].to_f64())
+        let pvr = std.simd.f32x8.splat(peak.to_f32())
+        let j: u64 = 0
+        while j + 8u64 <= n {
+            pvr = std.simd.f32x8.max(pvr, std.simd.f32x8.abs(std.simd.f32x8.load_slice(right, j)))
+            j += 8u64
+        }
+        let rp = std.simd.f32x8.reduce_max(pvr).to_f64()
+        if rp > peak { peak = rp }
+        while j < n {
+            let a = abs_f64(right[j].to_f64())
             if a > peak { peak = a }
+            j += 1u64
         }
     }
     peak
@@ -533,26 +622,15 @@ pub struct TruePeakMeter {
     count: u64,
     next_center: u64,
     finished: bool,
-    phases: Vec<f64>,
-    bound: f64,
 }
 
 pub fn TruePeakMeter.new() -> TruePeakMeter {
-    let phases = true_peak_phases()
-    let bound = 0.0
-    for p in 1..4u64 {
-        let sum = 0.0
-        for j in 0..32u64 { sum += abs_f64(phases[p * 32u64 + j]) }
-        if sum > bound { bound = sum }
-    }
     TruePeakMeter {
         peak: 0.0,
         work: Vec.filled(31, 0.0),
         count: 0,
         next_center: 0,
         finished: false,
-        phases,
-        bound: bound + 1e-9,
     }
 }
 
@@ -577,17 +655,25 @@ pub fn TruePeakMeter.finish(mut m: TruePeakMeter) -> f64 {
 
 priv const PEAK_SPAN: u64 = 64
 
-priv fn scan_peak(work: [f64], phases: [f64], bound: f64, from: u64, until: u64, floor: f64) -> f64 {
+priv fn scan_peak(work: [f64], from: u64, until: u64, floor: f64) -> f64 {
     let peak = floor
     let start = from
     while start < until {
         let stop = std.num.min<u64>(until, start + PEAK_SPAN)
-        let loudest = 0.0
-        for i in start..stop + 31u64 {
-            let a = abs_f64(work[i])
-            if a > loudest { loudest = a }
+        let lv = std.simd.f64x4.splat(0.0)
+        let li = start
+        let lim = stop + 31u64
+        while li + 4u64 <= lim {
+            lv = std.simd.f64x4.max(lv, std.simd.f64x4.abs(std.simd.f64x4.load_slice(work, li)))
+            li += 4u64
         }
-        if loudest * bound <= peak {
+        let loudest = std.simd.f64x4.reduce_max(lv)
+        while li < lim {
+            let a = abs_f64(work[li])
+            if a > loudest { loudest = a }
+            li += 1u64
+        }
+        if loudest * TRUE_PEAK_BOUND <= peak {
             start = stop
             continue
         }
@@ -598,24 +684,27 @@ priv fn scan_peak(work: [f64], phases: [f64], bound: f64, from: u64, until: u64,
             let third = std.simd.f64x4.splat(0.0)
             for j in 0..32u64 {
                 let v = std.simd.f64x4.load_slice(work, c + j)
-                first = std.simd.f64x4.add(first, std.simd.f64x4.mul(std.simd.f64x4.splat(phases[32u64 + j]), v))
-                second = std.simd.f64x4.add(second, std.simd.f64x4.mul(std.simd.f64x4.splat(phases[64u64 + j]), v))
-                third = std.simd.f64x4.add(third, std.simd.f64x4.mul(std.simd.f64x4.splat(phases[96u64 + j]), v))
+                first = std.simd.f64x4.add(first, std.simd.f64x4.mul(std.simd.f64x4.splat(TRUE_PEAK_P1[j]), v))
+                second = std.simd.f64x4.add(second, std.simd.f64x4.mul(std.simd.f64x4.splat(TRUE_PEAK_P2[j]), v))
+                third = std.simd.f64x4.add(third, std.simd.f64x4.mul(std.simd.f64x4.splat(TRUE_PEAK_P3[j]), v))
             }
-            let zero = std.simd.f64x4.splat(0.0)
-            let high = std.simd.f64x4.max(first, std.simd.f64x4.max(second, third))
-            let low = std.simd.f64x4.min(first, std.simd.f64x4.min(second, third))
-            let tops = std.simd.f64x4.to_array(std.simd.f64x4.max(high, zero - low))
-            for k in 0..4u64 { if tops[k] > peak { peak = tops[k] } }
+            let high = std.simd.f64x4.max(std.simd.f64x4.abs(first), std.simd.f64x4.max(std.simd.f64x4.abs(second), std.simd.f64x4.abs(third)))
+            let top = std.simd.f64x4.reduce_max(high)
+            if top > peak { peak = top }
             c += 4
         }
         while c < stop {
-            for p in 1..4u64 {
-                let y = 0.0
-                for j in 0..32u64 { y += phases[p * 32u64 + j] * work[c + j] }
-                let a = abs_f64(y)
-                if a > peak { peak = a }
+            let y1 = 0.0
+            let y2 = 0.0
+            let y3 = 0.0
+            for j in 0..32u64 {
+                let w = work[c + j]
+                y1 += TRUE_PEAK_P1[j] * w
+                y2 += TRUE_PEAK_P2[j] * w
+                y3 += TRUE_PEAK_P3[j] * w
             }
+            let a = std.f64.max(abs_f64(y1), std.f64.max(abs_f64(y2), abs_f64(y3)))
+            if a > peak { peak = a }
             c += 1
         }
         start = stop
@@ -638,7 +727,7 @@ priv fn meter_run(mut m: TruePeakMeter, x: [f32], real: bool) {
     let stop = if after > TRUE_PEAK_AHEAD { after - TRUE_PEAK_AHEAD } else { 0 }
     if stop > m.next_center {
         let base = m.next_center + h - TRUE_PEAK_BEHIND - m.count
-        m.peak = scan_peak(m.work.view_of(), m.phases.view_of(), m.bound, base, base + (stop - m.next_center), m.peak)
+        m.peak = scan_peak(m.work.view_of(), base, base + (stop - m.next_center), m.peak)
         m.next_center = stop
     }
     if real {
@@ -674,14 +763,32 @@ pub fn true_peak_stream_chunks(left: [f32], right: [f32], chunk: u64) -> f64 {
 pub fn clip_count(left: [f32], right: [f32]) -> u64 {
     let n = sample_length(left, right)
     let count: u64 = 0
-    for i in 0..n {
-        let a = abs_f64(left[i].to_f64())
-        if a > 1.0 { count += 1 }
+    let i: u64 = 0
+    while i + 8u64 <= n {
+        let a = std.simd.f32x8.abs(std.simd.f32x8.load_slice(left, i))
+        if std.simd.f32x8.reduce_max(a) > 1.0f32 {
+            let lanes = std.simd.f32x8.to_array(a)
+            for k in 0..8u64 { if lanes[k] > 1.0f32 { count += 1u64 } }
+        }
+        i += 8u64
+    }
+    while i < n {
+        if abs_f64(left[i].to_f64()) > 1.0 { count += 1u64 }
+        i += 1u64
     }
     if right.len() != 0 {
-        for i in 0..n {
-            let a = abs_f64(right[i].to_f64())
-            if a > 1.0 { count += 1 }
+        let j: u64 = 0
+        while j + 8u64 <= n {
+            let a = std.simd.f32x8.abs(std.simd.f32x8.load_slice(right, j))
+            if std.simd.f32x8.reduce_max(a) > 1.0f32 {
+                let lanes = std.simd.f32x8.to_array(a)
+                for k in 0..8u64 { if lanes[k] > 1.0f32 { count += 1u64 } }
+            }
+            j += 8u64
+        }
+        while j < n {
+            if abs_f64(right[j].to_f64()) > 1.0 { count += 1u64 }
+            j += 1u64
         }
     }
     count

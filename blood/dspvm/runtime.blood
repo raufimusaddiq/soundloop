@@ -68,6 +68,8 @@ pub struct Instance {
     voices: Vec<VoiceState>,
     columns: Columns,
     reference: bool,
+    ref_stack: Vec<f64>,
+    ref_slots: Vec<f64>,
 }
 
 priv fn rt_err(message: str) -> Error {
@@ -136,9 +138,7 @@ priv fn reset_voice(mut v: VoiceState, program: Program, seed: u64) {
         if i < v.delay_bufs.len() {
             let max = program.delays[i].max_samples
             if v.delay_bufs[i].len() != max {
-                let b: Vec<f64> = []
-                for j in 0..max { b.push(0.0) }
-                v.delay_bufs[i] = b
+                v.delay_bufs[i] = Vec.filled<f64>(max, 0.0)
             } else {
                 for j in 0..max { v.delay_bufs[i][j] = 0.0 }
             }
@@ -376,6 +376,110 @@ pub fn Program.instantiate_with_tables(p: Program, params: std.json.Value, table
     } catch { e => .Err(e) }
 }
 
+priv fn find_typed_table_bind(tables: Vec<TableBind>, name: str) -> Option<u64> {
+    for i in 0..tables.len() {
+        if tables[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn resolve_tables_typed(p: Program, bindings: Vec<TableBind>) -> Program fails { Error } {
+    for i in 0..bindings.len() {
+        if !find_table_spec(p.tables, bindings[i].name) {
+            fail inv_err("unknown table \"${bindings[i].name}\" (declared: ${table_names_text(p.tables)})")
+        }
+    }
+    let new_tables: Vec<TableSpec> = Vec.with_capacity<TableSpec>(p.tables.len())
+    for ti in 0..p.tables.len() {
+        let t = p.tables[ti].clone()
+        let data: Vec<f64> = t.data.clone()
+        let frames: u64 = t.frames
+        let kind = t.kind
+        let ref_text = t.ref_text.clone()
+        let frames_locked: bool = kind == TableKind.Builtin
+        let bound = find_typed_table_bind(bindings, t.name)
+        match bound {
+            .Some(bi) => {
+                let b = bindings[bi]
+                let has_source = false
+                if b.has_data {
+                    data = b.data.clone()
+                    frames_locked = false
+                    has_source = true
+                } else {
+                    match b.ref_text {
+                        .Some(rt) => match parse_table_ref_text(rt) {
+                            .Some(r) => {
+                                if r.kind == TableKind.Builtin {
+                                    data = build_builtin_data(r.builtin_name)
+                                    frames = builtin_table_frames(r.builtin_name)
+                                    kind = TableKind.Builtin
+                                    ref_text = r.ref_text.clone()
+                                    frames_locked = true
+                                    has_source = true
+                                } else {
+                                    fail inv_err("table \"${t.name}\" needs asset ${r.ref_text[6..].clone()}; the host resolves project assets (library.tableInputs) or pass data")
+                                }
+                            },
+                            .None => fail inv_err("table \"${t.name}\" ref is not a table reference"),
+                        },
+                        .None => {},
+                    }
+                }
+                if !has_source {
+                    if kind == TableKind.Asset {
+                        fail inv_err("table \"${t.name}\" needs asset ${ref_text[6..].clone()}; the host resolves project assets (library.tableInputs) or pass data")
+                    }
+                    if kind == TableKind.Slot {
+                        fail inv_err("table \"${t.name}\" is not bound; pass device tables: { ${t.name}: \"<sha256>\" | \"builtin:<name>\" | [samples] }")
+                    }
+                }
+                match b.frames {
+                    .Some(fv) => {
+                        if fv < 1u64 || fv > MAX_TABLE_FRAMES {
+                            fail inv_err("table \"${t.name}\" frames must be an integer in 1..${MAX_TABLE_FRAMES}")
+                        }
+                        if frames_locked && fv != frames {
+                            fail inv_err("table \"${t.name}\" ${ref_text} has ${frames} frames, not ${fv}")
+                        }
+                        frames = fv
+                    },
+                    .None => {},
+                }
+            },
+            .None => {
+                if kind == TableKind.Asset {
+                    fail inv_err("table \"${t.name}\" needs asset ${ref_text[6..].clone()}; the host resolves project assets (library.tableInputs) or pass data")
+                }
+                if kind == TableKind.Slot {
+                    fail inv_err("table \"${t.name}\" is not bound; pass device tables: { ${t.name}: \"<sha256>\" | \"builtin:<name>\" | [samples] }")
+                }
+            },
+        }
+        if kind == TableKind.Inline || bound.is_some() {
+            check_table_shape(t.name, data.len(), frames)?
+            for i in 0..data.len() {
+                if !std.f64.is_finite(data[i]) {
+                    fail inv_err("table \"${t.name}\" sample ${i} is not finite")
+                }
+            }
+        }
+        new_tables.push(TableSpec { name: t.name.clone(), frames: frames, length: data.len(), data: data, kind: kind, ref_text: ref_text })
+    }
+    let out = p.clone()
+    out.tables = new_tables
+    let mem = compute_memory_bytes(out.mode == .Instrument, out.polyphony, out.params.len(), out.state.len(), out.delays, out.tables)?
+    out.memory_bytes = mem
+    out
+}
+
+pub fn Program.instantiate_typed(p: Program, params: std.json.Value, tables: Vec<TableBind>) -> Result<Instance, Error> {
+    try {
+        let resolved = resolve_tables_typed(p, tables)?
+        .Ok(instantiate_inner(resolved, params)?)
+    } catch { e => .Err(e) }
+}
+
 priv fn instantiate_inner(p: Program, params: std.json.Value) -> Instance fails { Error } {
     let values: Vec<f64> = []
     for i in 0..p.params.len() { values.push(p.params[i].default_value) }
@@ -421,6 +525,8 @@ priv fn instantiate_inner(p: Program, params: std.json.Value) -> Instance fails 
         voices: voices,
         columns: columns_for(p.plan),
         reference: false,
+        ref_stack: [],
+        ref_slots: [],
     }
 }
 
@@ -533,7 +639,7 @@ priv fn check_chunk_work(program: Program, frames: u64, note_count: u64) fails {
     }
 }
 
-priv fn check_work(program: Program, frames: u64, events: Vec<Event>) fails { Error } {
+priv fn check_work(program: Program, frames: u64, events: [Event]) fails { Error } {
     let chunk_start: u64 = 0
     while chunk_start < frames {
         let chunk_len = std.num.min<u64>(MAX_BLOCK, frames - chunk_start)
@@ -548,6 +654,59 @@ priv fn check_work(program: Program, frames: u64, events: Vec<Event>) fails { Er
         check_chunk_work(program, chunk_len, note_count)?
         chunk_start += MAX_BLOCK
     }
+}
+
+priv fn validate_event_values(ev: Event) fails { Error } {
+    if ev.kind != EVENT_NOTE && ev.kind != EVENT_CC && ev.kind != EVENT_PITCH_BEND && ev.kind != EVENT_NOTE_EXPRESSION {
+        fail inv_err("unknown event kind ${ev.kind}")
+    }
+    if !std.f64.is_finite(ev.a) || !std.f64.is_finite(ev.b) || !std.f64.is_finite(ev.c)
+        || !std.f64.is_finite(ev.bend_ramp.from) || !std.f64.is_finite(ev.bend_ramp.to)
+        || !std.f64.is_finite(ev.expression_ramp.from) || !std.f64.is_finite(ev.expression_ramp.to) {
+        fail inv_err("event values must be finite numbers")
+    }
+}
+
+priv fn prepare_auto_events(program: Program, frames: u64, automation: [ParamEvent], mut out: Vec<AutoEvent>) fails { Error } {
+    out.clear()
+    for i in 0..automation.len() {
+        let ev = automation[i]
+        let idx: u64 = match find_param_index(program, ev.parameter) {
+            .Some(k) => k,
+            .None => fail inv_err("unknown param ${ev.parameter}"),
+        }
+        if !std.f64.is_finite(ev.value) {
+            fail inv_err("${ev.parameter} must be a finite number")
+        }
+        if !std.f64.is_finite(ev.offset) {
+            fail inv_err("${ev.parameter} offset must be a finite number")
+        }
+        let off = std.f64.floor(ev.offset)
+        if off < 0.0 { off = 0.0 }
+        if off < frames.to_f64() {
+            let val = clamp_param(program.params[idx], ev.value)
+            out.push(AutoEvent { offset: off.to_u64(), index: idx, value: val })
+        }
+    }
+    let ai: u64 = 1
+    while ai < out.len() {
+        let cur = out[ai]
+        let j = ai
+        while j > 0 && out[j - 1].offset > cur.offset {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = cur
+        ai += 1
+    }
+}
+
+priv fn ensure_ref_scratch(mut inst: Instance) {
+    let frame_count = inst.program.functions.len()
+    let need_stack = frame_count * MAX_STACK + 1
+    let need_slots = frame_count * MAX_LOCALS
+    if inst.ref_stack.len() < need_stack { inst.ref_stack = Vec.filled<f64>(need_stack, 0.0) }
+    if inst.ref_slots.len() < need_slots { inst.ref_slots = Vec.filled<f64>(need_slots, 0.0) }
 }
 
 priv fn process_block(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_left: Vec<f64>, side_right: Vec<f64>, events: Vec<Event>, automation: Vec<ParamEvent>) -> Audio fails { Error } {
@@ -565,65 +724,27 @@ priv fn process_block(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_
         fail inv_err("sidechain right buffer must match the audio block length")
     }
     let auto_events: Vec<AutoEvent> = []
-    for i in 0..automation.len() {
-        let ev = automation[i]
-        let idx: u64 = match find_param_index(inst.program, ev.parameter) {
-            .Some(k) => k,
-            .None => fail inv_err("unknown param ${ev.parameter}"),
-        }
-        if !std.f64.is_finite(ev.value) {
-            fail inv_err("${ev.parameter} must be a finite number")
-        }
-        if !std.f64.is_finite(ev.offset) {
-            fail inv_err("${ev.parameter} offset must be a finite number")
-        }
-        let off = std.f64.floor(ev.offset)
-        if off < 0.0 { off = 0.0 }
-        if off < frames.to_f64() {
-            let val = clamp_param(inst.program.params[idx], ev.value)
-            auto_events.push(AutoEvent { offset: off.to_u64(), index: idx, value: val })
-        }
-    }
-    let ai: u64 = 1
-    while ai < auto_events.len() {
-        let cur = auto_events[ai]
-        let j = ai
-        while j > 0 && auto_events[j - 1].offset > cur.offset {
-            auto_events[j] = auto_events[j - 1]
-            j -= 1
-        }
-        auto_events[j] = cur
-        ai += 1
-    }
+    prepare_auto_events(inst.program, frames, automation.view_of(), mut auto_events)?
     if events.len() > MAX_EVENTS {
         fail lim_err("event count exceeds ${MAX_EVENTS}")
     }
     for i in 0..events.len() {
-        if events[i].kind != EVENT_NOTE && events[i].kind != EVENT_CC && events[i].kind != EVENT_PITCH_BEND && events[i].kind != EVENT_NOTE_EXPRESSION {
-            fail inv_err("unknown event kind ${events[i].kind}")
-        }
-        if !std.f64.is_finite(events[i].a) || !std.f64.is_finite(events[i].b) {
-            fail inv_err("event values must be finite numbers")
-        }
+        validate_event_values(events[i])?
         if events[i].offset >= frames {
             fail inv_err("event offset out of range")
         }
     }
-    check_work(inst.program, frames, events)?
+    check_work(inst.program, frames, events.view_of())?
     if inst.program.plan.ready && !inst.reference {
         return column_block(mut inst, left, right, side_left, side_right, events, auto_events)?
     }
-    let program = inst.program.clone()
-    let params = inst.params.clone()
     let sr = inst.sample_rate
     let bpm = inst.bpm
     let out_l: Vec<f64> = Vec.with_capacity<f64>(frames)
     let out_r: Vec<f64> = Vec.with_capacity<f64>(frames)
     let budget = Budget { steps: 0, limit: MAX_SAMPLE_OPS * frames }
-    let frame_count = program.functions.len()
-    let stack: Vec<f64> = Vec.filled<f64>(frame_count * MAX_STACK + 1, 0.0)
-    let slots: Vec<f64> = Vec.filled<f64>(frame_count * MAX_LOCALS, 0.0)
-    if program.mode == .Effect {
+    ensure_ref_scratch(mut inst)
+    if inst.program.mode == .Effect {
         if events.len() > 0 {
             fail inv_err("events are not used by effect programs")
         }
@@ -632,14 +753,13 @@ priv fn process_block(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_
             while auto_i < auto_events.len() && auto_events[auto_i].offset <= i {
                 let idx = auto_events[auto_i].index
                 let val = auto_events[auto_i].value
-                params[idx] = val
                 inst.params[idx] = val
                 auto_i += 1
             }
             let controls = inst.controls
             let sc_l: f64 = if side_left.len() == frames { side_left[i] } else { 0.0 }
             let sc_r: f64 = if side_right.len() == frames { side_right[i] } else { 0.0 }
-            let res = eval_function(program, program.entry, 0, params, mut inst.main, sr, bpm, left[i], right[i], sc_l, sc_r, controls, mut budget, mut stack, mut slots, 0)?
+            let res = eval_function(inst.program, inst.program.entry, 0, inst.params, mut inst.main, sr, bpm, left[i], right[i], sc_l, sc_r, controls, mut budget, mut inst.ref_stack, mut inst.ref_slots, 0)?
             if res.is_pair {
                 out_l.push(res.left)
                 out_r.push(res.right)
@@ -654,7 +774,6 @@ priv fn process_block(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_
             while auto_i < auto_events.len() && auto_events[auto_i].offset <= i {
                 let idx = auto_events[auto_i].index
                 let val = auto_events[auto_i].value
-                params[idx] = val
                 inst.params[idx] = val
                 auto_i += 1
             }
@@ -685,7 +804,7 @@ priv fn process_block(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_
                         inst.voices[vi].bend_cents = bend_cents
                         inst.voices[vi].freq = inst.voices[vi].unbent_hz * hz
                         inst.voices[vi].gain = gain
-                        let res = eval_function(program, program.entry, 0, params, mut inst.voices[vi], sr, bpm, 0.0, 0.0, 0.0, 0.0, controls, mut budget, mut stack, mut slots, 0)?
+                        let res = eval_function(inst.program, inst.program.entry, 0, inst.params, mut inst.voices[vi], sr, bpm, 0.0, 0.0, 0.0, 0.0, controls, mut budget, mut inst.ref_stack, mut inst.ref_slots, 0)?
                         if res.is_pair {
                             sum_l += res.left * gain
                             sum_r += res.right * gain
@@ -702,6 +821,123 @@ priv fn process_block(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_
         }
     }
     Audio { left: out_l, right: out_r }
+}
+
+pub fn Instance.process_f32_into(mut inst: Instance, mut left: [f32], mut right: [f32], side_left: [f32], side_right: [f32], events: [Event], automation: [ParamEvent]) -> Result<(), Error> {
+    try {
+        process_block_f32_into(mut inst, mut left, mut right, side_left, side_right, events, automation)?
+        .Ok(())
+    } catch { e => .Err(e) }
+}
+
+priv fn process_block_f32_into(mut inst: Instance, mut left: [f32], mut right: [f32], side_left: [f32], side_right: [f32], events: [Event], automation: [ParamEvent]) fails { Error } {
+    if left.len() != right.len() {
+        fail inv_err("left and right buffers must have the same length")
+    }
+    let frames = left.len()
+    if frames == 0 { return }
+    if side_left.len() != 0 && side_left.len() != frames {
+        fail inv_err("sidechain left buffer must match the audio block length")
+    }
+    if side_right.len() != 0 && side_right.len() != frames {
+        fail inv_err("sidechain right buffer must match the audio block length")
+    }
+    prepare_auto_events(inst.program, frames, automation, mut inst.columns.auto_buf)?
+    if events.len() > MAX_EVENTS {
+        fail lim_err("event count exceeds ${MAX_EVENTS}")
+    }
+    for i in 0..events.len() {
+        validate_event_values(events[i])?
+        if events[i].offset >= frames {
+            fail inv_err("event offset out of range")
+        }
+    }
+    check_work(inst.program, frames, events)?
+    if inst.program.plan.ready && !inst.reference {
+        column_block_f32_into(mut inst, mut left, mut right, side_left, side_right, events)?
+        return
+    }
+    let sr = inst.sample_rate
+    let bpm = inst.bpm
+    let budget = Budget { steps: 0, limit: MAX_SAMPLE_OPS * frames }
+    ensure_ref_scratch(mut inst)
+    if inst.program.mode == .Effect {
+        if events.len() > 0 {
+            fail inv_err("events are not used by effect programs")
+        }
+        let auto_i: u64 = 0
+        for i in 0..frames {
+            while auto_i < inst.columns.auto_buf.len() && inst.columns.auto_buf[auto_i].offset <= i {
+                let idx = inst.columns.auto_buf[auto_i].index
+                let val = inst.columns.auto_buf[auto_i].value
+                inst.params[idx] = val
+                auto_i += 1
+            }
+            let controls = inst.controls
+            let sc_l: f64 = if side_left.len() == frames { side_left[i].to_f64() } else { 0.0 }
+            let sc_r: f64 = if side_right.len() == frames { side_right[i].to_f64() } else { 0.0 }
+            let res = eval_function(inst.program, inst.program.entry, 0, inst.params, mut inst.main, sr, bpm, left[i].to_f64(), right[i].to_f64(), sc_l, sc_r, controls, mut budget, mut inst.ref_stack, mut inst.ref_slots, 0)?
+            if res.is_pair {
+                left[i] = res.left.to_f32()
+                right[i] = res.right.to_f32()
+            } else {
+                let y = res.value.to_f32()
+                left[i] = y
+                right[i] = y
+            }
+        }
+    } else {
+        let auto_i: u64 = 0
+        for i in 0..frames {
+            while auto_i < inst.columns.auto_buf.len() && inst.columns.auto_buf[auto_i].offset <= i {
+                let idx = inst.columns.auto_buf[auto_i].index
+                let val = inst.columns.auto_buf[auto_i].value
+                inst.params[idx] = val
+                auto_i += 1
+            }
+            for ei in 0..events.len() {
+                if events[ei].offset == i {
+                    apply_event(mut inst, events[ei], i)?
+                }
+            }
+            let controls = inst.controls
+            let inv_sr = 1.0 / sr
+            let sum_l: f64 = 0.0
+            let sum_r: f64 = 0.0
+            for vi in 0..inst.voices.len() {
+                if inst.voices[vi].active {
+                    let age = inst.voices[vi].age
+                    let dur = inst.voices[vi].duration
+                    let rel = inst.voices[vi].release
+                    if age >= dur + rel {
+                        inst.voices[vi].active = false
+                    } else {
+                        if controls.sustain >= 0.5 && age + inv_sr >= dur && age <= dur + inv_sr {
+                            inst.voices[vi].duration = age + 2.0 * inv_sr
+                        }
+                        let age_frames = age * sr
+                        let bend_cents = ramp_value(inst.voices[vi].bend_ramp, age_frames)
+                        let gain = ramp_value(inst.voices[vi].expr_ramp, age_frames)
+                        let hz = if bend_cents != 0.0 { std.f64.pow(2.0, bend_cents / 1200.0) } else { 1.0 }
+                        inst.voices[vi].bend_cents = bend_cents
+                        inst.voices[vi].freq = inst.voices[vi].unbent_hz * hz
+                        inst.voices[vi].gain = gain
+                        let res = eval_function(inst.program, inst.program.entry, 0, inst.params, mut inst.voices[vi], sr, bpm, 0.0, 0.0, 0.0, 0.0, controls, mut budget, mut inst.ref_stack, mut inst.ref_slots, 0)?
+                        if res.is_pair {
+                            sum_l += res.left * gain
+                            sum_r += res.right * gain
+                        } else {
+                            sum_l += res.value * gain
+                            sum_r += res.value * gain
+                        }
+                        inst.voices[vi].age += inv_sr
+                    }
+                }
+            }
+            left[i] = (left[i].to_f64() + sum_l).to_f32()
+            right[i] = (right[i].to_f64() + sum_r).to_f32()
+        }
+    }
 }
 
 priv fn apply_event(mut inst: Instance, ev: Event, frame: u64) fails { Error } {
@@ -931,14 +1167,16 @@ priv fn adsr_env(age: f64, dur: f64, a: f64, d: f64, sus: f64, r: f64) -> f64 {
     val
 }
 
+priv const EXP_NEG_4: f64 = 0.01831563888873418
+
 priv fn rise_curve(x: f64) -> f64 {
     let e = std.f64.exp(-4.0 * x)
-    (1.0 - e) / (1.0 - std.f64.exp(-4.0))
+    (1.0 - e) / (1.0 - EXP_NEG_4)
 }
 
 priv fn fall_curve(x: f64) -> f64 {
     let e = std.f64.exp(-4.0 * x)
-    (e - std.f64.exp(-4.0)) / (1.0 - std.f64.exp(-4.0))
+    (e - EXP_NEG_4) / (1.0 - EXP_NEG_4)
 }
 
 @overflow(wrap)
@@ -982,10 +1220,12 @@ priv fn table_frame(tbl: TableSpec, frame: u64, phase: f64) -> f64 {
     let f = pos - fi
     let idx = fi.to_u64()
     let base = frame * len
-    let i0 = (idx + len - 1) % len
+    let pow2 = (len & (len - 1u64)) == 0u64
+    let mask = len - 1u64
+    let i0 = if pow2 { (idx + len - 1u64) & mask } else { (idx + len - 1u64) % len }
     let i1 = idx
-    let i2 = (idx + 1) % len
-    let i3 = (idx + 2) % len
+    let i2 = if pow2 { (idx + 1u64) & mask } else { (idx + 1u64) % len }
+    let i3 = if pow2 { (idx + 2u64) & mask } else { (idx + 2u64) % len }
     let y0 = tbl.data[base + i0]
     let y1 = tbl.data[base + i1]
     let y2 = tbl.data[base + i2]

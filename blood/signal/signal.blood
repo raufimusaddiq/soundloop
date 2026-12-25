@@ -6,7 +6,7 @@ pub struct Block {
 }
 
 pub fn silence(frames: u64) -> Block {
-    Block { left: [0.0f32 for _ in 0..frames], right: [0.0f32 for _ in 0..frames] }
+    Block { left: Vec.filled(frames, 0.0f32), right: Vec.filled(frames, 0.0f32) }
 }
 
 pub fn frames(block: Block) -> u64 {
@@ -75,12 +75,37 @@ pub struct ChannelFault {
 }
 
 pub fn first_fault(block: Block) -> Option<ChannelFault> {
-    for i in 0..frames(block) {
-        if !std.f32.is_finite(block.left[i]) {
-            return .Some(ChannelFault { frame: i, left: true })
+    let n = frames(block)
+    let left_v = block.left.view_of()
+    let right_v = block.right.view_of()
+    let i: u64 = 0
+    if n >= 8 {
+        let acc = std.simd.f32x8.splat(0.0f32)
+        while i + 8 <= n {
+            let vl = std.simd.f32x8.load_slice(left_v, i)
+            let vr = std.simd.f32x8.load_slice(right_v, i)
+            let fl = std.simd.f32x8.sub(vl, vl)
+            let fr = std.simd.f32x8.sub(vr, vr)
+            acc = std.simd.f32x8.add(acc, std.simd.f32x8.add(fl, fr))
+            i += 8
         }
-        if !std.f32.is_finite(block.right[i]) {
-            return .Some(ChannelFault { frame: i, left: false })
+        if !std.f32.is_finite(std.simd.f32x8.reduce_add(acc)) {
+            for j in 0..i {
+                if !std.f32.is_finite(left_v[j]) {
+                    return .Some(ChannelFault { frame: j, left: true })
+                }
+                if !std.f32.is_finite(right_v[j]) {
+                    return .Some(ChannelFault { frame: j, left: false })
+                }
+            }
+        }
+    }
+    for j in i..n {
+        if !std.f32.is_finite(left_v[j]) {
+            return .Some(ChannelFault { frame: j, left: true })
+        }
+        if !std.f32.is_finite(right_v[j]) {
+            return .Some(ChannelFault { frame: j, left: false })
         }
     }
     .None

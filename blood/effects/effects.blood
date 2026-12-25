@@ -1,5 +1,63 @@
 namespace effects
 
+priv const EQ_BIN_STRIDE: u64 = 516
+priv const EQ_NPARTS: u64 = 5
+priv const TUBE_OFFSET: f64 = 0.24491866240370913
+
+priv struct EqLinState {
+    p512: spectral.FftPlan
+    p1024: spectral.FftPlan
+    spec_l_re: Vec<f64>
+    spec_l_im: Vec<f64>
+    spec_r_re: Vec<f64>
+    spec_r_im: Vec<f64>
+    hist_l_re: Vec<f64>
+    hist_l_im: Vec<f64>
+    hist_r_re: Vec<f64>
+    hist_r_im: Vec<f64>
+    prev_l: Vec<f64>
+    prev_r: Vec<f64>
+    h_l: Vec<f64>
+    h_r: Vec<f64>
+    mag: Vec<f64>
+    tmp_re: Vec<f64>
+    tmp_im: Vec<f64>
+    acc_re: Vec<f64>
+    acc_im: Vec<f64>
+    x_in: Vec<f64>
+    y_out: Vec<f64>
+}
+
+@derive(Copy)
+priv struct MagBiq {
+    b0: f64
+    b1: f64
+    b2: f64
+    a1: f64
+    a2: f64
+    squared: bool
+}
+
+priv struct DynBand {
+    bi: u64
+    typ: u64
+    hz: f64
+    q: f64
+    gain: f64
+    thresh: f64
+    range: f64
+    atk: f64
+    rel: f64
+    use_sc: bool
+}
+
+@derive(Copy)
+priv struct FiltBand {
+    bi: u64
+    ch: u64
+    cascade: bool
+}
+
 pub struct Device {
     priv kind: u8
     priv rate: u64
@@ -9,6 +67,7 @@ pub struct Device {
     priv dr: Vec<f32>
     priv fir: Vec<f64>
     priv flags: u64
+    priv eq: Vec<EqLinState> = []
 }
 
 const FLUSH: f64 = 1e-25
@@ -372,7 +431,54 @@ priv fn process_range(mut d: Device, mut block: signal.Block, ctx: signal.Contex
         let mono = d.p[3] != 0.0
         let inv_l = d.p[4] != 0.0
         let inv_r = d.p[5] != 0.0
-        for i in from..to {
+        let sl = (if inv_l { -trim } else { trim }).to_f32()
+        let sr_g = (if inv_r { -trim } else { trim }).to_f32()
+        let peak_v = std.simd.f32x8.splat(d.st[0].to_f32())
+        let mut_i = from
+        if !mono && width == 1.0 {
+            let gl = std.simd.f32x8.splat(sl)
+            let gr = std.simd.f32x8.splat(sr_g)
+            while mut_i + 8u64 <= to {
+                let lx = std.simd.f32x8.mul(std.simd.f32x8.load_slice(block.left, mut_i), gl)
+                let ly = std.simd.f32x8.mul(std.simd.f32x8.load_slice(block.right, mut_i), gr)
+                std.simd.f32x8.store_slice(lx, mut block.left, mut_i)
+                std.simd.f32x8.store_slice(ly, mut block.right, mut_i)
+                peak_v = std.simd.f32x8.max(peak_v, std.simd.f32x8.max(std.simd.f32x8.abs(lx), std.simd.f32x8.abs(ly)))
+                mut_i += 8u64
+            }
+        } else if mono {
+            let gl = std.simd.f32x8.splat((0.5 * (if inv_l { -trim } else { trim })).to_f32())
+            let gr = std.simd.f32x8.splat((0.5 * (if inv_r { -trim } else { trim })).to_f32())
+            while mut_i + 8u64 <= to {
+                let sum = std.simd.f32x8.add(std.simd.f32x8.load_slice(block.left, mut_i), std.simd.f32x8.load_slice(block.right, mut_i))
+                let lx = std.simd.f32x8.mul(sum, gl)
+                let ly = std.simd.f32x8.mul(sum, gr)
+                std.simd.f32x8.store_slice(lx, mut block.left, mut_i)
+                std.simd.f32x8.store_slice(ly, mut block.right, mut_i)
+                peak_v = std.simd.f32x8.max(peak_v, std.simd.f32x8.max(std.simd.f32x8.abs(lx), std.simd.f32x8.abs(ly)))
+                mut_i += 8u64
+            }
+        } else {
+            let a_f = (0.5 * (1.0 + width)).to_f32()
+            let b_f = (0.5 * (1.0 - width)).to_f32()
+            let av = std.simd.f32x8.splat(a_f)
+            let bv = std.simd.f32x8.splat(b_f)
+            let gl = std.simd.f32x8.splat(sl)
+            let gr = std.simd.f32x8.splat(sr_g)
+            while mut_i + 8u64 <= to {
+                let x = std.simd.f32x8.load_slice(block.left, mut_i)
+                let y = std.simd.f32x8.load_slice(block.right, mut_i)
+                let lx = std.simd.f32x8.mul(std.simd.f32x8.add(std.simd.f32x8.mul(x, av), std.simd.f32x8.mul(y, bv)), gl)
+                let ly = std.simd.f32x8.mul(std.simd.f32x8.add(std.simd.f32x8.mul(x, bv), std.simd.f32x8.mul(y, av)), gr)
+                std.simd.f32x8.store_slice(lx, mut block.left, mut_i)
+                std.simd.f32x8.store_slice(ly, mut block.right, mut_i)
+                peak_v = std.simd.f32x8.max(peak_v, std.simd.f32x8.max(std.simd.f32x8.abs(lx), std.simd.f32x8.abs(ly)))
+                mut_i += 8u64
+            }
+        }
+        let max_p = std.simd.f32x8.reduce_max(peak_v).to_f64()
+        if max_p > d.st[0] { d.st[0] = max_p }
+        for i in mut_i..to {
             let x = block.left[i].to_f64()
             let y = block.right[i].to_f64()
             let ox = if mono {
@@ -404,54 +510,74 @@ priv fn process_range(mut d: Device, mut block: signal.Block, ctx: signal.Contex
     }
     if d.kind == 3 {
         let sr = d.rate.to_f64()
+        let nyq = sr * 0.49
         let frames = smooth_frames(d.rate)
-        sm_set_target(mut d.st, 0, std.f64.log2(clampf(d.p[1], 20.0, sr * 0.49)), frames)
+        sm_set_target(mut d.st, 0, std.f64.log2(clampf(d.p[1], 20.0, nyq)), frames)
         sm_set_target(mut d.st, 4, std.f64.log2(clampf(d.p[2], 0.05, 10.0)), frames)
         sm_set_target(mut d.st, 8, clampf(d.p[3], 0.0, 24.0), frames)
         sm_set_target(mut d.st, 12, clampf(d.p[4], 0.0, 1.0), frames)
         let mode = d.p[0].to_u64()
         let lp24 = mode == 4
         let stage_type: u8 = if lp24 { BIQ_LP } else { mode.to_u8() }
-        let ratep = clampf(d.p[5], 0.05, 40.0)
+        let lp_flag = if lp24 { 1.0 } else { 0.0 }
+        let stage_f = stage_type.to_f64()
+        let lfo_inc = clampf(d.p[5], 0.05, 40.0) / sr
         let depth = clampf(d.p[6], 0.0, 1.0)
+        let two_pi = 2.0 * std.f64.PI
         let mut_lfo = d.st[52]
+        let cut_base = std.f64.exp2(d.st[0])
+        let q_val = std.f64.exp2(d.st[4])
+        let drv_val = d.st[8]
+        let mix_val = d.st[12]
+        let drv_lin = if drv_val > 0.0 { dbv(drv_val) } else { 1.0 }
+        let drv_norm = if drv_val > 0.0 { std.f64.tanh(std.f64.min(drv_lin, 4.0)) } else { 1.0 }
         for i in from..to {
             let dry_l = block.left[i].to_f64()
             let dry_r = block.right[i].to_f64()
-            let cutoff = std.f64.pow(2.0, sm_next(mut d.st, 0))
-            let q = std.f64.pow(2.0, sm_next(mut d.st, 4))
-            let drive_db = sm_next(mut d.st, 8)
-            let mix = sm_next(mut d.st, 12)
+            if d.st[3] > 0.0 { cut_base = std.f64.exp2(sm_next(mut d.st, 0)) }
+            if d.st[7] > 0.0 { q_val = std.f64.exp2(sm_next(mut d.st, 4)) }
+            if d.st[11] > 0.0 {
+                drv_val = sm_next(mut d.st, 8)
+                if drv_val > 0.0 {
+                    drv_lin = dbv(drv_val)
+                    drv_norm = std.f64.tanh(std.f64.min(drv_lin, 4.0))
+                }
+            }
+            if d.st[15] > 0.0 { mix_val = sm_next(mut d.st, 12) }
             let mut_xl = dry_l
             let mut_xr = dry_r
-            if drive_db > 0.0 {
-                let drive = dbv(drive_db)
-                let norm = std.f64.tanh(std.f64.min(drive, 4.0))
-                mut_xl = drive_sat(mut_xl, drive, norm, drive_db)
-                mut_xr = drive_sat(mut_xr, drive, norm, drive_db)
+            if drv_val > 0.0 {
+                mut_xl = drive_sat(mut_xl, drv_lin, drv_norm, drv_val)
+                mut_xr = drive_sat(mut_xr, drv_lin, drv_norm, drv_val)
             }
-            let lfo = if depth > 0.0 { std.f64.sin(2.0 * std.f64.PI * mut_lfo) } else { 0.0 }
-            let cut = clampf(cutoff * std.f64.pow(2.0, depth * lfo), 20.0, sr * 0.49)
-            let lp_flag = if lp24 { 1.0 } else { 0.0 }
-            let stage_f = stage_type.to_f64()
-            if cut != d.st[53] || q != d.st[54] || stage_f != d.st[55] || lp_flag != d.st[56] {
+            let cut = if depth > 0.0 {
+                let lfo = std.f64.sin(two_pi * mut_lfo)
+                clampf(cut_base * std.f64.exp2(depth * lfo), 20.0, nyq)
+            } else {
+                clampf(cut_base, 20.0, nyq)
+            }
+            if cut != d.st[53] || q_val != d.st[54] || stage_f != d.st[55] || lp_flag != d.st[56] {
                 d.st[53] = cut
-                d.st[54] = q
+                d.st[54] = q_val
                 d.st[55] = stage_f
                 d.st[56] = lp_flag
-                biq_design(stage_type, cut, q, 0.0, sr, mut d.st, 16)
+                biq_design(stage_type, cut, q_val, 0.0, sr, mut d.st, 16)
                 d.st[34] = d.st[16]
                 d.st[35] = d.st[17]
                 d.st[36] = d.st[18]
                 d.st[37] = d.st[19]
                 d.st[38] = d.st[20]
                 if lp24 {
-                    biq_design(BIQ_LP, cut, q, 0.0, sr, mut d.st, 25)
-                    d.st[43] = d.st[25]
-                    d.st[44] = d.st[26]
-                    d.st[45] = d.st[27]
-                    d.st[46] = d.st[28]
-                    d.st[47] = d.st[29]
+                    d.st[25] = d.st[16]
+                    d.st[26] = d.st[17]
+                    d.st[27] = d.st[18]
+                    d.st[28] = d.st[19]
+                    d.st[29] = d.st[20]
+                    d.st[43] = d.st[16]
+                    d.st[44] = d.st[17]
+                    d.st[45] = d.st[18]
+                    d.st[46] = d.st[19]
+                    d.st[47] = d.st[20]
                 }
             }
             let mut_wl = biq_run(mut d.st, 16, mut_xl)
@@ -460,9 +586,9 @@ priv fn process_range(mut d: Device, mut block: signal.Block, ctx: signal.Contex
                 mut_wl = biq_run(mut d.st, 25, mut_wl)
                 mut_wr = biq_run(mut d.st, 43, mut_wr)
             }
-            block.left[i] = (dry_l * (1.0 - mix) + mut_wl * mix).to_f32()
-            block.right[i] = (dry_r * (1.0 - mix) + mut_wr * mix).to_f32()
-            mut_lfo += ratep / sr
+            block.left[i] = (dry_l * (1.0 - mix_val) + mut_wl * mix_val).to_f32()
+            block.right[i] = (dry_r * (1.0 - mix_val) + mut_wr * mix_val).to_f32()
+            mut_lfo += lfo_inc
             if mut_lfo >= 1.0 { mut_lfo -= std.f64.floor(mut_lfo) }
         }
         d.st[52] = mut_lfo
@@ -656,7 +782,7 @@ priv fn i0_series(v: f64) -> f64 {
 priv fn sat_curve(code: u64, x: f64) -> f64 {
     if code == 1u64 || code == 5u64 { clampf(x, -1.0, 1.0) }
     else if code == 2u64 { (2.0 / std.f64.PI) * std.f64.atan((std.f64.PI / 2.0) * x) }
-    else if code == 3u64 { std.f64.tanh(x + 0.25) - std.f64.tanh(0.25) }
+    else if code == 3u64 { std.f64.tanh(x + 0.25) - TUBE_OFFSET }
     else if code == 4u64 {
         let c = clampf(x, -1.5, 1.5)
         c - (4.0 / 27.0) * c * c * c
@@ -672,27 +798,61 @@ priv fn hb_up(mut st: Vec<f64>, base: u64, x: f64) -> (f64, f64) {
     st[base] = w.to_f64()
     let hb = base + 1
     st[hb + w] = x
-    let half = 12u64
+    let wm = w + 52u64
     let mut_acc = 0.0
-    for j in 0..half {
-        mut_acc += st[SAT_COEF_BASE + j] * (st[hb + ((w + 64 - half - j) & 63)] + st[hb + ((w + 64 - half + j + 1) & 63)])
+    if w >= 23u64 && w <= 51u64 {
+        let p = hb + (w - 12u64)
+        let c0 = st[SAT_COEF_BASE] * (st[p] + st[p + 1u64])
+        let c1 = st[SAT_COEF_BASE + 1] * (st[p - 1u64] + st[p + 2u64])
+        let c2 = st[SAT_COEF_BASE + 2] * (st[p - 2u64] + st[p + 3u64])
+        let c3 = st[SAT_COEF_BASE + 3] * (st[p - 3u64] + st[p + 4u64])
+        let c4 = st[SAT_COEF_BASE + 4] * (st[p - 4u64] + st[p + 5u64])
+        let c5 = st[SAT_COEF_BASE + 5] * (st[p - 5u64] + st[p + 6u64])
+        let c6 = st[SAT_COEF_BASE + 6] * (st[p - 6u64] + st[p + 7u64])
+        let c7 = st[SAT_COEF_BASE + 7] * (st[p - 7u64] + st[p + 8u64])
+        let c8 = st[SAT_COEF_BASE + 8] * (st[p - 8u64] + st[p + 9u64])
+        let c9 = st[SAT_COEF_BASE + 9] * (st[p - 9u64] + st[p + 10u64])
+        let c10 = st[SAT_COEF_BASE + 10] * (st[p - 10u64] + st[p + 11u64])
+        let c11 = st[SAT_COEF_BASE + 11] * (st[p - 11u64] + st[p + 12u64])
+        mut_acc = c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11
+        return (st[p], 2.0 * mut_acc)
     }
-    (st[hb + ((w + 64 - half) & 63)], 2.0 * mut_acc)
+    for j in 0..12u64 {
+        mut_acc += st[SAT_COEF_BASE + j] * (st[hb + ((wm - j) & 63)] + st[hb + ((wm + j + 1) & 63)])
+    }
+    (st[hb + (wm & 63)], 2.0 * mut_acc)
 }
 
 priv fn hb_down(mut st: Vec<f64>, base: u64, a: f64, b: f64) -> f64 {
     let hb = base + 1
     let w1 = (st[base].to_u64() + 1) & 127
-    st[base] = w1.to_f64()
     st[hb + w1] = a
     let w = (w1 + 1) & 127
     st[base] = w.to_f64()
     st[hb + w] = b
     let mut_acc = 0.0
-    for j in 0..12u64 {
-        mut_acc += st[SAT_COEF_BASE + j] * (st[hb + ((w + 128 - 24 - 2 - 2 * j) & 127)] + st[hb + ((w + 128 - 24 + 2 * j) & 127)])
+    if w >= 48u64 && w <= 105u64 {
+        let p = hb + w - 24u64
+        let c0 = st[SAT_COEF_BASE] * (st[p - 2u64] + st[p])
+        let c1 = st[SAT_COEF_BASE + 1] * (st[p - 4u64] + st[p + 2u64])
+        let c2 = st[SAT_COEF_BASE + 2] * (st[p - 6u64] + st[p + 4u64])
+        let c3 = st[SAT_COEF_BASE + 3] * (st[p - 8u64] + st[p + 6u64])
+        let c4 = st[SAT_COEF_BASE + 4] * (st[p - 10u64] + st[p + 8u64])
+        let c5 = st[SAT_COEF_BASE + 5] * (st[p - 12u64] + st[p + 10u64])
+        let c6 = st[SAT_COEF_BASE + 6] * (st[p - 14u64] + st[p + 12u64])
+        let c7 = st[SAT_COEF_BASE + 7] * (st[p - 16u64] + st[p + 14u64])
+        let c8 = st[SAT_COEF_BASE + 8] * (st[p - 18u64] + st[p + 16u64])
+        let c9 = st[SAT_COEF_BASE + 9] * (st[p - 20u64] + st[p + 18u64])
+        let c10 = st[SAT_COEF_BASE + 10] * (st[p - 22u64] + st[p + 20u64])
+        let c11 = st[SAT_COEF_BASE + 11] * (st[p - 24u64] + st[p + 22u64])
+        mut_acc = c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11
+        return 0.5 * st[p - 1u64] + mut_acc
     }
-    0.5 * st[hb + ((w + 128 - 25) & 127)] + mut_acc
+    let wm = w + 104u64
+    for j in 0..12u64 {
+        mut_acc += st[SAT_COEF_BASE + j] * (st[hb + ((wm - 2u64 - 2u64 * j) & 127)] + st[hb + ((wm + 2u64 * j) & 127)])
+    }
+    0.5 * st[hb + ((w + 103u64) & 127)] + mut_acc
 }
 
 priv fn sat_open(params: std.json.Value, rate: u64) -> Device {
@@ -704,7 +864,7 @@ priv fn sat_open(params: std.json.Value, rate: u64) -> Device {
     let mix = clampf(resolve_num(params, "mix", 1.0, 0.0, 1.0), 0.0, 1.0)
     let os = resolve_oversample(params)
     let latency = oversample_latency(oversample_quant(os))
-    let p = Vec.with_capacity<f64>(5)
+    let p = Vec.with_capacity<f64>(6)
     p.push(mode.to_f64())
     p.push(drive_db)
     p.push(tone_hz)
@@ -1137,16 +1297,44 @@ priv fn eq_open(params: std.json.Value, rate: u64) -> Device {
     st[1318] = 0.0
     st[1319] = 0.0
     st[1320] = 0.0
-    let fir = if phase == 1u64 { zeros(59395) } else { zeros(0) }
     let dl = if phase == 1u64 { zeros32(1024) } else { zeros32(0) }
     let dr = if phase == 1u64 { zeros32(1024) } else { zeros32(0) }
-    let d = Device { kind: 2, rate: rate, p: p, st: st, dl: dl, dr: dr, fir: fir, flags: 0 }
+    let eq_state: Vec<EqLinState> = if phase == 1u64 {
+        let p512 = spectral.fft_plan_pow2(512u64)
+        let p1024 = spectral.fft_plan_pow2(1024u64)
+        let plane = EQ_NPARTS * EQ_BIN_STRIDE
+        [EqLinState {
+            p512,
+            p1024,
+            spec_l_re: zeros(plane),
+            spec_l_im: zeros(plane),
+            spec_r_re: zeros(plane),
+            spec_r_im: zeros(plane),
+            hist_l_re: zeros(plane),
+            hist_l_im: zeros(plane),
+            hist_r_re: zeros(plane),
+            hist_r_im: zeros(plane),
+            prev_l: zeros(512u64),
+            prev_r: zeros(512u64),
+            h_l: zeros(2049u64),
+            h_r: zeros(2049u64),
+            mag: zeros(8193u64),
+            tmp_re: zeros(512u64),
+            tmp_im: zeros(512u64),
+            acc_re: zeros(EQ_BIN_STRIDE),
+            acc_im: zeros(EQ_BIN_STRIDE),
+            x_in: zeros(1024u64),
+            y_out: zeros(1024u64),
+        }]
+    } else {
+        []
+    }
+    let d = Device { kind: 2, rate: rate, p: p, st: st, dl: dl, dr: dr, fir: [], flags: 0, eq: eq_state }
     let mut_dev = d
     eq_refresh(mut mut_dev, false)
     if phase == 1u64 {
         let lat = 1536u64
         mut_dev.flags = lat << 8
-        eq_init_twiddles(mut mut_dev)
         eq_build_kernels(mut mut_dev)
     } else {
         mut_dev.flags = 0
@@ -1155,40 +1343,47 @@ priv fn eq_open(params: std.json.Value, rate: u64) -> Device {
 }
 
 priv fn zeros32(n: u64) -> Vec<f32> {
-    let v = Vec.with_capacity<f32>(n)
-    for _ in 0..n { v.push(0.0) }
-    v
+    Vec.filled<f32>(n, 0.0)
 }
 
-priv fn eq_biq_mag(typ: u8, hz: f64, q: f64, gain_db: f64, sr: f64, w: f64) -> f64 {
+priv fn eq_biq_coeffs(typ: u8, hz: f64, q: f64, gain_db: f64, sr: f64, squared: bool) -> MagBiq {
     let wc = (2.0 * std.f64.PI * clampf(hz, 10.0, sr * 0.49)) / sr
     let c = std.f64.cos(wc)
     let al = std.f64.sin(wc) / (2.0 * std.f64.max(q, 0.05))
-    let b0v = 1.0
-    let b1v = 0.0
-    let b2v = 0.0
-    let a1v = 0.0
-    let a2v = 0.0
-    let mut_b0 = b0v
-    let mut_b1 = b1v
-    let mut_b2 = b2v
-    let mut_a1 = a1v
-    let mut_a2 = a2v
+    let mut_b0 = 1.0
+    let mut_b1 = 0.0
+    let mut_b2 = 0.0
+    let mut_a1 = 0.0
+    let mut_a2 = 0.0
     if typ == BIQ_HP {
-        mut_b0 = (1.0 + c) / 2.0
-        mut_b1 = -(1.0 + c)
+        let a0 = 1.0 + al
+        let b0 = (1.0 + c) / 2.0
+        mut_b0 = b0 / a0
+        mut_b1 = (-(1.0 + c)) / a0
         mut_b2 = mut_b0
+        mut_a1 = (-2.0 * c) / a0
+        mut_a2 = (1.0 - al) / a0
     } else if typ == BIQ_LP {
-        mut_b0 = (1.0 - c) / 2.0
-        mut_b1 = 1.0 - c
+        let a0 = 1.0 + al
+        let b0 = (1.0 - c) / 2.0
+        mut_b0 = b0 / a0
+        mut_b1 = (1.0 - c) / a0
         mut_b2 = mut_b0
+        mut_a1 = (-2.0 * c) / a0
+        mut_a2 = (1.0 - al) / a0
     } else if typ == BIQ_BP {
-        mut_b0 = al
-        mut_b2 = -al
+        let a0 = 1.0 + al
+        mut_b0 = al / a0
+        mut_b2 = -al / a0
+        mut_a1 = (-2.0 * c) / a0
+        mut_a2 = (1.0 - al) / a0
     } else if typ == BIQ_NOTCH {
-        mut_b0 = 1.0
-        mut_b1 = -2.0 * c
-        mut_b2 = 1.0
+        let a0 = 1.0 + al
+        mut_b0 = 1.0 / a0
+        mut_b1 = (-2.0 * c) / a0
+        mut_b2 = mut_b0
+        mut_a1 = mut_b1
+        mut_a2 = (1.0 - al) / a0
     } else if typ == BIQ_LOWSHELF || typ == BIQ_HIGHSHELF {
         let A = dbv(gain_db)
         let As = std.f64.sqrt(A)
@@ -1231,198 +1426,146 @@ priv fn eq_biq_mag(typ: u8, hz: f64, q: f64, gain_db: f64, sr: f64, w: f64) -> f
         mut_a1 = (-2.0 * c) / a0
         mut_a2 = (1.0 - al / A) / a0
     }
-    if typ == BIQ_HP || typ == BIQ_LP || typ == BIQ_BP || typ == BIQ_NOTCH {
-        let a0 = 1.0 + al
-        mut_b0 /= a0
-        mut_b1 /= a0
-        mut_b2 /= a0
-        mut_a1 = (-2.0 * c) / a0
-        mut_a2 = (1.0 - al) / a0
-    }
-    let cw = std.f64.cos(w)
-    let c2 = std.f64.cos(2.0 * w)
-    let s1 = std.f64.sin(w)
-    let s2 = std.f64.sin(2.0 * w)
-    let nr = mut_b0 + mut_b1 * cw + mut_b2 * c2
-    let ni = -(mut_b1 * s1 + mut_b2 * s2)
-    let dr = 1.0 + mut_a1 * cw + mut_a2 * c2
-    let di = -(mut_a1 * s1 + mut_a2 * s2)
-    let dn = dr * dr + di * di
-    if dn > 0.0 { std.f64.sqrt((nr * nr + ni * ni) / dn) } else { 0.0 }
+    MagBiq { b0: mut_b0, b1: mut_b1, b2: mut_b2, a1: mut_a1, a2: mut_a2, squared }
 }
 
-priv fn eq_fill_mag(mut d: Device, cls: u64) {
-    let sr = d.rate.to_f64()
-    let hp_hz = d.p[1]
-    let hp24 = d.p[2] != 0.0
-    let lp_hz = d.p[3]
-    let lp24 = d.p[4] != 0.0
-    let use_mid = d.p[10] != 0.0
-    let b_hz = if use_mid { d.p[8] } else { d.p[5] }
-    let b_q = if use_mid { d.p[9] } else { d.p[6] }
-    let b_g = if use_mid { d.p[10] } else { d.p[7] }
-    for b in 0..=8192u64 {
-        let f = (b.to_f64() / 8192.0) * (sr / 2.0)
-        let w = (2.0 * std.f64.PI * f) / sr
-        let mut_m = 1.0
-        if hp_hz > 20.0 || hp24 {
-            mut_m *= eq_biq_mag(BIQ_HP, hp_hz, 0.707, 0.0, sr, w)
-            if hp24 { mut_m *= eq_biq_mag(BIQ_HP, hp_hz, 0.707, 0.0, sr, w) }
+priv fn eq_fill_mag(p: [f64], sr: f64, cls: u64, mut mag: Vec<f64>) {
+    let hp_hz = p[1]
+    let hp24 = p[2] != 0.0
+    let lp_hz = p[3]
+    let lp24 = p[4] != 0.0
+    let use_mid = p[10] != 0.0
+    let b_hz = if use_mid { p[8] } else { p[5] }
+    let b_q = if use_mid { p[9] } else { p[6] }
+    let b_g = if use_mid { p[10] } else { p[7] }
+    let filters = Vec.with_capacity<MagBiq>(16u64)
+    if hp_hz > 20.0 || hp24 {
+        filters.push(eq_biq_coeffs(BIQ_HP, hp_hz, 0.707, 0.0, sr, hp24))
+    }
+    if b_g != 0.0 {
+        filters.push(eq_biq_coeffs(BIQ_BELL, b_hz, b_q, b_g, sr, false))
+    }
+    for i in 0..8u64 {
+        let base = eq_band_p(i)
+        let typ = p[base].to_u64()
+        if typ == 0u64 { continue }
+        let ch = p[base + 5].to_u64()
+        if cls == 1u64 && ch == 1u64 { continue }
+        if cls == 0u64 && ch == 2u64 { continue }
+        let hz = p[base + 1]
+        let g = p[base + 2]
+        let q = p[base + 3]
+        let s24 = p[base + 4] != 0.0
+        if typ == 7u64 {
+            filters.push(eq_biq_coeffs(BIQ_LOWSHELF, hz, q, -g / 2.0, sr, false))
+            filters.push(eq_biq_coeffs(BIQ_HIGHSHELF, hz, q, g / 2.0, sr, false))
+        } else {
+            let bt: u8 = if typ == 1u64 { BIQ_HP }
+                else if typ == 2u64 { BIQ_LP }
+                else if typ == 3u64 { BIQ_LOWSHELF }
+                else if typ == 4u64 { BIQ_HIGHSHELF }
+                else if typ == 5u64 { BIQ_BELL }
+                else { BIQ_NOTCH }
+            let sq = (typ == 1u64 || typ == 2u64) && s24
+            let qv = if sq { 0.707 } else { q }
+            let gv = if sq { 0.0 } else { g }
+            filters.push(eq_biq_coeffs(bt, hz, qv, gv, sr, sq))
         }
-        if b_g != 0.0 { mut_m *= eq_biq_mag(BIQ_BELL, b_hz, b_q, b_g, sr, w) }
-        for i in 0..8u64 {
-            let base = eq_band_p(i)
-            let typ = d.p[base].to_u64()
-            if typ == 0u64 { continue }
-            let ch = d.p[base + 5].to_u64()
-            if cls == 1u64 && ch == 1u64 { continue }
-            if cls == 0u64 && ch == 2u64 { continue }
-            let hz = d.p[base + 1]
-            let g = d.p[base + 2]
-            let q = d.p[base + 3]
-            let s24 = d.p[base + 4] != 0.0
-            if typ == 7u64 {
-                mut_m *= eq_biq_mag(BIQ_LOWSHELF, hz, q, -g / 2.0, sr, w)
-                mut_m *= eq_biq_mag(BIQ_HIGHSHELF, hz, q, g / 2.0, sr, w)
+    }
+    if lp_hz < 20000.0 || lp24 {
+        filters.push(eq_biq_coeffs(BIQ_LP, lp_hz, 0.707, 0.0, sr, lp24))
+    }
+    let nf = filters.len()
+    if nf == 0u64 {
+        for b in 0..=8192u64 { mag[b] = 1.0 }
+        return
+    }
+    let step = std.f64.PI / 8192.0
+    for b in 0..=8192u64 {
+        let w = b.to_f64() * step
+        let cw = std.f64.cos(w)
+        let s1 = std.f64.sin(w)
+        let c2 = 2.0 * cw * cw - 1.0
+        let s2 = 2.0 * s1 * cw
+        let mut_m2 = 1.0
+        for fi in 0..nf {
+            let fb = filters[fi]
+            let nr = fb.b0 + fb.b1 * cw + fb.b2 * c2
+            let ni = -(fb.b1 * s1 + fb.b2 * s2)
+            let dr = 1.0 + fb.a1 * cw + fb.a2 * c2
+            let di = -(fb.a1 * s1 + fb.a2 * s2)
+            let dn = dr * dr + di * di
+            if dn > 0.0 {
+                let r2 = (nr * nr + ni * ni) / dn
+                mut_m2 *= if fb.squared { r2 * r2 } else { r2 }
             } else {
-                let bt: u8 = if typ == 1u64 { BIQ_HP }
-                    else if typ == 2u64 { BIQ_LP }
-                    else if typ == 3u64 { BIQ_LOWSHELF }
-                    else if typ == 4u64 { BIQ_HIGHSHELF }
-                    else if typ == 5u64 { BIQ_BELL }
-                    else { BIQ_NOTCH }
-                if (typ == 1u64 || typ == 2u64) && s24 {
-                    mut_m *= eq_biq_mag(bt, hz, 0.707, 0.0, sr, w)
-                    mut_m *= eq_biq_mag(bt, hz, 0.707, 0.0, sr, w)
-                } else {
-                    mut_m *= eq_biq_mag(bt, hz, q, g, sr, w)
-                }
+                mut_m2 = 0.0
+                break
             }
         }
-        if lp_hz < 20000.0 || lp24 {
-            mut_m *= eq_biq_mag(BIQ_LP, lp_hz, 0.707, 0.0, sr, w)
-            if lp24 { mut_m *= eq_biq_mag(BIQ_LP, lp_hz, 0.707, 0.0, sr, w) }
-        }
-        d.fir[51202 + b] = mut_m
+        mag[b] = std.f64.sqrt(mut_m2)
     }
 }
 
-priv fn eq_build_kernel(mut d: Device, cls: u64, h_off: u64) {
-    eq_fill_mag(mut d, cls)
-    let sr = d.rate.to_f64()
+priv fn eq_build_kernel_from_mag(
+    mag: [f64],
+    mut h_out: Vec<f64>,
+    z_im: [f64],
+    mut y_out: Vec<f64>,
+    mut tmp_re: Vec<f64>,
+    mut tmp_im: Vec<f64>,
+    p8192: spectral.FftPlan,
+    p16384: spectral.FftPlan,
+) {
     let M = 1024u64
     let N = 2049u64
     let ib = i0_series(8.6)
+    spectral.irfft_exec(mag, z_im, mut y_out, mut tmp_re, mut tmp_im, p8192, p16384)
+    let m_f = M.to_f64()
     for k in 0..=M {
-        let mut_s = 0.5 * d.fir[51202]
-        for b in 1..8192u64 {
-            mut_s += d.fir[51202 + b] * std.f64.cos((std.f64.PI * b.to_f64() * k.to_f64()) / 8192.0)
-        }
-        mut_s += 0.5 * d.fir[51202 + 8192] * std.f64.cos(std.f64.PI * k.to_f64())
-        let half = (2.0 * mut_s * ((sr / 2.0) / 8192.0)) / sr
-        let kf = k.to_f64() / M.to_f64()
+        let half = y_out[k]
+        let kf = k.to_f64() / m_f
         let arg = 1.0 - kf * kf
         let kv = i0_series(8.6 * std.f64.sqrt(if arg > 0.0 { arg } else { 0.0 })) / ib
         let hval = half * kv
-        d.fir[h_off + M - k] = hval
-        d.fir[h_off + M + k] = hval
+        h_out[M - k] = hval
+        h_out[M + k] = hval
     }
     let mut_dc = 0.0
-    for n in 0..N { mut_dc += d.fir[h_off + n] }
-    if std.f64.abs(mut_dc) > 1e-9 && d.fir[51202] > 1e-9 {
-        let scale = d.fir[51202] / mut_dc
-        for n in 0..N { d.fir[h_off + n] *= scale }
+    for n in 0..N { mut_dc += h_out[n] }
+    if std.f64.abs(mut_dc) > 1e-9 && mag[0] > 1e-9 {
+        let scale = mag[0] / mut_dc
+        for n in 0..N { h_out[n] *= scale }
     }
-    for n in 0..N { d.fir[h_off + n] = flushv(d.fir[h_off + n]) }
+    for n in 0..N { h_out[n] = flushv(h_out[n]) }
 }
 
-priv fn eq_init_twiddles(mut d: Device) {
-    let n = 1024.0
-    for k in 0..512u64 {
-        let a = (-2.0 * std.f64.PI * k.to_f64()) / n
-        d.fir[45056 + k] = std.f64.cos(a)
-        d.fir[45568 + k] = std.f64.sin(a)
-    }
-}
-
-priv fn bit_rev10(v: u64) -> u64 {
-    let mut_r = 0u64
-    for b in 0..10u64 {
-        mut_r = (mut_r << 1) | ((v >> b) & 1u64)
-    }
-    mut_r
-}
-
-priv fn eq_fft(mut fir: Vec<f64>, re: u64, im: u64, inverse: bool) {
-    let n = 1024u64
-    for i in 0..n {
-        let j = bit_rev10(i)
-        if i < j {
-            let tr = fir[re + i]
-            fir[re + i] = fir[re + j]
-            fir[re + j] = tr
-            let ti = fir[im + i]
-            fir[im + i] = fir[im + j]
-            fir[im + j] = ti
-        }
-    }
-    let mut_size = 2u64
-    while mut_size <= n {
-        let half = mut_size >> 1
-        let step = n / mut_size
-        let mut_i = 0u64
-        while mut_i < n {
-            let mut_k = 0u64
-            let mut_tw = 0u64
-            while mut_k < half {
-                let wr = fir[45056 + mut_tw]
-                let s0 = fir[45568 + mut_tw]
-                let wi = if inverse { -s0 } else { s0 }
-                let a = mut_i + mut_k
-                let b = a + half
-                let br = fir[re + b]
-                let bi = fir[im + b]
-                let xr = br * wr - bi * wi
-                let xi = br * wi + bi * wr
-                let ur = fir[re + a]
-                let ui = fir[im + a]
-                fir[re + a] = ur + xr
-                fir[im + a] = ui + xi
-                fir[re + b] = ur - xr
-                fir[im + b] = ui - xi
-                mut_k += 1
-                mut_tw += step
-            }
-            mut_i += mut_size
-        }
-        mut_size <<= 1
-    }
-    if inverse {
-        let s = 1.0 / 1024.0
-        for i in 0..n {
-            fir[re + i] *= s
-            fir[im + i] *= s
-        }
-    }
-}
-
-priv fn eq_load_kernel(mut d: Device, h_off: u64, spec_off: u64) {
-    let nparts = 5u64
-    for part in 0..nparts {
-        for i in 0..1024u64 {
-            d.fir[40960 + i] = 0.0
-            d.fir[41984 + i] = 0.0
-        }
-        let start = part * 512
+priv fn eq_load_kernel_soa(
+    mut x_in: Vec<f64>,
+    mut tmp_re: Vec<f64>,
+    mut tmp_im: Vec<f64>,
+    p512: spectral.FftPlan,
+    p1024: spectral.FftPlan,
+    h_src: [f64],
+    mut spec_re: Vec<f64>,
+    mut spec_im: Vec<f64>,
+) {
+    for part in 0..EQ_NPARTS {
+        for i in 0..1024u64 { x_in[i] = 0.0 }
+        let start = part * 512u64
         for i in 0..512u64 {
-            if start + i < 2049u64 { d.fir[40960 + i] = d.fir[h_off + start + i] }
+            if start + i < 2049u64 { x_in[i] = h_src[start + i] }
         }
-        eq_fft(mut d.fir, 40960, 41984, false)
-        for b in 0..1024u64 {
-            let dst = spec_off + (part * 1024 + b) * 2
-            d.fir[dst] = d.fir[40960 + b]
-            d.fir[dst + 1] = d.fir[41984 + b]
-        }
+        let dst = part * EQ_BIN_STRIDE
+        spectral.rfft_exec(
+            x_in,
+            mut spec_re.items.slice_mut(dst, dst + EQ_BIN_STRIDE),
+            mut spec_im.items.slice_mut(dst, dst + EQ_BIN_STRIDE),
+            mut tmp_re,
+            mut tmp_im,
+            p512,
+            p1024,
+        )
     }
 }
 
@@ -1436,102 +1579,164 @@ priv fn eq_build_kernels(mut d: Device) {
     } else {
         false
     }
-    eq_build_kernel(mut d, 0, 47104)
-    if mut_ms { eq_build_kernel(mut d, 1, 49153) }
-    eq_load_kernel(mut d, 47104, 0)
-    eq_load_kernel(mut d, if mut_ms { 49153 } else { 47104 }, 10240)
+    let e = try { d.eq.pop()? } catch { std.NotFound { .. } => return }
+    let sr = d.rate.to_f64()
+    let p8192 = spectral.fft_plan_pow2(8192u64)
+    let p16384 = spectral.fft_plan_pow2(16384u64)
+    let z_im = zeros(8193u64)
+    let y_k = zeros(16384u64)
+    let t_re = zeros(8192u64)
+    let t_im = zeros(8192u64)
+    eq_fill_mag(d.p, sr, 0u64, mut e.mag)
+    eq_build_kernel_from_mag(e.mag, mut e.h_l, z_im, mut y_k, mut t_re, mut t_im, p8192, p16384)
+    if mut_ms {
+        eq_fill_mag(d.p, sr, 1u64, mut e.mag)
+        eq_build_kernel_from_mag(e.mag, mut e.h_r, z_im, mut y_k, mut t_re, mut t_im, p8192, p16384)
+    }
+    eq_load_kernel_soa(mut e.x_in, mut e.tmp_re, mut e.tmp_im, e.p512, e.p1024, e.h_l, mut e.spec_l_re, mut e.spec_l_im)
+    if mut_ms {
+        eq_load_kernel_soa(mut e.x_in, mut e.tmp_re, mut e.tmp_im, e.p512, e.p1024, e.h_r, mut e.spec_r_re, mut e.spec_r_im)
+    } else {
+        eq_load_kernel_soa(mut e.x_in, mut e.tmp_re, mut e.tmp_im, e.p512, e.p1024, e.h_l, mut e.spec_r_re, mut e.spec_r_im)
+    }
+    let plane = EQ_NPARTS * EQ_BIN_STRIDE
+    for i in 0..plane {
+        e.hist_l_re[i] = 0.0
+        e.hist_l_im[i] = 0.0
+        e.hist_r_re[i] = 0.0
+        e.hist_r_im[i] = 0.0
+    }
+    for i in 0..512u64 {
+        e.prev_l[i] = 0.0
+        e.prev_r[i] = 0.0
+    }
+    d.eq.push(e)
     d.st[1317] = if mut_ms { 1.0 } else { 0.0 }
     d.st[1318] = 0.0
     d.st[1319] = 0.0
-    for i in 20480..40960u64 { d.fir[i] = 0.0 }
-    for i in 46080..47104u64 { d.fir[i] = 0.0 }
+}
+
+priv fn eq_mac_channel(
+    hist_re: [f64],
+    hist_im: [f64],
+    spec_re: [f64],
+    spec_im: [f64],
+    pos: u64,
+    hf: u64,
+    mut acc_re: Vec<f64>,
+    mut acc_im: Vec<f64>,
+) {
+    let z = std.simd.f64x4.splat(0.0)
+    let mut_b = 0u64
+    while mut_b < 512u64 {
+        std.simd.f64x4.store_slice(z, mut acc_re, mut_b)
+        std.simd.f64x4.store_slice(z, mut acc_im, mut_b)
+        mut_b += 4u64
+    }
+    acc_re[512u64] = 0.0
+    acc_im[512u64] = 0.0
+    let mut_hi = if pos == 0u64 { EQ_NPARTS - 1u64 } else { pos - 1u64 }
+    for lag in 0..hf {
+        let base_h = mut_hi * EQ_BIN_STRIDE
+        let base_s = lag * EQ_BIN_STRIDE
+        let mut_k = 0u64
+        while mut_k < 512u64 {
+            let hr = std.simd.f64x4.load_slice(hist_re, base_h + mut_k)
+            let h_i = std.simd.f64x4.load_slice(hist_im, base_h + mut_k)
+            let sr = std.simd.f64x4.load_slice(spec_re, base_s + mut_k)
+            let si = std.simd.f64x4.load_slice(spec_im, base_s + mut_k)
+            let ar = std.simd.f64x4.load_slice(acc_re, mut_k)
+            let ai = std.simd.f64x4.load_slice(acc_im, mut_k)
+            let nr = std.simd.f64x4.sub(std.simd.f64x4.fma(hr, sr, ar), std.simd.f64x4.mul(h_i, si))
+            let ni = std.simd.f64x4.fma(h_i, sr, std.simd.f64x4.fma(hr, si, ai))
+            std.simd.f64x4.store_slice(nr, mut acc_re, mut_k)
+            std.simd.f64x4.store_slice(ni, mut acc_im, mut_k)
+            mut_k += 4u64
+        }
+        let hr5 = hist_re[base_h + 512u64]
+        let hi5 = hist_im[base_h + 512u64]
+        let sr5 = spec_re[base_s + 512u64]
+        let si5 = spec_im[base_s + 512u64]
+        acc_re[512u64] += hr5 * sr5 - hi5 * si5
+        acc_im[512u64] += hr5 * si5 + hi5 * sr5
+        mut_hi = if mut_hi == 0u64 { EQ_NPARTS - 1u64 } else { mut_hi - 1u64 }
+    }
 }
 
 priv fn eq_conv_block(mut d: Device) {
-    let nparts = 5u64
-    for ch in 0..2u64 {
-        for i in 0..1024u64 {
-            d.fir[40960 + i] = 0.0
-            d.fir[41984 + i] = 0.0
-        }
-        let prev_off = if ch == 0 { 46080u64 } else { 46592u64 }
-        for i in 0..512u64 {
-            d.fir[40960 + i] = d.fir[prev_off + i]
-            let src = if ch == 0 { d.dl[i].to_f64() } else { d.dr[i].to_f64() }
-            d.fir[40960 + 512 + i] = src
-        }
-        eq_fft(mut d.fir, 40960, 41984, false)
-        let pos = d.st[1318].to_u64()
-        let hist_off = if ch == 0 { 20480u64 } else { 30720u64 }
-        for b in 0..1024u64 {
-            let dst = hist_off + (pos * 1024 + b) * 2
-            d.fir[dst] = d.fir[40960 + b]
-            d.fir[dst + 1] = d.fir[41984 + b]
-        }
-        for i in 0..512u64 {
-            let src = if ch == 0 { d.dl[i] } else { d.dr[i] }
-            d.fir[prev_off + i] = src.to_f64()
-        }
+    let e = try { d.eq.pop()? } catch { std.NotFound { .. } => return }
+    let pos = d.st[1318].to_u64()
+    let dst = pos * EQ_BIN_STRIDE
+    for i in 0..512u64 {
+        e.x_in[i] = e.prev_l[i]
+        let v = d.dl[i].to_f64()
+        e.x_in[512u64 + i] = v
+        e.prev_l[i] = v
     }
-    let mut_hp = (d.st[1318].to_u64() + 1) % nparts
+    spectral.rfft_exec(
+        e.x_in,
+        mut e.hist_l_re.items.slice_mut(dst, dst + EQ_BIN_STRIDE),
+        mut e.hist_l_im.items.slice_mut(dst, dst + EQ_BIN_STRIDE),
+        mut e.tmp_re,
+        mut e.tmp_im,
+        e.p512,
+        e.p1024,
+    )
+    for i in 0..512u64 {
+        e.x_in[i] = e.prev_r[i]
+        let v = d.dr[i].to_f64()
+        e.x_in[512u64 + i] = v
+        e.prev_r[i] = v
+    }
+    spectral.rfft_exec(
+        e.x_in,
+        mut e.hist_r_re.items.slice_mut(dst, dst + EQ_BIN_STRIDE),
+        mut e.hist_r_im.items.slice_mut(dst, dst + EQ_BIN_STRIDE),
+        mut e.tmp_re,
+        mut e.tmp_im,
+        e.p512,
+        e.p1024,
+    )
+    let mut_hp = pos + 1u64
+    if mut_hp >= EQ_NPARTS { mut_hp = 0u64 }
     d.st[1318] = mut_hp.to_f64()
     let mut_hf = d.st[1319].to_u64()
-    if mut_hf < nparts { d.st[1319] = (mut_hf + 1).to_f64() }
-    for out in 0..2u64 {
-        for i in 0..1024u64 {
-            d.fir[43008 + i] = 0.0
-            d.fir[44032 + i] = 0.0
-        }
-        let hist_off = if out == 0 { 20480u64 } else { 30720u64 }
-        let spec_off = if out == 0 { 0u64 } else { 10240u64 }
-        let hf = d.st[1319].to_u64()
-        for lag in 0..hf {
-            let hi = (mut_hp + nparts - 1 - lag) % nparts
-            let base_h = hist_off + hi * 1024 * 2
-            let base_s = spec_off + lag * 1024 * 2
-            for b in 0..1024u64 {
-                let hr = d.fir[base_h + b * 2]
-                let hi2 = d.fir[base_h + b * 2 + 1]
-                let sr2 = d.fir[base_s + b * 2]
-                let si2 = d.fir[base_s + b * 2 + 1]
-                d.fir[43008 + b] += hr * sr2 - hi2 * si2
-                d.fir[44032 + b] += hr * si2 + hi2 * sr2
-            }
-        }
-        eq_fft(mut d.fir, 43008, 44032, true)
-        for i in 0..512u64 {
-            let v = d.fir[43008 + 512 + i].to_f32()
-            if out == 0 { d.dl[512 + i] = v } else { d.dr[512 + i] = v }
-        }
+    if mut_hf < EQ_NPARTS {
+        mut_hf += 1u64
+        d.st[1319] = mut_hf.to_f64()
     }
+    eq_mac_channel(e.hist_l_re, e.hist_l_im, e.spec_l_re, e.spec_l_im, mut_hp, mut_hf, mut e.acc_re, mut e.acc_im)
+    spectral.irfft_exec(e.acc_re, e.acc_im, mut e.y_out, mut e.tmp_re, mut e.tmp_im, e.p512, e.p1024)
+    for i in 0..512u64 { d.dl[512u64 + i] = e.y_out[512u64 + i].to_f32() }
+    eq_mac_channel(e.hist_r_re, e.hist_r_im, e.spec_r_re, e.spec_r_im, mut_hp, mut_hf, mut e.acc_re, mut e.acc_im)
+    spectral.irfft_exec(e.acc_re, e.acc_im, mut e.y_out, mut e.tmp_re, mut e.tmp_im, e.p512, e.p1024)
+    for i in 0..512u64 { d.dr[512u64 + i] = e.y_out[512u64 + i].to_f32() }
+    d.eq.push(e)
 }
 
 priv fn eq_linear_process(mut d: Device, mut block: signal.Block, from: u64, to: u64) {
     let ms = d.st[1317] != 0.0
     let mut_fill = d.st[1320].to_u64()
     for i in from..to {
-        let wl = d.dl[512 + mut_fill].to_f64()
-        let wr = d.dr[512 + mut_fill].to_f64()
+        let wl = d.dl[512u64 + mut_fill].to_f64()
+        let wr = d.dr[512u64 + mut_fill].to_f64()
         let inp_l = block.left[i].to_f64()
         let inp_r = block.right[i].to_f64()
         if ms {
             d.dl[mut_fill] = ((inp_l + inp_r) / 2.0).to_f32()
             d.dr[mut_fill] = ((inp_l - inp_r) / 2.0).to_f32()
-        } else {
-            d.dl[mut_fill] = inp_l.to_f32()
-            d.dr[mut_fill] = inp_r.to_f32()
-        }
-        if ms {
             block.left[i] = flushv(wl + wr).to_f32()
             block.right[i] = flushv(wl - wr).to_f32()
         } else {
+            d.dl[mut_fill] = inp_l.to_f32()
+            d.dr[mut_fill] = inp_r.to_f32()
             block.left[i] = flushv(wl).to_f32()
             block.right[i] = flushv(wr).to_f32()
         }
-        mut_fill += 1
+        mut_fill += 1u64
         if mut_fill == 512u64 {
             eq_conv_block(mut d)
-            mut_fill = 0
+            mut_fill = 0u64
         }
     }
     d.st[1320] = mut_fill.to_f64()
@@ -1542,71 +1747,86 @@ priv fn eq_min_process(mut d: Device, mut block: signal.Block, ctx: signal.Conte
     let hp24 = d.p[2] != 0.0
     let lp24 = d.p[4] != 0.0
     let mut_tick = d.st[1300].to_u64()
-    for i in from..to {
-        for bi in 0..8u64 {
-            let base = eq_band_p(bi)
-            let typ = d.p[base].to_u64()
-            if typ == 0u64 || typ == 1u64 || typ == 2u64 || typ == 6u64 { continue }
-            let range = d.p[base + 7]
-            if range <= 0.0 { continue }
-            let hz = d.p[base + 1]
-            let q = d.p[base + 3]
-            if hz != d.st[1301 + bi] || q != d.st[1309 + bi] {
-                d.st[1301 + bi] = hz
-                d.st[1309 + bi] = q
-                eq_biq_set(mut d.st, 42 + bi * 2, BIQ_BP, hz, std.f64.max(q, 0.5), 0.0, sr)
-                eq_biq_set(mut d.st, 43 + bi * 2, BIQ_BP, hz, std.f64.max(q, 0.5), 0.0, sr)
-            }
-            let use_sc = d.p[base + 10] != 0.0 && ctx.sidechain is .Some(_)
-            let mut_kl = block.left[i].to_f64()
-            let mut_kr = block.right[i].to_f64()
-            if use_sc {
-                let .Some(sc) = ctx.sidechain else { assert false }
-                mut_kl = sc.left[i].to_f64()
-                mut_kr = sc.right[i].to_f64()
-            }
-            let a = std.f64.max(std.f64.abs(eq_biq_run(mut d.st, 42 + bi * 2, mut_kl, sr)), std.f64.abs(eq_biq_run(mut d.st, 43 + bi * 2, mut_kr, sr)))
-            let atk_ms = d.p[base + 8]
-            let rel_ms = d.p[base + 9]
-            let atk = if atk_ms <= 0.0 { 1.0 } else { 1.0 - std.f64.exp(-1000.0 / (atk_ms * sr)) }
-            let rel = if rel_ms <= 0.0 { 1.0 } else { 1.0 - std.f64.exp(-1000.0 / (rel_ms * sr)) }
-            let env = d.st[1276 + bi]
-            let next_env = env + (a - env) * (if a > env { atk } else { rel })
-            d.st[1276 + bi] = next_env
-            let thresh = d.p[base + 6]
-            let lvl = 20.0 * std.f64.log10(std.f64.max(next_env, 1e-6)) - thresh
-            d.st[1284 + bi] = clampf(lvl, 0.0, range)
+    let has_sc = ctx.sidechain is .Some(_)
+    let dyn_bands = Vec.with_capacity<DynBand>(8u64)
+    let filt_bands = Vec.with_capacity<FiltBand>(8u64)
+    for bi in 0..8u64 {
+        let base = eq_band_p(bi)
+        let typ = d.p[base].to_u64()
+        if typ == 0u64 { continue }
+        let ch = d.p[base + 5].to_u64()
+        let s24 = d.p[base + 4] != 0.0
+        let cascade = typ == 7u64 || ((typ == 1u64 || typ == 2u64) && s24)
+        filt_bands.push(FiltBand { bi, ch, cascade })
+        if typ == 1u64 || typ == 2u64 || typ == 6u64 { continue }
+        let range = d.p[base + 7]
+        if range <= 0.0 { continue }
+        let hz = d.p[base + 1]
+        let q = d.p[base + 3]
+        if hz != d.st[1301 + bi] || q != d.st[1309 + bi] {
+            d.st[1301 + bi] = hz
+            d.st[1309 + bi] = q
+            let dq = std.f64.max(q, 0.5)
+            eq_biq_set(mut d.st, 42 + bi * 2, BIQ_BP, hz, dq, 0.0, sr)
+            eq_biq_set(mut d.st, 43 + bi * 2, BIQ_BP, hz, dq, 0.0, sr)
         }
-        let t = mut_tick
-        mut_tick += 1
-        if (t & 7u64) == 0u64 {
-            for bi in 0..8u64 {
-                let base = eq_band_p(bi)
-                let typ = d.p[base].to_u64()
-                if typ == 0u64 || typ == 1u64 || typ == 2u64 || typ == 6u64 { continue }
-                if d.p[base + 7] <= 0.0 { continue }
-                let red = d.st[1284 + bi]
-                if std.f64.abs(red - d.st[1292 + bi]) < 0.02 { continue }
-                d.st[1292 + bi] = red
-                let hz = d.p[base + 1]
-                let q = d.p[base + 3]
-                let gain = d.p[base + 2] - red
-                for slot in 0..2u64 {
-                    let idx0 = bi * 4 + slot
-                    let idx1 = bi * 4 + 2 + slot
-                    if typ == 7u64 {
-                        eq_biq_set_smoothed(mut d.st, idx0, BIQ_LOWSHELF, hz, q, -gain / 2.0, sr, 16)
-                        eq_biq_set_smoothed(mut d.st, idx1, BIQ_HIGHSHELF, hz, q, gain / 2.0, sr, 16)
-                    } else {
-                        let bt: u8 = if typ == 3u64 { BIQ_LOWSHELF }
-                            else if typ == 4u64 { BIQ_HIGHSHELF }
-                            else if typ == 5u64 { BIQ_BELL }
-                            else { BIQ_NOTCH }
-                        eq_biq_set_smoothed(mut d.st, idx0, bt, hz, q, gain, sr, 16)
+        let atk_ms = d.p[base + 8]
+        let rel_ms = d.p[base + 9]
+        let atk = if atk_ms <= 0.0 { 1.0 } else { 1.0 - std.f64.exp(-1000.0 / (atk_ms * sr)) }
+        let rel = if rel_ms <= 0.0 { 1.0 } else { 1.0 - std.f64.exp(-1000.0 / (rel_ms * sr)) }
+        let use_sc = d.p[base + 10] != 0.0 && has_sc
+        dyn_bands.push(DynBand { bi, typ, hz, q, gain: d.p[base + 2], thresh: d.p[base + 6], range, atk, rel, use_sc })
+    }
+    let ndyn = dyn_bands.len()
+    let nfilt = filt_bands.len()
+    for i in from..to {
+        if ndyn > 0u64 {
+            let bl = block.left[i].to_f64()
+            let br = block.right[i].to_f64()
+            for di in 0..ndyn {
+                let db = dyn_bands[di]
+                let mut_kl = bl
+                let mut_kr = br
+                if db.use_sc {
+                    let .Some(sc) = ctx.sidechain else { assert false }
+                    mut_kl = sc.left[i].to_f64()
+                    mut_kr = sc.right[i].to_f64()
+                }
+                let a = std.f64.max(
+                    std.f64.abs(eq_biq_run(mut d.st, 42 + db.bi * 2, mut_kl, sr)),
+                    std.f64.abs(eq_biq_run(mut d.st, 43 + db.bi * 2, mut_kr, sr)),
+                )
+                let env = d.st[1276 + db.bi]
+                let next_env = env + (a - env) * (if a > env { db.atk } else { db.rel })
+                d.st[1276 + db.bi] = next_env
+                let lvl = 20.0 * std.f64.log10(std.f64.max(next_env, 1e-6)) - db.thresh
+                d.st[1284 + db.bi] = clampf(lvl, 0.0, db.range)
+            }
+            if (mut_tick & 7u64) == 0u64 {
+                for di in 0..ndyn {
+                    let db = dyn_bands[di]
+                    let red = d.st[1284 + db.bi]
+                    if std.f64.abs(red - d.st[1292 + db.bi]) < 0.02 { continue }
+                    d.st[1292 + db.bi] = red
+                    let gain = db.gain - red
+                    for slot in 0..2u64 {
+                        let idx0 = db.bi * 4 + slot
+                        let idx1 = db.bi * 4 + 2 + slot
+                        if db.typ == 7u64 {
+                            eq_biq_set_smoothed(mut d.st, idx0, BIQ_LOWSHELF, db.hz, db.q, -gain / 2.0, sr, 16)
+                            eq_biq_set_smoothed(mut d.st, idx1, BIQ_HIGHSHELF, db.hz, db.q, gain / 2.0, sr, 16)
+                        } else {
+                            let bt: u8 = if db.typ == 3u64 { BIQ_LOWSHELF }
+                                else if db.typ == 4u64 { BIQ_HIGHSHELF }
+                                else if db.typ == 5u64 { BIQ_BELL }
+                                else { BIQ_NOTCH }
+                            eq_biq_set_smoothed(mut d.st, idx0, bt, db.hz, db.q, gain, sr, 16)
+                        }
                     }
                 }
             }
         }
+        mut_tick += 1u64
         let dli = block.left[i].to_f64()
         let dri = block.right[i].to_f64()
         let mut_x = eq_biq_run(mut d.st, 32, dli, sr)
@@ -1623,35 +1843,30 @@ priv fn eq_min_process(mut d: Device, mut block: signal.Block, ctx: signal.Conte
             mut_x = eq_biq_run(mut d.st, 38, mut_x, sr)
             mut_y = eq_biq_run(mut d.st, 39, mut_y, sr)
         }
-        for bi in 0..8u64 {
-            let base = eq_band_p(bi)
-            let typ = d.p[base].to_u64()
-            if typ == 0u64 { continue }
-            let ch = d.p[base + 5].to_u64()
-            let s24 = d.p[base + 4] != 0.0
-            let cascade = typ == 7u64 || ((typ == 1u64 || typ == 2u64) && s24)
-            if ch == 1u64 {
+        for fi in 0..nfilt {
+            let fb = filt_bands[fi]
+            if fb.ch == 1u64 {
                 let m = (mut_x + mut_y) / 2.0
                 let s = (mut_x - mut_y) / 2.0
-                let idx0 = bi * 4
+                let idx0 = fb.bi * 4
                 let mut_mo = eq_biq_run(mut d.st, idx0, m, sr)
-                if cascade { mut_mo = eq_biq_run(mut d.st, idx0 + 2, mut_mo, sr) }
+                if fb.cascade { mut_mo = eq_biq_run(mut d.st, idx0 + 2, mut_mo, sr) }
                 mut_x = mut_mo + s
                 mut_y = mut_mo - s
-            } else if ch == 2u64 {
+            } else if fb.ch == 2u64 {
                 let m = (mut_x + mut_y) / 2.0
                 let s = (mut_x - mut_y) / 2.0
-                let idx0 = bi * 4 + 1
+                let idx0 = fb.bi * 4 + 1
                 let mut_so = eq_biq_run(mut d.st, idx0, s, sr)
-                if cascade { mut_so = eq_biq_run(mut d.st, idx0 + 2, mut_so, sr) }
+                if fb.cascade { mut_so = eq_biq_run(mut d.st, idx0 + 2, mut_so, sr) }
                 mut_x = m + mut_so
                 mut_y = m - mut_so
             } else {
-                let idx0 = bi * 4
-                let idx1 = bi * 4 + 1
+                let idx0 = fb.bi * 4
+                let idx1 = fb.bi * 4 + 1
                 mut_x = eq_biq_run(mut d.st, idx0, mut_x, sr)
                 mut_y = eq_biq_run(mut d.st, idx1, mut_y, sr)
-                if cascade {
+                if fb.cascade {
                     mut_x = eq_biq_run(mut d.st, idx0 + 2, mut_x, sr)
                     mut_y = eq_biq_run(mut d.st, idx1 + 2, mut_y, sr)
                 }
@@ -1722,9 +1937,18 @@ priv fn eq_reset(mut d: Device) {
     d.st[1319] = 0.0
     d.st[1320] = 0.0
     if d.dl.len() > 0 { for i in 0..1024u64 { d.dl[i] = 0.0; d.dr[i] = 0.0 } }
-    if d.p[0].to_u64() == 1u64 {
-        for i in 20480..40960u64 { d.fir[i] = 0.0 }
-        for i in 46080..47104u64 { d.fir[i] = 0.0 }
+    if !d.eq.is_empty() {
+        let plane = EQ_NPARTS * EQ_BIN_STRIDE
+        for i in 0..plane {
+            d.eq[0].hist_l_re[i] = 0.0
+            d.eq[0].hist_l_im[i] = 0.0
+            d.eq[0].hist_r_re[i] = 0.0
+            d.eq[0].hist_r_im[i] = 0.0
+        }
+        for i in 0..512u64 {
+            d.eq[0].prev_l[i] = 0.0
+            d.eq[0].prev_r[i] = 0.0
+        }
     }
 }
 

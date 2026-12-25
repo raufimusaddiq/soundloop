@@ -218,3 +218,30 @@ test "native-streamer-repeated-reads-and-errors" {
     assert close(bt.left[0u64], 1.0f32)
     assert close(bt.left[3u64], 4.0f32)
 }
+
+test "native-compile-pcms-matches-compile-assets" {
+    let score = std.json.Value.parse("{\"bpm\":120,\"assets\":[{\"id\":\"a\",\"hash\":\"h1\",\"channels\":1,\"sampleRate\":4}]}") ?? .Null
+    let track = track_value("{\"id\":\"c\",\"asset\":\"a\",\"anchor\":{\"frame\":0}}")
+    let pcm_l: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32, 10.0f32]
+    let pcm_assets: Vec<audioinput.PcmAsset> = Vec.new()
+    pcm_assets.push(audioinput.PcmAsset { key: "h1", rate: 4u64, left: pcm_l.clone(), right: Vec.new() })
+    let .Ok(.Some(s_pcm)) = audioinput.compile_pcms(track, score, 4u64, pcm_assets.view_of()) else { assert false; return }
+    let b_pcm = ok_block(audioinput.AudioTrackStreamer.read(s_pcm, 0u64, 10u64))
+    let chs: Vec<Vec<f32>> = Vec.new()
+    chs.push(pcm_l.clone())
+    let .Ok(wb) = wav.encode(wav.Audio { rate: 4u64, channels: chs }, "float32") else { assert false; return }
+    let entries: Vec<audioinput.AssetEntry> = Vec.new()
+    entries.push(audioinput.AssetEntry { key: "h1", bytes: wb })
+    let .Ok(.Some(s_wav)) = audioinput.compile_assets(track, score, 4u64, entries.view_of()) else { assert false; return }
+    let b_wav = ok_block(audioinput.AudioTrackStreamer.read(s_wav, 0u64, 10u64))
+    for i in 0..10u64 {
+        assert close(b_pcm.left[i], b_wav.left[i])
+        assert close(b_pcm.right[i], b_wav.right[i])
+    }
+    let bad_empty: Vec<audioinput.PcmAsset> = Vec.new()
+    bad_empty.push(audioinput.PcmAsset { key: "", rate: 4u64, left: pcm_l.clone(), right: Vec.new() })
+    assert audioinput.compile_pcms(track, score, 4u64, bad_empty.view_of()).is_err()
+    let empty_track = track_value("")
+    let .Ok(none_s) = audioinput.compile_pcms(empty_track, score, 4u64, pcm_assets.view_of()) else { assert false; return }
+    assert none_s is .None
+}

@@ -4,6 +4,8 @@ const NO_STAMP: u64 = 0xffff_ffff_ffff_ffff
 const VIA_OUTPUT: u8 = 0
 const VIA_SEND: u8 = 1
 const VIA_SIDECHAIN: u8 = 2
+const EXP4_M1: f64 = 53.598150033144236
+const LN16: f64 = 2.772588722239781
 
 priv struct Delay {
     frames: u64,
@@ -53,6 +55,7 @@ priv struct Edge {
     active: bool,
     alignment_frames: u64,
     delay: Delay,
+    shadow: Delay,
     send_lane_ids: Vec<u64>,
     sc_seq: u64,
     sc_l: Vec<f32>,
@@ -63,10 +66,14 @@ pub struct Mixer {
     priv rate: u64,
     priv timing: timing.Timing,
     priv nodes: Vec<Node>,
+    priv node_index: Map<str, u64>,
+    priv in_edges: Vec<Vec<u64>>,
     priv edges: Vec<Edge>,
+    priv sc_edges: Map<str, u64>,
     priv order: Vec<str>,
     priv lanes: Vec<Lane>,
     priv known_devices: Vec<str>,
+    priv known_set: Set<str>,
     priv frame: u64,
     priv seq: u64,
     priv block_frames: Option<u64>,
@@ -78,11 +85,46 @@ priv fn zeros_f32(n: u64) -> Vec<f32> {
 }
 
 priv fn copy_f32(src: [f32]) -> Vec<f32> {
-    let out: Vec<f32> = Vec.with_capacity(src.len())
-    for i in 0..src.len() {
-        out.push(src[i])
+    src.to_vec()
+}
+
+priv fn store_f32(mut dst: Vec<f32>, src: [f32]) {
+    let n = src.len()
+    if dst.len() == n {
+        let _ = std.slice.copy_from(mut dst.items.slice_mut(0, n), src)
+    } else {
+        dst = src.to_vec()
     }
-    out
+}
+
+priv fn ensure_f32(mut dst: Vec<f32>, n: u64) {
+    if dst.len() != n {
+        dst = Vec.filled(n, 0.0f32)
+    }
+}
+
+priv fn all_finite_f32(a: [f32], b: [f32]) -> bool {
+    let n = a.len()
+    let i: u64 = 0
+    if n >= 8 {
+        let acc = std.simd.f32x8.splat(0.0f32)
+        while i + 8 <= n {
+            let va = std.simd.f32x8.load_slice(a, i)
+            let vb = std.simd.f32x8.load_slice(b, i)
+            acc = std.simd.f32x8.add(acc, std.simd.f32x8.add(std.simd.f32x8.sub(va, va), std.simd.f32x8.sub(vb, vb)))
+            i += 8
+        }
+        if !std.f32.is_finite(std.simd.f32x8.reduce_add(acc)) {
+            return false
+        }
+    }
+    while i < n {
+        if !std.f32.is_finite(a[i]) || !std.f32.is_finite(b[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
 }
 
 priv fn check_block(block: signal.Block, what: str) -> Result<u64, str> {
@@ -149,12 +191,26 @@ priv fn lane_eval(lane: Lane, frame: f64) -> Option<f64> {
     if n == 0 { return .None }
     if frame < lane.frames[0] { return .None }
     if frame >= lane.frames[n - 1] { return .Some(lane.values[n - 1]) }
-    let k: u64 = 0
-    while k + 1 < n && frame >= lane.frames[k + 1] {
-        k += 1
+    let k: u64 = if n <= 8 {
+        let i: u64 = 0
+        while i + 1 < n && frame >= lane.frames[i + 1] {
+            i += 1
+        }
+        i
+    } else {
+        loop (lo: u64 = 0, hi: u64 = n - 1) {
+            if lo >= hi { break lo }
+            let mid = lo + (hi - lo + 1) / 2
+            if lane.frames[mid] <= frame { continue(mid, hi) } else { continue(lo, mid - 1) }
+        }
     }
     if lane.curve == 1 {
         return .Some(lane.values[k])
+    }
+    let va = lane.values[k]
+    let vb = lane.values[k + 1]
+    if va == vb {
+        return .Some(va)
     }
     let fa = lane.frames[k]
     let fb = lane.frames[k + 1]
@@ -162,14 +218,12 @@ priv fn lane_eval(lane: Lane, frame: f64) -> Option<f64> {
     let u = if lane.curve == 3 {
         t * t * (3.0 - 2.0 * t)
     } else if lane.curve == 4 {
-        (std.f64.exp(4.0 * t) - 1.0) / (std.f64.exp(4.0) - 1.0)
+        (std.f64.exp(4.0 * t) - 1.0) / EXP4_M1
     } else if lane.curve == 5 {
-        std.f64.log1p(15.0 * t) / std.f64.ln(16.0)
+        std.f64.log1p(15.0 * t) / LN16
     } else {
         t
     }
-    let va = lane.values[k]
-    let vb = lane.values[k + 1]
     .Some(va + (vb - va) * u)
 }
 
@@ -208,19 +262,7 @@ priv fn node_fader(m: Mixer, idx: u64, frame: f64) -> (f64, f64) {
 }
 
 priv fn find_node(m: Mixer, id: str) -> Option<u64> {
-    for i in 0..m.nodes.len() {
-        if m.nodes[i].id == id {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
-priv fn find_edge(mut m: Mixer, id: str) -> Result<u64, str> {
-    match find_node(m, id) {
-        .Some(i) => .Ok(i),
-        .None => .Err("unknown node: ${id}"),
-    }
+    m.node_index.lookup(id)
 }
 
 priv fn vec_has(xs: Vec<str>, s: str) -> bool {
@@ -230,8 +272,8 @@ priv fn vec_has(xs: Vec<str>, s: str) -> bool {
     false
 }
 
-priv fn add_known(mut xs: Vec<str>, s: str) {
-    if !vec_has(xs, s) {
+priv fn add_known(mut xs: Vec<str>, mut known: Set<str>, s: str) {
+    if known.insert(s.clone()) {
         xs.push(s.clone())
     }
 }
@@ -394,6 +436,7 @@ priv fn parse_edge(item: view std.json.Value, idx: u64, node_ids: Vec<str>, rate
         active: active,
         alignment_frames: af,
         delay: delay_new(af),
+        shadow: delay_new(af),
         send_lane_ids: Vec.new<u64>(),
         sc_seq: NO_STAMP,
         sc_l: Vec.new<f32>(),
@@ -481,6 +524,9 @@ pub fn prepare(graph: std.json.Value, score: std.json.Value, rate: u64) -> Resul
     }
     let tm = timing.parse(score)?
     let nodes: Vec<Node> = Vec.new<Node>()
+    let node_index: Map<str, u64> = Map.new<str, u64>()
+    let known_devices: Vec<str> = Vec.new<str>()
+    let known_set: Set<str> = Set.new<str>()
     match graph.get_view("nodes") {
         .Some(nv) => match nv {
             .List { items } => {
@@ -488,11 +534,27 @@ pub fn prepare(graph: std.json.Value, score: std.json.Value, rate: u64) -> Resul
                     return .Err("graph.nodes must not be empty")
                 }
                 for ni in 0..items.len() {
-                    let item = items.slice(ni, ni + 1)[0]
+                    let item = items[ni]
                     let node = parse_node(item, ni, rate)?
-                    if find_node_nodes(nodes, node.id) is .Some(_) {
+                    if node_index.contains(node.id) {
                         return .Err("duplicate node: ${node.id}")
                     }
+                    let id_copy = node.id.clone()
+                    match item.get_view("inserts") {
+                        .Some(iv) => match iv {
+                            .List { items: ins_items } => {
+                                for ii in 0..ins_items.len() {
+                                    match get_str_opt(ins_items[ii], "id") {
+                                        .Some(id) => add_known(mut known_devices, mut known_set, id),
+                                        .None => {},
+                                    }
+                                }
+                            },
+                            _ => return .Err("node ${id_copy}: inserts must be a list"),
+                        },
+                        .None => {},
+                    }
+                    node_index.insert(id_copy, ni)
                     nodes.push(node)
                 }
             },
@@ -500,42 +562,16 @@ pub fn prepare(graph: std.json.Value, score: std.json.Value, rate: u64) -> Resul
         },
         .None => return .Err("graph: missing nodes"),
     }
-    let node_ids: Vec<str> = Vec.new<str>()
+    let node_ids: Vec<str> = Vec.with_capacity<str>(nodes.len())
     for i in 0..nodes.len() {
         node_ids.push(nodes[i].id.clone())
-    }
-    let known_devices: Vec<str> = Vec.new<str>()
-    for ni in 0..nodes.len() {
-        let item = match graph.get_view("nodes") {
-            .Some(nv) => match nv {
-                .List { items } => items.slice(ni, ni + 1)[0],
-                _ => return .Err("graph.nodes must be a list"),
-            },
-            .None => return .Err("graph: missing nodes"),
-        }
-        match item.get_view("inserts") {
-            .Some(iv) => match iv {
-                .List { items } => {
-                    for ii in 0..items.len() {
-                        let ins = items.slice(ii, ii + 1)[0]
-                        match get_str_opt(ins, "id") {
-                            .Some(id) => add_known(mut known_devices, id),
-                            .None => {},
-                        }
-                    }
-                },
-                _ => return .Err("node ${nodes[ni].id}: inserts must be a list"),
-            },
-            .None => {},
-        }
     }
     match score.get_view("devices") {
         .Some(dv) => match dv {
             .List { items } => {
                 for di in 0..items.len() {
-                    let d = items.slice(di, di + 1)[0]
-                    match get_str_opt(d, "id") {
-                        .Some(id) => add_known(mut known_devices, id),
+                    match get_str_opt(items[di], "id") {
+                        .Some(id) => add_known(mut known_devices, mut known_set, id),
                         .None => {},
                     }
                 }
@@ -545,29 +581,30 @@ pub fn prepare(graph: std.json.Value, score: std.json.Value, rate: u64) -> Resul
         .None => {},
     }
     let edges: Vec<Edge> = Vec.new<Edge>()
+    let sc_edges: Map<str, u64> = Map.new<str, u64>()
+    let in_edges: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(nodes.len())
+    for _ in 0..nodes.len() {
+        in_edges.push(Vec.new<u64>())
+    }
     match graph.get_view("edges") {
         .Some(ev) => match ev {
             .List { items } => {
                 for ei in 0..items.len() {
-                    let item = items.slice(ei, ei + 1)[0]
-                    let edge = parse_edge(item, ei, node_ids, rate)?
+                    let edge = parse_edge(items[ei], ei, node_ids, rate)?
+                    let idx_edge = edges.len()
                     if edge.via == VIA_SIDECHAIN {
                         match edge.device {
                             .Some(d) => {
-                                add_known(mut known_devices, d)
-                                for k in 0..edges.len() {
-                                    if edges[k].via == VIA_SIDECHAIN {
-                                        match edges[k].device {
-                                            .Some(existing) => if existing == d {
-                                                return .Err("duplicate sidechain device: ${d}")
-                                            },
-                                            .None => {},
-                                        }
-                                    }
+                                add_known(mut known_devices, mut known_set, d)
+                                if sc_edges.contains(d) {
+                                    return .Err("duplicate sidechain device: ${d}")
                                 }
+                                sc_edges.insert(d.clone(), idx_edge)
                             },
                             .None => {},
                         }
+                    } else if edge.active {
+                        in_edges[edge.to_idx].push(idx_edge)
                     }
                     edges.push(edge)
                 }
@@ -581,8 +618,7 @@ pub fn prepare(graph: std.json.Value, score: std.json.Value, rate: u64) -> Resul
         .Some(ov) => match ov {
             .List { items } => {
                 for oi in 0..items.len() {
-                    let item = items.slice(oi, oi + 1)[0]
-                    match item.as_str() {
+                    match items[oi].as_str() {
                         .Some(s) => order.push(s),
                         .None => return .Err("graph.order[${oi}] must be a string"),
                     }
@@ -595,26 +631,22 @@ pub fn prepare(graph: std.json.Value, score: std.json.Value, rate: u64) -> Resul
     if order.len() != nodes.len() {
         return .Err("graph.order must contain every node exactly once")
     }
-    let seen: Vec<str> = Vec.new<str>()
+    let seen: Set<str> = Set.new<str>()
     for oi in 0..order.len() {
-        if !vec_has(node_ids, order[oi]) {
+        if !node_index.contains(order[oi]) {
             return .Err("graph.order: unknown node ${order[oi]}")
         }
-        if vec_has(seen, order[oi]) {
+        if !seen.insert(order[oi].clone()) {
             return .Err("graph.order: duplicate node ${order[oi]}")
         }
-        seen.push(order[oi].clone())
     }
-    let last_idx = match index_of_str(node_ids, order[order.len() - 1]) {
-        .Some(i) => i,
-        .None => 0,
-    }
+    let last_idx = node_index.lookup(order[order.len() - 1]) ?? 0
     let lanes: Vec<Lane> = Vec.new<Lane>()
     match score.get_view("automation") {
         .Some(av) => match av {
             .List { items } => {
                 for ai in 0..items.len() {
-                    let item = items.slice(ai, ai + 1)[0]
+                    let item = items[ai]
                     let target = match item.get_view("target") {
                         .Some(t) => t,
                         .None => continue,
@@ -626,11 +658,13 @@ pub fn prepare(graph: std.json.Value, score: std.json.Value, rate: u64) -> Resul
                     let is_send = false
                     if kind == "track" || kind == "bus" || kind == "return" {
                         if parameter != "gainDb" && parameter != "pan" { continue }
-                        for ni in 0..nodes.len() {
-                            if nodes[ni].kind == kind && nodes[ni].id == id {
-                                node_match = .Some(ni)
-                                break
-                            }
+                        match node_index.lookup(id) {
+                            .Some(ni) => {
+                                if nodes[ni].kind == kind {
+                                    node_match = .Some(ni)
+                                }
+                            },
+                            .None => {},
                         }
                         if node_match is .None { continue }
                     } else if kind == "send" {
@@ -686,19 +720,19 @@ pub fn prepare(graph: std.json.Value, score: std.json.Value, rate: u64) -> Resul
         rate: rate,
         timing: tm,
         nodes: nodes,
+        node_index: node_index,
+        in_edges: in_edges,
         edges: edges,
+        sc_edges: sc_edges,
         order: order,
         lanes: lanes,
         known_devices: known_devices,
+        known_set: known_set,
         frame: 0,
         seq: 0,
         block_frames: .None,
         last_idx: last_idx,
     })
-}
-
-priv fn copy_delay(d: Delay) -> Delay {
-    Delay { frames: d.frames, wp: d.wp, l: copy_f32(d.l), r: copy_f32(d.r) }
 }
 
 priv fn edge_gain(m: Mixer, ei: u64, i: u64) -> f64 {
@@ -724,6 +758,25 @@ pub fn omit(mut m: Mixer, node: str) -> Result<(), str> {
     .Ok(())
 }
 
+priv fn delay_sync(mut dst: Delay, src: Delay) {
+    let n = src.frames
+    if dst.l.len() != n {
+        dst.l = src.l.clone()
+        dst.r = src.r.clone()
+    } else if n > 0 {
+        let _ = std.slice.copy_from(mut dst.l.items.slice_mut(0, n), src.l.view_of())
+        let _ = std.slice.copy_from(mut dst.r.items.slice_mut(0, n), src.r.view_of())
+    }
+    dst.frames = n
+    dst.wp = src.wp
+}
+
+priv fn delay_swap(mut a: Delay, mut b: Delay) {
+    let tmp = std.mem.replace<Delay>(mut a, delay_new(0))
+    let other = std.mem.replace<Delay>(mut b, tmp)
+    a = other
+}
+
 pub fn input(mut m: Mixer, node: str, frames: u64) -> Result<signal.Block, str> {
     let idx = match find_node(m, node) {
         .Some(i) => i,
@@ -733,10 +786,9 @@ pub fn input(mut m: Mixer, node: str, frames: u64) -> Result<signal.Block, str> 
         return .Err("node ${node} input already gathered for this block")
     }
     establish_block(mut m, frames)?
-    for ei in 0..m.edges.len() {
-        if m.edges[ei].via == VIA_SIDECHAIN || !m.edges[ei].active || m.edges[ei].to_idx != idx {
-            continue
-        }
+    let inc_len = m.in_edges[idx].len()
+    for ki in 0..inc_len {
+        let ei = m.in_edges[idx][ki]
         let src_idx = m.edges[ei].from_idx
         let has_src = if m.edges[ei].tap_post_insert {
             m.nodes[src_idx].buf_seq == m.seq
@@ -749,45 +801,95 @@ pub fn input(mut m: Mixer, node: str, frames: u64) -> Result<signal.Block, str> 
     }
     let left = zeros_f32(frames)
     let right = zeros_f32(frames)
-    for ei in 0..m.edges.len() {
-        if m.edges[ei].via == VIA_SIDECHAIN || !m.edges[ei].active || m.edges[ei].to_idx != idx {
-            continue
-        }
+    let delayed: Vec<u64> = Vec.new<u64>()
+    for ki in 0..inc_len {
+        let ei = m.in_edges[idx][ki]
         let src_idx = m.edges[ei].from_idx
         if m.nodes[src_idx].omitted { continue }
         let post_insert = m.edges[ei].tap_post_insert
-        let local = copy_delay(m.edges[ei].delay)
         let automated = m.edges[ei].send_lane_ids.len() > 0
         let fixed = if automated { 0.0 } else { edge_gain(m, ei, 0) }
-        for i in 0..frames {
-            let gain = if automated { edge_gain(m, ei, i) } else { fixed }
-            let sx = if post_insert { m.nodes[src_idx].buf_l[i] } else { m.nodes[src_idx].post_l[i] }.to_f64()
-            let sy = if post_insert { m.nodes[src_idx].buf_r[i] } else { m.nodes[src_idx].post_r[i] }.to_f64()
-            let (dx, dy) = delay_step(mut local, sx * gain, sy * gain)
-            let lv = (left[i].to_f64() + dx).to_f32()
-            let rv = (right[i].to_f64() + dy).to_f32()
-            if !std.f32.is_finite(lv) || !std.f32.is_finite(rv) {
-                return .Err("node ${node}: input sum overflow (non-finite sample) at frame ${i}")
+        if m.edges[ei].delay.frames == 0 {
+            if !automated {
+                let vg = std.simd.f64x4.splat(fixed)
+                let i: u64 = 0
+                while i + 4 <= frames {
+                    let sl = if post_insert { m.nodes[src_idx].buf_l.view_of() } else { m.nodes[src_idx].post_l.view_of() }
+                    let sr = if post_insert { m.nodes[src_idx].buf_r.view_of() } else { m.nodes[src_idx].post_r.view_of() }
+                    let vl = std.simd.f64x4.from_array([left[i].to_f64(), left[i + 1].to_f64(), left[i + 2].to_f64(), left[i + 3].to_f64()])
+                    let vr = std.simd.f64x4.from_array([right[i].to_f64(), right[i + 1].to_f64(), right[i + 2].to_f64(), right[i + 3].to_f64()])
+                    let vsx = std.simd.f64x4.from_array([sl[i].to_f64(), sl[i + 1].to_f64(), sl[i + 2].to_f64(), sl[i + 3].to_f64()])
+                    let vsy = std.simd.f64x4.from_array([sr[i].to_f64(), sr[i + 1].to_f64(), sr[i + 2].to_f64(), sr[i + 3].to_f64()])
+                    let ol = std.simd.f64x4.to_array(std.simd.f64x4.add(vl, std.simd.f64x4.mul(vsx, vg)))
+                    let or = std.simd.f64x4.to_array(std.simd.f64x4.add(vr, std.simd.f64x4.mul(vsy, vg)))
+                    left[i] = ol[0].to_f32()
+                    left[i + 1] = ol[1].to_f32()
+                    left[i + 2] = ol[2].to_f32()
+                    left[i + 3] = ol[3].to_f32()
+                    right[i] = or[0].to_f32()
+                    right[i + 1] = or[1].to_f32()
+                    right[i + 2] = or[2].to_f32()
+                    right[i + 3] = or[3].to_f32()
+                    i += 4
+                }
+                while i < frames {
+                    let sx = if post_insert { m.nodes[src_idx].buf_l[i] } else { m.nodes[src_idx].post_l[i] }.to_f64()
+                    let sy = if post_insert { m.nodes[src_idx].buf_r[i] } else { m.nodes[src_idx].post_r[i] }.to_f64()
+                    left[i] = (left[i].to_f64() + sx * fixed).to_f32()
+                    right[i] = (right[i].to_f64() + sy * fixed).to_f32()
+                    i += 1
+                }
+                if !all_finite_f32(left.view_of(), right.view_of()) {
+                    for fi in 0..frames {
+                        if !std.f32.is_finite(left[fi]) || !std.f32.is_finite(right[fi]) {
+                            return .Err("node ${node}: input sum overflow (non-finite sample) at frame ${fi}")
+                        }
+                    }
+                }
+            } else {
+                for i in 0..frames {
+                    let gain = edge_gain(m, ei, i)
+                    let sx = if post_insert { m.nodes[src_idx].buf_l[i] } else { m.nodes[src_idx].post_l[i] }.to_f64()
+                    let sy = if post_insert { m.nodes[src_idx].buf_r[i] } else { m.nodes[src_idx].post_r[i] }.to_f64()
+                    let lv = (left[i].to_f64() + sx * gain).to_f32()
+                    let rv = (right[i].to_f64() + sy * gain).to_f32()
+                    if !std.f32.is_finite(lv) || !std.f32.is_finite(rv) {
+                        return .Err("node ${node}: input sum overflow (non-finite sample) at frame ${i}")
+                    }
+                    left[i] = lv
+                    right[i] = rv
+                }
             }
-            left[i] = lv
-            right[i] = rv
+        } else {
+            let local = std.mem.replace<Delay>(mut m.edges[ei].shadow, delay_new(0))
+            delay_sync(mut local, m.edges[ei].delay)
+            let ok = true
+            let bad_frame: u64 = 0
+            for i in 0..frames {
+                let gain = if automated { edge_gain(m, ei, i) } else { fixed }
+                let sx = if post_insert { m.nodes[src_idx].buf_l[i] } else { m.nodes[src_idx].post_l[i] }.to_f64()
+                let sy = if post_insert { m.nodes[src_idx].buf_r[i] } else { m.nodes[src_idx].post_r[i] }.to_f64()
+                let (dx, dy) = delay_step(mut local, sx * gain, sy * gain)
+                let lv = (left[i].to_f64() + dx).to_f32()
+                let rv = (right[i].to_f64() + dy).to_f32()
+                if !std.f32.is_finite(lv) || !std.f32.is_finite(rv) {
+                    ok = false
+                    bad_frame = i
+                    break
+                }
+                left[i] = lv
+                right[i] = rv
+            }
+            m.edges[ei].shadow = local
+            if !ok {
+                return .Err("node ${node}: input sum overflow (non-finite sample) at frame ${bad_frame}")
+            }
+            delayed.push(ei)
         }
     }
-    for ei in 0..m.edges.len() {
-        if m.edges[ei].via == VIA_SIDECHAIN || !m.edges[ei].active || m.edges[ei].to_idx != idx {
-            continue
-        }
-        if m.edges[ei].delay.frames == 0 { continue }
-        let src_idx = m.edges[ei].from_idx
-        let post_insert = m.edges[ei].tap_post_insert
-        let automated = m.edges[ei].send_lane_ids.len() > 0
-        let fixed = if automated { 0.0 } else { edge_gain(m, ei, 0) }
-        for i in 0..frames {
-            let gain = if automated { edge_gain(m, ei, i) } else { fixed }
-            let sx = if post_insert { m.nodes[src_idx].buf_l[i] } else { m.nodes[src_idx].post_l[i] }.to_f64()
-            let sy = if post_insert { m.nodes[src_idx].buf_r[i] } else { m.nodes[src_idx].post_r[i] }.to_f64()
-            let (_, _) = delay_step(mut m.edges[ei].delay, sx * gain, sy * gain)
-        }
+    for di in 0..delayed.len() {
+        let ei = delayed[di]
+        delay_swap(mut m.edges[ei].delay, mut m.edges[ei].shadow)
     }
     m.nodes[idx].input_seq = m.seq
     .Ok(signal.Block { left: left, right: right })
@@ -818,23 +920,43 @@ priv fn post_impl(mut m: Mixer, node: str, block: signal.Block, contain: bool) -
     }
     let path_frames = m.nodes[idx].path_frames
     let lane_count = m.nodes[idx].lane_ids.len()
-    let post_l: Vec<f32> = Vec.with_capacity(n)
-    let post_r: Vec<f32> = Vec.with_capacity(n)
+    ensure_f32(mut m.nodes[idx].post_l, n)
+    ensure_f32(mut m.nodes[idx].post_r, n)
     let fault: Option<PostFault> = .None
     if lane_count == 0 {
         let (fl, fr) = node_fader(m, idx, 0.0)
-        for i in 0..n {
-            let pl = (block.left[i].to_f64() * fl).to_f32()
-            let pr = (block.right[i].to_f64() * fr).to_f32()
-            if fault is .None && (!std.f32.is_finite(pl) || !std.f32.is_finite(pr)) {
-                fault = .Some(PostFault { frame: i, left: !std.f32.is_finite(pl), input: false })
+        let vfl = std.simd.f64x4.splat(fl)
+        let vfr = std.simd.f64x4.splat(fr)
+        let i: u64 = 0
+        while i + 4 <= n {
+            let bl = std.simd.f64x4.from_array([block.left[i].to_f64(), block.left[i + 1].to_f64(), block.left[i + 2].to_f64(), block.left[i + 3].to_f64()])
+            let br = std.simd.f64x4.from_array([block.right[i].to_f64(), block.right[i + 1].to_f64(), block.right[i + 2].to_f64(), block.right[i + 3].to_f64()])
+            let ol = std.simd.f64x4.to_array(std.simd.f64x4.mul(bl, vfl))
+            let or = std.simd.f64x4.to_array(std.simd.f64x4.mul(br, vfr))
+            m.nodes[idx].post_l[i] = ol[0].to_f32()
+            m.nodes[idx].post_l[i + 1] = ol[1].to_f32()
+            m.nodes[idx].post_l[i + 2] = ol[2].to_f32()
+            m.nodes[idx].post_l[i + 3] = ol[3].to_f32()
+            m.nodes[idx].post_r[i] = or[0].to_f32()
+            m.nodes[idx].post_r[i + 1] = or[1].to_f32()
+            m.nodes[idx].post_r[i + 2] = or[2].to_f32()
+            m.nodes[idx].post_r[i + 3] = or[3].to_f32()
+            i += 4
+        }
+        while i < n {
+            m.nodes[idx].post_l[i] = (block.left[i].to_f64() * fl).to_f32()
+            m.nodes[idx].post_r[i] = (block.right[i].to_f64() * fr).to_f32()
+            i += 1
+        }
+        if !all_finite_f32(m.nodes[idx].post_l.view_of(), m.nodes[idx].post_r.view_of()) {
+            for fi in 0..n {
+                let pl_ok = std.f32.is_finite(m.nodes[idx].post_l[fi])
+                let pr_ok = std.f32.is_finite(m.nodes[idx].post_r[fi])
+                if !pl_ok || !pr_ok {
+                    fault = .Some(PostFault { frame: fi, left: !pl_ok, input: false })
+                    break
+                }
             }
-            if fault is .Some(_) {
-                if !contain { break }
-                continue
-            }
-            post_l.push(pl)
-            post_r.push(pr)
         }
     } else {
         for i in 0..n {
@@ -849,25 +971,23 @@ priv fn post_impl(mut m: Mixer, node: str, block: signal.Block, contain: bool) -
                 if !contain { break }
                 continue
             }
-            post_l.push(pl)
-            post_r.push(pr)
+            m.nodes[idx].post_l[i] = pl
+            m.nodes[idx].post_r[i] = pr
         }
     }
     if fault is .Some(f) {
         if !contain { return .Ok(.Some(f)) }
-        post_l = Vec.filled(n, 0.0)
-        post_r = Vec.filled(n, 0.0)
+        m.nodes[idx].post_l = Vec.filled(n, 0.0)
+        m.nodes[idx].post_r = Vec.filled(n, 0.0)
     }
     if m.nodes[idx].det_src && m.nodes[idx].det_seq != m.seq {
-        m.nodes[idx].det_l = copy_f32(block.left)
-        m.nodes[idx].det_r = copy_f32(block.right)
+        store_f32(mut m.nodes[idx].det_l, block.left.view_of())
+        store_f32(mut m.nodes[idx].det_r, block.right.view_of())
         m.nodes[idx].det_seq = m.seq
     }
-    m.nodes[idx].buf_l = copy_f32(block.left)
-    m.nodes[idx].buf_r = copy_f32(block.right)
+    store_f32(mut m.nodes[idx].buf_l, block.left.view_of())
+    store_f32(mut m.nodes[idx].buf_r, block.right.view_of())
     m.nodes[idx].buf_seq = m.seq
-    m.nodes[idx].post_l = post_l
-    m.nodes[idx].post_r = post_r
     m.nodes[idx].post_seq = m.seq
     if idx == m.last_idx {
         m.frame += n
@@ -911,27 +1031,18 @@ pub fn detector(mut m: Mixer, node: str, block: signal.Block) -> Result<(), str>
     if !m.nodes[idx].det_src {
         return .Err("node ${node} is not a detector source")
     }
-    m.nodes[idx].det_l = copy_f32(block.left)
-    m.nodes[idx].det_r = copy_f32(block.right)
+    store_f32(mut m.nodes[idx].det_l, block.left.view_of())
+    store_f32(mut m.nodes[idx].det_r, block.right.view_of())
     m.nodes[idx].det_seq = m.seq
     .Ok(())
 }
 
 pub fn sidechain(mut m: Mixer, device: str, frames: u64) -> Result<Option<signal.Block>, str> {
-    if !vec_has(m.known_devices, device) {
+    if !m.known_set.contains(device) {
         return .Err("unknown device: ${device}")
     }
     establish_block(mut m, frames)?
-    let edge_idx: u64 = NO_STAMP
-    for ei in 0..m.edges.len() {
-        if m.edges[ei].via == VIA_SIDECHAIN {
-            match m.edges[ei].device {
-                .Some(d) => if d == device { edge_idx = ei },
-                .None => {},
-            }
-        }
-    }
-    if edge_idx == NO_STAMP {
+    let .Some(edge_idx) = m.sc_edges.lookup(device) else {
         return .Ok(.None)
     }
     if m.edges[edge_idx].sc_seq == m.seq {
@@ -942,13 +1053,14 @@ pub fn sidechain(mut m: Mixer, device: str, frames: u64) -> Result<Option<signal
         return .Ok(.Some(cached))
     }
     if !m.edges[edge_idx].active {
+        ensure_f32(mut m.edges[edge_idx].sc_l, frames)
+        ensure_f32(mut m.edges[edge_idx].sc_r, frames)
         let out_l = zeros_f32(frames)
         let out_r = zeros_f32(frames)
-        let ret = signal.Block { left: copy_f32(out_l), right: copy_f32(out_r) }
-        m.edges[edge_idx].sc_l = out_l
-        m.edges[edge_idx].sc_r = out_r
+        store_f32(mut m.edges[edge_idx].sc_l, out_l.view_of())
+        store_f32(mut m.edges[edge_idx].sc_r, out_r.view_of())
         m.edges[edge_idx].sc_seq = m.seq
-        return .Ok(.Some(ret))
+        return .Ok(.Some(signal.Block { left: out_l, right: out_r }))
     }
     let key_idx = m.edges[edge_idx].from_idx
     let post_insert = m.edges[edge_idx].tap_post_insert
@@ -960,13 +1072,15 @@ pub fn sidechain(mut m: Mixer, device: str, frames: u64) -> Result<Option<signal
             return .Err("node ${m.nodes[key_idx].id} detector input missing for this block")
         }
         if post_insert {
-            for i in 0..frames {
-                if !std.f32.is_finite(m.nodes[key_idx].det_l[i]) || !std.f32.is_finite(m.nodes[key_idx].det_r[i]) {
-                    return .Err("node ${m.nodes[key_idx].id}: sidechain ${device} overflow (non-finite sample) at frame ${i}")
+            if !all_finite_f32(m.nodes[key_idx].det_l.view_of(), m.nodes[key_idx].det_r.view_of()) {
+                for i in 0..frames {
+                    if !std.f32.is_finite(m.nodes[key_idx].det_l[i]) || !std.f32.is_finite(m.nodes[key_idx].det_r[i]) {
+                        return .Err("node ${m.nodes[key_idx].id}: sidechain ${device} overflow (non-finite sample) at frame ${i}")
+                    }
                 }
-                base_l.push(m.nodes[key_idx].det_l[i])
-                base_r.push(m.nodes[key_idx].det_r[i])
             }
+            base_l = m.nodes[key_idx].det_l.clone()
+            base_r = m.nodes[key_idx].det_r.clone()
         } else {
             let key_path = m.nodes[key_idx].path_frames
             for i in 0..frames {
@@ -985,56 +1099,51 @@ pub fn sidechain(mut m: Mixer, device: str, frames: u64) -> Result<Option<signal
         if m.nodes[key_idx].buf_seq != m.seq {
             return .Err("node ${m.nodes[key_idx].id} has not been posted for this block")
         }
-        for i in 0..frames {
-            if !std.f32.is_finite(m.nodes[key_idx].buf_l[i]) || !std.f32.is_finite(m.nodes[key_idx].buf_r[i]) {
-                return .Err("node ${m.nodes[key_idx].id}: sidechain ${device} overflow (non-finite sample) at frame ${i}")
+        if !all_finite_f32(m.nodes[key_idx].buf_l.view_of(), m.nodes[key_idx].buf_r.view_of()) {
+            for i in 0..frames {
+                if !std.f32.is_finite(m.nodes[key_idx].buf_l[i]) || !std.f32.is_finite(m.nodes[key_idx].buf_r[i]) {
+                    return .Err("node ${m.nodes[key_idx].id}: sidechain ${device} overflow (non-finite sample) at frame ${i}")
+                }
             }
-            base_l.push(m.nodes[key_idx].buf_l[i])
-            base_r.push(m.nodes[key_idx].buf_r[i])
         }
+        base_l = m.nodes[key_idx].buf_l.clone()
+        base_r = m.nodes[key_idx].buf_r.clone()
     } else {
         if m.nodes[key_idx].post_seq != m.seq {
             return .Err("node ${m.nodes[key_idx].id} has not been posted for this block")
         }
-        for i in 0..frames {
-            if !std.f32.is_finite(m.nodes[key_idx].post_l[i]) || !std.f32.is_finite(m.nodes[key_idx].post_r[i]) {
-                return .Err("node ${m.nodes[key_idx].id}: sidechain ${device} overflow (non-finite sample) at frame ${i}")
-            }
-            base_l.push(m.nodes[key_idx].post_l[i])
-            base_r.push(m.nodes[key_idx].post_r[i])
-        }
+        base_l = m.nodes[key_idx].post_l.clone()
+        base_r = m.nodes[key_idx].post_r.clone()
     }
-    let out_l: Vec<f32> = Vec.with_capacity(frames)
-    let out_r: Vec<f32> = Vec.with_capacity(frames)
+    let out_l: Vec<f32> = if m.edges[edge_idx].alignment_frames > 0 { Vec.with_capacity(frames) } else { base_l }
+    let out_r: Vec<f32> = if m.edges[edge_idx].alignment_frames > 0 { Vec.with_capacity(frames) } else { base_r }
     if m.edges[edge_idx].alignment_frames > 0 {
-        let local = copy_delay(m.edges[edge_idx].delay)
+        let local = std.mem.replace<Delay>(mut m.edges[edge_idx].shadow, delay_new(0))
+        delay_sync(mut local, m.edges[edge_idx].delay)
+        let ok = true
+        let bad_frame: u64 = 0
         for i in 0..frames {
             let (ox, oy) = delay_step(mut local, base_l[i].to_f64(), base_r[i].to_f64())
             let ol = ox.to_f32()
             let or = oy.to_f32()
             if !std.f32.is_finite(ol) || !std.f32.is_finite(or) {
-                return .Err("node ${m.nodes[key_idx].id}: sidechain ${device} overflow (non-finite sample) at frame ${i}")
+                ok = false
+                bad_frame = i
+                break
             }
             out_l.push(ol)
             out_r.push(or)
         }
-        for i in 0..frames {
-            let (_, _) = delay_step(mut m.edges[edge_idx].delay, base_l[i].to_f64(), base_r[i].to_f64())
+        m.edges[edge_idx].shadow = local
+        if !ok {
+            return .Err("node ${m.nodes[key_idx].id}: sidechain ${device} overflow (non-finite sample) at frame ${bad_frame}")
         }
-    } else {
-        for i in 0..frames {
-            if !std.f32.is_finite(base_l[i]) || !std.f32.is_finite(base_r[i]) {
-                return .Err("node ${m.nodes[key_idx].id}: sidechain ${device} overflow (non-finite sample) at frame ${i}")
-            }
-            out_l.push(base_l[i])
-            out_r.push(base_r[i])
-        }
+        delay_swap(mut m.edges[edge_idx].delay, mut m.edges[edge_idx].shadow)
     }
-    let ret = signal.Block { left: copy_f32(out_l), right: copy_f32(out_r) }
-    m.edges[edge_idx].sc_l = out_l
-    m.edges[edge_idx].sc_r = out_r
+    store_f32(mut m.edges[edge_idx].sc_l, out_l.view_of())
+    store_f32(mut m.edges[edge_idx].sc_r, out_r.view_of())
     m.edges[edge_idx].sc_seq = m.seq
-    .Ok(.Some(ret))
+    .Ok(.Some(signal.Block { left: out_l, right: out_r }))
 }
 
 priv fn valid_stamp(m: Mixer, stamp: u64) -> bool {
@@ -1057,11 +1166,6 @@ pub fn output(m: Mixer, node: str) -> Result<signal.Block, str> {
     }
     if !valid_stamp(m, m.nodes[idx].post_seq) {
         return .Err("node ${node} has not been posted for this block")
-    }
-    for i in 0..m.nodes[idx].post_l.len() {
-        if !std.f32.is_finite(m.nodes[idx].post_l[i]) || !std.f32.is_finite(m.nodes[idx].post_r[i]) {
-            return .Err("node ${node}: output overflow (non-finite sample) at frame ${i}")
-        }
     }
     .Ok(signal.Block { left: copy_f32(m.nodes[idx].post_l), right: copy_f32(m.nodes[idx].post_r) })
 }
@@ -1097,12 +1201,28 @@ pub fn levels(m: Mixer) -> Vec<u64> {
     let of_node: Vec<u64> = Vec.filled(m.nodes.len(), 0u64)
     let out: Vec<u64> = Vec.with_capacity(m.order.len())
     let top = 0u64
+    let extra_in: Vec<Vec<u64>> = Vec.with_capacity(m.nodes.len())
+    for _ in 0..m.nodes.len() {
+        extra_in.push(Vec.new<u64>())
+    }
+    for ei in 0..m.edges.len() {
+        if m.edges[ei].via == VIA_SIDECHAIN || !m.edges[ei].active {
+            extra_in[m.edges[ei].to_idx].push(m.edges[ei].from_idx)
+        }
+    }
     for oi in 0..m.order.len() {
         let .Some(idx) = find_node(m, m.order[oi]) else { continue }
         let level = 0u64
-        for ei in 0..m.edges.len() {
-            if m.edges[ei].to_idx == idx && of_node[m.edges[ei].from_idx] + 1 > level {
+        for ki in 0..m.in_edges[idx].len() {
+            let ei = m.in_edges[idx][ki]
+            if of_node[m.edges[ei].from_idx] + 1 > level {
                 level = of_node[m.edges[ei].from_idx] + 1
+            }
+        }
+        for ki in 0..extra_in[idx].len() {
+            let src = extra_in[idx][ki]
+            if of_node[src] + 1 > level {
+                level = of_node[src] + 1
             }
         }
         if idx == m.last_idx && oi > 0 && level <= top { level = top + 1 }

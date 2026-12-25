@@ -122,6 +122,22 @@ pub fn open_dsl(prog: dspvm.Program, params: std.json.Value, tables: std.json.Va
     .Ok(Device { kind: "dsl", tag: DSL, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .Some(mut_inst), dsl_peak: 0.0, dsl_calls: 0, pl: .None })
 }
 
+pub fn open_dsl_typed(prog: dspvm.Program, params: std.json.Value, tables: Vec<dspvm.TableBind>, rate: u64) -> Result<Device, str> {
+    if rate < 1u64 || rate > MAX_RATE {
+        return .Err("rack.open: sample rate must be between 1 and 384000 Hz")
+    }
+    let inst = match dspvm.Program.instantiate_typed(prog, params, tables) {
+        .Ok(x) => x,
+        .Err(e) => return .Err("dsl: ${dspvm.Error.text(e)}"),
+    }
+    let mut_inst = inst
+    match dspvm.Instance.set_sample_rate(mut mut_inst, rate.to_f64()) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("dsl: ${dspvm.Error.text(e)}"),
+    }
+    .Ok(Device { kind: "dsl", tag: DSL, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .Some(mut_inst), dsl_peak: 0.0, dsl_calls: 0, pl: .None })
+}
+
 priv fn family(kind: str) -> Result<u8, str> {
     if kind == "stock.gain" || kind == "stock.eq" || kind == "stock.filter" || kind == "stock.tape" || kind == "stock.bitcrusher" || kind == "stock.saturation" {
         return .Ok(FX)
@@ -430,13 +446,21 @@ priv fn check_context(d: Device, ctx: view signal.Context, frames: u64) -> Resul
         if sc.left.len() != frames || sc.right.len() != frames {
             return .Err("rack.process: sidechain length must match the audio block")
         }
-        for i in 0..frames {
-            if !std.f32.is_finite(sc.left[i]) || !std.f32.is_finite(sc.right[i]) {
-                return .Err("rack.process: sidechain contains a non-finite sample")
-            }
+        if signal.first_fault(sc) is .Some(_) {
+            return .Err("rack.process: sidechain contains a non-finite sample")
         }
     }
     .Ok(())
+}
+
+priv fn resize_f32(mut v: Vec<f32>, n: u64) {
+    let cur = v.len()
+    if cur < n {
+        v.reserve(n - cur)
+        for _ in cur..n { v.push(0.0f32) }
+    } else if cur > n {
+        v.truncate(n)
+    }
 }
 
 priv fn slice_block(block: signal.Block, from: u64, to: u64) -> signal.Block {
@@ -449,46 +473,34 @@ priv fn slice_ctx(ctx: signal.Context, from: u64, to: u64) -> signal.Context {
 }
 
 priv fn copy_back(mut block: signal.Block, sub: signal.Block, from: u64) {
-    for i in 0..sub.left.len() {
-        block.left[from + i] = sub.left[i]
-        block.right[from + i] = sub.right[i]
-    }
-}
-
-priv fn process_dynamics_events(mut dev: dynamics.Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
-    let n = block.left.len()
-    let ne = ctx.events.len()
-    let pos = 0
-    let k = 0
-    while pos < n {
-        while k < ne && ctx.events[k].offset <= pos {
-            let e = ctx.events[k]
-            dynamics.set_param(mut dev, e.parameter, e.value)?
-            k += 1
-        }
-        let next = if k < ne && ctx.events[k].offset < n && ctx.events[k].offset > pos { ctx.events[k].offset } else { n }
-        let sub = slice_block(block, pos, next)
-        let sctx = slice_ctx(ctx, pos, next)
-        dynamics.process(mut dev, mut sub, sctx)?
-        copy_back(mut block, sub, pos)
-        pos = next
-    }
-    .Ok(())
+    let n = sub.left.len()
+    if n == 0u64 { return }
+    let _ = std.slice.copy_from(mut block.left.items.slice_mut(from, from + n), sub.left.view_of())
+    let _ = std.slice.copy_from(mut block.right.items.slice_mut(from, from + n), sub.right.view_of())
 }
 
 priv fn process_spacefx_events(mut dev: spacefx.Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
     let n = block.left.len()
     let ne = ctx.events.len()
-    let pos = 0
-    let k = 0
+    let pos = 0u64
+    let k = 0u64
+    let sub = signal.Block { left: Vec.new<f32>(), right: Vec.new<f32>() }
     while pos < n {
         while k < ne && ctx.events[k].offset <= pos {
             let e = ctx.events[k]
             spacefx.set_param(mut dev, e.parameter, e.value)?
-            k += 1
+            k += 1u64
         }
         let next = if k < ne && ctx.events[k].offset < n && ctx.events[k].offset > pos { ctx.events[k].offset } else { n }
-        let sub = slice_block(block, pos, next)
+        if pos == 0u64 && next == n {
+            let sctx = slice_ctx(ctx, 0u64, n)
+            return spacefx.process(mut dev, mut block, sctx)
+        }
+        let seg = next - pos
+        resize_f32(mut sub.left, seg)
+        resize_f32(mut sub.right, seg)
+        let _ = std.slice.copy_from(mut sub.left.items.slice_mut(0u64, seg), block.left.items.slice(pos, next))
+        let _ = std.slice.copy_from(mut sub.right.items.slice_mut(0u64, seg), block.right.items.slice(pos, next))
         let sctx = slice_ctx(ctx, pos, next)
         spacefx.process(mut dev, mut sub, sctx)?
         copy_back(mut block, sub, pos)
@@ -498,23 +510,33 @@ priv fn process_spacefx_events(mut dev: spacefx.Device, mut block: signal.Block,
 }
 
 priv fn check_output(kind: str, block: signal.Block) -> Result<(), str> {
-    for i in 0..block.left.len() {
-        if !std.f32.is_finite(block.left[i]) {
-            return .Err("rack.process: non-finite output from ${kind} at frame ${i} channel left")
-        }
-        if !std.f32.is_finite(block.right[i]) {
-            return .Err("rack.process: non-finite output from ${kind} at frame ${i} channel right")
-        }
+    match signal.first_fault(block) {
+        .Some(f) => {
+            let ch = if f.left { "left" } else { "right" }
+            .Err("rack.process: non-finite output from ${kind} at frame ${f.frame} channel ${ch}")
+        },
+        .None => .Ok(()),
     }
-    .Ok(())
 }
 
 priv fn ramp_from_json(v: std.json.Value, fallback: f64) -> dspvm.Ramp {
     if v is .Object { .. } {
-        let from = (v.get("from") ?? .Null).as_f64() ?? fallback
-        let to = (v.get("to") ?? .Null).as_f64() ?? from
-        let start = (v.get("start") ?? .Null).as_u64() ?? 0
-        let frames = (v.get("frames") ?? .Null).as_u64() ?? 1
+        let from = match v.get_view("from") {
+            .Some(x) => x.as_f64() ?? fallback,
+            .None => fallback,
+        }
+        let to = match v.get_view("to") {
+            .Some(x) => x.as_f64() ?? from,
+            .None => from,
+        }
+        let start = match v.get_view("start") {
+            .Some(x) => x.as_u64() ?? 0u64,
+            .None => 0u64,
+        }
+        let frames = match v.get_view("frames") {
+            .Some(x) => x.as_u64() ?? 1u64,
+            .None => 1u64,
+        }
         return dspvm.Ramp { from: from, to: to, start: start, frames: frames }
     }
     dspvm.Ramp.fixed(fallback)
@@ -534,22 +556,21 @@ priv fn dsl_process(mut inst: dspvm.Instance, mut block: signal.Block, ctx: view
         .Ok(_) => {},
         .Err(e) => return .Err("dsl: ${dspvm.Error.text(e)}"),
     }
-    let left: Vec<f64> = Vec.with_capacity<f64>(n)
-    let right: Vec<f64> = Vec.with_capacity<f64>(n)
-    for i in 0..n {
-        left.push(block.left[i].to_f64())
-        right.push(block.right[i].to_f64())
-    }
-    let side_left: Vec<f64> = Vec.new<f64>()
-    let side_right: Vec<f64> = Vec.new<f64>()
-    match ctx.sidechain {
-        .Some(sc) => {
-            for i in 0..n {
-                side_left.push(sc.left[i].to_f64())
-                side_right.push(sc.right[i].to_f64())
-            }
-        },
-        .None => {},
+    let has_notes = instrument && ctx.notes.len() > 0u64
+    let has_ctrls = instrument && ctx.controls.len() > 0u64
+    let has_events = ctx.events.len() > 0u64
+    let empty_sc: [f32] = []
+    let empty_ev: [dspvm.Event] = []
+    let empty_auto: [dspvm.ParamEvent] = []
+    if !has_notes && !has_ctrls && !has_events {
+        let res = match ctx.sidechain {
+            .Some(sc) => dspvm.Instance.process_f32_into(mut inst, mut block.left.items.slice_mut(0u64, n), mut block.right.items.slice_mut(0u64, n), sc.left.view_of(), sc.right.view_of(), empty_ev, empty_auto),
+            .None => dspvm.Instance.process_f32_into(mut inst, mut block.left.items.slice_mut(0u64, n), mut block.right.items.slice_mut(0u64, n), empty_sc, empty_sc, empty_ev, empty_auto),
+        }
+        return match res {
+            .Ok(()) => .Ok(()),
+            .Err(e) => .Err("dsl: ${dspvm.Error.text(e)}"),
+        }
     }
     let note_events: Vec<dspvm.Event> = Vec.new<dspvm.Event>()
     let expr_events: Vec<dspvm.Event> = Vec.new<dspvm.Event>()
@@ -614,18 +635,14 @@ priv fn dsl_process(mut inst: dspvm.Instance, mut block: signal.Block, ctx: view
             ic += 1
         }
     }
-    let audio = match dspvm.Instance.process_with_sidechain(mut inst, left, right, side_left, side_right, events, param_events) {
-        .Ok(x) => x,
-        .Err(e) => return .Err("dsl: ${dspvm.Error.text(e)}"),
+    let res = match ctx.sidechain {
+        .Some(sc) => dspvm.Instance.process_f32_into(mut inst, mut block.left.items.slice_mut(0u64, n), mut block.right.items.slice_mut(0u64, n), sc.left.view_of(), sc.right.view_of(), events.view_of(), param_events.view_of()),
+        .None => dspvm.Instance.process_f32_into(mut inst, mut block.left.items.slice_mut(0u64, n), mut block.right.items.slice_mut(0u64, n), empty_sc, empty_sc, events.view_of(), param_events.view_of()),
     }
-    if audio.left.len() != n || audio.right.len() != n {
-        return .Err("dsl: output length mismatch")
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err("dsl: ${dspvm.Error.text(e)}"),
     }
-    for i in 0..n {
-        block.left[i] = audio.left[i].to_f32()
-        block.right[i] = audio.right[i].to_f32()
-    }
-    .Ok(())
 }
 
 pub fn take_bank(mut d: Device) -> sampler.Bank {
@@ -655,9 +672,59 @@ pub struct ProcessFaults {
 }
 
 priv fn zero_block(mut block: signal.Block) {
-    for i in 0..block.left.len() {
+    let n = block.left.len()
+    let z = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        std.simd.f32x8.store_slice(z, mut block.left, i)
+        std.simd.f32x8.store_slice(z, mut block.right, i)
+        i += 8u64
+    }
+    while i < n {
         block.left[i] = 0.0f32
         block.right[i] = 0.0f32
+        i += 1u64
+    }
+}
+
+pub struct MeteredFaults {
+    pub input: Option<signal.ChannelFault>,
+    pub output: Option<signal.ChannelFault>,
+    pub meter: dynamics.BlockMeter,
+}
+
+pub fn process_dynamics_metered(
+    mut d: Device, mut block: signal.Block, ctx: signal.Context,
+    mut ms: dynamics.MeterSpec, contain: bool,
+) -> Result<MeteredFaults, str> {
+    if block.left.len() != block.right.len() {
+        return .Err("rack.process: stereo block channel lengths differ")
+    }
+    let input_fault = signal.first_fault(block)
+    if !contain {
+        if input_fault is .Some(_) {
+            return .Ok(MeteredFaults { input: input_fault, output: .None, meter: dynamics.BlockMeter.empty() })
+        }
+    } else {
+        if input_fault is .Some(_) { zero_block(mut block) }
+    }
+    check_context(d, ctx, block.left.len())?
+    let dev = match std.mem.replace<std.Option<dynamics.Device>>(mut d.dy, .None) {
+        .Some(x) => x,
+        .None => return .Err("rack.process: missing dynamics device state"),
+    }
+    let res = dynamics.process_metered(mut dev, mut block, ctx, mut ms)
+    d.dy = .Some(dev)
+    let meter = res?
+    match signal.first_fault(block) {
+        .Some(f) => {
+            if contain {
+                zero_block(mut block)
+                reset(mut d)
+            }
+            .Ok(MeteredFaults { input: input_fault, output: .Some(f), meter: meter })
+        },
+        .None => .Ok(MeteredFaults { input: input_fault, output: .None, meter: meter }),
     }
 }
 
@@ -726,7 +793,7 @@ priv fn device_apply(mut d: Device, mut block: signal.Block, ctx: signal.Context
             .Some(x) => x,
             .None => return .Err("rack.process: missing dynamics device state"),
         }
-        let res = if ctx.events.is_empty() { dynamics.process(mut dev, mut block, ctx) } else { process_dynamics_events(mut dev, mut block, ctx) }
+        let res = dynamics.process(mut dev, mut block, ctx)
         d.dy = .Some(dev)
         return res
     }

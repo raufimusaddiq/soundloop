@@ -244,3 +244,41 @@ test "native-fft-radix2-equals-direct-dft" {
         { raw => fft_direct(raw) },
     )
 }
+
+test "native-rfft-irfft-roundtrip" {
+    verify.compare<Vec<u64>, str>(
+        verify.TrialOptions { seed: 73, trials: 32, name: "spectral_rfft_irfft" },
+        { mut t: std.Tape =>
+            let sizes: [u64; 5] = [4, 8, 16, 32, 64]
+            let n: u64 = sizes[t.pick(5)]
+            let raw: Vec<u64> = [n]
+            for _ in 0..n {
+                let v: i64 = t.int_span(-16, 16)
+                raw.push(std.f64.to_bits(v.to_f64() * 0.125))
+            }
+            raw
+        },
+        { raw =>
+            let n = raw[0]
+            let m = n >> 1
+            let x: Vec<f64> = Vec.with_capacity(n)
+            for i in 0..n { x.push(std.f64.from_bits(raw[1 + i])) }
+            let plan_m = fft_plan_pow2(m)
+            let plan_n = fft_plan_pow2(n)
+            let spec_re: Vec<f64> = Vec.filled(m + 1, 0.0)
+            let spec_im: Vec<f64> = Vec.filled(m + 1, 0.0)
+            let tmp_re: Vec<f64> = Vec.filled(m, 0.0)
+            let tmp_im: Vec<f64> = Vec.filled(m, 0.0)
+            rfft_exec(x.view_of(), mut spec_re.items.slice_mut(0, m + 1), mut spec_im.items.slice_mut(0, m + 1), mut tmp_re, mut tmp_im, plan_m, plan_n)
+            let out: Vec<f64> = Vec.filled(n, 0.0)
+            irfft_exec(spec_re.view_of(), spec_im.view_of(), mut out.items.slice_mut(0, n), mut tmp_re, mut tmp_im, plan_m, plan_n)
+            let max_err = 0.0
+            for i in 0..n {
+                let e = std.f64.abs(out[i] - x[i])
+                if e > max_err { max_err = e }
+            }
+            if max_err < 1e-12 { "ok" } else { "err:${max_err}" }
+        },
+        { _ => "ok" },
+    )
+}
