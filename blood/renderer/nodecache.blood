@@ -1,7 +1,10 @@
 namespace renderer
 
-pub const NODE_CACHE_BYTES: u64 = 2147483648
+pub const NODE_CACHE_BYTES: u64 = 1073741824
 priv const CHUNK_FRAMES: u64 = 16 * WINDOW_FRAMES
+priv const UNUSED_NS: i64 = 604_800_000_000_000
+priv const ANSWERS: str = "answers"
+priv const ANSWERS_KEPT: u64 = 64
 
 pub struct Disk {
     priv root: str,
@@ -31,7 +34,7 @@ pub fn Disk.open(home: str) -> Disk needs { std.sys.Fs } {
     Disk { root: std.path.join(home, "nodecache"), engine, budget: NODE_CACHE_BYTES }
 }
 
-priv fn Reel.none() -> Reel {
+fn Reel.none() -> Reel {
     Reel { path: "", temp: "", hit: false, capture: false, frames: 0, loaded: std.u64.MAX, left: [], right: [], stolen: [] }
 }
 
@@ -97,14 +100,9 @@ priv fn read_stolen(dir: str) -> Vec<faults.Stolen> needs { std.sys.Fs } {
     out
 }
 
-priv fn complete(dir: str, frames: u64) -> bool needs { std.sys.Fs } {
-    let chunks = (frames + CHUNK_FRAMES - 1) / CHUNK_FRAMES
-    for index in 0..chunks {
-        let count = std.num.min<u64>(CHUNK_FRAMES, frames - index * CHUNK_FRAMES)
-        let held = try { std.sys.Fs.stat(chunk_name(dir, index))?.len } catch { std.sys.IoError { .. } => 0 }
-        if held != count * 4 && held != count * 8 { return false }
-    }
-    true
+priv fn complete(dir: str, bytes: u64) -> bool needs { std.sys.Fs } {
+    let done = try { std.sys.Fs.stat(marker(dir))?.len } catch { std.sys.IoError { .. } => return false }
+    weigh(dir) == bytes + done
 }
 
 priv fn covers(held: u64, wanted: u64) -> bool {
@@ -136,23 +134,21 @@ priv fn plan_reels(score_value: std.json.Value, ready: Prepared, disk: Disk) -> 
     let made = try { std.sys.Fs.make_dir_all(disk.root)?; true } catch { std.sys.IoError { .. } => false }
     if !made { return reels }
     let keys = stem_keys(score_value, ready, 0)
-    let pending = 0u64
     for i in 0..keys.len() {
         if keys[i].is_empty() || !disk_eligible(ready, i) { continue }
         let name = identity.hash(list([word(disk.engine), word(keys[i])]))
         let path = std.path.join(disk.root, name)
-        let (held, _) = stored_frames(path)
-        if held > 0 && covers(held, ready.end) && complete(path, held) {
+        let (held, bytes) = stored_frames(path)
+        if held > 0 && covers(held, ready.end) && complete(path, bytes) {
             reels[i].path = path.clone()
             reels[i].hit = true
             reels[i].frames = held
             reels[i].stolen = read_stolen(reels[i].path)
             continue
         }
-        if held >= ready.end || pending + ready.end * 8 > disk.budget { continue }
+        if ready.end * 8 > disk.budget { continue }
         let temp = fresh_dir(path)
         if temp.is_empty() { continue }
-        pending += ready.end * 8
         reels[i].path = path.clone()
         reels[i].temp = temp
         reels[i].capture = true
@@ -166,12 +162,7 @@ fn Reel.load(mut reel: Reel, start: u64, mut block: signal.Block) -> bool needs 
     if reel.loaded != index {
         let held = std.num.min<u64>(CHUNK_FRAMES, reel.frames - index * CHUNK_FRAMES)
         let bytes = try { std.sys.Fs.read(chunk_name(reel.path, index))? } catch { std.sys.IoError { .. } => return false }
-        let stereo = bytes.len() == held * 8
-        if !stereo && bytes.len() != held * 4 { return false }
-        reel.left.clear()
-        reel.right.clear()
-        unpack(bytes.view_of(), 0, held, mut reel.left)
-        unpack(bytes.view_of(), if stereo { held * 4 } else { 0 }, held, mut reel.right)
+        if !chunks.expand(bytes.view_of(), held, mut reel.left, mut reel.right) { return false }
         reel.loaded = index
     }
     let from = start - index * CHUNK_FRAMES
@@ -183,40 +174,30 @@ fn Reel.load(mut reel: Reel, start: u64, mut block: signal.Block) -> bool needs 
     true
 }
 
-priv fn unpack(bytes: [u8], at: u64, count: u64, mut out: Vec<f32>) {
-    let held = bytes[at..at + count * 4]
-    for i in 0..count {
-        let j = i * 4
-        let bits = held[j].to_u32() | (held[j + 1].to_u32() << 8) | (held[j + 2].to_u32() << 16) | (held[j + 3].to_u32() << 24)
-        out.push(std.f32.from_bits(bits))
-    }
-}
-
-priv fn pack(samples: [f32], mut out: std.bytes.Bytes) {
-    for i in 0..samples.len() { out.push_u32_le(std.f32.to_bits(samples[i])) }
-}
-
 fn Reel.keep(mut reel: Reel, block: signal.Block, last: bool) needs { std.sys.Fs } {
     for i in 0..block.left.len() {
         reel.left.push(block.left[i])
         reel.right.push(block.right[i])
     }
-    if reel.left.len() < CHUNK_FRAMES && !last { return }
-    let mono = for i in 0..reel.left.len() {
-        if std.f32.to_bits(reel.left[i]) != std.f32.to_bits(reel.right[i]) { break false }
-    } else { true }
-    let out = std.bytes.Bytes.with_capacity(reel.left.len() * if mono { 4 } else { 8 })
-    pack(reel.left.view_of(), mut out)
-    if !mono { pack(reel.right.view_of(), mut out) }
-    let index = reel.frames / CHUNK_FRAMES
+    if reel.left.len() >= CHUNK_FRAMES || last { Reel.flush(mut reel) }
+}
+
+@inline(never)
+fn Reel.flush(mut reel: Reel) needs { std.sys.Fs } {
+    let path = chunk_name(reel.temp, reel.frames / CHUNK_FRAMES)
     reel.frames += reel.left.len()
-    let written = try { std.sys.Fs.write(chunk_name(reel.temp, index), std.bytes.Bytes.into_vec(move out))?; true } catch { std.sys.IoError { .. } => false }
-    if !written {
+    if !write_chunk(path, reel.left.view_of(), reel.right.view_of()) {
         let _ = discard(reel.temp)
         reel.capture = false
     }
     reel.left.clear()
     reel.right.clear()
+}
+
+@inline(never)
+priv fn write_chunk(path: str, left: [f32], right: [f32]) -> bool needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.into_vec(chunks.squeeze(left, right))
+    try { std.sys.Fs.write(path, out)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn discard(dir: str) -> bool needs { std.sys.Fs } {
@@ -273,6 +254,7 @@ priv fn prune(disk: Disk) needs { std.sys.Fs } {
     let total = 0u64
     let newest = 0i64
     for i in 0..entries.len() {
+        if entries[i].name == ANSWERS { continue }
         let path = std.path.join(disk.root, entries[i].name)
         let (frames, bytes) = stored_frames(path)
         if frames == 0 {
@@ -292,8 +274,55 @@ priv fn prune(disk: Disk) needs { std.sys.Fs } {
         if a.used < b.used { .Less } else if a.used > b.used { .Greater } else { .Equal }
     })
     for i in 0..held.len() {
-        if total <= disk.budget { break }
+        if total <= disk.budget && held[i].used + UNUSED_NS >= newest { break }
         let _ = discard(held[i].path)
         total -= held[i].bytes
+    }
+}
+
+priv fn answer_path(disk: Disk, key: str) -> str { std.path.join(std.path.join(disk.root, ANSWERS), key) }
+
+pub fn Disk.answer_key(disk: Disk, parts: [str]) -> str {
+    if disk.budget == 0 || disk.root.is_empty() { return "" }
+    let words: Vec<std.json.Value> = [word(disk.engine)]
+    for i in 0..parts.len() { words.push(word(parts[i])) }
+    identity.hash(list(words))
+}
+
+pub fn Disk.answer(disk: Disk, key: str) -> Option<str> needs { std.sys.Fs } {
+    if key.is_empty() { return .None }
+    let text = try { std.sys.Fs.read_text(answer_path(disk, key))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+pub fn Disk.keep_answer(disk: Disk, key: str, text: str) -> bool needs { std.sys.Fs } {
+    if key.is_empty() { return false }
+    let dir = std.path.join(disk.root, ANSWERS)
+    let path = answer_path(disk, key)
+    let temp = "$path.tmp"
+    let kept = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(temp, text)?
+        std.sys.Fs.rename(temp, path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if kept { trim_answers(dir) }
+    kept
+}
+
+priv fn trim_answers(dir: str) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    if entries.len() <= ANSWERS_KEPT { return }
+    let held: Vec<Held> = []
+    for i in 0..entries.len() {
+        let path = std.path.join(dir, entries[i].name)
+        let used = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+        held.push(Held { path, bytes: 0, used })
+    }
+    held.sort_by({ (a: Held, b: Held) -> std.Ordering =>
+        if a.used < b.used { .Less } else if a.used > b.used { .Greater } else { .Equal }
+    })
+    for i in 0..held.len() - ANSWERS_KEPT {
+        let _ = discard(held[i].path)
     }
 }

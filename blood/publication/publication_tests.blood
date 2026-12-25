@@ -95,3 +95,25 @@ test "native-publication-retains-contained-findings-on-reuse" {
         assert result == must(host.bounce("/project", rev, .Null, plan, args))
     }
 }
+
+priv layer Cut: Render {
+    fn run(_score: std.json.Value, _plan: std.json.Value, _args: std.json.Value, _pass: Pass, mut _stems: cache.StemCache) -> Result<Rendered, str> {
+        .Ok(Rendered {
+            audio: wav.Audio { rate: 48000, channels: [[0.25, -0.5], [0.3, -0.1]] },
+            stolen: [faults.Stolen { track: "lead", device: "i", polyphony: 1, voices: [dspvm.Steal { frame: 1, peak: 0.5, until: 2 }] }],
+        })
+    }
+}
+
+test "native-publication-bounce-survives-fault-notes-that-cannot-be-written" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Cut } {
+        let host = Host.new()
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.write_text(std.path.join(temp.path(), "faults"), "not a folder")?
+        let score = std.json.Value.parse("{\"bpm\":120}")?
+        let result = must(host.bounce(temp.path(), identity.digest("r"), score, window("master", 2), .Null))
+        assert result.get("id")?.as_str().is_some()
+        assert result.get("stolenVoices")?.len() == 1
+    }
+}

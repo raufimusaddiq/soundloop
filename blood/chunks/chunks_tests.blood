@@ -1,0 +1,39 @@
+namespace chunks
+
+priv fn sparse(seed: u64, frames: u64, stereo: bool) -> (Vec<f32>, Vec<f32>) {
+    let left: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let right: Vec<f32> = Vec.with_capacity<f32>(frames)
+    for i in 0..frames {
+        let block = i / SILENT_FRAMES
+        let loud = (seed >> (block % 63)) & 1 == 1
+        let value: f32 = if loud { (i % 97).to_f32() * 0.01 - 0.3 } else if (seed >> 62) == 1 && i % SILENT_FRAMES == 5 { std.f32.from_bits(0x80000000) } else { 0.0 }
+        left.push(value)
+        right.push(if stereo && loud { value * 0.5 } else { value })
+    }
+    (left, right)
+}
+
+priv fn same_bits(a: Vec<f32>, b: Vec<f32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if std.f32.to_bits(a[i]) != std.f32.to_bits(b[i]) { return false }
+    }
+    true
+}
+
+test "generated-chunks-round-trip-bit-for-bit" (seed: u64) {
+    verify.property(seed: seed + 3, trials: 40) { mut t =>
+        let frames = 1 + t.draw<u64>() % (3 * SILENT_FRAMES + 100)
+        let (left, right) = sparse(t.draw<u64>(), frames, t.draw<u64>() % 2 == 0)
+        let bytes = std.bytes.Bytes.into_vec(squeeze(left.view_of(), right.view_of()))
+        let a: Vec<f32> = []
+        let b: Vec<f32> = []
+        let ok = expand(bytes.view_of(), frames, mut a, mut b)
+        ok && same_bits(left, a) && same_bits(right, b) && !expand(bytes[0..bytes.len() - 1], frames, mut a, mut b)
+    }
+}
+
+test "native-chunks-silence-takes-no-space" {
+    let zero: Vec<f32> = Vec.filled<f32>(1u64 << 18, 0.0)
+    assert std.bytes.Bytes.into_vec(squeeze(zero.view_of(), zero.view_of())).len() == HEADER_BYTES
+}

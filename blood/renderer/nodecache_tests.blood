@@ -150,3 +150,39 @@ test "native-node-cache-keeps-stolen-voices-and-skips-nothing-metered" {
     }
     }
 }
+
+test "native-node-cache-that-cannot-be-written-changes-nothing" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let blocked = std.path.join(temp.path(), "file")
+        std.sys.write_text(blocked, "not a folder")?
+        let disk = Disk { root: std.path.join(blocked, "nodes"), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = nc_score(60, 8, false)
+        let _ = nc_same("unwritable", score, 0, 100000, disk)
+        assert !Disk.keep_answer(disk, Disk.answer_key(disk, ["a"]), "text")
+        assert Disk.answer(disk, Disk.answer_key(disk, ["a"])).is_none()
+        let reel = Reel.none()
+        reel.temp = std.path.join(temp.path(), "missing")
+        reel.capture = true
+        let block = signal.silence(512)
+        Reel.keep(mut reel, block, true)
+        assert !reel.capture
+    }
+    }
+    }
+}
+
+test "native-node-cache-answers-are-limited" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let disk = Disk { root: "${temp.path()}", engine: "one", budget: NODE_CACHE_BYTES }
+        for i in 0..ANSWERS_KEPT + 3 { assert Disk.keep_answer(disk, Disk.answer_key(disk, ["$i"]), "answer $i") }
+        assert std.sys.Fs.list(std.path.join(temp.path(), ANSWERS))?.len() == ANSWERS_KEPT
+        assert Disk.answer(disk, Disk.answer_key(disk, ["${ANSWERS_KEPT + 2}"])) == .Some("answer ${ANSWERS_KEPT + 2}")
+        assert Disk.answer_key(Disk.off(), ["a"]) == ""
+    }
+}
