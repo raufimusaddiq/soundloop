@@ -170,7 +170,17 @@ priv fn fill_bank(name: str, k: u64, frames: u64, mut amps: Vec<f64>) {
         }
     }
 }
-priv fn synth_frame(amps: Vec<f64>, max_h: u64, lut: [f64]) -> Vec<f64> {
+priv fn harmonic_waves(max_h: u64) -> Vec<f64> {
+    let waves: Vec<f64> = Vec.with_capacity<f64>(max_h * TABLE_FRAME_SAMPLES)
+    for h in 1..=max_h {
+        let hf = h.to_f64()
+        for n in 0..TABLE_FRAME_SAMPLES {
+            waves.push(std.f64.sin(2.0 * PI * hf * n.to_f64() / TABLE_FRAME_SAMPLES.to_f64()))
+        }
+    }
+    waves
+}
+priv fn synth_frame(amps: Vec<f64>, max_h: u64, waves: [f64]) -> Vec<f64> {
     let out: Vec<f64> = Vec.filled<f64>(TABLE_FRAME_SAMPLES, 0.0)
     let max_f = (max_h + 1).to_f64()
     for h in 1..=max_h {
@@ -178,7 +188,7 @@ priv fn synth_frame(amps: Vec<f64>, max_h: u64, lut: [f64]) -> Vec<f64> {
         let a = amps[h] * std.f64.sin(PI * hf / max_f) / (PI * hf / max_f)
         if a != 0.0 {
             for n in 0..TABLE_FRAME_SAMPLES {
-                out[n] = out[n] + a * lut[(h * n) & 2047u64]
+                out[n] = out[n] + a * waves[(h - 1) * TABLE_FRAME_SAMPLES + n]
             }
         }
     }
@@ -196,16 +206,12 @@ priv fn synth_frame(amps: Vec<f64>, max_h: u64, lut: [f64]) -> Vec<f64> {
 priv fn build_builtin_data(bank: str) -> Vec<f64> {
     let frames = builtin_table_frames(bank)
     let max_h: u64 = if bank == "glass_bell" { 48 } else { 64 }
-    let lut: Vec<f64> = Vec.with_capacity<f64>(TABLE_FRAME_SAMPLES)
-    let inv_len: f64 = 2.0 * PI / TABLE_FRAME_SAMPLES.to_f64()
-    for n in 0..TABLE_FRAME_SAMPLES {
-        lut.push(std.f64.sin(inv_len * n.to_f64()))
-    }
+    let waves = harmonic_waves(max_h)
     let data: Vec<f64> = Vec.with_capacity<f64>(frames * TABLE_FRAME_SAMPLES)
     for k in 0..frames {
         let amps: Vec<f64> = Vec.filled<f64>(max_h + 1, 0.0)
         fill_bank(bank, k, frames, mut amps)
-        let frame = synth_frame(amps, max_h, lut.view_of())
+        let frame = synth_frame(amps, max_h, waves.view_of())
         for n in 0..frame.len() { data.push(frame[n]) }
     }
     data

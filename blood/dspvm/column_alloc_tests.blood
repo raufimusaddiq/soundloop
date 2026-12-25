@@ -114,3 +114,47 @@ test "native-dspvm-keyed-effect-does-not-allocate" {
     assert done
     assert left[511] < 0.1f32 && left[511] > 0.0f32
 }
+
+priv fn direct_frame(amps: Vec<f64>, max_h: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled<f64>(TABLE_FRAME_SAMPLES, 0.0)
+    let max_f = (max_h + 1).to_f64()
+    for h in 1..=max_h {
+        let hf = h.to_f64()
+        let a = amps[h] * std.f64.sin(PI * hf / max_f) / (PI * hf / max_f)
+        if a != 0.0 {
+            for n in 0..TABLE_FRAME_SAMPLES {
+                out[n] = out[n] + a * std.f64.sin(2.0 * PI * hf * n.to_f64() / TABLE_FRAME_SAMPLES.to_f64())
+            }
+        }
+    }
+    let sum: f64 = 0.0
+    let peak: f64 = 0.0
+    for n in 0..TABLE_FRAME_SAMPLES {
+        sum += out[n] * out[n]
+        let ab = std.f64.abs(out[n])
+        if ab > peak { peak = ab }
+    }
+    let g = std.f64.minimum(0.5 / std.f64.sqrt(sum / TABLE_FRAME_SAMPLES.to_f64()), 1.0 / peak)
+    for n in 0..TABLE_FRAME_SAMPLES { out[n] = out[n] * g }
+    out
+}
+
+test "native-builtin-wavetables-match-direct-arithmetic" {
+    for bank in ["analog_morph", "vocal_formant", "glass_bell"] {
+        let frames = builtin_table_frames(bank)
+        assert frames > 0
+        let data = build_builtin_data(bank)
+        assert data.len() == frames * TABLE_FRAME_SAMPLES
+        let max_h: u64 = if bank == "glass_bell" { 48 } else { 64 }
+        let wrong: u64 = 0
+        for k in 0..frames {
+            let amps: Vec<f64> = Vec.filled<f64>(max_h + 1, 0.0)
+            fill_bank(bank, k, frames, mut amps)
+            let want = direct_frame(amps, max_h)
+            for n in 0..TABLE_FRAME_SAMPLES {
+                if data[k * TABLE_FRAME_SAMPLES + n].to_bits() != want[n].to_bits() { wrong += 1 }
+            }
+        }
+        assert wrong == 0
+    }
+}
