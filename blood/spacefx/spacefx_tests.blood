@@ -419,3 +419,32 @@ test "native-chorus-flanger-phaser-vectors" {
     assert run_ok(mut phaser_dry, mut pd, signal.Context {})
     assert pd.left[2] == 0.25
 }
+
+test "native-reverb-lfo-runs-while-modulation-depth-is-zero" {
+    let a = open_ok("stock.reverb", json("{\"mix\":1,\"modDepthMs\":0}"), 48000)?
+    let b = open_ok("stock.reverb", json("{\"mix\":1,\"modDepthMs\":0.4}"), 48000)?
+    let qa = signal.silence(12000)
+    let qb = signal.silence(12000)
+    assert run_ok(mut a, mut qa, signal.Context {})
+    assert run_ok(mut b, mut qb, signal.Context {})
+    assert set_ok(mut a, "modDepthMs", 0.4)
+    let xa = signal.silence(12000)
+    let xb = signal.silence(12000)
+    for i in 0..12000u64 {
+        let v = (0.5 * std.f64.sin(0.0575958653 * i.to_f64())).to_f32()
+        xa.left[i] = v
+        xa.right[i] = v
+        xb.left[i] = v
+        xb.right[i] = v
+    }
+    assert run_ok(mut a, mut xa, signal.Context {})
+    assert run_ok(mut b, mut xb, signal.Context {})
+    let wrong = 0u64
+    let heard = 0.0
+    for i in 0..12000u64 {
+        if std.f32.to_bits(xa.left[i]) != std.f32.to_bits(xb.left[i]) || std.f32.to_bits(xa.right[i]) != std.f32.to_bits(xb.right[i]) { wrong += 1 }
+        heard = std.f64.max(heard, std.f64.abs(xb.left[i].to_f64()))
+    }
+    assert heard > 0.1
+    assert wrong == 0
+}
