@@ -462,30 +462,77 @@ test "native-tap-pruning-refuses-inactive-sidechain-unsupported-device" {
     }
 }
 
-test "native-tap-pruning-keeps-stolen-voice-warnings-with-omitted-dsl" {
+test "native-tap-pruning-omitted-dsl-matches-full-and-skips-stolen-warnings" {
     provide { plugrun.Unavailable } {
-        let score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":30,\"pitch\":60,\"velocity\":100},{\"id\":\"b\",\"at\":40,\"duration\":30,\"pitch\":64,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t1\",\"name\":\"T1\",\"output\":\"b1\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"t2\",\"name\":\"T2\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"buses\":[{\"id\":\"b1\",\"name\":\"B1\",\"output\":\"premaster\"}],\"devices\":[{\"id\":\"s1\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"d2\",\"type\":\"dsl\",\"params\":{},\"source\":\"const polyphony = 1\\nfunction voice(v,p,s,d){ return Math.sin(v.age*v.freq*6.28318)*0.2*(v.gate > 0 ? 1 : 0.5) }\"}],\"chains\":[{\"id\":\"c1\",\"owner\":\"t1\",\"order\":[\"s1\"]},{\"id\":\"c2\",\"owner\":\"t2\",\"order\":[\"d2\"]}]}"
+        let src = "const polyphony = 1\\nfunction voice(v,p,s,d){ return Math.sin(v.age*v.freq*6.28318)*0.2*(v.gate > 0 ? 1 : 0.5) }"
+        let score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":30,\"pitch\":60,\"velocity\":100},{\"id\":\"b\",\"at\":40,\"duration\":30,\"pitch\":64,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t1\",\"name\":\"T1\",\"output\":\"b1\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"t2\",\"name\":\"T2\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"buses\":[{\"id\":\"b1\",\"name\":\"B1\",\"output\":\"premaster\"}],\"devices\":[{\"id\":\"d1\",\"type\":\"dsl\",\"params\":{},\"source\":\"${src}\"},{\"id\":\"d2\",\"type\":\"dsl\",\"params\":{},\"source\":\"${src}\"}],\"chains\":[{\"id\":\"c1\",\"owner\":\"t1\",\"order\":[\"d1\"]},{\"id\":\"c2\",\"owner\":\"t2\",\"order\":[\"d2\"]}]}"
         let plan = pr_plan("b1", 2048u64)
-        let full = match pr_render_stolen(score.clone(), plan.clone(), "b1", "{}", false) {
+        let full = match pr_render_stolen(score, plan, "b1", "{}", false) {
             .Ok(x) => x,
             .Err(e) => { std.test.fail_msg(e); return },
         }
-        let pruned = match pr_render_stolen(score.clone(), plan.clone(), "b1", "{}", true) {
+        let pruned = match pr_render_stolen(score, plan, "b1", "{}", true) {
             .Ok(x) => x,
             .Err(e) => { std.test.fail_msg(e); return },
         }
         assert pr_same(full.0, pruned.0)
-        assert full.1.len() > 0u64
-        assert pruned.1.len() == full.1.len()
-        let score_v = parse(score)
-        let plan_v = parse(plan)
+        assert pr_energy(pruned.0) > 0.0
+        assert full.1.len() == 2u64
+        assert pruned.1.len() == 1u64 && pruned.1[0].track == "t1"
         let handles: Vec<u64> = Vec.new<u64>()
-        let ready = match prepare(score_v, plan_v, ["b1"], [], args_inputs(parse("{}"), 48000u64), false, mut handles, true) {
+        let ready = match prepare(parse(score), parse(plan), ["b1"], [], args_inputs(parse("{}"), 48000u64), false, mut handles, true) {
             .Ok(r) => r,
             .Err(e) => { std.test.fail_msg(e); return },
         }
-        assert !mixgraph.pruned(ready.mixer)
+        assert mixgraph.pruned(ready.mixer)
         close_handles(handles)
+    }
+}
+
+test "native-tap-pruning-omitted-dsl-not-executed" {
+    provide { plugrun.Unavailable } {
+        let score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"good\",\"name\":\"G\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"bad\",\"name\":\"B\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"sg\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"synb\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"db\",\"type\":\"dsl\",\"params\":{},\"source\":\"function process(inL,inR,p,s,d,ctx){ return [Math.sqrt(-1),Math.sqrt(-1)] }\"}],\"chains\":[{\"id\":\"cg\",\"owner\":\"good\",\"order\":[\"sg\"]},{\"id\":\"cb\",\"owner\":\"bad\",\"order\":[\"synb\",\"db\"]}]}"
+        let plan = pr_plan("good", 512u64)
+        let pruned = match pr_render(score, plan, "good", "{}", true) {
+            .Ok(a) => a,
+            .Err(e) => { std.test.fail_msg("pruned tap: ${e}"); return },
+        }
+        assert pr_energy(pruned) > 0.0
+        let full = pr_render(score, plan, "good", "{}", false)
+        match full {
+            .Err(e) => assert e.contains("NON_FINITE_AUDIO"),
+            .Ok(_) => std.test.fail_msg("full render did not execute omitted dsl device"),
+        }
+    }
+}
+
+test "native-tap-pruning-omitted-dsl-errors-match-full" {
+    provide { plugrun.Unavailable } {
+        let prefix = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"good\",\"name\":\"G\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"bad\",\"name\":\"B\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"sg\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"db\",\"type\":\"dsl\""
+        let suffix = "}],\"chains\":[{\"id\":\"cg\",\"owner\":\"good\",\"order\":[\"sg\"]},{\"id\":\"cb\",\"owner\":\"bad\",\"order\":[\"db\"]}]}"
+        let plan = pr_plan("good", 512u64)
+        let compile_err = "${prefix},\"params\":{},\"source\":\"0\"${suffix}"
+        let full_err = match pr_render(compile_err, plan, "good", "{}", false) {
+            .Err(e) => e,
+            .Ok(_) => { std.test.fail_msg("full render accepted bad dsl"); return },
+        }
+        let pruned_err = match pr_render(compile_err, plan, "good", "{}", true) {
+            .Err(e) => e,
+            .Ok(_) => { std.test.fail_msg("pruned render accepted bad dsl"); return },
+        }
+        assert full_err.contains("dsl compile error")
+        assert pruned_err == full_err
+        let param_err = "${prefix},\"params\":{\"nope\":1},\"source\":\"function process(inL,inR,p,s,d,ctx){ return [inL,inR] }\"${suffix}"
+        let full_param = match pr_render(param_err, plan, "good", "{}", false) {
+            .Err(e) => e,
+            .Ok(_) => { std.test.fail_msg("full render accepted bad dsl param"); return },
+        }
+        let pruned_param = match pr_render(param_err, plan, "good", "{}", true) {
+            .Err(e) => e,
+            .Ok(_) => { std.test.fail_msg("pruned render accepted bad dsl param"); return },
+        }
+        assert full_param.contains("unknown param nope")
+        assert pruned_param == full_param
     }
 }
 

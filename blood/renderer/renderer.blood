@@ -981,14 +981,15 @@ priv fn graph_dsl_bytes(graph: view std.json.Value, mut cache: DslCache) -> Resu
     .Ok(total)
 }
 
-priv fn resolve_dsl_device(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, score: view std.json.Value, mut cache: DslCache) -> Result<rack.Device, str> {
+priv fn resolve_dsl_device(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, score: view std.json.Value, mut cache: DslCache, active: bool) -> Result<rack.Device, str> {
     let src = dsl_source(ins)?
     if src.trim().is_empty() {
         return .Err("device ${ins.id}: dsl requires source (non-empty PsychoScript DSP) or patch (built-in patch name, e.g. \"rhodes_tine\")")
     }
     let prog = compile_dsl_cached(src, ins.id, mut cache)?
     let tables = resolve_tables(ins, prog, inputs, score)?
-    rack.open_dsl_typed(prog, ins.params, tables, rate)
+    if active { return rack.open_dsl_typed(prog, ins.params, tables, rate) }
+    rack.open_dsl_inactive(prog, ins.params, tables, rate)
 }
 
 priv struct OpenedDev {
@@ -1047,43 +1048,59 @@ priv fn open_device(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
     .Ok(OpenedDev { dev: dev, plugin_params: info.params, identity: info.identity, bank: 0 })
 }
 
+priv fn open_inactive_native(ins: InsertDef, rate: u64, latency: u64) -> Result<OpenedDev, str> {
+    let dev = rack.open_inactive(ins.kind, ins.params, rate, latency)?
+    .Ok(OpenedDev { dev: dev, plugin_params: Vec.new<plugrun.ParamSpec>(), identity: "", bank: 0 })
+}
+
+priv fn sample_slot(inputs: renderinputs.Inputs, id: str) -> Result<(u64, u64), str> {
+    let si = match find_sample(inputs, id) {
+        .Some(x) => x,
+        .None => return .Err("MISSING_INPUT: device ${id} has no decoded sample bound"),
+    }
+    let sample = inputs.samples[si]
+    if sample.pcm >= inputs.pcms.len() {
+        return .Err("MISSING_INPUT: device ${id} has no decoded sample bound")
+    }
+    .Ok((si, sample.pcm))
+}
+
+priv fn ir_slot(inputs: renderinputs.Inputs, id: str) -> Result<u64, str> {
+    let ii = match find_ir(inputs, id) {
+        .Some(x) => x,
+        .None => return .Err("MISSING_INPUT: convolver device ${id} has no decoded impulse response bound"),
+    }
+    let ir = inputs.irs[ii]
+    if !ir.builtin && ir.pcm >= inputs.pcms.len() {
+        return .Err("MISSING_INPUT: convolver device ${id} has no decoded impulse response bound")
+    }
+    .Ok(ii)
+}
+
 priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, score: view std.json.Value, latency: u64, mut dsl_cache: DslCache, active: bool) -> Result<OpenedDev, str> {
     if ins.kind == "dsl" {
-        let dev = resolve_dsl_device(ins, rate, inputs, score, mut dsl_cache)?
+        let dev = resolve_dsl_device(ins, rate, inputs, score, mut dsl_cache, active)?
         return .Ok(OpenedDev { dev: dev, plugin_params: Vec.new<plugrun.ParamSpec>(), identity: "", bank: 0 })
     }
     if !active && ins.kind == "stock.sampler" {
-        let si = match find_sample(inputs, ins.id) {
-            .Some(x) => x,
-            .None => return .Err("MISSING_INPUT: device ${ins.id} has no decoded sample bound"),
-        }
+        let (si, pcm_idx) = sample_slot(inputs, ins.id)?
         let sample = inputs.samples[si]
-        if sample.pcm >= inputs.pcms.len() {
-            return .Err("MISSING_INPUT: device ${ins.id} has no decoded sample bound")
-        }
         if sample.rate != rate {
             return .Err("UNSUPPORTED: stock.sampler ${ins.id} sample rate must match session rate")
         }
-        let pcm = inputs.pcms[sample.pcm]
+        let pcm = inputs.pcms[pcm_idx]
         if pcm.left.len() == 0u64 { return .Err("sampler.set_sample: sample is empty") }
         if pcm.right.len() != 0u64 && pcm.right.len() != pcm.left.len() { return .Err("sampler.set_sample: stereo channels differ in length") }
         for i in 0..pcm.left.len() {
             if !std.f32.is_finite(pcm.left[i]) { return .Err("sampler.set_sample: sample contains a non-finite value") }
             if pcm.right.len() != 0u64 && !std.f32.is_finite(pcm.right[i]) { return .Err("sampler.set_sample: sample contains a non-finite value") }
         }
-        let dev = rack.open_inactive(ins.kind, ins.params, rate, latency)?
-        return .Ok(OpenedDev { dev: dev, plugin_params: Vec.new<plugrun.ParamSpec>(), identity: "", bank: 0 })
+        return open_inactive_native(ins, rate, latency)
     }
     if !active && ins.kind == "stock.convolver" {
-        let ii = match find_ir(inputs, ins.id) {
-            .Some(x) => x,
-            .None => return .Err("MISSING_INPUT: convolver device ${ins.id} has no decoded impulse response bound"),
-        }
+        let ii = ir_slot(inputs, ins.id)?
         let ir = inputs.irs[ii]
         if !ir.builtin {
-            if ir.pcm >= inputs.pcms.len() {
-                return .Err("MISSING_INPUT: convolver device ${ins.id} has no decoded impulse response bound")
-            }
             let left = inputs.pcms[ir.pcm].left
             let right = inputs.pcms[ir.pcm].right
             if left.len() == 0u64 || left.len() != right.len() {
@@ -1095,26 +1112,18 @@ priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
                 }
             }
         }
-        let dev = rack.open_inactive(ins.kind, ins.params, rate, latency)?
-        return .Ok(OpenedDev { dev: dev, plugin_params: Vec.new<plugrun.ParamSpec>(), identity: "", bank: 0 })
+        return open_inactive_native(ins, rate, latency)
     }
     if !active && ins.kind != "stock.multisampler" {
-        let dev = rack.open_inactive(ins.kind, ins.params, rate, latency)?
-        return .Ok(OpenedDev { dev: dev, plugin_params: Vec.new<plugrun.ParamSpec>(), identity: "", bank: 0 })
+        return open_inactive_native(ins, rate, latency)
     }
     let dev = rack.open_with_latency(ins.kind, ins.params, rate, latency)?
     let mdev = dev
     let shared: u64 = 0
     if ins.kind == "stock.sampler" || ins.kind == "stock.multisampler" {
-        let si = match find_sample(inputs, ins.id) {
-            .Some(x) => x,
-            .None => return .Err("MISSING_INPUT: device ${ins.id} has no decoded sample bound"),
-        }
+        let (si, pcm_idx) = sample_slot(inputs, ins.id)?
         let sample = inputs.samples[si]
-        if sample.pcm >= inputs.pcms.len() {
-            return .Err("MISSING_INPUT: device ${ins.id} has no decoded sample bound")
-        }
-        let pcm = inputs.pcms[sample.pcm]
+        let pcm = inputs.pcms[pcm_idx]
         if ins.kind == "stock.sampler" {
             if sample.rate != rate {
                 return .Err("UNSUPPORTED: stock.sampler ${ins.id} sample rate must match session rate")
@@ -1155,15 +1164,9 @@ priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
         }
     }
     if ins.kind == "stock.convolver" {
-        let ii = match find_ir(inputs, ins.id) {
-            .Some(x) => x,
-            .None => return .Err("MISSING_INPUT: convolver device ${ins.id} has no decoded impulse response bound"),
-        }
+        let ii = ir_slot(inputs, ins.id)?
         let ir = inputs.irs[ii]
         if !ir.builtin {
-            if ir.pcm >= inputs.pcms.len() {
-                return .Err("MISSING_INPUT: convolver device ${ins.id} has no decoded impulse response bound")
-            }
             let left: Vec<f32> = if active { clone_f32(inputs.pcms[ir.pcm].left) } else { Vec.filled(1u64, 0.0f32) }
             let right: Vec<f32> = if active { clone_f32(inputs.pcms[ir.pcm].right) } else { Vec.filled(1u64, 0.0f32) }
             rack.set_ir(mut mdev, left, right)?
@@ -3543,24 +3546,22 @@ priv fn tap_root(graph: view std.json.Value, tap: str) -> Result<str, str> {
     .Ok(found)
 }
 
-pub fn tap_closure(score_value: std.json.Value, rate: u64, tap: str) -> Result<Vec<str>, str> {
+priv fn tap_mixer(score_value: std.json.Value, rate: u64, tap: str) -> Result<(str, mixgraph.Mixer), str> {
     let opts = routing.Options { sample_rate: rate.to_f64(), plugins: Vec.new<routing.PluginEntry>(), ir_frames: Vec.new<routing.IrFrames>() }
     let graph = routing.graph_with(score_value, opts)?
     let root = tap_root(graph, tap)?
     let m = mixgraph.prepare(graph, score_value, rate)?
-    let included = mixgraph.closure(m, [root])?
-    if omitted_dsl(graph, included) { return .Ok(Vec.new<str>()) }
-    .Ok(included)
+    .Ok((root, m))
+}
+
+pub fn tap_closure(score_value: std.json.Value, rate: u64, tap: str) -> Result<Vec<str>, str> {
+    let (root, m) = tap_mixer(score_value, rate, tap)?
+    mixgraph.closure(m, [root])
 }
 
 pub fn tap_nodes(score_value: std.json.Value, rate: u64, tap: str, groups: Vec<renderinputs.ChokeGroup>) -> Result<Vec<str>, str> {
-    let opts = routing.Options { sample_rate: rate.to_f64(), plugins: Vec.new<routing.PluginEntry>(), ir_frames: Vec.new<routing.IrFrames>() }
-    let graph = routing.graph_with(score_value, opts)?
-    let root = tap_root(graph, tap)?
-    let m = mixgraph.prepare(graph, score_value, rate)?
-    let included = closure_nodes(m, [root], groups)?
-    if omitted_dsl(graph, included) { return .Ok(Vec.new<str>()) }
-    .Ok(included)
+    let (root, m) = tap_mixer(score_value, rate, tap)?
+    closure_nodes(m, [root], groups)
 }
 
 priv fn sidechain_device_ids(graph: view std.json.Value) -> Set<str> {
@@ -3581,34 +3582,6 @@ priv fn sidechain_device_ids(graph: view std.json.Value) -> Set<str> {
         .None => {},
     }
     out
-}
-
-priv fn omitted_dsl(graph: view std.json.Value, included: Vec<str>) -> bool {
-    match graph.get_view("nodes") {
-        .Some(nv) => match nv {
-            .List { items } => {
-                for ni in 0..items.len() {
-                    let node = items.get(ni)
-                    let nid = get_str(node, "id", "")
-                    if vec_has_id(included, nid) { continue }
-                    match node.get_view("inserts") {
-                        .Some(iv) => match iv {
-                            .List { items: ins } => {
-                                for ii in 0..ins.len() {
-                                    if get_str(ins.get(ii), "type", "") == "dsl" { return true }
-                                }
-                            },
-                            _ => {},
-                        },
-                        .None => {},
-                    }
-                }
-            },
-            _ => {},
-        },
-        .None => {},
-    }
-    false
 }
 
 priv fn all_samplers_included(graph: view std.json.Value, included: Vec<str>) -> bool {
@@ -3728,7 +3701,7 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], 
         for ii in 0..inserts.len() {
             if !vec_has_id(roots, inserts[ii].node) { roots.push(inserts[ii].node.clone()) }
         }
-        let base_included = match closure_nodes(mut_m, roots.clone(), Vec.new<renderinputs.ChokeGroup>()) {
+        let base_included = match closure_nodes(mut_m, roots, Vec.new<renderinputs.ChokeGroup>()) {
             .Ok(v) => v,
             .Err(_) => Vec.new<str>(),
         }
@@ -3742,23 +3715,21 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], 
         }
         match final_opt {
             .Some(included) => {
-                if !omitted_dsl(graph, included) {
-                    let want: Set<str> = Set.new<str>()
-                    for ii in 0..included.len() { let _ = want.insert(included[ii].clone()) }
-                    let mask: Vec<bool> = Vec.with_capacity<bool>(order.len())
-                    let all_on = true
-                    for oi in 0..order.len() {
-                        let on = want.contains(order[oi])
-                        mask.push(on)
-                        if !on { all_on = false }
-                    }
-                    if !all_on && included.len() > 0 {
-                        match mixgraph.restrict(mut mut_m, included) {
-                            .Ok(_) => {
-                                for i in 0..mask.len() { exec.push(mask[i]) }
-                            },
-                            .Err(_) => { exec.clear() },
-                        }
+                let want: Set<str> = Set.new<str>()
+                for ii in 0..included.len() { let _ = want.insert(included[ii].clone()) }
+                let mask: Vec<bool> = Vec.with_capacity<bool>(order.len())
+                let all_on = true
+                for oi in 0..order.len() {
+                    let on = want.contains(order[oi])
+                    mask.push(on)
+                    if !on { all_on = false }
+                }
+                if !all_on && included.len() > 0 {
+                    match mixgraph.restrict(mut mut_m, included) {
+                        .Ok(_) => {
+                            for i in 0..mask.len() { exec.push(mask[i]) }
+                        },
+                        .Err(_) => { exec.clear() },
                     }
                 }
             },

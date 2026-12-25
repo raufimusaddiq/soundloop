@@ -399,7 +399,7 @@ priv fn find_typed_table_bind(tables: Vec<TableBind>, name: str) -> Option<u64> 
     .None
 }
 
-priv fn resolve_tables_typed(p: Program, bindings: Vec<TableBind>) -> Program fails { Error } {
+priv fn resolve_tables_typed_inner(p: Program, bindings: Vec<TableBind>) -> (Vec<TableSpec>, u64) fails { Error } {
     for i in 0..bindings.len() {
         if !find_table_spec(p.tables, bindings[i].name) {
             fail inv_err("unknown table \"${bindings[i].name}\" (declared: ${table_names_text(p.tables)})")
@@ -482,11 +482,25 @@ priv fn resolve_tables_typed(p: Program, bindings: Vec<TableBind>) -> Program fa
         }
         new_tables.push(TableSpec { name: t.name.clone(), frames: frames, length: data.len(), data: data, kind: kind, ref_text: ref_text })
     }
+    let mem = compute_memory_bytes(p.mode == .Instrument, p.polyphony, p.params.len(), p.state.len(), p.delays, new_tables)?
+    (new_tables, mem)
+}
+
+priv fn resolve_tables_typed(p: Program, bindings: Vec<TableBind>) -> Program fails { Error } {
+    let (new_tables, mem) = resolve_tables_typed_inner(p, bindings)?
     let out = p.clone()
     out.tables = new_tables
-    let mem = compute_memory_bytes(out.mode == .Instrument, out.polyphony, out.params.len(), out.state.len(), out.delays, out.tables)?
     out.memory_bytes = mem
     out
+}
+
+pub fn Program.validate_typed(p: Program, params: std.json.Value, tables: Vec<TableBind>) -> Result<u64, Error> {
+    try {
+        let (resolved_tables, mem) = resolve_tables_typed_inner(p, tables)?
+        let _ = resolved_tables
+        let _values = param_values(p, params)?
+        .Ok(mem)
+    } catch { e => .Err(e) }
 }
 
 pub fn Program.instantiate_typed(p: Program, params: std.json.Value, tables: Vec<TableBind>) -> Result<Instance, Error> {
@@ -496,7 +510,7 @@ pub fn Program.instantiate_typed(p: Program, params: std.json.Value, tables: Vec
     } catch { e => .Err(e) }
 }
 
-priv fn instantiate_inner(p: Program, params: std.json.Value) -> Instance fails { Error } {
+priv fn param_values(p: Program, params: std.json.Value) -> Vec<f64> fails { Error } {
     let values: Vec<f64> = []
     for i in 0..p.params.len() { values.push(p.params[i].default_value) }
     match params {
@@ -523,6 +537,11 @@ priv fn instantiate_inner(p: Program, params: std.json.Value) -> Instance fails 
         },
         .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => fail inv_err("params must be an object or null"),
     }
+    values
+}
+
+priv fn instantiate_inner(p: Program, params: std.json.Value) -> Instance fails { Error } {
+    let values = param_values(p, params)?
     let main = make_voice_state(p)
     let voices: Vec<VoiceState> = []
     if p.mode == .Instrument {
