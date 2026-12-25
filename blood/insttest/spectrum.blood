@@ -150,6 +150,22 @@ priv fn band_peak(peaks: [Peak], centre: f64, cents_reach: f64) -> Option<Peak> 
     .Some(Peak { hz: sum_hz / sum_power, power: peak_power })
 }
 
+priv fn band_mode(peaks: [Peak], centre: f64, cents_reach: f64) -> Option<Peak> {
+    let low = centre * std.f64.pow(2.0, 0.0 - cents_reach / 1200.0)
+    let high = centre * std.f64.pow(2.0, cents_reach / 1200.0)
+    let found = false
+    let best = Peak { hz: centre, power: 0.0 }
+    for i in 0..peaks.len() {
+        let p = peaks[i]
+        if p.hz >= low && p.hz <= high && (!found || p.power > best.power) {
+            best = p
+            found = true
+        }
+    }
+    if !found { return .None }
+    .Some(best)
+}
+
 pub fn harmonic_tuning(peaks: [Peak], nominal_hz: f64) -> Option<f64> {
     if peaks.is_empty() || nominal_hz <= 0.0 { return .None }
     let cents: Vec<f64> = []
@@ -197,8 +213,8 @@ pub fn drum_tuning(peaks: [Peak], nominal_hz: f64) -> Option<f64> {
     for m in 0..3 {
         let ratio = ratios[m]
         let centre = nominal_hz * ratio
-        if band_peak(peaks, centre, 250.0) is .Some(found) {
-            if found.power >= strongest_peak * 0.001 {
+        if band_mode(peaks, centre, 250.0) is .Some(found) {
+            if found.power >= strongest_peak * 0.00316 {
                 cents.push(1200.0 * std.f64.log2(found.hz / centre))
                 strengths.push(found.power)
                 ratios_kept.push(ratio)
@@ -206,6 +222,13 @@ pub fn drum_tuning(peaks: [Peak], nominal_hz: f64) -> Option<f64> {
         }
     }
     if cents.len() < 2 { return .None }
+    let least_cents = cents[0]
+    let most_cents = cents[0]
+    for i in 1..cents.len() {
+        least_cents = std.f64.min(least_cents, cents[i])
+        most_cents = std.f64.max(most_cents, cents[i])
+    }
+    if most_cents - least_cents > 80.0 { return .None }
     let strongest = 0.0
     for i in 0..strengths.len() { strongest = std.f64.max(strongest, strengths[i]) }
     let low_at = 0u64

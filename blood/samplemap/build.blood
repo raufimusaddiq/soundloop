@@ -457,7 +457,9 @@ priv struct Estimate {
 
 priv fn estimate_of(take: Take, nominal: f64) -> Option<Estimate> {
     if insttest.harmonic_tuning(take.peaks.view_of(), nominal) is .Some(cents) { return .Some(Estimate { cents, drum: false }) }
-    if insttest.drum_tuning(take.peaks.view_of(), nominal) is .Some(cents) { return .Some(Estimate { cents, drum: true }) }
+    if take.kind == .Struck || take.tags.given {
+        if insttest.drum_tuning(take.peaks.view_of(), nominal) is .Some(cents) { return .Some(Estimate { cents, drum: true }) }
+    }
     .None
 }
 
@@ -479,6 +481,7 @@ priv fn resolve_tuning(takes: [Take], mut placed: Vec<Placed>, mut tuned: Vec<st
     let estimates: Vec<Option<Estimate>> = []
     for i in 0..placed.len() {
         estimates.push(estimate_of(takes[placed[i].take], insttest.midi_hz(placed[i].midi.to_f64())))
+
     }
     let processed: Vec<bool> = Vec.filled<bool>(placed.len(), false)
     for i in 0..placed.len() {
