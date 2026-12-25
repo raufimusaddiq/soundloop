@@ -349,20 +349,26 @@ priv fn without_noisy(takes: [Take], move placed: Vec<Placed>, mut left_out: Vec
     let found = balance(takes, placed.view_of())
     let short: Vec<f64> = []
     for i in 0..placed.len() { short.push(found.gains[i] - most_raise(takes[placed[i].take])) }
+    let dropped: Vec<bool> = Vec.filled<bool>(placed.len(), false)
+    for i in 0..placed.len() {
+        if short[i] <= 3.0 { continue }
+        for j in 0..placed.len() {
+            let apart = std.num.max<u64>(placed[i].midi, placed[j].midi) - std.num.min<u64>(placed[i].midi, placed[j].midi)
+            if takes[placed[i].take].kind == takes[placed[j].take].kind && apart > 0 && apart <= 4 && short[j] <= 1.0 { dropped[i] = true }
+        }
+    }
     let kept: Vec<Placed> = []
     for i in 0..placed.len() {
-        let covered = false
-        if short[i] > 3.0 {
-            for j in 0..placed.len() {
-                let apart = std.num.max<u64>(placed[i].midi, placed[j].midi) - std.num.min<u64>(placed[i].midi, placed[j].midi)
-                if takes[placed[i].take].kind == takes[placed[j].take].kind && apart > 0 && apart <= 4 && short[j] <= 1.0 { covered = true }
-            }
-        }
-        if covered {
-            left_out.push("${takes[placed[i].take].file}: quiet and noisy (levelling it needs +${rounded(short[i] + most_raise(takes[placed[i].take]))} dB, only +${rounded(most_raise(takes[placed[i].take]))} keeps its noise below ${rounded(NOISE_CEILING_DBFS)} dBFS), so the neighbouring recording is stretched over its keys")
-        } else {
+        if !dropped[i] {
             kept.push(placed[i])
+            continue
         }
+        let key_kept = false
+        for j in 0..placed.len() {
+            if j != i && !dropped[j] && same_key(takes, placed[i], placed[j]) { key_kept = true }
+        }
+        let tail = if key_kept { "so the remaining recording at that key covers a wider velocity range" } else { "so the neighbouring recording is stretched over its keys" }
+        left_out.push("${takes[placed[i].take].file}: quiet and noisy (levelling it needs +${rounded(short[i] + most_raise(takes[placed[i].take]))} dB, only +${rounded(most_raise(takes[placed[i].take]))} keeps its noise below ${rounded(NOISE_CEILING_DBFS)} dBFS), $tail")
     }
     kept
 }
@@ -761,7 +767,8 @@ pub fn assemble(mut takes: Vec<Take>, mut left_out: Vec<str>) -> Result<Instrume
     report.push("tuningLeftAlone", capped(left_alone, 12))
     report.push("gaps", capped(gaps, 8))
     report.push("problems", capped(problems, 20))
-    report.push("leftOut", capped(left_out, 12))
+    let left_count = left_out.len()
+    report.push("leftOut", capped(left_out, left_count))
     if !wanted.is_empty() {
         let rows: Vec<std.json.Value> = []
         for i in 0..std.num.min<u64>(wanted.len(), 40) {

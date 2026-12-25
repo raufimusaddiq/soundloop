@@ -729,3 +729,54 @@ test "native-drum-mode-search-avoids-nearby-unrelated-modes" {
     let est = insttest.drum_tuning(peaks.view_of(), nominal) ?? 999.0
     assert std.f64.abs(est - 23.0) < 5.0
 }
+
+test "native-report-lists-every-left-out-recording" {
+    let takes: Vec<Take> = []
+    takes.push(steady_take("keep_C4.wav", stack_tone(261.63, 1.5, 0.2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    for i in 0..13u64 {
+        let bad = taken("extra$i.wav", tone(261.63, 0.4, 0.2, 0.0))
+        bad.tags.note = .Some(200)
+        bad.tags.given = true
+        takes.push(bad)
+    }
+    let none: Vec<str> = []
+    let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let report = built.report.encode()
+    for i in 0..13u64 { assert report.contains("extra$i.wav: pitch is outside the MIDI range") }
+    assert !report.contains("and 1 more")
+}
+
+test "native-noisy-layer-left-out-names-the-remaining-layer" {
+    let takes: Vec<Take> = []
+    let quiet = steady_take("layer_C4_v1.wav", stack_tone(261.63, 1.5, 0.002, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1]))
+    quiet.snr_db = 10.0
+    takes.push(quiet)
+    takes.push(steady_take("layer_C4_v2.wav", stack_tone(261.63, 1.5, 0.4, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    takes.push(steady_take("layer_D4_v1.wav", stack_tone(293.66, 1.5, 0.4, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    let none: Vec<str> = []
+    let built = match assemble(mut takes, mut none) { .Ok(value) => value, .Err(_) => assert false }
+    let report = built.report.encode()
+    assert report.contains("layer_C4_v1.wav: quiet and noisy")
+    assert report.contains("remaining recording at that key covers a wider velocity range")
+    assert !report.contains("so the neighbouring recording is stretched over its keys")
+    let inst = parsed_sfz(built)
+    assert inst.regions.len() == 2
+    let c4 = 0u64
+    for i in 0..inst.regions.len() {
+        if inst.regions[i].keycenter == 60 {
+            c4 += 1
+            assert inst.regions[i].lovel == 0 && inst.regions[i].hivel == 127
+        }
+    }
+    assert c4 == 1
+    let lost: Vec<Take> = []
+    let alone = steady_take("alone_C4_v1.wav", stack_tone(261.63, 1.5, 0.002, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1]))
+    alone.snr_db = 10.0
+    lost.push(alone)
+    lost.push(steady_take("alone_D4_v1.wav", stack_tone(293.66, 1.5, 0.4, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.3, 0.2, 0.1, 0.1])))
+    let no: Vec<str> = []
+    let gone = match assemble(mut lost, mut no) { .Ok(value) => value, .Err(_) => assert false }
+    let lost_report = gone.report.encode()
+    assert lost_report.contains("alone_C4_v1.wav: quiet and noisy")
+    assert lost_report.contains("so the neighbouring recording is stretched over its keys")
+}
