@@ -824,8 +824,8 @@ priv fn parse_table_f64_list(items: buf<std.json.Value>, name: str) -> Result<Ve
     let out: Vec<f64> = Vec.with_capacity<f64>(items.len())
     for i in 0..items.len() {
         match items.get(i).as_f64() {
-            .Some(x) => if std.f64.is_finite(x) { out.push(x) } else { return .Err("dsl: table \"${name}\" sample ${i} is not finite") },
-            .None => return .Err("dsl: table \"${name}\" sample ${i} is not finite"),
+            .Some(x) => if std.f64.is_finite(x) { out.push(x) } else { return .Err("dsl: invalid at 1:1: table \"${name}\" sample ${i} is not finite") },
+            .None => return .Err("dsl: invalid at 1:1: table \"${name}\" sample ${i} is not finite"),
         }
     }
     .Ok(out)
@@ -865,11 +865,11 @@ priv fn resolve_table_binding(name: str, b: std.json.Value, inputs: renderinputs
                     match fv_node.as_f64() {
                         .Some(fv) => {
                             if fv < 1.0 || fv > dspvm.MAX_TABLE_FRAMES.to_f64() || fv != std.f64.floor(fv) {
-                                return .Err("dsl: table \"${name}\" frames must be an integer in 1..${dspvm.MAX_TABLE_FRAMES}")
+                                return .Err("dsl: invalid at 1:1: table \"${name}\" frames must be an integer in 1..${dspvm.MAX_TABLE_FRAMES}")
                             }
                             frames = .Some(fv.to_u64())
                         },
-                        .None => return .Err("dsl: table \"${name}\" frames must be an integer in 1..${dspvm.MAX_TABLE_FRAMES}"),
+                        .None => return .Err("dsl: invalid at 1:1: table \"${name}\" frames must be an integer in 1..${dspvm.MAX_TABLE_FRAMES}"),
                     }
                 },
                 .None => {},
@@ -904,7 +904,7 @@ priv fn resolve_table_binding(name: str, b: std.json.Value, inputs: renderinputs
             }
             return .Ok(dspvm.TableBind { name: name.clone(), data, has_data, frames, ref_text })
         },
-        .Null | .Bool { .. } | .Number { .. } => return .Err("dsl: table \"${name}\" binding must be a sample array or { data, frames }"),
+        .Null | .Bool { .. } | .Number { .. } => return .Err("dsl: invalid at 1:1: table \"${name}\" binding must be a sample array or { data, frames }"),
     }
 }
 
