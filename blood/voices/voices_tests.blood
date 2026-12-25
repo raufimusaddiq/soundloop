@@ -403,3 +403,47 @@ test "native-drum-hat-square-edges-match-direct-arithmetic" {
         assert wrong == 0
     }
 }
+
+test "native-drum-long-notes-match-direct-envelopes" {
+    let sr = 48000.0
+    let n = 40000u64
+    let modes = ["kick", "snare", "tom", "clap"]
+    for m in 0..4u64 {
+        let mode = modes[m].clone()
+        let d = expect_ok(open("stock.drum", std.json.Value.parse("{\"mode\":\"$mode\",\"pitchHz\":180,\"noise\":0,\"pitchDecayMs\":300,\"bodyDecayMs\":900,\"noiseDecayMs\":400}")?, 48000))
+        if m == 3 {
+            assert set_param(mut d, "noise", 1.0) is .Ok(_)
+        }
+        let block = signal.silence(n)
+        let ns = Vec.new<signal.Note>()
+        ns.push(signal.Note { offset: 0, pitch: 36, velocity: 127, duration: 900 })
+        assert process(mut d, mut block, signal.Context { notes: ns }) is .Ok(_)
+        let pitch_decay = (300.0 * sr) / 1000.0
+        let body: f64 = (900.0 * sr) / 1000.0
+        if m == 1 { body = body * 0.6f64 }
+        let sweep = if m == 1 { 0.4 } else if m == 2 { 0.5 } else { 1.0 }
+        let tau = 0.008 * sr
+        let bursts: [f64; 4] = [0.0, 0.009, 0.019, 0.030]
+        let seed = 7.0
+        let phase = 0.0
+        let wrong = 0u64
+        for i in 0..n {
+            let age = i.to_f64()
+            seed = lcg_step(seed)
+            let want = 0.0
+            if m == 3 {
+                let env = 0.0
+                for k in 0..4u64 {
+                    let start = bursts[k] * sr
+                    if age >= start { env += (1.0 - k.to_f64() * 0.15) * std.f64.exp(-(age - start) / tau) }
+                }
+                want = (seed / 2147483648.0 - 1.0) * env
+            } else {
+                phase = fract(phase + (180.0 * (1.0 + sweep * std.f64.exp(-age / pitch_decay))) / sr)
+                want = std.f64.sin(TWO_PI * phase) * std.f64.exp((-3.0 * age) / body)
+            }
+            if std.f32.to_bits(block.left[i]) != std.f32.to_bits(want.to_f32()) { wrong += 1 }
+        }
+        assert wrong == 0
+    }
+}

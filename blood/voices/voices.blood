@@ -2018,8 +2018,6 @@ priv fn drum_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64, 
     let sr = d.rate.to_f64()
     let ratios: [f64; 6] = [2.0, 3.01, 4.17, 5.43, 6.79, 8.21]
     let burst_t: [f64; 4] = [0.0, 0.009 * sr, 0.019 * sr, 0.030 * sr]
-    let p_step = std.f64.exp(-1.0 / pdF)
-    let clap_step = std.f64.exp(-1.0 / clap_tau)
     let count = d.v.len() / D_STRIDE
     let vi: u64 = 0
     while vi < count {
@@ -2035,34 +2033,8 @@ priv fn drum_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64, 
         let amp = d.v[vb + D_AMP]
         let f0 = d.v[vb + D_F0]
         let body_decay = if mode == 1 { bF * 0.6 } else { bF }
-        let body_step = std.f64.exp(-3.0 / body_decay)
-        let n_step = std.f64.exp(-3.0 / nF)
-        let body_env = std.f64.exp((-3.0 * age) / body_decay)
-        let n_env = std.f64.exp((-3.0 * age) / nF)
-        let p_env = std.f64.exp(-age / pdF)
         let sweep = if mode == 1 { 0.4 } else if mode == 4 { 0.5 } else { 1.0 }
-        let clap_env: [f64; 4] = [0.0; 4]
-        let clap_on: [bool; 4] = [false; 4]
-        if mode == 2 {
-            for k in 0..4u64 {
-                if age >= burst_t[k] {
-                    clap_env[k] = std.f64.exp(-(age - burst_t[k]) / clap_tau)
-                    clap_on[k] = true
-                }
-            }
-        }
-        let step_i: u64 = 0
         while i < b_end && age < life {
-            if step_i != 0u64 && (step_i & 16383u64) == 0u64 {
-                body_env = std.f64.exp((-3.0 * age) / body_decay)
-                n_env = std.f64.exp((-3.0 * age) / nF)
-                p_env = std.f64.exp(-age / pdF)
-                if mode == 2 {
-                    for k in 0..4u64 {
-                        if clap_on[k] { clap_env[k] = std.f64.exp(-(age - burst_t[k]) / clap_tau) }
-                    }
-                }
-            }
             let ns = lcg_step(d.v[vb + D_SEED])
             d.v[vb + D_SEED] = ns
             let n = ns / 2147483648.0 - 1.0
@@ -2071,12 +2043,7 @@ priv fn drum_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64, 
                 let env = 0.0
                 for k in 0..4u64 {
                     if age >= burst_t[k] {
-                        if !clap_on[k] {
-                            clap_env[k] = std.f64.exp(-(age - burst_t[k]) / clap_tau)
-                            clap_on[k] = true
-                        }
-                        env += (1.0 - k.to_f64() * 0.15) * clap_env[k]
-                        clap_env[k] *= clap_step
+                        env += (1.0 - k.to_f64() * 0.15) * std.f64.exp(-(age - burst_t[k]) / clap_tau)
                     }
                 }
                 let fnv = if tone_on { biq_run(mut d.v, vb + D_TONE, n) } else { n }
@@ -2093,14 +2060,15 @@ priv fn drum_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64, 
                 }
                 metal /= 6.0
                 let fnv = if tone_on { biq_run(mut d.v, vb + D_TONE, n) } else { n }
-                s = (metal * 0.7 + noise_amt * fnv) * n_env
+                s = (metal * 0.7 + noise_amt * fnv) * std.f64.exp((-3.0 * age) / nF)
             } else {
                 let tune = voice_bend_factor(d.v, vb, age, D_BEND_ACT, D_BEND_FROM)
-                let f = f0 * (1.0 + sweep * p_env) * tune
+                let f = f0 * (1.0 + sweep * std.f64.exp(-age / pdF)) * tune
                 let ph = fract(d.v[vb + D_PH] + f / sr)
                 d.v[vb + D_PH] = ph
                 let fnv = if tone_on { biq_run(mut d.v, vb + D_TONE, n) } else { n }
-                s = std.f64.sin(TWO_PI * ph) * body_env + noise_amt * fnv * n_env
+                s = std.f64.sin(TWO_PI * ph) * std.f64.exp((-3.0 * age) / body_decay) +
+                    noise_amt * fnv * std.f64.exp((-3.0 * age) / nF)
             }
             s *= amp * voice_expr_factor(d.v, vb, age, D_EXPR_ACT, D_EXPR_FROM)
             d.v[vb + D_LEVEL] = absf(s)
@@ -2110,11 +2078,7 @@ priv fn drum_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64, 
             let or = block.right[i].to_f64()
             block.left[i] = (ol + s).to_f32()
             block.right[i] = (or + s).to_f32()
-            body_env *= body_step
-            n_env *= n_step
-            p_env *= p_step
             age += 1.0
-            step_i += 1u64
             i += 1
         }
         d.v[vb + D_AGE] = age
