@@ -7,6 +7,16 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Some custom PsychoScript instruments and effects that rendered before are now
+  refused with a `limit` error. Loops written inside `{ }` blocks, nested loops
+  included, were not fully counted against the limit of 50000 operations per
+  sample; they are now. If a script is refused, the message gives its estimate:
+  lower the loop counts, move work out of the inner loop, or lower `polyphony`
+  until the estimate is under the limit. A saved song that uses such a script
+  does not render until the script is changed.
+
 ## [0.2.0] - 2026-12-25
 
 Soundloop is now one native program written in Blood, with new tools for
