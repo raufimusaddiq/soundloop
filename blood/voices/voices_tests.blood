@@ -374,3 +374,32 @@ test "native-synth-allocates-nothing-after-warm-up" {
     }
     assert std.perf.heap_allocs() == before
 }
+
+test "native-drum-hat-square-edges-match-direct-arithmetic" {
+    let rates: [u64; 3] = [44100, 48000, 96000]
+    for r in 0..3u64 {
+        let rate = rates[r]
+        let sr = rate.to_f64()
+        let d = expect_ok(open("stock.drum", std.json.Value.parse("{\"mode\":\"hat\",\"pitchHz\":500,\"noise\":0,\"noiseDecayMs\":120}")?, rate))
+        let block = signal.silence(8192)
+        let ns = Vec.new<signal.Note>()
+        ns.push(signal.Note { offset: 0, pitch: 36, velocity: 127, duration: 900 })
+        assert process(mut d, mut block, signal.Context { notes: ns }) is .Ok(_)
+        let ratios: [f64; 6] = [2.0, 3.01, 4.17, 5.43, 6.79, 8.21]
+        let phases: [f64; 6] = [0.0; 6]
+        let decay = (120.0 * sr) / 1000.0
+        let wrong = 0u64
+        for i in 0..8192u64 {
+            let metal = 0.0
+            for k in 0..6u64 {
+                let ph = phases[k] + (1500.0 * ratios[k]) / sr
+                phases[k] = if ph >= 1.0 { ph - std.f64.floor(ph) } else { ph }
+                metal += if phases[k] < 0.5 { 1.0f64 } else { -1.0f64 }
+            }
+            metal /= 6.0
+            let want = (metal * 0.7) * std.f64.exp((-3.0 * i.to_f64()) / decay)
+            if std.f32.to_bits(block.left[i]) != std.f32.to_bits(want.to_f32()) { wrong += 1 }
+        }
+        assert wrong == 0
+    }
+}
