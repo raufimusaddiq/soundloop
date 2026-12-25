@@ -457,9 +457,12 @@ priv struct Estimate {
 
 priv fn estimate_of(take: Take, nominal: f64) -> Option<Estimate> {
     if insttest.harmonic_tuning(take.peaks.view_of(), nominal) is .Some(cents) { return .Some(Estimate { cents, drum: false }) }
-    if take.kind == .Struck || take.tags.given {
-        if insttest.drum_tuning(take.peaks.view_of(), nominal) is .Some(cents) { return .Some(Estimate { cents, drum: true }) }
+    let drum = if take.kind == .Sustain {
+        insttest.drum_tuning(take.peaks.view_of(), nominal)
+    } else {
+        insttest.drum_tuning_attack(take.peaks.view_of(), take.attack.view_of(), nominal)
     }
+    if drum is .Some(cents) { return .Some(Estimate { cents, drum: true }) }
     .None
 }
 
@@ -540,6 +543,10 @@ priv fn resolve_tuning(takes: [Take], mut placed: Vec<Placed>, mut tuned: Vec<st
         }
     }
 }
+priv fn dynamic_range(difference: f64) -> f64 {
+    std.num.min<f64>(30.0, std.num.max<f64>(14.0, difference))
+}
+
 priv fn veltrack_percent(range_db: f64) -> f64 {
     let a = (1.0 - std.f64.pow(10.0, 0.0 - range_db / 20.0)) * 127.0 / 126.0
     100.0 * std.num.min<f64>(1.0, std.num.max<f64>(0.0, a))
@@ -588,7 +595,7 @@ pub fn assemble(mut takes: Vec<Take>, mut left_out: Vec<str>) -> Result<Instrume
         let span = key_span(takes.view_of(), placed.view_of(), i)
         let (turn, turns) = robin(takes.view_of(), placed.view_of(), i)
         let difference = balance.differences[i]
-        let range = std.num.min<f64>(30.0, std.num.max<f64>(14.0, difference))
+        let range = dynamic_range(difference)
         let veltrack = veltrack_percent(range)
         let gain = -200.0
         let file = takes[n].file.clone()
@@ -653,7 +660,7 @@ pub fn assemble(mut takes: Vec<Take>, mut left_out: Vec<str>) -> Result<Instrume
             if takes[placed[i].take].kind != kinds[k] { continue }
             count += 1
             if !keys.contains(placed[i].midi) { keys.push(placed[i].midi) }
-            range = std.num.min<f64>(30.0, std.num.max<f64>(14.0, balance.differences[i]))
+            range = dynamic_range(balance.differences[i])
             let (_, turns) = robin(takes.view_of(), placed.view_of(), i)
             robins = std.num.max<u64>(robins, turns)
             if takes[placed[i].take].looped.is_some() { looped += 1 }

@@ -27,6 +27,7 @@ pub struct Take {
     pub clipped: u64
     pub looped: Option<Loop>
     pub peaks: Vec<insttest.Peak>
+    pub attack: Vec<insttest.Peak>
     pub bytes: Vec<u8>
 }
 
@@ -155,6 +156,10 @@ pub fn take(file: str, tags: Tags, move audio: wav.Audio) -> Result<Take, str> {
     }
     let readings = readings_of(mono[from..until], rate, pitch, kind != .Sustain)
     let peaks = insttest.tuning_peaks(mono[from..until], mono[from..until], rate)
+    let attack: Vec<insttest.Peak> = if kind == .Sustain { [] } else {
+        let early_until = std.num.min<u64>(until, from + rate / 5)
+        insttest.tuning_peaks(mono[from..early_until], mono[from..early_until], rate)
+    }
     if steady is .Some(found) {
         sure = !readings.is_empty() && readings[0].confidence >= insttest.SURE
         let agrees = match named {
@@ -232,6 +237,6 @@ pub fn take(file: str, tags: Tags, move audio: wav.Audio) -> Result<Take, str> {
         file: file.clone(), tags: tags, group: group_of(file, tags), kind, hz, periodic, sure, readings, vibrato_cents: vibrato,
         seconds: length.to_f64() / rate.to_f64(), onset_s: onset.to_f64() / rate.to_f64(), rise_s: rise,
         early_db: insttest.db(early), loud_db: insttest.db(loud), noise_dbfs: noise, snr_db: insttest.db(loud) - noise,
-        clipped, looped, peaks, bytes,
+        clipped, looped, peaks, attack, bytes,
     })
 }

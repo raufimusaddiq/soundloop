@@ -442,7 +442,7 @@ test "native-multisampler-resample-alias-and-filter" {
 }
 
 test "native-multisampler-high-note-count-steals" {
-    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":2}"#)?
+    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":2}"#) ?? .Null
     let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return }
     let .Ok(_) = sampler.add_sample(mut d, "c", filled(8, 1.0f32), [], 1000) else { assert false; return }
     let regs = std.json.Value.parse(r#"[{"sample":"c","lokey":0,"hikey":127,"keycenter":60,"loopMode":"loop_continuous","loopStart":0,"loopEnd":7,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#)?
@@ -1144,4 +1144,34 @@ test "native-multisampler-region-sounds-the-same-wherever-its-file-is-stored" {
     let joined = joined_render(30016)
     assert alone[100] != 0.0f32
     for i in 0..40000u64 { assert alone[i] == joined[i] }
+}
+
+priv fn veltrack_render(amp: f64, vel: u8) -> f64 needs { std.test.Asserts } {
+    let params = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":2}"#) ?? .Null
+    let .Ok(d) = sampler.open("stock.multisampler", params, 1000) else { assert false; return 0.0 }
+    let .Ok(_) = sampler.add_sample(mut d, "dc", mono([1.0f32, 1.0, 1.0, 1.0]), [], 1000) else { assert false; return 0.0 }
+    let regs = std.json.Value.parse(r#"[{"sample":"dc","lokey":60,"hikey":60,"keycenter":60,"volumeDb":0,"ampVeltrack":__AMP__,"loopMode":"loop_continuous","loopStart":0,"loopEnd":3,"ampeg":{"attack":0,"decay":0,"sustain":1,"release":0}}]"#.replace("__AMP__", std.json.Value.from_f64(amp).encode())) ?? .Null
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return 0.0 }
+    let block = signal.silence(4)
+    let .Ok(_) = sampler.process(mut d, mut block, signal.Context { notes: [note(0, 60, vel, 4)] }) else { assert false; return 0.0 }
+    block.left.items[2].to_f64()
+}
+
+test "native-multisampler-veltrack-span-matches-importer-range" {
+    let ranges: [f64; 2] = [14.0, 30.0]
+    for i in 0..2 {
+        let range = ranges[i]
+        let amp = (1.0 - std.f64.pow(10.0, 0.0 - range / 20.0)) * 127.0 / 126.0
+        let low = veltrack_render(amp, 1)
+        let high = veltrack_render(amp, 127)
+        let span = 20.0 * std.f64.log10(high / low)
+        assert near(span, range, 0.05)
+        let previous = veltrack_render(amp, 1)
+        for v in 2u64..=127 {
+            let here = veltrack_render(amp, v.to_u8())
+            assert here >= previous - 1.0e-9
+            assert 20.0 * std.f64.log10(here / previous) <= 3.0
+            previous = here
+        }
+    }
 }
