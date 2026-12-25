@@ -687,3 +687,23 @@ test "native-evidence-empty-limiter-and-zero-blocks" {
     assert num(gr, "activeShare") == 0.9
     assert num(gr, "meanDb") == 2.5
 }
+
+test "native-alignment-finds-a-quiet-window-after-a-loud-sample" {
+    let n: u64 = 20000
+    let pre: Vec<f32> = Vec.filled<f32>(n, 0.0f32)
+    let post: Vec<f32> = Vec.filled<f32>(n, 0.0f32)
+    let seed: u64 = 1
+    for i in 0..n {
+        seed = (seed * 1664525 + 1013904223) % 4294967296
+        pre[i] = (((seed >> 8) % 2001).to_f64() - 1000.0).to_f32() * 0.0000001f32
+    }
+    pre[10000] = 0.0002f32
+    for i in 0..n - 37 { post[i + 37] = pre[i] * 0.000001f32 }
+    post[7024] = 1.0f32
+    let got = match alignment_inner(mono_audio(48000, pre), mono_audio(48000, post)) {
+        .Ok(a) => a,
+        .Err(e) => { assert e == ""; return },
+    }
+    assert got.lag_frames == .Some(37)
+    assert got.correlation == .Some(1.0)
+}

@@ -221,22 +221,15 @@ priv fn alignment_inner_checked(pre: wav.Audio, post: wav.Audio, n: u64) -> Alig
     let p_hi = (hi + max_lag).to_u64()
     let p_len = p_hi - p_lo
     let post_mono: Vec<f64> = Vec.with_capacity(p_len)
-    let post_sq: Vec<f64> = Vec.with_capacity(p_len + 1u64)
-    post_sq.push(0.0)
-    let p_acc: f64 = 0.0
     if nc == 2u64 {
         for i in p_lo..p_hi {
             let m = (post.channels[0][i].to_f64() + post.channels[1][i].to_f64()) * 0.5
             post_mono.push(m)
-            p_acc += m * m
-            post_sq.push(p_acc)
         }
     } else if nc == 1u64 {
         for i in p_lo..p_hi {
             let m = post.channels[0][i].to_f64()
             post_mono.push(m)
-            p_acc += m * m
-            post_sq.push(p_acc)
         }
     } else {
         for i in p_lo..p_hi {
@@ -244,8 +237,6 @@ priv fn alignment_inner_checked(pre: wav.Audio, post: wav.Audio, n: u64) -> Alig
             for c in 0..nc { s += post.channels[c][i].to_f64() }
             let m = s * inv_nc
             post_mono.push(m)
-            p_acc += m * m
-            post_sq.push(p_acc)
         }
     }
     let xx_v = std.simd.f64x4.splat(0.0)
@@ -267,23 +258,26 @@ priv fn alignment_inner_checked(pre: wav.Audio, post: wav.Audio, n: u64) -> Alig
     let lag = -max_lag
     while lag <= max_lag {
         let po = (lag + max_lag).to_u64()
-        let yy = post_sq[po + win_len] - post_sq[po]
         let c: f64 = 0.0
-        if xx > 0.0 && yy > 0.0 {
+        if xx > 0.0 {
             let xy_v = std.simd.f64x4.splat(0.0)
+            let yy_v = std.simd.f64x4.splat(0.0)
             let k: u64 = 0
             while k + 4u64 <= win_len {
                 let vx = std.simd.f64x4.load_slice(pre_mono, lo_u + k)
                 let vy = std.simd.f64x4.load_slice(post_mono, po + k)
                 xy_v = std.simd.f64x4.fma(vx, vy, xy_v)
+                yy_v = std.simd.f64x4.fma(vy, vy, yy_v)
                 k += 4u64
             }
             let xy = std.simd.f64x4.reduce_add(xy_v)
+            let yy = std.simd.f64x4.reduce_add(yy_v)
             while k < win_len {
                 xy += pre_mono[lo_u + k] * post_mono[po + k]
+                yy += post_mono[po + k] * post_mono[po + k]
                 k += 1u64
             }
-            c = xy / std.f64.sqrt(xx * yy)
+            if yy > 0.0 { c = xy / std.f64.sqrt(xx * yy) }
         }
         if lag == 0 { zero_c = c }
         let abs_lag = if lag < 0 { -lag } else { lag }
@@ -910,8 +904,9 @@ priv fn mono_tone_push(mut meter: MonoMeter, left: [f32], right: [f32], stereo: 
         for k in 1..bins_count {
             let rr = meter.out_re[k]
             let ii = meter.out_im[k]
-            let p = rr * rr + ii * ii
-            meter.mag[k] = p.sqrt()
+            let size = (rr * rr + ii * ii).sqrt()
+            meter.mag[k] = size
+            let p = size * size
             meter.cumulative[k + 1] = meter.cumulative[k] + p
             if p > window_max { window_max = p }
         }
