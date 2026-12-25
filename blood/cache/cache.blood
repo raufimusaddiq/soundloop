@@ -769,35 +769,9 @@ pub fn BlockCache.resident_bytes(c: BlockCache) -> u64 {
     c.total_bytes
 }
 
-priv fn json_size(v: view std.json.Value) -> u64 {
-    match v {
-        .Null => 4u64,
-        .Bool { value } => if value { 4u64 } else { 5u64 },
-        .Number { .. } => 12u64,
-        .Str { value } => value.len() + 2u64,
-        .List { items } => {
-            let total: u64 = 2u64
-            for i in 0..items.len() {
-                if i > 0u64 { total += 1u64 }
-                total += json_size(items[i])
-            }
-            total
-        },
-        .Object { keys, values } => {
-            let total: u64 = 2u64
-            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
-            for i in 0..n {
-                if i > 0u64 { total += 1u64 }
-                total += keys[i].len() + 3u64 + json_size(values[i])
-            }
-            total
-        },
-    }
-}
-
 priv fn telemetry_bytes(value: Option<std.json.Value>) -> u64 {
     match value {
-        .Some(v) => json_size(v),
+        .Some(v) => std.json.Value.encode(v).len(),
         .None => 0,
     }
 }
