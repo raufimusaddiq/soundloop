@@ -22,7 +22,7 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 - `tools/check-blood` runs every test, check and lint. `--release` repeats the tests in the optimized build; only publishing runs it. While working, run `blood test PACKAGE/` from `blood/`.
 - `tools/check-candidate` tests the finished program. Set `SOUNDLOOP_PEER` to a v0.1.0 binary to add the rollback tests.
 - Pull requests are checked on Linux only. The macOS check runs on request: `gh workflow run macos --ref BRANCH`. Say when a change touches macOS code and it has not run.
-- The Blood version is set in `blood/workspace.blood`. After changing it, run `tools/release-versions --check` and update `THIRD_PARTY.md`.
+- When changing Blood versions, update `blood/workspace.blood`, `--build-info` in `blood/application/main.blood`, both archive hashes in `tools/release-versions` and `THIRD_PARTY.md`. Run `tools/release-versions --check` to compare the workspace and app toolchain versions.
 
 ## Before writing Blood
 
@@ -40,7 +40,7 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 ## The product is native Blood
 
 - Everything the app ships or starts is written in Blood, including the CLAP and VST3 hosts. It never calls Bun, Node, TypeScript, Rust or Wasm. Rust builds only the test plugins in `blood/pluginhost/testdata`.
-- PsychoScript is Blood too: scripts run on `blood/pkg/psychoscript`, and custom instruments and effects run on `blood/dspvm`.
+- PsychoScript is Blood too: scripts run on `blood/pkg/psychoscript`, and custom instruments and effects run on `blood/dspvm`. Never compile untrusted DSP source into a loadable native library; run it in the interpreter.
 - Do not modify `blood/pkg`; it holds pinned upstream packages.
 
 ## Code
