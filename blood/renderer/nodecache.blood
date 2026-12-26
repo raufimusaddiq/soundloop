@@ -26,6 +26,8 @@ struct Reel {
 
 pub fn Disk.off() -> Disk { Disk { root: "", engine: "", budget: 0 } }
 
+pub fn Disk.enabled(disk: Disk) -> bool { disk.budget > 0 && !disk.root.is_empty() }
+
 pub fn Disk.open(home: str) -> Disk needs { std.sys.Fs } {
     let engine = try {
         let meta = std.sys.Fs.stat(std.sys.Fs.resolve("/proc/self/exe")?)?
@@ -130,6 +132,7 @@ priv fn disk_eligible(ready: Prepared, node: u64) -> bool {
 priv fn plan_reels(score_value: std.json.Value, ready: Prepared, disk: Disk) -> Vec<Reel> needs { std.sys.Fs } {
     let reels: Vec<Reel> = []
     for _ in 0..ready.nodes.len() { reels.push(Reel.none()) }
+    if mixgraph.pruned(ready.mixer) { return reels }
     if disk.budget == 0 || disk.root.is_empty() || ready.end == 0 || nodes_have_plugin(ready.nodes) { return reels }
     let made = try { std.sys.Fs.make_dir_all(disk.root)?; true } catch { std.sys.IoError { .. } => false }
     if !made { return reels }

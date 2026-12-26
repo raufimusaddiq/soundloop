@@ -78,6 +78,7 @@ pub struct Mixer {
     priv seq: u64,
     priv block_frames: Option<u64>,
     priv last_idx: u64,
+    priv exec_order: Vec<bool>,
 }
 
 priv fn zeros_f32(n: u64) -> Vec<f32> {
@@ -732,6 +733,7 @@ pub fn prepare(graph: std.json.Value, score: std.json.Value, rate: u64) -> Resul
         seq: 0,
         block_frames: .None,
         last_idx: last_idx,
+        exec_order: Vec.new<bool>(),
     })
 }
 
@@ -756,6 +758,84 @@ pub fn omit(mut m: Mixer, node: str) -> Result<(), str> {
     let .Some(idx) = find_node(m, node) else { return .Err("unknown node: ${node}") }
     m.nodes[idx].omitted = true
     .Ok(())
+}
+
+pub fn closure(m: Mixer, roots: [str]) -> Result<Vec<str>, str> {
+    let included: Vec<bool> = Vec.filled(m.nodes.len(), false)
+    let queue: Vec<u64> = Vec.new<u64>()
+    for i in 0..roots.len() {
+        let idx = match find_node(m, roots[i]) {
+            .Some(v) => v,
+            .None => return .Err("unknown node: ${roots[i]}"),
+        }
+        if !included[idx] {
+            included[idx] = true
+            queue.push(idx)
+        }
+    }
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let idx = queue[qi]
+        qi += 1
+        for ki in 0..m.in_edges[idx].len() {
+            let ei = m.in_edges[idx][ki]
+            let src = m.edges[ei].from_idx
+            if !included[src] {
+                included[src] = true
+                queue.push(src)
+            }
+        }
+        for ei in 0..m.edges.len() {
+            let e = m.edges[ei]
+            if e.via == VIA_SIDECHAIN && e.active && e.to_idx == idx {
+                let src = e.from_idx
+                if !included[src] {
+                    included[src] = true
+                    queue.push(src)
+                }
+            }
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(m.order.len())
+    for oi in 0..m.order.len() {
+        match find_node(m, m.order[oi]) {
+            .Some(idx) => if included[idx] { out.push(m.order[oi].clone()) },
+            .None => {},
+        }
+    }
+    .Ok(out)
+}
+
+pub fn restrict(mut m: Mixer, included: Vec<str>) -> Result<(), str> {
+    if included.len() == 0 { return .Err("cannot restrict to no nodes") }
+    let want: Set<str> = Set.new<str>()
+    for i in 0..included.len() {
+        if !m.node_index.contains(included[i]) { return .Err("unknown node: ${included[i]}") }
+        let _ = want.insert(included[i].clone())
+    }
+    let mask: Vec<bool> = Vec.with_capacity<bool>(m.order.len())
+    let last = 0u64
+    let any = false
+    for oi in 0..m.order.len() {
+        let on = want.contains(m.order[oi])
+        mask.push(on)
+        if on {
+            last = oi
+            any = true
+        }
+    }
+    if !any { return .Err("cannot restrict to no nodes") }
+    m.last_idx = m.node_index.lookup(m.order[last]) ?? m.last_idx
+    m.exec_order = mask
+    .Ok(())
+}
+
+pub fn executing(m: Mixer, order_idx: u64) -> bool {
+    m.exec_order.len() == 0 || m.exec_order[order_idx]
+}
+
+pub fn pruned(m: Mixer) -> bool {
+    m.exec_order.len() > 0
 }
 
 priv fn delay_sync(mut dst: Delay, src: Delay) {

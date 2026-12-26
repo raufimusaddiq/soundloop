@@ -137,18 +137,21 @@ pub fn group_of(file: str, tags: Tags) -> str {
     let at = file.len()
     while at > 0 && file.byte(at - 1) != '/' { at -= 1 }
     let out = file[0..at].clone()
-    if tags.note is .Some(n) {
-        out.push("note $n")
-        return out
-    }
     let leaf = file[at..file.len()].clone()
     let parts = tokens(stem(leaf))
+    let seen_note = false
     for i in 0..parts.len() {
         let word = lower(parts[i])
-        if rr_token(word).is_some() || layer_token(word).is_some() || number(word).is_some() { continue }
+        if note_token(parts[i]).is_some() {
+            seen_note = true
+            continue
+        }
+        if rr_token(word).is_some() || layer_token(word).is_some() { continue }
+        if number(word).is_some() && seen_note { continue }
         out.push("_")
         out.push(word)
     }
+    if tags.note is .Some(n) { out.push(" note $n") }
     out
 }
 

@@ -23,7 +23,8 @@ exported WAV before delivery.
 2. Render the full range (`bounce`) from the pre-master tap (`tap:
    "premaster"`); apply the master rack (`tap: "master"`). Export pre-master
    before the master rack; nonlinear master processing is not applied per
-   stem. `bounce` returns `frames`, `durationMs`, `tailFrames` and warns when
+   stem. Any other `tap` renders only that part and what feeds it, which is
+   much faster than the whole song. `bounce` returns `frames`, `durationMs`, `tailFrames` and warns when
    the default tail exceeds the last bar by > 5 s; cap long tails with
    `maxSeconds` or `untilFrame`. If `master` reports
    `NONDETERMINISTIC_MULTIPASS`, freeze the affected tracks first, including

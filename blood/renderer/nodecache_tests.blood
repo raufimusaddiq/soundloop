@@ -218,3 +218,50 @@ test "native-node-cache-answers-are-limited" {
         assert Disk.answer_key(Disk.off(), ["a"]) == ""
     }
 }
+priv fn nc_plan_tap(tap: str, from: u64, until: u64) -> str {
+    "{\"sampleRate\":48000,\"fromFrame\":${from},\"untilFrame\":${until},\"tap\":\"${tap}\"}"
+}
+
+test "native-node-cache-non-master-tap-keeps-full-graph" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let score = nc_score(60, 8, false)
+        let plan = nc_plan_tap("t0", 0, 100000)
+        let root = std.path.join(temp.path(), "nodes")
+        let disk = Disk { root: root.clone(), engine: "one", budget: NODE_CACHE_BYTES }
+        let stolen: Vec<faults.Stolen> = []
+        let held = match render_reporting(parse(score), parse(plan), renderinputs.empty(), disk, mut stolen) {
+            .Ok(x) => x,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert nc_entries(root) == 3u64
+        let fresh = match render(parse(score), parse(plan), renderinputs.empty()) {
+            .Ok(x) => x,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        if !nc_bits(fresh, held) { std.test.fail_msg("non-master tap node-cache render differs from fresh") }
+        let root2 = std.path.join(temp.path(), "stream")
+        let disk2 = Disk { root: root2.clone(), engine: "one", budget: NODE_CACHE_BYTES }
+        let stolen2: Vec<faults.Stolen> = []
+        let streamed = stream_stored(parse(score), parse(plan), ["t0"], [], renderinputs.empty(), false, disk2, mut stolen2, { _, _, _ => {} })
+        assert streamed is .Ok(_)
+        assert nc_entries(root2) == 3u64
+        let handles: Vec<u64> = Vec.new<u64>()
+        let ready = match prepare(parse(score), parse(plan), ["t0"], [], renderinputs.empty(), false, mut handles, true) {
+            .Ok(r) => r,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert mixgraph.pruned(ready.mixer)
+        let reels = plan_reels(parse(score), ready, disk)
+        close_handles(handles)
+        for i in 0..reels.len() {
+            assert !reels[i].hit && !reels[i].capture
+        }
+    }
+    }
+    }
+}
+

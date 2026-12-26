@@ -215,4 +215,9 @@ The pattern is optional; common names are recognised. A recording is only placed
 soundloop import-instrument SESSION path/to/drums --note 'Drum1_*=F#2' --note 'Drum2_*=A#2'
 ```
 
-Read `gaps`, `problems`, `leftOut` and `needsNote`, then test the returned device as above.
+Read the report, then test the returned device as above:
+
+- `needsNote`: recordings that were not placed; give their note with `--note`.
+- `tuningLeftAlone`: tuning it was not sure of. A recording more than 100 cents from the note you gave is listed here too: check the note.
+- `leftOut`: recordings too noisy to raise. `leftQuiet`: layers that stay quieter than the others for the same reason.
+- `gaps` and `problems`: missing notes and anything else to check.

@@ -22,6 +22,11 @@ priv struct PluginState {
     right: Vec<f32>,
 }
 
+priv struct DslMeta {
+    mode: dspvm.Mode,
+    params: Vec<dspvm.ParamSpec>,
+}
+
 pub struct Device {
     priv kind: str
     priv tag: u8
@@ -31,6 +36,7 @@ pub struct Device {
     priv smp: Option<sampler.Device>
     priv vc: Option<voices.Device>
     priv dsl: Option<dspvm.Instance>
+    priv dsl_meta: Option<DslMeta>
     priv dsl_peak: f32
     priv dsl_calls: u64
     priv pl: Option<PluginState>
@@ -69,8 +75,12 @@ pub fn is_device_instrument(d: Device) -> bool {
         return false
     }
     if d.tag == DSL {
-        return match d.dsl {
-            .Some(inst) => dspvm.Instance.mode(inst) == dspvm.Mode.Instrument,
+        match d.dsl {
+            .Some(inst) => return dspvm.Instance.mode(inst) == dspvm.Mode.Instrument,
+            .None => {},
+        }
+        return match d.dsl_meta {
+            .Some(m) => m.mode == dspvm.Mode.Instrument,
             .None => false,
         }
     }
@@ -83,31 +93,39 @@ pub fn supports_sidechain_device(d: Device) -> bool {
         return false
     }
     if d.tag == DSL {
-        return match d.dsl {
-            .Some(inst) => dspvm.Instance.mode(inst) == dspvm.Mode.Effect,
+        match d.dsl {
+            .Some(inst) => return dspvm.Instance.mode(inst) == dspvm.Mode.Effect,
+            .None => {},
+        }
+        return match d.dsl_meta {
+            .Some(m) => m.mode == dspvm.Mode.Effect,
             .None => false,
         }
     }
     supports_sidechain(d.kind)
 }
 
+priv fn append_param_infos(mut out: Vec<ParamInfo>, specs: Vec<dspvm.ParamSpec>) {
+    for i in 0..specs.len() {
+        out.push(ParamInfo {
+            name: specs[i].name.clone(),
+            default_value: specs[i].default_value,
+            min: specs[i].min,
+            max: specs[i].max,
+            unit: specs[i].unit.clone(),
+        })
+    }
+}
+
 pub fn params_info(d: Device) -> Vec<ParamInfo> {
     let out: Vec<ParamInfo> = Vec.new<ParamInfo>()
     if d.tag == DSL {
         match d.dsl {
-            .Some(inst) => {
-                let specs = dspvm.Instance.param_specs(inst)
-                for i in 0..specs.len() {
-                    out.push(ParamInfo {
-                        name: specs[i].name.clone(),
-                        default_value: specs[i].default_value,
-                        min: specs[i].min,
-                        max: specs[i].max,
-                        unit: specs[i].unit.clone(),
-                    })
-                }
+            .Some(inst) => append_param_infos(mut out, dspvm.Instance.param_specs(inst)),
+            .None => match d.dsl_meta {
+                .Some(m) => append_param_infos(mut out, m.params),
+                .None => {},
             },
-            .None => {},
         }
     }
     out
@@ -126,7 +144,7 @@ pub fn open_dsl(prog: dspvm.Program, params: std.json.Value, tables: std.json.Va
         .Ok(_) => {},
         .Err(e) => return .Err("dsl: ${dspvm.Error.text(e)}"),
     }
-    .Ok(Device { kind: "dsl", tag: DSL, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .Some(mut_inst), dsl_peak: 0.0, dsl_calls: 0, pl: .None })
+    .Ok(Device { kind: "dsl", tag: DSL, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .Some(mut_inst), dsl_meta: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
 }
 
 pub fn open_dsl_typed(prog: dspvm.Program, params: std.json.Value, tables: Vec<dspvm.TableBind>, rate: u64) -> Result<Device, str> {
@@ -142,7 +160,19 @@ pub fn open_dsl_typed(prog: dspvm.Program, params: std.json.Value, tables: Vec<d
         .Ok(_) => {},
         .Err(e) => return .Err("dsl: ${dspvm.Error.text(e)}"),
     }
-    .Ok(Device { kind: "dsl", tag: DSL, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .Some(mut_inst), dsl_peak: 0.0, dsl_calls: 0, pl: .None })
+    .Ok(Device { kind: "dsl", tag: DSL, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .Some(mut_inst), dsl_meta: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
+}
+
+pub fn open_dsl_inactive(prog: dspvm.Program, params: std.json.Value, tables: Vec<dspvm.TableBind>, rate: u64) -> Result<Device, str> {
+    if rate < 1u64 || rate > MAX_RATE {
+        return .Err("rack.open: sample rate must be between 1 and 384000 Hz")
+    }
+    match dspvm.Program.validate_typed(prog, params, tables) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("dsl: ${dspvm.Error.text(e)}"),
+    }
+    let meta = DslMeta { mode: prog.mode, params: prog.params.clone() }
+    .Ok(Device { kind: "dsl", tag: DSL, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .None, dsl_meta: .Some(meta), dsl_peak: 0.0, dsl_calls: 0, pl: .None })
 }
 
 priv fn family(kind: str) -> Result<u8, str> {
@@ -303,6 +333,27 @@ pub fn open_with_latency(kind: str, params: std.json.Value, rate: u64, latency: 
     open_inner(kind, params, rate, max_ms)
 }
 
+pub fn open_inactive(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str> {
+    let fam = family(kind)?
+    if rate < 1u64 || rate > MAX_RATE {
+        return .Err("rack.open: sample rate must be between 1 and 384000 Hz")
+    }
+    check_params(kind, params)?
+    if kind == "stock.sampler" {
+        let _valid = sampler.open(kind, params, rate)?
+        let _ = _valid
+    }
+    if kind == "stock.convolver" {
+        if params.get_view("asset") is .Some(v) {
+            if v.as_str() is .Some(_) {
+                return .Err("convolver asset IR is not resolvable; use set_ir")
+            }
+        }
+    }
+    let tag: u8 = if fam == FX { FX } else if fam == DY { DY } else if fam == SFX { SFX } else if fam == SMP { SMP } else { VC }
+    .Ok(Device { kind: kind.clone(), tag: tag, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .None, dsl_meta: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
+}
+
 pub fn open_plugin(handle: u64, latency: u64, instrument: bool, sidechain: bool, out_buses: u64, params: u64) -> Device {
     Device {
         kind: "plugin",
@@ -312,7 +363,7 @@ pub fn open_plugin(handle: u64, latency: u64, instrument: bool, sidechain: bool,
         sfx: .None,
         smp: .None,
         vc: .None,
-        dsl: .None,
+        dsl: .None, dsl_meta: .None,
         dsl_peak: 0.0,
         dsl_calls: 0,
         pl: .Some(PluginState { handle: handle, latency: latency, instrument: instrument, sidechain: sidechain, out_buses: out_buses, params: params, frames: 0u64, blocks: 0u64, left: Vec.new<f32>(), right: Vec.new<f32>() }),
@@ -385,22 +436,22 @@ priv fn open_inner(kind: str, params: std.json.Value, rate: u64, max_latency_ms:
             .Some(ms) => effects.open_with_latency(kind, params, rate, ms)?,
             .None => effects.open(kind, params, rate)?,
         }
-        return .Ok(Device { kind: kind.clone(), tag: FX, fx: .Some(dev), dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
+        return .Ok(Device { kind: kind.clone(), tag: FX, fx: .Some(dev), dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .None, dsl_meta: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
     }
     if fam == DY {
         let dev = dynamics.open(kind, params, rate)?
-        return .Ok(Device { kind: kind.clone(), tag: DY, fx: .None, dy: .Some(dev), sfx: .None, smp: .None, vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
+        return .Ok(Device { kind: kind.clone(), tag: DY, fx: .None, dy: .Some(dev), sfx: .None, smp: .None, vc: .None, dsl: .None, dsl_meta: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
     }
     if fam == SFX {
         let dev = spacefx.open(kind, params, rate)?
-        return .Ok(Device { kind: kind.clone(), tag: SFX, fx: .None, dy: .None, sfx: .Some(dev), smp: .None, vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
+        return .Ok(Device { kind: kind.clone(), tag: SFX, fx: .None, dy: .None, sfx: .Some(dev), smp: .None, vc: .None, dsl: .None, dsl_meta: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
     }
     if fam == SMP {
         let dev = sampler.open(kind, params, rate)?
-        return .Ok(Device { kind: kind.clone(), tag: SMP, fx: .None, dy: .None, sfx: .None, smp: .Some(dev), vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
+        return .Ok(Device { kind: kind.clone(), tag: SMP, fx: .None, dy: .None, sfx: .None, smp: .Some(dev), vc: .None, dsl: .None, dsl_meta: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
     }
     let dev = voices.open(kind, params, rate)?
-    .Ok(Device { kind: kind.clone(), tag: VC, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .Some(dev), dsl: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
+    .Ok(Device { kind: kind.clone(), tag: VC, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .Some(dev), dsl: .None, dsl_meta: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
 }
 
 pub fn validate_block(block: signal.Block) -> Result<(), str> {

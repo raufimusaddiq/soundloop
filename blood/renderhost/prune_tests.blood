@@ -1,0 +1,32 @@
+namespace renderhost
+
+priv fn rh_parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn rh_args(tap: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("session", .Str { value: "s" })
+    o.push("tap", .Str { value: tap.clone() })
+    o.finish()
+}
+
+priv fn rh_has(xs: Vec<str>, id: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == id { return true }
+    }
+    false
+}
+
+test "native-tap-active-resolves-premaster-and-aux-taps" {
+    provide { std.sys.SystemFs } {
+        let prem = rh_parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"sa\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"em\",\"type\":\"stock.eq\",\"params\":{}}],\"chains\":[{\"id\":\"ca\",\"owner\":\"a\",\"order\":[\"sa\"]},{\"id\":\"cm\",\"owner\":\"master\",\"order\":[\"em\"]}]}")
+        let pm = tap_active("", "", prem, rh_args("premaster"))
+        assert rh_has(pm, "a")
+        assert !rh_has(pm, "master")
+        let aux = rh_parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"b\",\"name\":\"B\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"pa\",\"type\":\"plugin\",\"plugin\":\"clap:test.aux\",\"params\":{}},{\"id\":\"sb\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"msb\",\"type\":\"stock.multisampler\",\"sfz\":\"<region> sample=gen/kick_v0_rr1.wav key=60\",\"params\":{}}],\"chains\":[{\"id\":\"ca\",\"owner\":\"a\",\"order\":[\"pa\"]},{\"id\":\"cb\",\"owner\":\"b\",\"order\":[\"sb\",\"msb\"]}]}")
+        let am = tap_active("", "", aux, rh_args("aux:pa#1"))
+        assert rh_has(am, "a")
+        assert !rh_has(am, "b")
+    }
+}

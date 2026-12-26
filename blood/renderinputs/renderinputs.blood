@@ -89,6 +89,7 @@ pub struct Inputs {
     pub plugins: Vec<PluginInfo>,
     pub banks: Vec<sampler.Bank>,
     pub bank_pcms: Vec<u64>,
+    pub clips_validated: bool,
 }
 
 pub fn empty() -> Inputs {
@@ -107,6 +108,7 @@ pub fn empty() -> Inputs {
         plugins: Vec.new<PluginInfo>(),
         banks: [sampler.Bank.empty()],
         bank_pcms: [std.u64.MAX],
+        clips_validated: false,
     }
 }
 
@@ -139,6 +141,68 @@ priv fn add_pcm(mut inputs: Inputs, key: str, move left: Vec<f32>, move right: V
         regions: regions.clone(),
     })
     .Ok(idx)
+}
+
+priv fn add_dummy_pcm(mut inputs: Inputs, key: str, rate: u64, full_frames: u64) -> Result<u64, str> {
+    match pcm_index(inputs, key) {
+        .Some(idx) => return .Ok(idx),
+        .None => {},
+    }
+    if full_frames > MAX_INPUT_BYTES / 8u64 { return .Err(budget_error()) }
+    let full_bytes = full_frames * 8u64
+    if inputs.memory_bytes > MAX_INPUT_BYTES - full_bytes { return .Err(budget_error()) }
+    let extra = if full_bytes > 8u64 { full_bytes - 8u64 } else { 0u64 }
+    charge(mut inputs, extra)?
+    let dl: Vec<f32> = [0.0f32]
+    let dr: Vec<f32> = [0.0f32]
+    add_pcm(mut inputs, key, dl, dr, rate, rate, 1u64, "", .None)
+}
+
+priv fn decode_wav_asset(dir: str, hash: str, label: str, rate: u64) -> Result<wav.Audio, str> needs { std.sys.Fs } {
+    let bytes = read_hash(dir, hash, MAX_INPUT_BYTES)?
+    let audio = match wav.decode(bytes.view_of()) {
+        .Ok(a) => a,
+        .Err(e) => return .Err("BAD_AUDIO: asset ${label}: ${e}"),
+    }
+    if audio.rate != rate {
+        return .Err("MISMATCH: asset ${label} is ${audio.rate} Hz, expected ${rate} Hz")
+    }
+    .Ok(audio)
+}
+
+priv fn decode_audio_asset(dir: str, hash: str, label: str) -> Result<(u64, u64, Vec<f32>, Vec<f32>), str> needs { std.sys.Fs } {
+    let bytes = read_hash(dir, hash, MAX_INPUT_BYTES)?
+    let decoded = match libraries.decode_audio(bytes.view_of()) {
+        .Ok(a) => a,
+        .Err(e) => return .Err("BAD_AUDIO: ${label}: ${e}"),
+    }
+    let native_rate = decoded.rate
+    let native_frames: u64 = if decoded.channels.len() > 0u64 { decoded.channels[0].len() } else { 0u64 }
+    if native_rate < 1u64 || native_rate > 384000u64 {
+        return .Err("BAD_AUDIO: ${label} has invalid sample rate ${native_rate}")
+    }
+    let channels = decoded.channels
+    let left = match std.Vec.try_remove(mut channels, 0u64) {
+        .Some(v) => v,
+        .None => Vec.new<f32>(),
+    }
+    let right: Vec<f32> = if channels.len() > 0u64 {
+        match std.Vec.try_remove(mut channels, 0u64) {
+            .Some(v) => v,
+            .None => left.clone(),
+        }
+    } else {
+        left.clone()
+    }
+    .Ok((native_rate, native_frames, left, right))
+}
+
+priv fn check_finite(left: [f32], right: [f32], message: str) -> Result<(), str> {
+    for i in 0..left.len() {
+        if !std.f32.is_finite(left[i]) { return .Err(message.clone()) }
+        if right.len() != 0u64 && !std.f32.is_finite(right[i]) { return .Err(message.clone()) }
+    }
+    .Ok(())
 }
 
 priv fn add_bank(mut inputs: Inputs, key: str, move left: Vec<f32>, move right: Vec<f32>, full: u64, rate: u64, name: str, move regions: std.json.Value) -> Result<u64, str> {
@@ -855,6 +919,63 @@ priv fn load_sample(dir: str, score: std.json.Value, source: SfzSource, name: st
     .Ok(LoadedSample { source_rate: res.0, left: res.2, right: res.3 })
 }
 
+priv fn validate_sample_bytes(bytes: [u8], name: str) -> Result<(), str> {
+    let audio = match libraries.decode_audio(bytes) {
+        .Ok(a) => a,
+        .Err(e) => return .Err("BAD_AUDIO: multisampler: sample ${name}: ${e}"),
+    }
+    let source_rate = audio.rate
+    if source_rate < 1u64 || source_rate > 384000u64 {
+        return .Err("BAD_AUDIO: multisampler: sample ${name}: invalid sample rate ${source_rate}")
+    }
+    let channels = audio.channels
+    let left = match std.Vec.try_remove(mut channels, 0u64) {
+        .Some(v) => v,
+        .None => return .Err("BAD_AUDIO: multisampler: sample ${name}: no audio channels"),
+    }
+    let right: Vec<f32> = if channels.len() > 0u64 {
+        match std.Vec.try_remove(mut channels, 0u64) {
+            .Some(v) => v,
+            .None => Vec.new<f32>(),
+        }
+    } else {
+        Vec.new<f32>()
+    }
+    if left.len() == 0u64 {
+        return .Err("BAD_AUDIO: multisampler: sample ${name} is empty")
+    }
+    if right.len() > 0u64 && right.len() != left.len() {
+        return .Err("BAD_AUDIO: multisampler: sample ${name}: channel lengths differ")
+    }
+    for i in 0..left.len() {
+        if !std.f32.is_finite(left[i]) {
+            return .Err("sampler.add_sample: sample contains a non-finite value")
+        }
+        if right.len() != 0u64 && !std.f32.is_finite(right[i]) {
+            return .Err("sampler.add_sample: sample contains a non-finite value")
+        }
+    }
+    .Ok(())
+}
+
+priv fn validate_sample(dir: str, score: std.json.Value, source: SfzSource, name: str, rate: u64) -> Result<(), str> needs { std.sys.Fs } {
+    let _ = rate
+    if name.starts_with("gen/") {
+        let _frames = builtin_sample_frames(name)?
+        return .Ok(())
+    }
+    if source.pack_files.is_object() {
+        let bytes = pack_bytes(source.pack_files, name)?
+        return validate_sample_bytes(bytes.view_of(), name)
+    }
+    let hash = match hash_of(score, name, source.skip_hash) {
+        .Some(h) => h,
+        .None => return .Err("multisampler: missing sample ${name}"),
+    }
+    let bytes = read_hash(dir, hash, MAX_INPUT_BYTES)?
+    validate_sample_bytes(bytes.view_of(), name)
+}
+
 priv struct Reach {
     device: str,
     keys: Vec<str>,
@@ -899,6 +1020,65 @@ priv fn chain_owners(score: std.json.Value, device: str) -> Set<str> {
         }
     }
     owners
+}
+
+pub struct ChokeGroup {
+    pub node: str,
+    pub groups: Vec<u64>,
+}
+
+pub fn multisampler_owners(score: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let devices = multisamplers(score)
+    for d in 0..devices.len() {
+        let owners = chain_owners(score, devices[d])
+        for o in owners.items_view() {
+            if !out.contains(o) { out.push(o.clone()) }
+        }
+    }
+    out
+}
+
+pub fn choke_groups(home: str, dir: str, score: std.json.Value) -> Vec<ChokeGroup> needs { std.sys.Fs } {
+    let out: Vec<ChokeGroup> = Vec.new<ChokeGroup>()
+    let devices = multisamplers(score)
+    for d in 0..devices.len() {
+        let device = devices[d].clone()
+        let source = match source_of(home, dir, score, score_dev(score, device)) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let inspected = match sfz.inspect(source.sfz) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let regions = key(inspected, "regions", NIL)
+        let groups: Vec<u64> = Vec.new<u64>()
+        for ri in 0..regions.len() {
+            let reg = row(regions, ri, NIL)
+            let g = (reg.get("group") ?? .Null).as_u64() ?? 0u64
+            let o = (reg.get("offBy") ?? .Null).as_u64() ?? 0u64
+            if g > 0u64 && !groups.contains(g) { groups.push(g) }
+            if o > 0u64 && !groups.contains(o) { groups.push(o) }
+        }
+        if groups.len() == 0 { continue }
+        let owners = chain_owners(score, device)
+        for owner in owners.items_view() {
+            out.push(ChokeGroup { node: owner.clone(), groups: groups.clone() })
+        }
+    }
+    out
+}
+
+priv fn score_dev(score: std.json.Value, id: str) -> std.json.Value {
+    let devices = key(score, "devices", NIL)
+    if devices.is_array() {
+        for i in 0..devices.len() {
+            let dev = row(devices, i, NIL)
+            if text(dev, "id") == id { return dev.to_owned() }
+        }
+    }
+    .Null
 }
 
 priv fn expanded_tracks(value: std.json.Value) -> Option<std.json.Value> {
@@ -1040,7 +1220,7 @@ priv fn list_has(xs: Vec<str>, name: str) -> bool {
     false
 }
 
-priv fn load_multisampler(mut inputs: Inputs, dir: str, score: std.json.Value, source: SfzSource, rate: u64, all: bool, notes: [sampler.PlanNote]) -> Result<u64, str> needs { std.sys.Fs } {
+priv fn load_multisampler(mut inputs: Inputs, dir: str, score: std.json.Value, source: SfzSource, rate: u64, all: bool, notes: [sampler.PlanNote], keep: bool) -> Result<u64, str> needs { std.sys.Fs } {
     let combined_key: str = "multisampler:${source.identity}@${rate}"
     match pcm_index(inputs, combined_key) {
         .Some(idx) => return .Ok(idx),
@@ -1079,13 +1259,24 @@ priv fn load_multisampler(mut inputs: Inputs, dir: str, score: std.json.Value, s
             return .Err(budget_error())
         }
         joined += 1u64
+        if !keep {
+            placements.push(Placement { unloaded: true, name: names[i].clone(), base: 0u64, frames: std.num.max<u64>(frames, 1u64), scale: 1.0 })
+            continue
+        }
         placements.push(Placement { unloaded: false, name: names[i].clone(), base: base, frames: frames, scale: 1.0 })
     }
+    if !keep {
+        for i in 0..names.len() {
+            if wanted[i] { validate_sample(dir, score, source, names[i].clone(), rate)? }
+        }
+        if total > 8u64 { charge(mut inputs, total * 8u64 - 8u64)? }
+    }
     let common_name = names[0].clone()
-    let comb_l: Vec<f32> = Vec.with_capacity<f32>(total)
-    let comb_r: Vec<f32> = Vec.with_capacity<f32>(total)
+    let comb_cap: u64 = if keep { total } else { 1u64 }
+    let comb_l: Vec<f32> = Vec.with_capacity<f32>(comb_cap)
+    let comb_r: Vec<f32> = Vec.with_capacity<f32>(comb_cap)
     for i in 0..names.len() {
-        if !wanted[i] { continue }
+        if !wanted[i] || !keep { continue }
         let sample = load_sample(dir, score, source, names[i].clone(), rate)?
         let LoadedSample { source_rate, left, right } = move sample
         if comb_l.len() > 0u64 {
@@ -1810,69 +2001,213 @@ pub fn stamps(home: str, dir: str, score: std.json.Value) -> std.json.Value need
 }
 
 pub fn collect(home: str, dir: str, score: std.json.Value, rate: u64) -> Result<Inputs, str> needs { std.sys.Fs } {
-    collect_reaching(home, dir, score, rate, reach_of(score))
+    collect_reaching(home, dir, score, rate, reach_of(score), Set.new<str>())
 }
 
 pub fn collect_all(home: str, dir: str, score: std.json.Value, rate: u64) -> Result<Inputs, str> needs { std.sys.Fs } {
-    collect_reaching(home, dir, score, rate, .None)
+    collect_reaching(home, dir, score, rate, .None, Set.new<str>())
 }
 
-priv fn collect_reaching(home: str, dir: str, score: std.json.Value, rate: u64, reach: Option<Vec<Reach>>) -> Result<Inputs, str> needs { std.sys.Fs } {
+pub fn collect_active(home: str, dir: str, score: std.json.Value, rate: u64, active: [str]) -> Result<Inputs, str> needs { std.sys.Fs } {
+    let set: Set<str> = Set.new<str>()
+    for i in 0..active.len() { let _ = set.insert(active[i].clone()) }
+    collect_reaching(home, dir, score, rate, reach_of(score), set)
+}
+
+priv fn device_active(score: std.json.Value, device: str, active: Set<str>) -> bool {
+    if active.len() == 0 { return true }
+    let owners = chain_owners(score, device)
+    for o in owners.items_view() {
+        if active.contains(o) { return true }
+    }
+    false
+}
+
+priv fn track_is_silent(track: std.json.Value, any_solo: bool) -> bool {
+    let mute = (track.get("mute") ?? .Null).as_bool() ?? false
+    let solo = (track.get("solo") ?? .Null).as_bool() ?? false
+    mute || (any_solo && !solo)
+}
+
+priv fn track_has_audio_clips(track: std.json.Value) -> bool {
+    let clips = key(track, "audioClips", NIL)
+    if !clips.is_array() { return false }
+    for ci in 0..clips.len() {
+        if (row(clips, ci, NIL).get("muted") ?? .Null).as_bool() != .Some(true) { return true }
+    }
+    false
+}
+
+priv fn track_has_active_sidechain(score: std.json.Value, track: std.json.Value, track_id: str, any_solo: bool) -> bool {
+    if (track.get("mute") ?? .Null).as_bool() == .Some(true) { return false }
+    if key(track, "clips", NIL).len() == 0u64 && !track_has_audio_clips(track) { return false }
+    let live = live_device_ids(score)
+    let devices = key(score, "devices", NIL)
+    let chains = key(score, "chains", NIL)
+    if !devices.is_array() || !chains.is_array() { return false }
+    for di in 0..devices.len() {
+        let dev = row(devices, di, NIL)
+        let did = text(dev, "id")
+        if !live.contains(did) { continue }
+        if text(key(dev, "key", NIL), "track") != track_id { continue }
+        for ci in 0..chains.len() {
+            let chain = row(chains, ci, NIL)
+            let order = key(chain, "order", NIL)
+            if !order.is_array() { continue }
+            let owns = false
+            for oi in 0..order.len() {
+                if row(order, oi, NIL).as_str() == .Some(did.clone()) { owns = true }
+            }
+            if !owns { continue }
+            let owner = text(chain, "owner")
+            if owner == "master" || owner == "premaster" { return true }
+            let owner_silent = false
+            let tracks = key(score, "tracks", NIL)
+            if tracks.is_array() {
+                for ti in 0..tracks.len() {
+                    let other = row(tracks, ti, NIL)
+                    if text(other, "id") == owner { owner_silent = track_is_silent(other, any_solo) }
+                }
+            }
+            if !owner_silent { return true }
+        }
+    }
+    false
+}
+
+priv fn collect_reaching(home: str, dir: str, score: std.json.Value, rate: u64, reach: Option<Vec<Reach>>, active: Set<str>) -> Result<Inputs, str> needs { std.sys.Fs } {
     if rate < 1u64 || rate > 384000u64 {
         return .Err("BAD_RATE: rate must be an integer 1..384000, got ${rate}")
     }
     let inputs: Inputs = empty()
+    let live: Set<str> = live_device_ids(score)
+    let devices = key(score, "devices", NIL)
+    let active_sampler_hashes: Set<str> = Set.new<str>()
+    let active_convolver_hashes: Set<str> = Set.new<str>()
+    if active.len() > 0 && devices.len() > 0 {
+        for i in 0..devices.len() {
+            let dev = row(devices, i, NIL)
+            let id = text(dev, "id")
+            if !live.contains(id) { continue }
+            if !device_active(score, id, active) { continue }
+            let typ = text(dev, "type")
+            if typ == "stock.sampler" {
+                let ref = str_opt(dev, "asset") ?? id
+                match find_asset_by_id(score, ref) {
+                    .Some(a) => { let _ = active_sampler_hashes.insert(text(a, "hash")) },
+                    .None => {},
+                }
+            } else if typ == "stock.convolver" {
+                match convolver_hash(dev) {
+                    .Some(h) => match find_asset(score, h) {
+                        .Some(a) => { let _ = active_convolver_hashes.insert(text(a, "hash")) },
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
     let tracks = key(score, "tracks", NIL)
+    let any_solo = false
+    if tracks.is_array() {
+        for ti in 0..tracks.len() {
+            if (row(tracks, ti, NIL).get("solo") ?? .Null).as_bool() == .Some(true) { any_solo = true }
+        }
+    }
+    let active_clip_hashes: Set<str> = Set.new<str>()
+    if tracks.is_array() && active.len() > 0 {
+        for ti in 0..tracks.len() {
+            let track = row(tracks, ti, NIL)
+            let track_id = text(track, "id")
+            if !active.contains(track_id) { continue }
+            let clips = key(track, "audioClips", NIL)
+            if !clips.is_array() { continue }
+            for ci in 0..clips.len() {
+                let clip = row(clips, ci, NIL)
+                match find_asset(score, text(clip, "asset")) {
+                    .Some(a) => { let _ = active_clip_hashes.insert(text(a, "hash")) },
+                    .None => {},
+                }
+            }
+        }
+    }
+    let seen_clip_hashes: Set<str> = Set.new<str>()
     if tracks.is_array() {
         for ti in 0..tracks.len() {
             let track = row(tracks, ti, NIL)
             let track_id = text(track, "id")
             let clips = key(track, "audioClips", NIL)
             if !clips.is_array() { continue }
-            for ci in 0..clips.len() {
-                let clip = row(clips, ci, NIL)
-                let asset_ref = text(clip, "asset")
-                let asset = match find_asset(score, asset_ref) {
-                    .Some(a) => a,
-                    .None => return .Err("Missing audio asset ${asset_ref} for clip ${text(clip, "id")} on track ${track_id}"),
-                }
-                let hash = text(asset, "hash")
-                let mut_present = false
-                for k in 0..inputs.assets.len() {
-                    if inputs.assets[k].hash == hash { mut_present = true }
-                }
-                if mut_present { continue }
-                let bytes = read_hash(dir, hash, MAX_INPUT_BYTES)?
-                let decoded = match libraries.decode_audio(bytes.view_of()) {
-                    .Ok(a) => a,
-                    .Err(e) => return .Err("BAD_AUDIO: audio asset ${hash}: ${e}"),
-                }
-                let native_rate = decoded.rate
-                let native_frames: u64 = if decoded.channels.len() > 0u64 { decoded.channels[0].len() } else { 0u64 }
-                if native_rate < 1u64 || native_rate > 384000u64 {
-                    return .Err("BAD_AUDIO: audio asset ${hash} has invalid sample rate ${native_rate}")
-                }
-                let channels = decoded.channels
-                let left = match std.Vec.try_remove(mut channels, 0u64) {
-                    .Some(v) => v,
-                    .None => Vec.new<f32>(),
-                }
-                let right: Vec<f32> = if channels.len() > 0u64 {
-                    match std.Vec.try_remove(mut channels, 0u64) {
-                        .Some(v) => v,
-                        .None => left.clone(),
+            let track_active = active.len() == 0 || active.contains(track_id)
+            if track_active {
+                for ci in 0..clips.len() {
+                    let clip = row(clips, ci, NIL)
+                    let asset_ref = text(clip, "asset")
+                    let asset = match find_asset(score, asset_ref) {
+                        .Some(a) => a,
+                        .None => return .Err("Missing audio asset ${asset_ref} for clip ${text(clip, "id")} on track ${track_id}"),
                     }
-                } else {
-                    left.clone()
+                    let hash = text(asset, "hash")
+                    if !seen_clip_hashes.insert(hash.clone()) { continue }
+                    let (native_rate, native_frames, left, right) = decode_audio_asset(dir, hash, "audio asset ${hash}")?
+                    let pkey: str = "asset:${hash}@${native_rate}"
+                    let pidx = add_pcm(mut inputs, pkey, left, right, native_rate, native_rate, native_frames, "", .None)?
+                    inputs.assets.push(AssetBuf { hash: hash.clone(), frames: native_frames, source_rate: native_rate, pcm: pidx })
+                    add_asset_meta(mut inputs, hash, native_frames, native_rate)
                 }
-                let pkey: str = "asset:${hash}@${native_rate}"
-                let pidx = add_pcm(mut inputs, pkey, left, right, native_rate, native_rate, native_frames, "", .None)?
-                inputs.assets.push(AssetBuf { hash: hash.clone(), frames: native_frames, source_rate: native_rate, pcm: pidx })
-                add_asset_meta(mut inputs, hash, native_frames, native_rate)
+            } else {
+                let entries: Vec<audioinput.PcmAsset> = Vec.new<audioinput.PcmAsset>()
+                let track_seen: Set<str> = Set.new<str>()
+                let compile_clips = !track_is_silent(track, any_solo) || track_has_active_sidechain(score, track, track_id, any_solo)
+                for ci in 0..clips.len() {
+                    let clip = row(clips, ci, NIL)
+                    let asset_ref = text(clip, "asset")
+                    let asset = match find_asset(score, asset_ref) {
+                        .Some(a) => a,
+                        .None => return .Err("Missing audio asset ${asset_ref} for clip ${text(clip, "id")} on track ${track_id}"),
+                    }
+                    let hash = text(asset, "hash")
+                    if !track_seen.insert(hash.clone()) { continue }
+                    if active_clip_hashes.contains(hash) {
+                        let mut_found = false
+                        let mut_pidx = 0u64
+                        for k in 0..inputs.assets.len() {
+                            if inputs.assets[k].hash == hash {
+                                mut_found = true
+                                mut_pidx = inputs.assets[k].pcm
+                            }
+                        }
+                        if mut_found {
+                            let p = inputs.pcms[mut_pidx]
+                            entries.push(audioinput.PcmAsset { key: hash.clone(), rate: p.rate, left: p.left.clone(), right: p.right.clone() })
+                            continue
+                        }
+                    }
+                    let (native_rate, native_frames, left, right) = decode_audio_asset(dir, hash, "audio asset ${hash}")?
+                    add_asset_meta(mut inputs, hash, native_frames, native_rate)
+                    if native_frames > 0u64 && !active_clip_hashes.contains(hash) && !active_sampler_hashes.contains(hash) && !active_convolver_hashes.contains(hash) {
+                        let pkey: str = "asset:${hash}@${native_rate}"
+                        let _ = add_dummy_pcm(mut inputs, pkey, native_rate, native_frames)?
+                    }
+                    entries.push(audioinput.PcmAsset { key: hash.clone(), rate: native_rate, left: left, right: right })
+                }
+                if compile_clips {
+                    match audioinput.compile_pcms(track.to_owned(), score, rate, entries.view_of()) {
+                        .Ok(_) => {},
+                        .Err(e) => {
+                            if e.starts_with("Missing audio asset") { return .Err("MISSING_INPUT: ${e} is unbound") }
+                            return .Err("AUDIO: ${e}")
+                        },
+                    }
+                }
             }
         }
     }
-    let live: Set<str> = live_device_ids(score)
+    if active.len() > 0 { inputs.clips_validated = true }
+    let active_pcm_hashes: Set<str> = Set.new<str>()
+    for h in active_sampler_hashes.items_view() { let _ = active_pcm_hashes.insert(h.clone()) }
+    for h in active_convolver_hashes.items_view() { let _ = active_pcm_hashes.insert(h.clone()) }
     let table_hashes: Vec<str> = collect_table_refs(score, live)
     for i in 0..table_hashes.len() {
         let hash = table_hashes[i].clone()
@@ -1886,39 +2221,17 @@ priv fn collect_reaching(home: str, dir: str, score: std.json.Value, rate: u64, 
             if inputs.tables[k].hash == ahash { mut_present = true }
         }
         if mut_present { continue }
-        let bytes = read_hash(dir, ahash, MAX_INPUT_BYTES)?
-        let audio = match libraries.decode_audio(bytes.view_of()) {
-            .Ok(a) => a,
-            .Err(e) => return .Err("BAD_AUDIO: table asset ${ahash}: ${e}"),
-        }
-        let native_rate = audio.rate
-        if native_rate < 1u64 || native_rate > 384000u64 {
-            return .Err("BAD_AUDIO: table asset ${ahash} has invalid sample rate ${native_rate}")
-        }
-        let channels = audio.channels
-        if channels.len() == 0u64 || channels[0].len() == 0u64 {
+        let (native_rate, native_frames, left, right) = decode_audio_asset(dir, ahash, "table asset ${ahash}")?
+        if native_frames == 0u64 {
             return .Err("BAD_AUDIO: table asset ${ahash} is empty")
-        }
-        let native_frames: u64 = channels[0].len()
-        let left = match std.Vec.try_remove(mut channels, 0u64) {
-            .Some(v) => v,
-            .None => Vec.new<f32>(),
-        }
-        let right: Vec<f32> = if channels.len() > 0u64 {
-            match std.Vec.try_remove(mut channels, 0u64) {
-                .Some(v) => v,
-                .None => left.clone(),
-            }
-        } else {
-            left.clone()
         }
         let pkey: str = "asset:${ahash}@${native_rate}"
         let pidx = add_pcm(mut inputs, pkey, left, right, native_rate, native_rate, native_frames, "", .None)?
         add_table(mut inputs, ahash, pidx)?
     }
-    let devices = key(score, "devices", NIL)
     let opened: Vec<Opened> = Vec.new<Opened>()
     let needs_of: Vec<Need> = Vec.new<Need>()
+    let source_active: Map<str, bool> = Map.new<str, bool>()
     let all = reach is .None
     if devices.is_array() {
         for i in 0..devices.len() {
@@ -1934,7 +2247,9 @@ priv fn collect_reaching(home: str, dir: str, score: std.json.Value, rate: u64, 
             for k in 0..needs_of.len() {
                 if needs_of[k].key == wanted_key { at = k }
             }
-            if at == needs_of.len() { needs_of.push(Need { key: wanted_key, notes: Vec.new<sampler.PlanNote>() }) }
+            if at == needs_of.len() { needs_of.push(Need { key: wanted_key.clone(), notes: Vec.new<sampler.PlanNote>() }) }
+            let dev_on = device_active(score, id, active)
+            if dev_on && active.len() > 0 { source_active.insert(wanted_key.clone(), true) }
             if reach is .Some(found) {
                 for r in 0..found.len() {
                     if found[r].device != id { continue }
@@ -1960,18 +2275,18 @@ priv fn collect_reaching(home: str, dir: str, score: std.json.Value, rate: u64, 
                 }
                 let hash = text(asset, "hash")
                 let label = asset_label(asset)
+                let asset_on = active.len() == 0 || active_pcm_hashes.contains(hash)
                 let pkey: str = "asset:${hash}@${rate}"
-                let pidx: u64 = match pcm_index(inputs, pkey) {
-                    .Some(idx) => idx,
+                match pcm_index(inputs, pkey) {
+                    .Some(existing) => {
+                        let pframes: u64 = match find_asset_meta(inputs, hash) { .Some(m) => m.frames, .None => inputs.pcms[existing].source_frames }
+                        let prate: u64 = match find_asset_meta(inputs, hash) { .Some(m) => m.source_rate, .None => inputs.pcms[existing].source_rate }
+                        add_asset_meta(mut inputs, hash, pframes, prate)
+                        inputs.samples.push(Sample { id: id.clone(), pcm: existing, bank: 0, name: "", rate: rate, regions: .None })
+                        add_sample_meta(mut inputs, id, "", rate, pframes)
+                    },
                     .None => {
-                        let bytes = read_hash(dir, hash, MAX_INPUT_BYTES)?
-                        let audio = match wav.decode(bytes.view_of()) {
-                            .Ok(a) => a,
-                            .Err(e) => return .Err("BAD_AUDIO: asset ${label}: ${e}"),
-                        }
-                        if audio.rate != rate {
-                            return .Err("MISMATCH: asset ${label} is ${audio.rate} Hz, expected ${rate} Hz")
-                        }
+                        let audio = decode_wav_asset(dir, hash, label, rate)?
                         let channels = audio.channels
                         let left = match std.Vec.try_remove(mut channels, 0u64) {
                             .Some(v) => v,
@@ -1988,16 +2303,18 @@ priv fn collect_reaching(home: str, dir: str, score: std.json.Value, rate: u64, 
                         } else {
                             left.clone()
                         }
+                        check_finite(left.view_of(), right.view_of(), "sampler.set_sample: sample contains a non-finite value")?
                         let frames: u64 = left.len()
-                        add_pcm(mut inputs, pkey, left, right, rate, rate, frames, "", .None)?
+                        add_asset_meta(mut inputs, hash, frames, rate)
+                        let pidx = if asset_on {
+                            add_pcm(mut inputs, pkey, left, right, rate, rate, frames, "", .None)?
+                        } else {
+                            add_dummy_pcm(mut inputs, pkey, rate, frames)?
+                        }
+                        inputs.samples.push(Sample { id: id.clone(), pcm: pidx, bank: 0, name: "", rate: rate, regions: .None })
+                        add_sample_meta(mut inputs, id, "", rate, frames)
                     },
                 }
-                let pframes: u64 = inputs.pcms[pidx].source_frames
-                let prate: u64 = inputs.pcms[pidx].source_rate
-                add_asset_meta(mut inputs, hash, pframes, prate)
-                let s_frames: u64 = inputs.pcms[pidx].left.len()
-                inputs.samples.push(Sample { id: id.clone(), pcm: pidx, bank: 0, name: "", rate: rate, regions: .None })
-                add_sample_meta(mut inputs, id, "", rate, s_frames)
             } else if typ == "stock.multisampler" {
                 let found: u64 = opened.len()
                 for k in 0..opened.len() {
@@ -2011,8 +2328,9 @@ priv fn collect_reaching(home: str, dir: str, score: std.json.Value, rate: u64, 
                 for k in 0..needs_of.len() {
                     if needs_of[k].key == wanted_key { at = k }
                 }
-                if at == needs_of.len() { needs_of.push(Need { key: wanted_key, notes: Vec.new<sampler.PlanNote>() }) }
-                let pidx = load_multisampler(mut inputs, dir, score, opened[found].source, rate, all, needs_of[at].notes.view_of())?
+                if at == needs_of.len() { needs_of.push(Need { key: wanted_key.clone(), notes: Vec.new<sampler.PlanNote>() }) }
+                let src_on = active.len() == 0 || (source_active.lookup(wanted_key) ?? false)
+                let pidx = load_multisampler(mut inputs, dir, score, opened[found].source, rate, all, needs_of[at].notes.view_of(), src_on)?
                 let name: str = inputs.pcms[pidx].name.clone()
                 let regions: Option<std.json.Value> = match inputs.pcms[pidx].regions {
                     .Some(v) => .Some(v.clone()),
@@ -2031,18 +2349,18 @@ priv fn collect_reaching(home: str, dir: str, score: std.json.Value, rate: u64, 
                         }
                         let ahash = text(asset, "hash")
                         let label = asset_label(asset)
+                        let asset_on = active.len() == 0 || active_pcm_hashes.contains(ahash)
                         let pkey: str = "asset:${ahash}@${rate}"
-                        let pidx: u64 = match pcm_index(inputs, pkey) {
-                            .Some(idx) => idx,
+                        match pcm_index(inputs, pkey) {
+                            .Some(existing) => {
+                                let pframes: u64 = match find_asset_meta(inputs, ahash) { .Some(m) => m.frames, .None => inputs.pcms[existing].source_frames }
+                                let prate: u64 = match find_asset_meta(inputs, ahash) { .Some(m) => m.source_rate, .None => inputs.pcms[existing].source_rate }
+                                add_asset_meta(mut inputs, ahash, pframes, prate)
+                                add_ir_meta(mut inputs, id, pframes, false)
+                                inputs.irs.push(Ir { id: id.clone(), pcm: existing, builtin: false })
+                            },
                             .None => {
-                                let bytes = read_hash(dir, ahash, MAX_INPUT_BYTES)?
-                                let audio = match wav.decode(bytes.view_of()) {
-                                    .Ok(a) => a,
-                                    .Err(e) => return .Err("BAD_AUDIO: asset ${label}: ${e}"),
-                                }
-                                if audio.rate != rate {
-                                    return .Err("MISMATCH: asset ${label} is ${audio.rate} Hz, expected ${rate} Hz")
-                                }
+                                let audio = decode_wav_asset(dir, ahash, label, rate)?
                                 if audio.channels.len() == 0u64 || audio.channels[0].len() == 0u64 {
                                     return .Err("BAD_AUDIO: asset ${label} is empty")
                                 }
@@ -2059,34 +2377,58 @@ priv fn collect_reaching(home: str, dir: str, score: std.json.Value, rate: u64, 
                                 } else {
                                     left.clone()
                                 }
+                                check_finite(left.view_of(), right.view_of(), "convolver IR contains non-finite samples")?
                                 let frames: u64 = left.len()
-                                add_pcm(mut inputs, pkey, left, right, rate, rate, frames, "", .None)?
+                                add_asset_meta(mut inputs, ahash, frames, rate)
+                                let pidx = if asset_on {
+                                    add_pcm(mut inputs, pkey, left, right, rate, rate, frames, "", .None)?
+                                } else {
+                                    add_dummy_pcm(mut inputs, pkey, rate, frames)?
+                                }
+                                add_ir_meta(mut inputs, id, frames, false)
+                                inputs.irs.push(Ir { id: id.clone(), pcm: pidx, builtin: false })
                             },
                         }
-                        let pframes: u64 = inputs.pcms[pidx].source_frames
-                        let prate: u64 = inputs.pcms[pidx].source_rate
-                        add_asset_meta(mut inputs, ahash, pframes, prate)
-                        add_ir_meta(mut inputs, id, inputs.pcms[pidx].left.len(), false)
-                        inputs.irs.push(Ir { id: id.clone(), pcm: pidx, builtin: false })
                     },
                     .None => {
                         let params = key(dev, "params", NIL)
                         let preset = str_opt(params, "preset") ?? "studio_room"
                         let raw_trim = (params.get("decayTrimS") ?? .Null).as_f64() ?? 1.0
                         let trim = std.num.min<f64>(4.0, std.num.max<f64>(0.1, raw_trim))
+                        let on = active.len() == 0 || device_active(score, id, active)
                         let pkey: str = "ir:builtin:${preset}:${trim}@${rate}"
-                        let pidx: u64 = match pcm_index(inputs, pkey) {
-                            .Some(idx) => idx,
-                            .None => {
-                                let pair = synthetic_ir(preset, rate, trim)
-                                let left: Vec<f32> = f64_to_f32(pair.0.view_of())
-                                let right: Vec<f32> = f64_to_f32(pair.1.view_of())
-                                let frames: u64 = left.len()
-                                add_pcm(mut inputs, pkey, left, right, rate, rate, frames, "", .None)?
-                            },
+                        let frames = synthetic_ir_frames(preset, rate, trim)
+                        if !on {
+                            let pidx: u64 = match pcm_index(inputs, pkey) {
+                                .Some(existing) => existing,
+                                .None => add_dummy_pcm(mut inputs, pkey, rate, frames)?,
+                            }
+                            add_ir_meta(mut inputs, id, frames, true)
+                            inputs.irs.push(Ir { id: id.clone(), pcm: pidx, builtin: true })
+                        } else {
+                            let pidx: u64 = match pcm_index(inputs, pkey) {
+                                .Some(idx) => {
+                                    if inputs.pcms[idx].left.len() != frames {
+                                        let pair = synthetic_ir(preset, rate, trim)
+                                        let left: Vec<f32> = f64_to_f32(pair.0.view_of())
+                                        let right: Vec<f32> = f64_to_f32(pair.1.view_of())
+                                        inputs.pcms[idx].left = left
+                                        inputs.pcms[idx].right = right
+                                        inputs.pcms[idx].source_frames = frames
+                                        inputs.pcms[idx].source_rate = rate
+                                    }
+                                    idx
+                                },
+                                .None => {
+                                    let pair = synthetic_ir(preset, rate, trim)
+                                    let left: Vec<f32> = f64_to_f32(pair.0.view_of())
+                                    let right: Vec<f32> = f64_to_f32(pair.1.view_of())
+                                    add_pcm(mut inputs, pkey, left, right, rate, rate, frames, "", .None)?
+                                },
+                            }
+                            add_ir_meta(mut inputs, id, inputs.pcms[pidx].left.len(), true)
+                            inputs.irs.push(Ir { id: id.clone(), pcm: pidx, builtin: true })
                         }
-                        add_ir_meta(mut inputs, id, inputs.pcms[pidx].left.len(), true)
-                        inputs.irs.push(Ir { id: id.clone(), pcm: pidx, builtin: true })
                     },
                 }
             }
