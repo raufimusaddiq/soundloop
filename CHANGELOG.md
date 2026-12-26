@@ -7,6 +7,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-26
+
 ### Changed
 
 - `bounce` with `tap` renders only what that track, bus or return needs, so
@@ -131,6 +133,7 @@ First release of the Soundloop agent-native audio workstation.
   enforcing a studio-quality bar across sound design, effects, mixing,
   mastering and spatial/stereo spacing.
 
+[0.2.2]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.2
 [0.2.1]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.1
 [0.2.0]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.0
 [0.1.0]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.1.0
