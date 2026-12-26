@@ -10,12 +10,10 @@ return a section map with evidence and honest unknowns.
 
 ## Tool calls
 
-1. Measure the reference (after importing it as an asset or bouncing a WAV
-   ID): `inspect` for level (LUFS/true peak), tone (centroid, band splits at
-   60/250/2000/6000 Hz), timing (onset offsets vs grid, autocorrelation tempo
-   candidates including half/double time) and chroma/key; `fingerprint` for
-   section boundaries; `compare` for level-matched A/B against a candidate.
-   Analysis results are cached by WAV digest (+ options).
+1. Run `inspect` on a WAV asset or export. Read levels, tone, onset times,
+   tempo candidates and chroma. Check half- and double-time interpretations
+   against the grid. Use `fingerprint` for section boundaries and `compare`
+   for a level-matched comparison with the draft.
 2. Separate facts: a scheduled note is a fact, a detected attack is a
    measurement, an inferred genre is an estimate. Keep `kind` fields distinct.
 3. Propose hypotheses as candidates, not answers:
@@ -28,20 +26,6 @@ return a section map with evidence and honest unknowns.
 5. Write the section map onto the arrangement: clip placements at bar
    boundaries via `edit` or `script` against one base revision (call `schema`
    for entity fields; unknown fields are rejected).
-
-## Section planning
-
-There are no genre templates. Derive the section map from the brief and the measured
-reference, then apply the principles in `references/taste-and-sound-identity.md`:
-
-- Map each 4- or 8-bar block to concrete parts, energy 1–5 and one audible change per
-  boundary (part added or removed, pattern variation, filter/automation move, voicing or
-  register change).
-- Reserve the last bar before a boundary for a transition designed for this track: a
-  roll, a synthesized riser or swell, a delay/reverb throw, or a filter sweep
-  (`exp`/`scurve` automation).
-- Keep section plans honest: if the pattern/device/automation data is identical between
-  two blocks, they are the same section — change something audible.
 
 ## Stopping conditions
 

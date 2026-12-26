@@ -7,6 +7,9 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Removed migration notes for the retired app and the `examples/mix.js`
+  demo that depended on its scripting host.
+
 ## [0.2.2] - 2026-12-26
 
 ### Changed
@@ -94,8 +97,7 @@ designing sounds.
   history at commit `381f247d5531446839d8bae8982cc57468af4630`.
 - Speaker playback: the `monitor` command, `--play` and the miniaudio daemon.
   `transport.*` works only with the `offline` and `null` devices.
-- The `bun run render` demo (`examples/mix.js` is kept, but not runnable) and
-  the render speed benchmark gate.
+- The `bun run render` demo and the render speed benchmark gate.
 
 ## [0.1.0] - 2026-12-20
 
