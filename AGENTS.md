@@ -21,6 +21,7 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 - `tools/build-blood` builds the app and both plugin hosts into `artifacts/`. Rebuild them together: an old host beside a new app gives misleading results.
 - `tools/check-blood` runs every test, check and lint. `--release` repeats the tests in the optimized build; only publishing runs it. While working, run `blood test PACKAGE/` from `blood/`.
 - `tools/check-candidate` tests the finished program. Set `SOUNDLOOP_PEER` to a v0.1.0 binary to add the rollback tests.
+- Pull requests are checked on Linux only. The macOS check runs on request: `gh workflow run macos --ref BRANCH`. Say when a change touches macOS code and it has not run.
 - The Blood version is set in `blood/workspace.blood`. After changing it, run `tools/release-versions --check` and update `THIRD_PARTY.md`.
 
 ## Before writing Blood
