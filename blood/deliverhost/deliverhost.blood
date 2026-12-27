@@ -389,18 +389,12 @@ priv fn film_archive(home: str, args: std.json.Value) -> Result<std.json.Value, 
     let plan_args: std.json.ObjectBuilder = std.json.object()
     plan_args.push("tap", .Str { value: ids[0].clone() })
     if args.get_view("maxSeconds").is_some() { plan_args.push("maxSeconds", value(args, "maxSeconds")) }
-    let plan0: std.json.Value = planner.plan(score, plan_args.finish(), inputs)?
-    let frames: u64 = value(plan0, "frames").as_u64() ?? 0
+    let plan = planner.plan(score, plan_args.finish(), inputs)?
+    let frames: u64 = value(plan, "frames").as_u64() ?? 0
     if frames == 0 || frames * ids.len() * 8 > FILM_CAP_BYTES {
         return .Err("ERROR: film needs nonempty audio up to 256 MiB; select fewer tracks or reduce maxSeconds")
     }
-    let until: u64 = value(plan0, "untilFrame").as_u64() ?? 0
-    let pa: std.json.ObjectBuilder = std.json.object()
-    pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
-    pa.push("tap", .Str { value: ids[0].clone() })
-    pa.push("untilFrame", std.json.Value.from_u64(until))
-    let pl: std.json.Value = planner.plan(score, pa.finish(), inputs)?
-    let stems: Vec<wav.Audio> = renderer.collect(score, pl, ids.view_of(), inputs)?
+    let stems = renderer.collect(score, plan, ids.view_of(), inputs)?
     for i in 0..ids.len() {
         if stems[i].channels.len() != 2 || stems[i].channels[0].len() != frames {
             return .Err("ERROR: film: stem ${ids[i]} length differs from the planned window")

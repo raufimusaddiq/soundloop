@@ -189,6 +189,35 @@ priv fn t_home_setup(temp: std.r#test.TempDir, root: str) -> Result<str, str> ne
     .Ok(home)
 }
 
+test "native-process-line-preserves-event-order-and-clamps-known-parameters" {
+    let params = [ParamSpec { id: "7", name: "Gain", min: -1.0, max: 1.0, default_value: 0.0, stepped: false, automatable: true, readonly: false }]
+    let pending = [ParamValue { id: "7", value: 0.25 }]
+    let late = Event { kind: EV_PARAM, offset: 64, pitch: 0, velocity: 0, duration: 0, cc: 0, value: 2.0, name: "7" }
+    let events: Vec<Event> = [
+        late.clone(),
+        Event { kind: EV_NOTE, offset: 4, pitch: 60, velocity: 87, duration: 19, name: "", ..late },
+        Event { name: "unknown", offset: 1, ..late },
+        Event { offset: 6, value: -2.0, name: "7", ..late },
+        Event { offset: 6, value: 0.5, ..late },
+    ]
+    let tr = Transport { bpm: 120.0, song_pos_beats: 0.0, song_pos_seconds: 0.0, bar_start_beats: 0.0, bar_number: 0, tsig_num: 4, tsig_denom: 4, playing: true }
+    let line = build_process_line(params, pending, 2, 32, events, tr, true)
+    let request = std.json.Value.parse(line)?
+    let changes = request.get("paramEvents")?
+    assert changes.len() == 3
+    assert changes.at(0)?.get("offset")?.as_u64() == .Some(6)
+    assert changes.at(0)?.get("value")?.as_f64() == .Some(-1.0)
+    assert changes.at(1)?.get("value")?.as_f64() == .Some(0.5)
+    assert changes.at(2)?.get("offset")?.as_u64() == .Some(31)
+    assert changes.at(2)?.get("value")?.as_f64() == .Some(1.0)
+    assert request.get("events")?.len() == 1
+    assert request.get("events")?.at(0)?.get("pitch")?.as_u64() == .Some(60)
+    assert request.get("params")?.at(0)?.get("value")?.as_f64() == .Some(0.25)
+    assert request.get("outBuses")?.as_u64() == .Some(2)
+    assert request.get("sc")?.as_u64() == .Some(1)
+    assert events[0].offset == 64 && pending[0].value == 0.25
+}
+
 test "native-plugrun-live-open-process-close" {
     provide { plugrun.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         if !t_prepare() { std.test.fail_msg("prepare assets failed"); return }

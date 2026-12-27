@@ -51,42 +51,6 @@ priv struct Known {
 
 const MAX_KNOWN: u64 = 256u64
 
-priv fn copy_param(p: ParamSpec) -> ParamSpec {
-    ParamSpec { id: p.id.clone(), name: p.name.clone(), min: p.min, max: p.max, default_value: p.default_value, stepped: p.stepped, automatable: p.automatable, readonly: p.readonly }
-}
-
-priv fn copy_params(xs: Vec<ParamSpec>) -> Vec<ParamSpec> {
-    let out: Vec<ParamSpec> = Vec.with_capacity<ParamSpec>(xs.len())
-    for i in 0..xs.len() { out.push(copy_param(xs[i])) }
-    out
-}
-
-priv fn copy_pvalue(p: ParamValue) -> ParamValue {
-    ParamValue { id: p.id.clone(), value: p.value }
-}
-
-priv fn copy_event(e: Event) -> Event {
-    Event { kind: e.kind, offset: e.offset, pitch: e.pitch, velocity: e.velocity, duration: e.duration, cc: e.cc, value: e.value, name: e.name.clone() }
-}
-
-priv fn copy_target(t: Target) -> Target {
-    Target { path: t.path.clone(), format: t.format.clone(), bare: t.bare.clone(), program: t.program.clone(), roots: t.roots.clone(), digest: t.digest.clone(), deterministic: t.deterministic }
-}
-
-priv fn copy_entry(e: Entry) -> Entry {
-    let plugins: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(e.plugins.len())
-    for i in 0..e.plugins.len() { plugins.push(e.plugins[i].clone()) }
-    let roots: Vec<str> = Vec.with_capacity<str>(e.trusted_roots.len())
-    for i in 0..e.trusted_roots.len() { roots.push(e.trusted_roots[i].clone()) }
-    Entry { plugins: plugins, trusted_roots: roots }
-}
-
-priv fn copy_pvalues(xs: Vec<ParamValue>) -> Vec<ParamValue> {
-    let out: Vec<ParamValue> = Vec.with_capacity<ParamValue>(xs.len())
-    for i in 0..xs.len() { out.push(copy_pvalue(xs[i])) }
-    out
-}
-
 priv struct LiveState {
     next: u64,
     slots: Vec<Instance>,
@@ -293,8 +257,8 @@ priv fn load_inventory(home: str) -> Result<Entry, str> needs { std.sys.Fs } {
 
 priv fn find_entry(inv: Entry, id: str) -> Option<std.json.Value> {
     for i in 0..inv.plugins.len() {
-        let e: std.json.Value = inv.plugins[i].clone()
-        if text_of(e, "id") == id { return .Some(e) }
+        let e = inv.plugins[i]
+        if text_of(e, "id") == id { return .Some(e.clone()) }
     }
     .None
 }
@@ -365,7 +329,7 @@ priv fn plugin_host_path(home: str, format: str) -> str needs { std.sys.Process,
 
 priv fn resolve_target(home: str, device: str, plugin: str, binary_digest: Option<view str>, check_status: bool) -> Result<Target, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let inv: Entry = load_inventory(home)?
-    let entry: std.json.Value = match find_entry(copy_entry(inv), plugin) {
+    let entry: std.json.Value = match find_entry(inv, plugin) {
         .Some(e) => e,
         .None => return .Err(fail_mapped("PLUGIN_MISSING", .None, device, plugin)),
     }
@@ -402,7 +366,7 @@ priv fn resolve_target(home: str, device: str, plugin: str, binary_digest: Optio
         return .Err(fail_mapped("PLUGIN_MISSING", .None, device, plugin))
     }
     let envr: Vec<str> = env_roots()?
-    let roots: Vec<str> = effective_roots(envr, copy_entry(inv))
+    let roots: Vec<str> = effective_roots(envr, inv)
     let valid_roots: Vec<str> = valid_trusted_roots(roots)
     if valid_roots.len() == 0u64 {
         let raw: str = "untrusted plugin path: no valid trusted plugin roots"
@@ -549,18 +513,14 @@ priv fn build_instance(move host_in: pluginio.PluginHost, spec: OpenSpec, target
     }
     let pending: Vec<ParamValue> = Vec.new<ParamValue>()
     for i in 0..spec.params.len() {
-        let pv: ParamValue = ParamValue { id: spec.params[i].id.clone(), value: spec.params[i].value }
-        let found: Option<ParamSpec> = .None
-        for j in 0..params.len() {
-            if params[j].id == pv.id { found = .Some(copy_param(params[j])); break }
+        let pv = spec.params[i]
+        let index = for j in 0..params.len() {
+            if params[j].id == pv.id { break j }
+        } else {
+            pluginio.PluginHost.abort(move host)
+            return .Err(fail_mapped("NOT_FOUND", .None, device, plugin))
         }
-        let ps: ParamSpec = match found {
-            .Some(s) => s,
-            .None => {
-                pluginio.PluginHost.abort(move host)
-                return .Err(fail_mapped("NOT_FOUND", .None, device, plugin))
-            },
-        }
+        let ps = params[index]
         if !std.f64.is_finite(pv.value) {
             pluginio.PluginHost.abort(move host)
             return .Err(fail_mapped("BAD_REQUEST", .None, device, plugin))
@@ -592,10 +552,6 @@ priv fn build_instance(move host_in: pluginio.PluginHost, spec: OpenSpec, target
     })
 }
 
-priv fn copy_spec(s: OpenSpec) -> OpenSpec {
-    OpenSpec { home: s.home.clone(), objects_dir: s.objects_dir.clone(), device: s.device.clone(), plugin: s.plugin.clone(), binary_digest: s.binary_digest.clone(), state: s.state.clone(), sample_rate: s.sample_rate, max_frames: s.max_frames, params: copy_pvalues(s.params) }
-}
-
 priv fn open_key(spec: OpenSpec, target: Target) -> str {
     let o = std.json.object()
     o.push("digest", sv(target.digest))
@@ -620,7 +576,7 @@ priv fn instance_identity(slot: Instance) -> str {
     o.push("sidechain", bv(slot.sidechain))
     o.push("outBuses", uv(slot.out_buses))
     for i in 0..slot.params.len() {
-        let p: ParamSpec = copy_param(slot.params[i])
+        let p = slot.params[i]
         o.push("p${p.id}", sv("${std.f64.to_bits(p.min)} ${std.f64.to_bits(p.max)} ${std.f64.to_bits(p.default_value)} ${p.stepped} ${p.automatable} ${p.readonly}"))
     }
     identity.hash(o.finish())
@@ -636,11 +592,11 @@ priv fn known_index(st: LiveState, key: str) -> Option<u64> {
 priv fn remember(mut st: LiveState, slot: Instance) {
     if known_index(st, slot.key) is .Some(_) { return }
     if st.known.len() >= MAX_KNOWN { st.known.clear() }
-    st.known.push(Known { key: slot.key.clone(), kind: slot.kind.clone(), latency: slot.latency, sidechain: slot.sidechain, out_buses: slot.out_buses, params: copy_params(slot.params) })
+    st.known.push(Known { key: slot.key.clone(), kind: slot.kind.clone(), latency: slot.latency, sidechain: slot.sidechain, out_buses: slot.out_buses, params: slot.params.clone() })
 }
 
 priv fn start_instance(spec: OpenSpec, target: Target) -> Result<Instance, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    let host: pluginio.PluginHost = start_plugin_host(copy_target(target), spec.device, spec.plugin)?
+    let host: pluginio.PluginHost = start_plugin_host(target, spec.device, spec.plugin)?
     build_instance(move host, spec, target)
 }
 
@@ -698,10 +654,10 @@ priv fn open_live(mut st: LiveState, spec: OpenSpec) -> Result<u64, str> needs {
                 latency: st.known[k].latency,
                 sidechain: st.known[k].sidechain,
                 out_buses: st.known[k].out_buses,
-                params: copy_params(st.known[k].params),
+                params: st.known[k].params.clone(),
                 pending: Vec.new<ParamValue>(),
                 key: key,
-                waiting: .Some(Waiting { spec: copy_spec(spec), target }),
+                waiting: .Some(Waiting { spec: spec.clone(), target }),
             }
         },
         .None => {
@@ -725,16 +681,14 @@ priv fn find_slot(st: LiveState, id: u64) -> Option<u64> {
     .None
 }
 
-priv fn event_value(v: f64) -> std.json.Value { fv(v) }
-
-priv fn build_process_line(params: Vec<ParamSpec>, pending: Vec<ParamValue>, out_buses: u64, frames: u64, events: Vec<Event>, transport: Transport, use_sc: bool) -> (str, Vec<ParamValue>) {
+priv fn build_process_line(params: [ParamSpec], pending: [ParamValue], out_buses: u64, frames: u64, events: [Event], transport: Transport, use_sc: bool) -> str {
     let events_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let param_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    let param_events: Vec<Event> = Vec.new<Event>()
+    let param_events: Vec<u64> = []
     for i in 0..events.len() {
-        let ev: Event = copy_event(events[i])
+        let ev = events[i]
         if ev.kind == EV_PARAM {
-            param_events.push(ev)
+            param_events.push(i)
             continue
         }
         let o = std.json.object()
@@ -756,13 +710,11 @@ priv fn build_process_line(params: Vec<ParamSpec>, pending: Vec<ParamValue>, out
         }
         events_arr.push(o.finish())
     }
-    if param_events.len() > 1u64 {
-        param_events.sort_by({ (a: Event, b: Event) -> std.Ordering =>
-            if a.offset < b.offset { .Less } else if a.offset > b.offset { .Greater } else { .Equal }
-        })
+    if param_events.len() > 1 {
+        param_events.sort_by { a, b => std.Ord.cmp(events[a].offset, events[b].offset) }
     }
-    for i in 0..param_events.len() {
-        let ev: Event = copy_event(param_events[i])
+    for i in param_events {
+        let ev = events[i]
         let index = for j in 0..params.len() {
             if params[j].id == ev.name { break j }
         } else { continue }
@@ -776,8 +728,7 @@ priv fn build_process_line(params: Vec<ParamSpec>, pending: Vec<ParamValue>, out
         param_arr.push(o.finish())
     }
     let params_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    for i in 0..pending.len() {
-        let pv: ParamValue = copy_pvalue(pending[i])
+    for pv in pending {
         let id_num: f64 = try { std.num.parse_f64(pv.id)? } catch { std.Malformed { .. } => -1.0 }
         let o = std.json.object()
         o.push("id", fv(id_num))
@@ -802,8 +753,7 @@ priv fn build_process_line(params: Vec<ParamSpec>, pending: Vec<ParamValue>, out
     o.push("transport", tr.finish())
     if use_sc { o.push("sc", uv(1u64)) }
     o.push("outBuses", uv(out_buses))
-    let pending_out: Vec<ParamValue> = Vec.new<ParamValue>()
-    (o.finish().encode(), pending_out)
+    o.finish().encode()
 }
 
 priv fn dispose_live(move s: std.sync.Shared<std.sync.Mutex<LiveState>>) needs { std.sys.Process, std.sys.Fs } {
@@ -828,7 +778,7 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
     fn info(id: u64) -> Result<Info, str> {
         state.with_mutex(|mut st: LiveState| -> Result<Info, str> {
             match find_slot(st, id) {
-                .Some(i) => .Ok(Info { kind: st.slots[i].kind.clone(), latency: st.slots[i].latency, sidechain: st.slots[i].sidechain, out_buses: st.slots[i].out_buses, params: copy_params(st.slots[i].params), identity: instance_identity(st.slots[i]) }),
+                .Some(i) => .Ok(Info { kind: st.slots[i].kind.clone(), latency: st.slots[i].latency, sidechain: st.slots[i].sidechain, out_buses: st.slots[i].out_buses, params: st.slots[i].params.clone(), identity: instance_identity(st.slots[i]) }),
                 .None => .Err("NOT_LOADED: plugin not loaded"),
             }
         })
@@ -847,7 +797,7 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
             let sc_present: bool = sidechain is .Some(_)
             let use_sc: bool = st.slots[idx].sidechain && sc_present
             let out_buses: u64 = if aux.len() == 0u64 { 1u64 } else { aux.len() + 1u64 }
-            let (line, _pending) = build_process_line(copy_params(st.slots[idx].params), copy_pvalues(st.slots[idx].pending), out_buses, frames, events, transport, use_sc)
+            let line = build_process_line(st.slots[idx].params, st.slots[idx].pending, out_buses, frames, events, transport, use_sc)
             let audio_in: Vec<pluginio.StereoFrames> = Vec.with_capacity<pluginio.StereoFrames>(if use_sc { 2u64 } else { 1u64 })
             let ml: Vec<f32> = Vec.with_capacity<f32>(frames)
             let mr: Vec<f32> = Vec.with_capacity<f32>(frames)
@@ -938,11 +888,11 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
                 .Some(h) => h,
                 .None => return .Err("PLUGIN_CRASHED: ${tag_prefix(device, plugin)}plugin crashed"),
             }
-            let pending: Vec<ParamValue> = copy_pvalues(st.slots[idx].pending)
+            let pending = st.slots[idx].pending
             let fail_msg: Option<str> = .None
             for i in 0..pending.len() {
                 if fail_msg is .Some(_) { break }
-                let id_num: f64 = try { std.num.parse_f64(pending[i].id.clone())? } catch { std.Malformed { .. } => -1.0 }
+                let id_num: f64 = try { std.num.parse_f64(pending[i].id)? } catch { std.Malformed { .. } => -1.0 }
                 let o = std.json.object()
                 o.push("op", sv("set_param"))
                 o.push("id", fv(id_num))
@@ -999,23 +949,15 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
             let idx: u64 = match find_slot(st, id) { .Some(i) => i, .None => return .Err("NOT_LOADED: plugin not loaded") }
             let device: str = st.slots[idx].device.clone()
             let plugin: str = st.slots[idx].plugin.clone()
-            let found: Option<ParamSpec> = .None
-            for j in 0..st.slots[idx].params.len() {
-                if st.slots[idx].params[j].id == name { found = .Some(copy_param(st.slots[idx].params[j])); break }
-            }
-            let ps: ParamSpec = match found {
-                .Some(s) => s,
-                .None => return .Err(fail_mapped("NOT_FOUND", .None, device, plugin)),
-            }
+            let params = st.slots[idx].params
+            let index = for j in 0..params.len() {
+                if params[j].id == name { break j }
+            } else { return .Err(fail_mapped("NOT_FOUND", .None, device, plugin)) }
+            let ps = params[index]
             if !std.f64.is_finite(value) { return .Err(fail_mapped("BAD_REQUEST", .None, device, plugin)) }
             let clamped: f64 = std.num.clamp<f64>(value, ps.min, ps.max)
-            let host: pluginio.PluginHost = match std.mem.replace<Option<pluginio.PluginHost>>(mut st.slots[idx].host, .None) {
-                .Some(h) => h,
-                .None => return .Err("PLUGIN_CRASHED: ${tag_prefix(device, plugin)}plugin crashed"),
-            }
-            match std.mem.replace<Option<pluginio.PluginHost>>(mut st.slots[idx].host, .Some(host)) {
-                .Some(old_h) => pluginio.PluginHost.dispose(move old_h),
-                .None => {},
+            if st.slots[idx].host.is_none() {
+                return .Err("PLUGIN_CRASHED: ${tag_prefix(device, plugin)}plugin crashed")
             }
             let mut_updated = false
             for j in 0..st.slots[idx].pending.len() {
@@ -1038,7 +980,6 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
                     }
                     st.slots[i].id = 0u64
                     st.slots[i].pending.clear()
-                st.slots[i].waiting = .None
                     st.slots[i].waiting = .None
                 },
                 .None => {},
@@ -1062,7 +1003,7 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
         let pinned: Option<view str> = if binary_digest.is_empty() { .None } else { .Some(binary_digest) }
         let target: Target = resolve_target(home, device, plugin, pinned, true)?
         let inv: Entry = load_inventory(home)?
-        let entry: std.json.Value = match find_entry(copy_entry(inv), plugin) {
+        let entry: std.json.Value = match find_entry(inv, plugin) {
             .Some(e) => e,
             .None => return .Err(fail_mapped("PLUGIN_MISSING", .None, device, plugin)),
         }
