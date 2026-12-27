@@ -7,10 +7,19 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-27
+
+### Changed
+
 - Build with Blood 0.0.24. SoundFont import avoids copying decoded samples
   between staging lists. Sidechain alignment reuses its output buffers.
+- Stereo time stretching shares interpolation weights between channels.
+  Polyphonic mode also computes the shared phase rotation once per bin.
 - Reduce copying when saving projects, sending plugin requests, writing
   CLI and MCP replies, and exporting MIDI, DAWproject and film files.
+
+### Removed
+
 - Removed migration notes for the retired app and the `examples/mix.js`
   demo that depended on its scripting host.
 
@@ -139,6 +148,7 @@ First release of the Soundloop agent-native audio workstation.
   enforcing a studio-quality bar across sound design, effects, mixing,
   mastering and spatial/stereo spacing.
 
+[0.2.3]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.3
 [0.2.2]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.2
 [0.2.1]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.1
 [0.2.0]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.0
