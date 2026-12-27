@@ -1504,10 +1504,10 @@ pub fn compare(audio: wav.Audio, other: wav.Audio, args: std.json.Value) -> Resu
         let hi = third_hi(i)
         bands.push(Band { center_hz: third_center(i), lo_hz: r2(lo), hi_hz: r2(hi), mix_db: mix_db[i], ref_db: ref_db[i], delta_db: raw[i], smoothed_db: smooth })
     }
-    let hints = eq_hints(bands.clone())
-    let over = sorted_pick(bands.clone(), true, 3)
-    let under = sorted_pick(bands.clone(), false, 3)
-    let tilt = tilt_of(bands.clone())
+    let hints = eq_hints(bands)
+    let over = sorted_pick(bands, true, 3)
+    let under = sorted_pick(bands, false, 3)
+    let tilt = tilt_of(bands)
 
     let coarse_mix_l: [f32] = if mix_ch == 1 { audio.channels[0] } else { audio.channels[0] }
     let coarse_mix_r: [f32] = if mix_ch == 1 { audio.channels[0] } else { audio.channels[1] }
@@ -1573,7 +1573,7 @@ pub fn compare(audio: wav.Audio, other: wav.Audio, args: std.json.Value) -> Resu
     let mix_tm = hearing_center(mix_block, sr, mix_ch)
     let ref_tm = hearing_center(ref_block, sr, ref_ch)
 
-    let findings = build_reference_findings(hints.clone(), tilt, dynamics, zones_a.clone(), zones_b.clone(), arc)
+    let findings = build_reference_findings(hints, tilt, dynamics, zones_a, zones_b, arc)
 
     let tone: std.json.ObjectBuilder = std.json.object()
     tone.push("tiltDeltaDbPerOctave", oval(tilt))
@@ -2534,7 +2534,7 @@ pub fn translation(audio: wav.Audio, args: std.json.Value) -> Result<std.json.Va
         let mono_tones_val: Option<std.json.Value> = Option.None
         if pname == "mono" {
             let rep = mono_tone_report(avg_meter, "Mono average")
-            mono_tones_val = Option.Some(tone_report_value(rep.clone(), Option.None))
+            mono_tones_val = Option.Some(tone_report_value(rep, Option.None))
             mono_report = Option.Some(rep)
         } else if detailed && pname != "original" {
             let avg_rep = mono_tone_report(avg_meter, "Mono average")

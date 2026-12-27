@@ -132,12 +132,12 @@ priv fn section_stats(channels: Vec<Vec<f32>>, sr: f64, s: std.json.Value) -> Se
     SecStats {
         peak_dbfs: db_of(mut_peak),
         width_db: width_db,
-        whole: rms_range(channels.clone(), from, n, 0.0, 1.0),
-        head: rms_range(channels.clone(), from, n, 0.0, 0.2),
-        tail: rms_range(channels.clone(), from, n, 0.8, 1.0),
-        last10: rms_range(channels.clone(), from, n, 0.9, 1.0),
-        first25: rms_range(channels.clone(), from, n, 0.0, 0.25),
-        last25: rms_range(channels.clone(), from, n, 0.75, 1.0),
+        whole: rms_range(channels, from, n, 0.0, 1.0),
+        head: rms_range(channels, from, n, 0.0, 0.2),
+        tail: rms_range(channels, from, n, 0.8, 1.0),
+        last10: rms_range(channels, from, n, 0.9, 1.0),
+        first25: rms_range(channels, from, n, 0.0, 0.25),
+        last25: rms_range(channels, from, n, 0.75, 1.0),
         valid: true,
     }
 }
@@ -227,7 +227,7 @@ pub fn critique_section_roles(channels: Vec<Vec<f32>>, sr: f64, sections_value: 
                 else if exit_db <= -3.0 { "fades" }
                 else if exit_db >= 3.0 { "rises" }
                 else { "holds its level" }
-            let status: str = if rule_status(peak.clone()) == "warn" { "warn" } else { "pass" }
+            let status: str = if rule_status(peak) == "warn" { "warn" } else { "pass" }
             let src_label: str = if source == "role" { "role default" } else { source.clone() };
             let evidence: str = "${mut_where}: low energy not penalized (${src_label}); peak ${f1_str(st.peak_dbfs)} dBFS; ending ${exit} (last fifth ${f1_str(exit_db)} dB vs first fifth, final tenth ${f1_str(st.last10)} dBFS)"
             let suggestion: str = if status == "warn" {
@@ -244,7 +244,7 @@ pub fn critique_section_roles(channels: Vec<Vec<f32>>, sr: f64, sections_value: 
             rules_arr.push(peak)
             o.push("rules", .List { items: rules_arr })
             let ctx_o: std.json.ObjectBuilder = std.json.object()
-            ctx_o.push("expectation", make_expectation(expect.clone(), source.clone()))
+            ctx_o.push("expectation", make_expectation(expect, source))
             ctx_o.push("peakDbfs", .Number { value: std.json.Number { text: std.json.encode(f1(st.peak_dbfs)) } })
             ctx_o.push("exit", .Str { value: exit })
             ctx_o.push("exitDb", .Number { value: std.json.Number { text: std.json.encode(f1(exit_db)) } })
@@ -266,7 +266,7 @@ pub fn critique_section_roles(channels: Vec<Vec<f32>>, sr: f64, sections_value: 
             }
             match found_opt {
                 .None => {
-                    let ctx: std.json.Value = make_context(expect.clone(), source.clone())
+                    let ctx: std.json.Value = make_context(expect, source)
                     let o: std.json.ObjectBuilder = std.json.object()
                     o.push("id", .Str { value: id })
                     o.push("status", .Str { value: "unknown" })
@@ -317,7 +317,7 @@ pub fn critique_section_roles(channels: Vec<Vec<f32>>, sr: f64, sections_value: 
                         .None => b_label.clone(),
                     }
                     let lifts_txt: str = if lifts.len() > 0 {
-                        "; lift: ${join_strings(lifts.clone(), "+")}"
+                        "; lift: ${join_strings(lifts, "+")}"
                     } else if status == "warn" {
                         "; no lift on any measured axis"
                     } else {
@@ -340,7 +340,7 @@ pub fn critique_section_roles(channels: Vec<Vec<f32>>, sr: f64, sections_value: 
                     o.push("suggestion", .Str { value: suggestion })
                     o.push("rules", .List { items: rules_arr })
                     let ctx_o: std.json.ObjectBuilder = std.json.object()
-                    ctx_o.push("expectation", make_expectation(expect.clone(), source.clone()))
+                    ctx_o.push("expectation", make_expectation(expect, source))
                     let cw: std.json.ObjectBuilder = std.json.object()
                     match b_role.len() {
                         0 => cw.push("role", .Null),
@@ -356,7 +356,7 @@ pub fn critique_section_roles(channels: Vec<Vec<f32>>, sr: f64, sections_value: 
                     out.push(o.finish())
                 },
             }
-        } else if is_prep_role(role.clone()) {
+        } else if is_prep_role(role) {
             if i + 1 >= sections.len() { continue }
             let next: std.json.Value = expectations[i + 1].clone()
             let next_expect: str = jtext(jv(next.clone(), "expect", NIL))
@@ -368,8 +368,8 @@ pub fn critique_section_roles(channels: Vec<Vec<f32>>, sr: f64, sections_value: 
             rules_arr.push(r0.clone())
             rules_arr.push(r1.clone())
             let ctx_o: std.json.ObjectBuilder = std.json.object()
-            ctx_o.push("expectation", make_expectation(expect.clone(), source.clone()))
-            ctx_o.push("next", next.clone())
+            ctx_o.push("expectation", make_expectation(expect, source))
+            ctx_o.push("next", next)
             ctx_o.push("buildDb", .Number { value: std.json.Number { text: std.json.encode(f1(build)) } })
             ctx_o.push("pullDb", .Number { value: std.json.Number { text: std.json.encode(f1(pull)) } })
             let o: std.json.ObjectBuilder = std.json.object()
@@ -381,7 +381,7 @@ pub fn critique_section_roles(channels: Vec<Vec<f32>>, sr: f64, sections_value: 
             } else {
                 let status: str = all_warn(.List { items: rules_arr.clone() })
                 let detail: str = if status == "pass" {
-                    if rule_status(r0.clone()) == "pass" { "; building" } else { "; pulls back before the next section" }
+                    if rule_status(r0) == "pass" { "; building" } else { "; pulls back before the next section" }
                 } else {
                     "; flat into the next section"
                 }
@@ -413,7 +413,7 @@ pub fn critique_section_roles(channels: Vec<Vec<f32>>, sr: f64, sections_value: 
             o.push("status", .Str { value: "pass" })
             o.push("evidence", .Str { value: "${mut_where}: ${declared}; lift not required".clone() })
             o.push("suggestion", .Str { value: "" })
-            o.push("context", make_context(expect.clone(), source.clone()))
+            o.push("context", make_context(expect, source))
             out.push(o.finish())
         }
     }

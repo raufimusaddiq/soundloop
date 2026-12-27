@@ -60,7 +60,7 @@ priv fn unique_pcs(xs: Vec<i64>) -> Vec<i64> {
 priv fn is_root_position_block_triad(notes: Vec<ChordNote>) -> bool {
     let pitches: Vec<i64> = Vec.new()
     for i in 0..notes.len() { pitches.push(notes[i].pitch) }
-    let pcs: Vec<i64> = unique_pcs(pitches.clone())
+    let pcs: Vec<i64> = unique_pcs(pitches)
     if pcs.len() != 3 { return false }
     let lo: i64 = pitches[0]
     let mut_hi: i64 = pitches[0]
@@ -131,11 +131,11 @@ priv fn bar_row_copy(x: BarRow) -> BarRow {
 }
 
 priv fn row_has_track(row: BarRow, id: str) -> bool {
-    has_str(row.tracks.clone(), id)
+    has_str(row.tracks, id)
 }
 
 priv fn row_track_hits(row: BarRow, id: str) -> Vec<i64> {
-    match index_of(row.tracks.clone(), id) {
+    match index_of(row.tracks, id) {
         .Some(i) => row.hits[i].clone(),
         .None => Vec.new(),
     }
@@ -173,7 +173,7 @@ priv fn add_bar_hit(mut rows: Vec<BarRow>, bar: i64, track: str, hit: i64) {
         return
     }
     let idx: u64 = ri.to_u64()
-    match index_of(rows[idx].tracks.clone(), track.clone()) {
+    match index_of(rows[idx].tracks.clone(), track) {
         .Some(ti) => push_unique_int(mut rows[idx].hits[ti], hit),
         .None => {
             rows[idx].tracks.push(track.clone())
@@ -320,7 +320,7 @@ priv fn list_patches() -> Vec<PatchRow> {
         .Ok(v) => {
             for p in json_rows(v) {
                 let name: str = jtext(jv(p, "name", NIL))
-                match catalog.patch_source(name.clone()) {
+                match catalog.patch_source(name) {
                     .Some(source) => {
                         let norm = normalize_newlines(source).trim()
                         out.push(PatchRow { name: name, source: source, norm: norm })
@@ -395,7 +395,7 @@ priv fn resolve_dsl_source(d: std.json.Value) -> str {
     }
     match jv(d, "patch", NIL) {
         .Str { value } => {
-            match catalog.patch_source(value.clone()) {
+            match catalog.patch_source(value) {
                 .Some(s) => s,
                 .None => source,
             }
@@ -408,7 +408,7 @@ priv fn resolve_dsl_source(d: std.json.Value) -> str {
                     .None => source,
                 }
             } else if bare_patch_name(source) {
-                match catalog.patch_source(source.clone()) {
+                match catalog.patch_source(source) {
                     .Some(s) => s,
                     .None => source,
                 }
@@ -429,12 +429,12 @@ priv fn diff_params(params: std.json.Value, defaults: std.json.Value) -> ParamDi
                 let k: str = keys.get(i).clone()
                 let v: std.json.Value = values.get(i).clone()
                 let has_default: bool = match defaults {
-                    .Object { .. } => jhas(defaults, k.clone()),
+                    .Object { .. } => jhas(defaults, k),
                     _ => false,
                 }
                 if has_default && json_equal(v, jv(defaults, k.clone(), NIL)) { continue }
                 changed.push(k.clone())
-                if is_character_param(k.clone()) { character.push(k.clone()) }
+                if is_character_param(k) { character.push(k.clone()) }
             }
         },
         _ => {}
@@ -452,7 +452,7 @@ priv fn format_diff(diff: ParamDiff, params: std.json.Value) -> str {
     for i in 0..diff.changed.len() {
         let k: str = diff.changed[i].clone()
         let v_text: str = match params {
-            .Object { .. } => if jhas(params, k.clone()) { jv(params, k.clone(), NIL).encode() } else { "undefined" },
+            .Object { .. } => if jhas(params, k) { jv(params, k.clone(), NIL).encode() } else { "undefined" },
             _ => "undefined",
         }
         parts.push("${k}=${v_text}")
@@ -572,7 +572,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
         let vels: Vec<Vec<i64>> = Vec.new()
         for i in 0..evs.len() {
             let e: Ev = evs[i].clone()
-            match index_of(ids, e.track.clone()) {
+            match index_of(ids, e.track) {
                 .Some(k) => vels[k].push(e.velocity),
                 .None => {
                     ids.push(e.track.clone())
@@ -650,14 +650,14 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
             if !has_str(audible_tracks, tracks[tidx].id.clone()) { continue }
             for c in json_rows(tracks[tidx].clips) {
                 let pid: str = jtext(jv(c, "pattern", NIL))
-                let plen: i64 = match find_pattern(patterns, pid.clone()) {
+                let plen: i64 = match find_pattern(patterns, pid) {
                     .Some(p) => p.length,
                     .None => 0,
                 }
                 let repeats_raw: f64 = jnum(jv(c, "repeats", NIL))
                 let repeats: i64 = if repeats_raw > 0.0 { std.f64.floor(repeats_raw).to_i64() } else { 0 }
                 let at: i64 = jint(jv(c, "at", NIL))
-                let pi: u64 = match index_of(pids, pid.clone()) {
+                let pi: u64 = match index_of(pids, pid) {
                     .Some(k) => k,
                     .None => {
                         pids.push(pid.clone())
@@ -679,8 +679,8 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
         let spread: i64 = 0
         for pi in 0..patterns.len() {
             let p: PatternRow = patterns[pi].clone()
-            if !has_str(audible_patterns, p.id.clone()) { continue }
-            let offsets: Vec<i64> = match index_of(pids, p.id.clone()) {
+            if !has_str(audible_patterns, p.id) { continue }
+            let offsets: Vec<i64> = match index_of(pids, p.id) {
                 .Some(k) => placements[k].clone(),
                 .None => Vec.new(),
             }
@@ -734,7 +734,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                 chords += 1
                 let pitches: Vec<i64> = Vec.new()
                 for k in 0..notes_g.len() { pitches.push(notes_g[k].pitch) }
-                let pcs: Vec<i64> = unique_pcs(pitches.clone())
+                let pcs: Vec<i64> = unique_pcs(pitches)
                 let mut_hi: i64 = pitches[0]
                 let mut_lo: i64 = pitches[0]
                 for k in 0..pitches.len() {
@@ -742,7 +742,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                     if pitches[k] > mut_hi { mut_hi = pitches[k] }
                 }
                 let range: i64 = mut_hi - mut_lo
-                if is_root_position_block_triad(notes_g.clone()) {
+                if is_root_position_block_triad(notes_g) {
                     bad += 1
                 } else if pcs.len() <= 3 {
                     if range > 12 { spread += 1 } else { inversions += 1 }
@@ -830,7 +830,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                 tb.push_i64(total_bars)
                 let ls: str = ""
                 ls.push_i64(mut_longest)
-                push_check(mut checks, "arrangementContrast", "warn", "${rc} arrangements over ${tb} bars, but one stretches ${ls} bars (changes at bars ${join_ints(change_bars.clone(), ", ")})", "Add a contrast move inside the ${ls}-bar block — drop the bass for 2 bars, double a hat, or open the filter.")
+                push_check(mut checks, "arrangementContrast", "warn", "${rc} arrangements over ${tb} bars, but one stretches ${ls} bars (changes at bars ${join_ints(change_bars, ", ")})", "Add a contrast move inside the ${ls}-bar block — drop the bass for 2 bars, double a hat, or open the filter.")
             } else {
                 let rc: str = ""
                 rc.push_i64(runs_list.len().to_i64())
@@ -838,7 +838,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                 tb.push_i64(total_bars)
                 let ls: str = ""
                 ls.push_i64(mut_longest)
-                push_check(mut checks, "arrangementContrast", "pass", "${rc} arrangements over ${tb} bars, changes at bars ${join_ints(change_bars.clone(), ", ")} (longest run ${ls} bars)", "Keep contrasting density between sections; make sure each change serves the story of the track.")
+                push_check(mut checks, "arrangementContrast", "pass", "${rc} arrangements over ${tb} bars, changes at bars ${join_ints(change_bars, ", ")} (longest run ${ls} bars)", "Keep contrasting density between sections; make sure each change serves the story of the track.")
             }
         }
     }
@@ -872,7 +872,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
             } else {
                 "Fill out the empty register slot with a part that stays out of the way of the existing voices."
             }
-            checks.push(checker_str("registerSpread", status, "bass ${bs}, mid ${ms}, high ${hs} note events; missing ${join_strings(missing.clone(), " and ")}", suggestion))
+            checks.push(checker_str("registerSpread", status, "bass ${bs}, mid ${ms}, high ${hs} note events; missing ${join_strings(missing, " and ")}", suggestion))
         }
     }
 
@@ -927,20 +927,20 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
             let bar_len: i64 = bar_start_tick(bar + 1, runs) - bar_start_tick(bar, runs)
             let unit: f64 = bar_len.to_f64() / 32.0
             let off: f64 = (e.at - bar_start_tick(bar, runs)).to_f64() / unit
-            add_bar_hit(mut rows, bar, e.track.clone(), round_i(off))
+            add_bar_hit(mut rows, bar, e.track, round_i(off))
         }
         let marked: Vec<str> = Vec.new()
         let unmarked: Vec<i64> = Vec.new()
         let continued: Vec<i64> = Vec.new()
         let quiet_suppressed: Vec<i64> = Vec.new()
         let lookup = std.json.object()
-        lookup.push("intents", intents.clone())
+        lookup.push("intents", intents)
         let intent_opts = lookup.finish()
         for i in 0..starts.len() {
             let start: i64 = starts[i]
-            let prev: Option<BarRow> = find_row(rows.clone(), start - 2)
-            let last: Option<BarRow> = find_row(rows.clone(), start - 1)
-            let next: Option<BarRow> = find_row(rows.clone(), start)
+            let prev: Option<BarRow> = find_row(rows, start - 2)
+            let last: Option<BarRow> = find_row(rows, start - 1)
+            let next: Option<BarRow> = find_row(rows, start)
             let cues: Vec<str> = Vec.new()
             match last {
                 .Some(lrow) => {
@@ -950,11 +950,11 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                         let tid: str = lrow.tracks[t].clone()
                         let hits: Vec<i64> = lrow.hits[t].clone()
                         let prior_hits: Vec<i64> = match prev {
-                            .Some(pr) => row_track_hits(pr.clone(), tid.clone()),
+                            .Some(pr) => row_track_hits(pr, tid),
                             .None => Vec.new(),
                         }
                         let has_prior: bool = match prev {
-                            .Some(pr) => row_has_track(pr.clone(), tid.clone()),
+                            .Some(pr) => row_has_track(pr, tid),
                             .None => false,
                         }
                         let prior_n: i64 = if has_prior { prior_hits.len().to_i64() } else { 0 }
@@ -981,14 +981,14 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                 .Some(nrow) => nrow.tracks.len() > 0,
                 .None => false,
             }
-            if next_nonempty && ends_early(last.clone()) && !ends_early(prev.clone()) {
+            if next_nonempty && ends_early(last) && !ends_early(prev) {
                 cues.push("onset gap")
             }
             match next {
                 .Some(nrow) => {
                     for k in 0..nrow.tracks.len() {
                         let present: bool = match last {
-                            .Some(lrow) => row_has_track(lrow.clone(), nrow.tracks[k].clone()),
+                            .Some(lrow) => row_has_track(lrow, nrow.tracks[k].clone()),
                             .None => false,
                         }
                         if !present {
@@ -1003,7 +1003,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                 .Some(lrow) => {
                     for k in 0..lrow.tracks.len() {
                         let present: bool = match next {
-                            .Some(nrow) => row_has_track(nrow.clone(), lrow.tracks[k].clone()),
+                            .Some(nrow) => row_has_track(nrow, lrow.tracks[k].clone()),
                             .None => false,
                         }
                         if !present {
@@ -1021,7 +1021,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                 let mut_s: str = ""
                 mut_s.push(ps)
                 mut_s.push(": ")
-                mut_s.push(join_strings(cues.clone(), "+"))
+                mut_s.push(join_strings(cues, "+"))
                 match intent_opt.clone() {
                     .Some(iv) => {
                         mut_s.push(" (")
@@ -1165,7 +1165,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
             let mr: str = ""
             mr.push_i64(max_repeats)
             if worst.len().to_i64() > max_repeats {
-                push_check(mut checks, "repetition", "fail", "the same 4-bar block appears ${wl} times (starting bars ${join_ints(worst.clone(), ", ")}; max ${mr})", "Vary the repeated block: open the filter on the last pass, drop the hats for a bar, change the chord voicing or add an ear-candy fill.")
+                push_check(mut checks, "repetition", "fail", "the same 4-bar block appears ${wl} times (starting bars ${join_ints(worst, ", ")}; max ${mr})", "Vary the repeated block: open the filter on the last pass, drop the hats for a bar, change the chord voicing or add an ear-candy fill.")
             } else {
                 push_check(mut checks, "repetition", "pass", "max identical 4-bar block occurrence is ${wl} (limit ${mr})", "Repetition is fine as long as each return adds a small twist.")
             }
@@ -1186,7 +1186,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                 let d: view std.json.Value = devices[di]
                 let did: str = jtext(jv(d, "id", NIL))
                 let dtype: str = jtext(jv(d, "type", NIL))
-                if !has_str(audible_devices, did.clone()) {
+                if !has_str(audible_devices, did) {
                     let why: str = if has_audible_override {
                         "not in an audible chain"
                     } else {
@@ -1211,7 +1211,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                                 .Err(_) => details.push("${did}(dsl): invalid or uncompilable source"),
                                 .Ok(desc) => {
                                     let diff: ParamDiff = diff_params(params.clone(), empty_obj())
-                                    let extra: str = if diff.changed.len() > 0 { "; ${format_diff(diff.clone(), params.clone())}" } else { "" }
+                                    let extra: str = if diff.changed.len() > 0 { "; ${format_diff(diff, params.clone())}" } else { "" }
                                     authored.push("${did}(dsl custom ${desc.kind} source${extra})")
                                 },
                             }
@@ -1221,9 +1221,9 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                                 .Ok(desc) => defaults_from_desc(desc),
                                 .Err(_) => empty_obj(),
                             }
-                            let diff: ParamDiff = diff_params(params.clone(), defaults.clone())
-                            if is_meaningful(diff.clone()) {
-                                authored.push("${did}(dsl library patch ${patch.name}: ${format_diff(diff.clone(), params.clone())})")
+                            let diff: ParamDiff = diff_params(params.clone(), defaults)
+                            if is_meaningful(diff) {
+                                authored.push("${did}(dsl library patch ${patch.name}: ${format_diff(diff, params.clone())})")
                             } else {
                                 details.push("${did}(dsl): library patch ${patch.name} at defaults")
                             }
@@ -1247,7 +1247,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                     let mut_defs: Option<std.json.Value> = .None
                     if jhas(opts, "pluginDefaults") {
                         let pd: view std.json.Value = jv(opts, "pluginDefaults", NIL)
-                        if jhas(pd.clone(), plugin.clone()) {
+                        if jhas(pd.clone(), plugin) {
                             match jv(pd.clone(), plugin.clone(), NIL) {
                                 .Object { .. } => mut_defs = .Some(jv(pd.clone(), plugin.clone(), NIL).to_owned()),
                                 _ => {}
@@ -1257,9 +1257,9 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                     match mut_defs {
                         .None => unknown.push("${did}(plugin ${plugin}): defaults unavailable; authorship unknown"),
                         .Some(defs) => {
-                            let diff: ParamDiff = diff_params(params.clone(), defs.clone())
+                            let diff: ParamDiff = diff_params(params.clone(), defs)
                             if diff.changed.len() > 0 {
-                                authored.push("${did}(plugin ${plugin}: ${format_diff(diff.clone(), params.clone())})")
+                                authored.push("${did}(plugin ${plugin}: ${format_diff(diff, params.clone())})")
                             } else {
                                 details.push("${did}(plugin ${plugin}): defaults, no saved state")
                             }
@@ -1290,14 +1290,14 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                 let mut_defs: Option<std.json.Value> = .None
                 if has_defaults_override {
                     let dm: view std.json.Value = jv(opts, "defaults", NIL)
-                    if jhas(dm.clone(), dtype.clone()) {
+                    if jhas(dm.clone(), dtype) {
                         match jv(dm.clone(), dtype.clone(), NIL) {
                             .Object { .. } => mut_defs = .Some(jv(dm.clone(), dtype.clone(), NIL).to_owned()),
                             _ => {}
                         }
                     }
                 } else {
-                    mut_defs = catalog_device_defaults(dtype.clone())
+                    mut_defs = catalog_device_defaults(dtype)
                 }
                 match mut_defs {
                     .None => {
@@ -1308,9 +1308,9 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                         }
                     },
                     .Some(def) => {
-                        let diff: ParamDiff = diff_params(params.clone(), def.clone())
+                        let diff: ParamDiff = diff_params(params.clone(), def)
                         if diff.changed.len() > 0 {
-                            let fd: str = format_diff(diff.clone(), params.clone())
+                            let fd: str = format_diff(diff, params.clone())
                             stock_tweaks.push("${did}(${dtype}: ${fd})")
                             details.push("${did}(${dtype}): stock parameter tweaks, not an authored sound (${fd})")
                         } else {
@@ -1319,16 +1319,16 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                     },
                 }
             }
-            let unknown_note: str = if unknown.len() > 0 { " | unknown: ${join_strings(unknown.clone(), "; ")}" } else { "" }
-            let not_counted: str = if details.len() > 0 { " | not counted: ${join_strings(details.clone(), "; ")}" } else { "" }
+            let unknown_note: str = if unknown.len() > 0 { " | unknown: ${join_strings(unknown, "; ")}" } else { "" }
+            let not_counted: str = if details.len() > 0 { " | not counted: ${join_strings(details, "; ")}" } else { "" }
             if authored.len() > 0 {
-                push_check(mut checks, "signatureSound", "pass", "audible authored sounds: ${join_strings(authored.clone(), "; ")}${not_counted}${unknown_note}", "Keep at least one from-scratch signature sound per track and reuse it as a motif across the project; make sure the device sits in an audible chain.")
+                push_check(mut checks, "signatureSound", "pass", "audible authored sounds: ${join_strings(authored, "; ")}${not_counted}${unknown_note}", "Keep at least one from-scratch signature sound per track and reuse it as a motif across the project; make sure the device sits in an audible chain.")
             } else if unknown.len() > 0 {
-                push_check(mut checks, "signatureSound", "unknown", "cannot establish plugin defaults: ${join_strings(unknown.clone(), "; ")}${not_counted}", "Scan/describe the installed plugins so param defaults are known, or save plugin state / supply verified defaults before re-running critique.")
+                push_check(mut checks, "signatureSound", "unknown", "cannot establish plugin defaults: ${join_strings(unknown, "; ")}${not_counted}", "Scan/describe the installed plugins so param defaults are known, or save plugin state / supply verified defaults before re-running critique.")
             } else if stock_tweaks.len() > 0 {
-                push_check(mut checks, "signatureSound", "warn", "no authored signature sound: stock device tweaks only, not counted as authored (${join_strings(stock_tweaks.clone(), "; ")})${not_counted}", "Preset tweaks alone are not a signature sound. Use project recordings (best for realistic acoustic instruments), write a custom dsl voice, adapt/retune a library patch, or give a plugin saved state or non-default params in an audible, routed chain.")
+                push_check(mut checks, "signatureSound", "warn", "no authored signature sound: stock device tweaks only, not counted as authored (${join_strings(stock_tweaks, "; ")})${not_counted}", "Preset tweaks alone are not a signature sound. Use project recordings (best for realistic acoustic instruments), write a custom dsl voice, adapt/retune a library patch, or give a plugin saved state or non-default params in an audible, routed chain.")
             } else {
-                push_check(mut checks, "signatureSound", "fail", "no audible authored device (${join_strings(details.clone(), "; ")})", "Put an authored sound in a chain on an audible, routed track: use project recordings (best for realistic acoustic instruments), write custom dsl, adapt/retune a library patch, or give a plugin saved state/non-default params. Stock device presets at defaults or with tweaked params do not count.")
+                push_check(mut checks, "signatureSound", "fail", "no audible authored device (${join_strings(details, "; ")})", "Put an authored sound in a chain on an audible, routed track: use project recordings (best for realistic acoustic instruments), write custom dsl, adapt/retune a library patch, or give a plugin saved state/non-default params. Stock device presets at defaults or with tweaked params do not count.")
             }
         }
     }

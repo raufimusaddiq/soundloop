@@ -140,22 +140,22 @@ priv fn rule_json(r: RuleMeta) -> std.json.Value {
     if r.id == "translation.monoBass" {
         push_optional_num(mut out, "minimumRelativeDb", r.minimum_relative_db)
     }
-    out.push("id", json_str(r.id.clone()))
+    out.push("id", json_str(r.id))
     let tool_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for tool in r.tools {
-        tool_items.push(json_str(tool.clone()))
+        tool_items.push(json_str(tool))
     }
     out.push("tools", .List { items: move tool_items })
-    out.push("metric", json_str(r.metric.clone()))
-    out.push("unit", json_str(r.unit.clone()))
-    out.push("comparison", json_str(r.comparison.clone()))
+    out.push("metric", json_str(r.metric))
+    out.push("unit", json_str(r.unit))
+    out.push("comparison", json_str(r.comparison))
     if std.f64.is_finite(r.threshold) {
         out.push("threshold", json_num(r.threshold))
     } else {
         out.push("threshold", .Null)
     }
-    out.push("reason", json_str(r.reason.clone()))
-    out.push("check", json_str(r.check.clone()))
+    out.push("reason", json_str(r.reason))
+    out.push("check", json_str(r.check))
     push_optional_num(mut out, "minimumMeanDb", r.minimum_mean_db)
     push_optional_num(mut out, "minimumProminenceDb", r.minimum_prominence_db)
     push_optional_num(mut out, "minimumSignalDbfs", r.minimum_signal_dbfs)
@@ -252,7 +252,7 @@ priv fn shown_json(value: Option<std.json.Value>) -> str {
 }
 
 priv fn quoted_str(text: str) -> str {
-    json_str(text.clone()).encode()
+    json_str(text).encode()
 }
 
 priv fn parse_digits(text: str) -> Option<u64> {
@@ -366,7 +366,7 @@ priv fn parse_intents_value(value: std.json.Value) -> Result<std.json.Value, str
             for i in 0..count {
                 let row: std.json.Value = items.get(i)
                 let bar_value: Option<std.json.Value> = match row.clone() {
-                    .Object { .. } => member_opt(row.clone(), "bar"),
+                    .Object { .. } => member_opt(row, "bar"),
                     _ => .None,
                 }
                 let bar: Option<u64> = match bar_value.clone() {
@@ -380,7 +380,7 @@ priv fn parse_intents_value(value: std.json.Value) -> Result<std.json.Value, str
                     .None => return .Err("BAD_INTENT: sectionIntents bar ${shown_json(bar_value)} must be an integer >= 2 (a transition into that bar)"),
                 }
                 let intent_opt: Option<std.json.Value> = match row.clone() {
-                    .Object { .. } => member_opt(row.clone(), "intent"),
+                    .Object { .. } => member_opt(row, "intent"),
                     _ => .None,
                 }
                 let where: str = "sectionIntents[${bar_num}]"
@@ -442,8 +442,8 @@ priv fn parse_intents_value(value: std.json.Value) -> Result<std.json.Value, str
             }
             for p in order {
                 let k: str = ukeys[p].clone()
-                let shown: str = quoted_str(k.clone())
-                let parsed: Option<u64> = parse_digits(k.clone())
+                let shown: str = quoted_str(k)
+                let parsed: Option<u64> = parse_digits(k)
                 let bar_num: u64 = match parsed {
                     .Some(b) => if b >= 2 { b } else {
                         return .Err("BAD_INTENT: sectionIntents bar ${shown} must be an integer >= 2 (a transition into that bar)")
@@ -538,8 +538,8 @@ priv fn normalize_section_bars(raw: std.json.Value, total_bars: u64) -> Result<V
     for i in 0..count {
         let row: std.json.Value = items.get(i)
         let bar: Option<u64> = match row.clone() {
-            .Number { .. } => safe_bar_number(row.clone()),
-            .Object { .. } => match member_opt(row.clone(), "bar") {
+            .Number { .. } => safe_bar_number(row),
+            .Object { .. } => match member_opt(row, "bar") {
                 .Some(v) => match v {
                     .Number { .. } => safe_bar_number(v),
                     _ => .None,
@@ -556,7 +556,7 @@ priv fn normalize_section_bars(raw: std.json.Value, total_bars: u64) -> Result<V
         if i > 0 && bar_num <= out[i - 1].bar { return .Err(section_bar_error(total_bars)) }
         let role: Option<str> = current_section_role(row)
         match role {
-            .Some(r) => if !valid_role(r.clone()) {
+            .Some(r) => if !valid_role(r) {
                 return .Err("sectionBars role must match ^[a-z][a-z0-9-]{0,63}$, got ${quoted_str(r)}")
             },
             .None => {}
@@ -616,7 +616,7 @@ pub fn section_ranges(args: std.json.Value) -> Result<std.json.Value, str> {
         let until: u64 = if i + 1 < starts.len() { starts[i + 1].bar } else { total_bars + 1 }
         out.push("untilBar", std.json.Value.from_u64(until))
         match starts[i].role {
-            .Some(role) => out.push("role", json_str(role.clone())),
+            .Some(role) => out.push("role", json_str(role)),
             .None => {}
         }
         ranges.push(out.finish())
@@ -642,8 +642,8 @@ priv fn priority_code(value: Option<std.json.Value>) -> u8 {
 priv fn push_finding(value: std.json.Value, mut priorities: Vec<u8>, mut values: Vec<std.json.Value>) -> Result<(), str> {
     match value {
         .Object { .. } => {
-            let priority_value: Option<std.json.Value> = member_opt(value.clone(), "priority")
-            let code: u8 = priority_code(priority_value.clone())
+            let priority_value: Option<std.json.Value> = member_opt(value, "priority")
+            let code: u8 = priority_code(priority_value)
             if code == 0 {
                 return .Err("BAD_FINDING: finding priority must be repair, investigate or context; got ${shown_json(priority_value)}")
             }
@@ -656,11 +656,11 @@ priv fn push_finding(value: std.json.Value, mut priorities: Vec<u8>, mut values:
 }
 
 priv fn has_report_shape(report: std.json.Value) -> bool {
-    if member_opt(report.clone(), "findings") is .Some(_) { return true }
-    if member_opt(report.clone(), "reference") is .Some(_) { return true }
-    if member_opt(report.clone(), "vocal") is .Some(_) { return true }
-    if member_opt(report.clone(), "report") is .Some(_) { return true }
-    if member_opt(report.clone(), "lists") is .Some(_) { return true }
+    if member_opt(report, "findings") is .Some(_) { return true }
+    if member_opt(report, "reference") is .Some(_) { return true }
+    if member_opt(report, "vocal") is .Some(_) { return true }
+    if member_opt(report, "report") is .Some(_) { return true }
+    if member_opt(report, "lists") is .Some(_) { return true }
     false
 }
 
@@ -671,9 +671,9 @@ priv fn collect_list(items: buf<std.json.Value>, mut priorities: Vec<u8>, mut va
         match item.clone() {
             .List { items: nested } => collect_list(nested, mut priorities, mut values)?,
             .Object { .. } => {
-                if member_opt(item.clone(), "priority") is .Some(_) {
+                if member_opt(item, "priority") is .Some(_) {
                     push_finding(item, mut priorities, mut values)?
-                } else if has_report_shape(item.clone()) {
+                } else if has_report_shape(item) {
                     collect_report_object(item, mut priorities, mut values)?
                 } else {
                     push_finding(item, mut priorities, mut values)?
@@ -695,11 +695,11 @@ priv fn collect_nested(container: std.json.Value, mut priorities: Vec<u8>, mut v
 }
 
 priv fn collect_report_object(report: std.json.Value, mut priorities: Vec<u8>, mut values: Vec<std.json.Value>) -> Result<(), str> {
-    if member_opt(report.clone(), "priority") is .Some(_) {
+    if member_opt(report, "priority") is .Some(_) {
         return push_finding(report, mut priorities, mut values)
     }
     let has_any: bool = false
-    match member_opt(report.clone(), "findings") {
+    match member_opt(report, "findings") {
         .Some(f) => {
             has_any = true
             match f {
@@ -709,28 +709,28 @@ priv fn collect_report_object(report: std.json.Value, mut priorities: Vec<u8>, m
         },
         .None => {}
     }
-    match member_opt(report.clone(), "reference") {
+    match member_opt(report, "reference") {
         .Some(ref_report) => {
             has_any = true
             collect_nested(ref_report, mut priorities, mut values)?
         },
         .None => {}
     }
-    match member_opt(report.clone(), "vocal") {
+    match member_opt(report, "vocal") {
         .Some(vocal_report) => {
             has_any = true
             collect_nested(vocal_report, mut priorities, mut values)?
         },
         .None => {}
     }
-    match member_opt(report.clone(), "report") {
+    match member_opt(report, "report") {
         .Some(nested_report) => {
             has_any = true
             collect_nested(nested_report, mut priorities, mut values)?
         },
         .None => {}
     }
-    match member_opt(report.clone(), "lists") {
+    match member_opt(report, "lists") {
         .Some(lists) => {
             has_any = true
             match lists {
@@ -752,7 +752,7 @@ pub fn rank(args: std.json.Value) -> Result<std.json.Value, str> {
     match args {
         .List { items } => collect_list(items, mut priorities, mut values)?,
         .Object { .. } => {
-            if member_opt(args.clone(), "priority") is .Some(_) {
+            if member_opt(args, "priority") is .Some(_) {
                 push_finding(args, mut priorities, mut values)?
             } else {
                 collect_report_object(args, mut priorities, mut values)?

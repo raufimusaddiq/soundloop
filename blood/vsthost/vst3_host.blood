@@ -718,12 +718,12 @@ pub fn open_binary(mut host: Host, path: str) needs { VstCall, VstSys, std.Unsaf
         while full.len > 1u64 && full.byte(full.len - 1u64) == 47u8 {
             full = full[0..full.len - 1u64].clone()
         }
-        let base: str = last_segment(full.clone())
+        let base: str = last_segment(full)
         let stem: str = bundle_stem(base)
         full = if std.os.macos() { "${full}/Contents/MacOS/${stem}" } else { "${full}/Contents/x86_64-linux/${stem}.so" }
     }
     if has_nul(full) { fail HostErr.make(.LoadFailed, "dlopen failed: invalid path") }
-    let handle: u64 = c_dlopen(full.clone())
+    let handle: u64 = c_dlopen(full)
     if handle == 0u64 {
         let eptr: u64 = VstSys.dlerror()
         let emsg: str = if eptr == 0u64 { "unknown error" } else { read_cstr(eptr, 4096u64) }
@@ -740,7 +740,7 @@ pub fn open_binary(mut host: Host, path: str) needs { VstCall, VstSys, std.Unsaf
             let _ = VstSys.dlclose(handle)
             fail HostErr.make(.LoadFailed, "missing bundleEntry symbol")
         }
-        let bundle: str = match mac_bundle_of(full.clone()) {
+        let bundle: str = match mac_bundle_of(full) {
             .Some(found) => found,
             .None => {
                 let _ = VstSys.dlclose(handle)
@@ -864,9 +864,9 @@ priv fn get_class(host: Host, idx: i32) -> Result<ClassDesc, ()> needs { VstCall
 priv fn desc_to_json(d: ClassDesc) -> std.json.Value {
     let o: std.json.ObjectBuilder = std.json.object()
     o.push("id", nv_str(cid_hex(d.cid)))
-    o.push("name", nv_str(d.name.clone()))
-    o.push("vendor", nv_str(d.vendor.clone()))
-    o.push("version", nv_str(d.version.clone()))
+    o.push("name", nv_str(d.name))
+    o.push("vendor", nv_str(d.vendor))
+    o.push("version", nv_str(d.version))
     o.push("description", nv_str(""))
     let feats: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let parts: Vec<str> = d.sub.split("|")
@@ -1726,7 +1726,7 @@ pub fn op_load_state(mut host: Host, req: std.json.Value) -> str needs { VstCall
                 .None => return err_line("BAD_REQUEST", "state file unavailable"),
             }
             let st: std.sys.Stat = try {
-                std.sys.Fs.stat(path.clone())?
+                std.sys.Fs.stat(path)?
             } catch {
                 std.sys.IoError { .. } => return err_line("BAD_REQUEST", "state file unavailable"),
             }

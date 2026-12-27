@@ -189,7 +189,7 @@ priv fn canonical_root(raw: str) -> Result<str, std.json.Value> needs { std.sys.
         std.sys.IoError { .. } => return .Err(arg_error(.RootNotFound, "plugin root not found: ${base_name(text)}")),
     }
     let st: std.sys.Stat = try {
-        std.sys.Fs.stat(resolved.clone())?
+        std.sys.Fs.stat(resolved)?
     } catch {
         std.sys.IoError { .. } => return .Err(arg_error(.RootNotFound, "plugin root not found: ${base_name(text)}")),
     }
@@ -212,7 +212,7 @@ pub fn configured_roots(env_value: Option<str>, from_args: Roots) -> Result<Vec<
     } else {
         match env_value {
             .Some(v) => {
-                let parts: Vec<str> = std.path.split_paths(v.clone())
+                let parts: Vec<str> = std.path.split_paths(v)
                 for i in 0..parts.len() {
                     let s: str = parts[i].clone()
                     if s.trim().len() > 0u64 { raw_dirs.push(s) }
@@ -253,7 +253,7 @@ pub fn trusted_binary(path: str, roots: Vec<str>) -> Result<str, str> needs { st
         std.sys.IoError { .. } => return .Err("plugin binary not found or inaccessible"),
     }
     let st: std.sys.Stat = try {
-        std.sys.Fs.stat(resolved.clone())?
+        std.sys.Fs.stat(resolved)?
     } catch {
         std.sys.IoError { .. } => return .Err("plugin binary not found or inaccessible"),
     }
@@ -300,7 +300,7 @@ pub fn executable_host_path(base: str) -> Option<str> needs { std.sys.Process, s
     let dir: str = std.path.parent(exe) catch { std.NotFound { .. } => return .None }
     if dir.len == 0u64 { return .None }
     let candidate: str = std.path.join(dir, host_binary_name(base))
-    if usable_file(candidate.clone()) { .Some(candidate) } else { .None }
+    if usable_file(candidate) { .Some(candidate) } else { .None }
 }
 
 pub fn clap_host_path(home: str) -> str needs { std.sys.Process, std.sys.Fs } {
@@ -348,7 +348,7 @@ priv fn add_candidate(mut out: Vec<str>, mut seen: Vec<str>, path: str) {
 pub fn find_files(root: str, roots: Vec<str>, ext: str, max_depth: u64) -> Found needs { std.sys.Fs } {
     let found: Found = Found { paths: Vec.new<str>(), rejected: Vec.new<Reject>() }
     let seen: Vec<str> = Vec.new<str>()
-    walk(root.clone(), roots.clone(), ext.clone(), max_depth, 0u64, mut found.paths, mut found.rejected, mut seen)
+    walk(root, roots, ext, max_depth, 0u64, mut found.paths, mut found.rejected, mut seen)
     found.paths.sort()
     found
 }
@@ -365,7 +365,7 @@ priv fn walk(
 ) needs { std.sys.Fs } {
     if depth > max_depth || out.len() >= MAX_ENTRIES { return }
     let entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(dir.clone())?
+        std.sys.Fs.list(dir)?
     } catch {
         std.sys.IoError { .. } => return,
     }
@@ -378,17 +378,17 @@ priv fn walk(
         if name.len() == 0u64 || name == "." || name == ".." { continue }
         let p: str = std.path.join(dir, name)
         let lst: std.sys.Stat = try {
-            std.sys.Fs.lstat(p.clone())?
+            std.sys.Fs.lstat(p)?
         } catch {
             std.sys.IoError { .. } => continue,
         }
         if lst.kind is std.sys.FileKind.Symlink {
             let real: str = try {
-                std.sys.Fs.resolve(p.clone())?
+                std.sys.Fs.resolve(p)?
             } catch {
                 std.sys.IoError { .. } => {
                     if ext_ci(name, ext) {
-                        push_reject(mut rejected, p.clone(), "plugin binary is a broken symlink")
+                        push_reject(mut rejected, p, "plugin binary is a broken symlink")
                     }
                     continue
                 },
@@ -398,12 +398,12 @@ priv fn walk(
             } else { false }
             if !inside {
                 if ext_ci(name, ext) {
-                    push_reject(mut rejected, p.clone(), "plugin binary escapes trusted plugin roots")
+                    push_reject(mut rejected, p, "plugin binary escapes trusted plugin roots")
                 }
                 continue
             }
             let rst: std.sys.Stat = try {
-                std.sys.Fs.stat(real.clone())?
+                std.sys.Fs.stat(real)?
             } catch {
                 std.sys.IoError { .. } => continue,
             }
@@ -415,7 +415,7 @@ priv fn walk(
         }
         if lst.kind is std.sys.FileKind.Dir {
             let real_dir: str = try {
-                std.sys.Fs.resolve(p.clone())?
+                std.sys.Fs.resolve(p)?
             } catch {
                 std.sys.IoError { .. } => continue,
             }
@@ -426,9 +426,9 @@ priv fn walk(
                 walk(real_dir, roots, ext, max_depth, depth + 1u64, mut out, mut rejected, mut seen)
             }
         } else if lst.kind is std.sys.FileKind.File && ext_ci(name, ext) {
-            match trusted_binary(p.clone(), roots) {
+            match trusted_binary(p, roots) {
                 .Ok(real) => add_candidate(mut out, mut seen, real),
-                .Err(reason) => push_reject(mut rejected, p.clone(), reason),
+                .Err(reason) => push_reject(mut rejected, p, reason),
             }
         }
     }
@@ -556,7 +556,7 @@ pub fn lv2_name(uri: Option<str>, base: str) -> str {
 
 pub fn bundle_stem(bundle: str, ext: str) -> str {
     let name: str = base_name(bundle)
-    if ext_ci(name.clone(), ext.clone()) {
+    if ext_ci(name, ext) {
         name[0..name.len() - ext.len()].clone()
     } else {
         name
@@ -565,12 +565,12 @@ pub fn bundle_stem(bundle: str, ext: str) -> str {
 
 pub fn vst3_module(bundle: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let st: std.sys.Stat = try {
-        std.sys.Fs.stat(bundle.clone())?
+        std.sys.Fs.stat(bundle)?
     } catch {
         std.sys.IoError { .. } => return bundle.clone(),
     }
     if !(st.kind is std.sys.FileKind.Dir) { return bundle.clone() }
-    let stem: str = bundle_stem(bundle.clone(), ".vst3")
+    let stem: str = bundle_stem(bundle, ".vst3")
     if std.os.windows() {
         return std.path.join(std.path.join(bundle, "Contents"), std.path.join("x86_64-win", "${stem}.vst3"))
     }
@@ -585,11 +585,11 @@ pub fn vst3_module(bundle: str) -> str needs { std.sys.Env, std.sys.Fs } {
 }
 
 pub fn clap_module(bundle: str) -> str {
-    std.path.join(std.path.join(bundle, "Contents"), std.path.join("MacOS", bundle_stem(bundle.clone(), ".clap")))
+    std.path.join(std.path.join(bundle, "Contents"), std.path.join("MacOS", bundle_stem(bundle, ".clap")))
 }
 
 pub fn unsupported_vst3(bundle: str) -> std.json.Value {
-    let base: str = bundle_stem(bundle.clone(), ".vst3")
+    let base: str = bundle_stem(bundle, ".vst3")
     let o: std.json.ObjectBuilder = std.json.object()
     o.push("id", sval("vst3:${base}"))
     o.push("format", sval("vst3"))
@@ -597,7 +597,7 @@ pub fn unsupported_vst3(bundle: str) -> std.json.Value {
     o.push("name", sval(base))
     o.push("vendor", sval(""))
     o.push("version", sval(""))
-    o.push("path", sval(bundle.clone()))
+    o.push("path", sval(bundle))
     o.push("kind", sval("unknown"))
     o.push("headless", bval(false))
     o.push("reason", sval("VST3 host not built: this build supports discovery only"))
@@ -605,8 +605,8 @@ pub fn unsupported_vst3(bundle: str) -> std.json.Value {
 }
 
 pub fn unsupported_lv2(bundle: str, uri: Option<str>) -> std.json.Value {
-    let base: str = bundle_stem(bundle.clone(), ".lv2")
-    let name: str = lv2_name(uri.clone(), base.clone())
+    let base: str = bundle_stem(bundle, ".lv2")
+    let name: str = lv2_name(uri, base)
     let id_tail: str = match uri {
         .Some(u) => u,
         .None => base.clone(),
@@ -618,7 +618,7 @@ pub fn unsupported_lv2(bundle: str, uri: Option<str>) -> std.json.Value {
     o.push("name", sval(name))
     o.push("vendor", sval(""))
     o.push("version", sval(""))
-    o.push("path", sval(bundle.clone()))
+    o.push("path", sval(bundle))
     o.push("kind", sval("unknown"))
     o.push("headless", bval(false))
     o.push("reason", sval("LV2 host not built: this build supports discovery only"))
@@ -645,38 +645,38 @@ pub fn clap_entry(
             .None => "",
         },
     }
-    let name: str = text_or(pl, "name", text_or(desc.clone(), "name", pid.clone()))
-    let vendor: str = text_or(pl, "vendor", text_or(desc.clone(), "vendor", ""))
-    let version: str = text_or(pl, "version", text_or(desc.clone(), "version", ""))
+    let name: str = text_or(pl, "name", text_or(desc, "name", pid))
+    let vendor: str = text_or(pl, "vendor", text_or(desc, "vendor", ""))
+    let version: str = text_or(pl, "version", text_or(desc, "version", ""))
     let kind: str = match (init.get("kind") ?? .Null).as_str() {
         .Some(k) => if k == "instrument" || k == "effect" { k.clone() } else { "unknown" },
         .None => "unknown",
     }
     let o: std.json.ObjectBuilder = std.json.object()
     o.push("id", sval("${format.clone()}:${pid.clone()}"))
-    o.push("format", sval(format.clone()))
-    o.push("status", sval(status.clone()))
-    o.push("name", sval(name.clone()))
+    o.push("format", sval(format))
+    o.push("status", sval(status))
+    o.push("name", sval(name))
     o.push("vendor", sval(vendor))
     o.push("version", sval(version))
-    o.push("path", sval(path.clone()))
+    o.push("path", sval(path))
     o.push("kind", sval(kind))
     o.push("headless", bval(true))
-    o.push("binaryDigest", sval(digest.clone()))
-    if ports.is_object() { o.push("ports", ports.clone()) }
+    o.push("binaryDigest", sval(digest))
+    if ports.is_object() { o.push("ports", ports) }
     let param_count: u64 = if params.is_array() { params.len() } else { 0u64 }
     let p: std.json.ObjectBuilder = std.json.object()
     p.push("count", uval(param_count))
     o.push("params", p.finish())
     o.push("latency", uval(latency))
-    match text_opt(pl.clone(), "description") {
+    match text_opt(pl, "description") {
         .Some(d) => o.push("description", sval(d)),
-        .None => match text_opt(desc.clone(), "description") {
+        .None => match text_opt(desc, "description") {
             .Some(d) => o.push("description", sval(d)),
             .None => (),
         },
     }
-    match feature_list(pl.clone(), desc.clone()) {
+    match feature_list(pl, desc) {
         .Some(v) => o.push("features", v),
         .None => (),
     }
@@ -775,7 +775,7 @@ pub fn probe_binary(
 ) -> ProbeOut needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let out: ProbeOut = ProbeOut { entries: Vec.new<std.json.Value>(), rejects: Vec.new<Reject>() }
     let digest: str = try {
-        let bytes: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path.clone(), MAX_BINARY_BYTES)?
+        let bytes: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, MAX_BINARY_BYTES)?
         identity.digest(bytes.view_of())
     } catch {
         std.sys.IoError { .. } => {
@@ -783,7 +783,7 @@ pub fn probe_binary(
             return out
         },
     }
-    let list_host: pluginio.PluginHost = match start_probe(host_path.clone(), roots.clone()) {
+    let list_host: pluginio.PluginHost = match start_probe(host_path, roots) {
         .Ok(h) => h,
         .Err(e) => {
             out.rejects.push(Reject { path: path.clone(), reason: failure_reason(e), format: format.clone(), binary_digest: digest.clone() })
@@ -792,7 +792,7 @@ pub fn probe_binary(
     }
     let o: std.json.ObjectBuilder = std.json.object()
     o.push("op", sval("list"))
-    o.push("path", sval(path.clone()))
+    o.push("path", sval(path))
     let listed: std.json.Value = match host_call(mut list_host, json_line(move o)) {
         .Ok(v) => v,
         .Err(e) => {
@@ -831,7 +831,7 @@ pub fn probe_binary(
         let io: std.json.ObjectBuilder = std.json.object()
         io.push("op", sval("init"))
         io.push("path", sval(path))
-        io.push("plugin", sval(desc_id.clone()))
+        io.push("plugin", sval(desc_id))
         let init: std.json.Value = match host_call(mut init_host, json_line(move io)) {
             .Ok(v) => v,
             .Err(e) => {
@@ -850,9 +850,9 @@ pub fn probe_binary(
             continue
         }
         let ports: std.json.Value = init.get("ports") ?? .Null
-        match unsupported_layout(ports.clone()) {
+        match unsupported_layout(ports) {
             .Some(reason) => {
-                out.entries.push(clap_entry(format, path, digest, desc, init.clone(), "unsupported", .Some(reason), 0u64))
+                out.entries.push(clap_entry(format, path, digest, desc, init, "unsupported", .Some(reason), 0u64))
                 pluginio.PluginHost.dispose(move init_host)
                 continue
             },
@@ -879,8 +879,8 @@ pub fn probe_binary(
                 .Some(s) => s.clone(),
                 .None => "",
             }
-            if code == "UNSUPPORTED" || std.text.starts_with(reason.clone(), "unsupported audio port layout") {
-                out.entries.push(clap_entry(format, path, digest, desc, init.clone(), "unsupported", .Some(reason), 0u64))
+            if code == "UNSUPPORTED" || std.text.starts_with(reason, "unsupported audio port layout") {
+                out.entries.push(clap_entry(format, path, digest, desc, init, "unsupported", .Some(reason), 0u64))
             } else {
                 out.rejects.push(Reject { path: path.clone(), reason: reason.clone(), format: format.clone(), binary_digest: digest.clone() })
             }
@@ -892,7 +892,7 @@ pub fn probe_binary(
         down.push("op", sval("deactivate"))
         let _ = host_call(mut init_host, json_line(move down))
         pluginio.PluginHost.dispose(move init_host)
-        let entry: std.json.Value = clap_entry(format, path, digest, desc, init.clone(), "ok", .None, latency)
+        let entry: std.json.Value = clap_entry(format, path, digest, desc, init, "ok", .None, latency)
         out.entries.push(entry)
     }
     out
@@ -901,7 +901,7 @@ pub fn probe_binary(
 pub fn find_bundles(root: str, roots: Vec<str>, ext: str, max_depth: u64) -> Found needs { std.sys.Fs } {
     let found: Found = Found { paths: Vec.new<str>(), rejected: Vec.new<Reject>() }
     let seen: Vec<str> = Vec.new<str>()
-    walk_bundles(root.clone(), roots.clone(), ext.clone(), max_depth, 0u64, mut found.paths, mut found.rejected, mut seen)
+    walk_bundles(root, roots, ext, max_depth, 0u64, mut found.paths, mut found.rejected, mut seen)
     found.paths.sort()
     found
 }
@@ -918,7 +918,7 @@ priv fn walk_bundles(
 ) needs { std.sys.Fs } {
     if depth > max_depth || out.len() >= MAX_ENTRIES { return }
     let entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(dir.clone())?
+        std.sys.Fs.list(dir)?
     } catch {
         std.sys.IoError { .. } => return,
     }
@@ -931,13 +931,13 @@ priv fn walk_bundles(
         if name.len() == 0u64 || name == "." || name == ".." { continue }
         let p: str = std.path.join(dir, name)
         let lst: std.sys.Stat = try {
-            std.sys.Fs.lstat(p.clone())?
+            std.sys.Fs.lstat(p)?
         } catch {
             std.sys.IoError { .. } => continue,
         }
         if lst.kind is std.sys.FileKind.Symlink {
             let real: str = try {
-                std.sys.Fs.resolve(p.clone())?
+                std.sys.Fs.resolve(p)?
             } catch {
                 std.sys.IoError { .. } => continue,
             }
@@ -946,7 +946,7 @@ priv fn walk_bundles(
             } else { false }
             if !inside { continue }
             let rst: std.sys.Stat = try {
-                std.sys.Fs.stat(real.clone())?
+                std.sys.Fs.stat(real)?
             } catch {
                 std.sys.IoError { .. } => continue,
             }
@@ -963,7 +963,7 @@ priv fn walk_bundles(
         if ext_ci(name, ext) {
             if lst.kind is std.sys.FileKind.Dir || lst.kind is std.sys.FileKind.File {
                 let real: str = try {
-                    std.sys.Fs.resolve(p.clone())?
+                    std.sys.Fs.resolve(p)?
                 } catch {
                     std.sys.IoError { .. } => continue,
                 }
@@ -973,7 +973,7 @@ priv fn walk_bundles(
         }
         if lst.kind is std.sys.FileKind.Dir {
             let real_dir: str = try {
-                std.sys.Fs.resolve(p.clone())?
+                std.sys.Fs.resolve(p)?
             } catch {
                 std.sys.IoError { .. } => continue,
             }
@@ -997,12 +997,12 @@ pub fn as_digits(s: str) -> bool {
 
 pub fn safe_layout_reason(raw: str) -> Option<str> {
     let prefix: str = "unsupported audio port layout: "
-    if !std.text.starts_with(raw.clone(), prefix.clone()) { return .None }
+    if !std.text.starts_with(raw, prefix) { return .None }
     let rest: str = raw[prefix.len()..raw.len()].clone()
     if rest == "missing audio-ports metadata" || rest == "malformed audio-ports metadata" || rest == "no audio output port" {
         return .Some(raw.clone())
     }
-    if std.text.ends_with(rest.clone(), " supported)") {
+    if std.text.ends_with(rest, " supported)") {
         let idx: u64 = rest.find(" ports (at most ") ?? rest.len
         if idx < rest.len {
             let count: str = rest[0..idx].clone()
@@ -1011,12 +1011,12 @@ pub fn safe_layout_reason(raw: str) -> Option<str> {
     }
     let in_prefix: str = "input port has "
     let out_prefix: str = "output port has "
-    let is_in: bool = std.text.starts_with(rest.clone(), in_prefix.clone())
-    let is_out: bool = std.text.starts_with(rest.clone(), out_prefix.clone())
+    let is_in: bool = std.text.starts_with(rest, in_prefix)
+    let is_out: bool = std.text.starts_with(rest, out_prefix)
     if is_in || is_out {
         let head: u64 = if is_in { in_prefix.len() } else { out_prefix.len() }
         let suffix: str = " channels (only mono/stereo supported)"
-        if std.text.ends_with(rest.clone(), suffix.clone()) {
+        if std.text.ends_with(rest, suffix) {
             let body: str = rest[head..rest.len - suffix.len()].clone()
             if as_digits(body) { return .Some(raw.clone()) }
         }
@@ -1039,54 +1039,54 @@ pub fn project_reason(raw: str, kind: str) -> std.json.Value {
         }
         return reason_object("SCAN_FAILED", "plugin scan failed")
     }
-    if std.text.starts_with(text.clone(), "unsupported audio port layout") {
-        match safe_layout_reason(text.clone()) {
+    if std.text.starts_with(text, "unsupported audio port layout") {
+        match safe_layout_reason(text) {
             .Some(m) => return reason_object("UNSUPPORTED_LAYOUT", m),
             .None => return reason_object("UNSUPPORTED_LAYOUT", "unsupported audio port layout"),
         }
     }
-    if std.text.starts_with(text.clone(), "VST3 host not built:") || std.text.starts_with(text.clone(), "VST3 (C++) host not compiled:") {
+    if std.text.starts_with(text, "VST3 host not built:") || std.text.starts_with(text, "VST3 (C++) host not compiled:") {
         return reason_object("UNSUPPORTED_FORMAT", "VST3 discovery only: vst3-host is not built. Build it (buildPlugins) to process VST3 plugins.")
     }
-    if std.text.starts_with(text.clone(), "LV2 host not built:") {
+    if std.text.starts_with(text, "LV2 host not built:") {
         return reason_object("UNSUPPORTED_FORMAT", "LV2 discovery only. Use a supported CLAP or VST3 device.")
     }
     if text == "plugin binary is a broken symlink" {
-        return reason_object("BROKEN_SYMLINK", text.clone())
+        return reason_object("BROKEN_SYMLINK", text)
     }
     if text == "plugin binary escapes trusted plugin roots" || text == "plugin directory escapes trusted plugin roots" {
-        return reason_object("UNTRUSTED_PATH", text.clone())
+        return reason_object("UNTRUSTED_PATH", text)
     }
     if text == "path contains '..'" || text == "empty plugin binary path" || text == "invalid plugin binary path" {
-        return reason_object("INVALID_PATH", text.clone())
+        return reason_object("INVALID_PATH", text)
     }
     if text == "no trusted plugin roots configured" || text == "no valid trusted plugin roots" {
-        return reason_object("NO_TRUSTED_ROOTS", text.clone())
+        return reason_object("NO_TRUSTED_ROOTS", text)
     }
     if text == "plugin binary not found or inaccessible" {
-        return reason_object("NOT_ACCESSIBLE", text.clone())
+        return reason_object("NOT_ACCESSIBLE", text)
     }
     if text == "no plugin descriptors in binary" {
-        return reason_object("NO_PLUGIN_DESCRIPTORS", text.clone())
+        return reason_object("NO_PLUGIN_DESCRIPTORS", text)
     }
     if text == "scan timed out" {
         return reason_object("SCAN_TIMEOUT", "plugin scan timed out")
     }
     let crash_prefix: str = "scan crashed (signal "
-    if std.text.starts_with(text.clone(), crash_prefix.clone()) && std.text.ends_with(text.clone(), ")") {
+    if std.text.starts_with(text, crash_prefix) && std.text.ends_with(text, ")") {
         let inner: str = text[crash_prefix.len()..text.len() - 1u64].clone()
-        let safe: bool = inner.len() > 0u64 && inner.len() <= 16u64 && as_signal_text(inner.clone())
+        let safe: bool = inner.len() > 0u64 && inner.len() <= 16u64 && as_signal_text(inner)
         if safe {
             return reason_object("SCAN_CRASHED", "plugin scan crashed (signal ${inner})")
         }
     }
-    if std.text.starts_with(text.clone(), "scan crashed (exit ") {
+    if std.text.starts_with(text, "scan crashed (exit ") {
         return reason_object("SCAN_CRASHED", "plugin scan crashed (exit ${text["scan crashed (exit ".len()..text.len() - 1u64].clone()})")
     }
-    if text == "scan crashed" || std.text.starts_with(text.clone(), "scan crashed (") {
+    if text == "scan crashed" || std.text.starts_with(text, "scan crashed (") {
         return reason_object("SCAN_CRASHED", "plugin scan crashed")
     }
-    if text == "dlopen failed" || std.text.starts_with(text.clone(), "dlopen failed:") || std.text.starts_with(text.clone(), "LoadLibrary failed:") || text == "clap_entry.init failed" || text == "InitDll failed" || text == "ModuleEntry failed" || text == "missing GetPluginFactory symbol" || text == "bundleEntry failed" || text == "invalid CFBundleRef" || text == "missing bundleEntry symbol (required on macOS)" || text == "missing bundleExit symbol (required on macOS)" || text == "create_plugin failed" || text == "plugin init failed" {
+    if text == "dlopen failed" || std.text.starts_with(text, "dlopen failed:") || std.text.starts_with(text, "LoadLibrary failed:") || text == "clap_entry.init failed" || text == "InitDll failed" || text == "ModuleEntry failed" || text == "missing GetPluginFactory symbol" || text == "bundleEntry failed" || text == "invalid CFBundleRef" || text == "missing bundleEntry symbol (required on macOS)" || text == "missing bundleExit symbol (required on macOS)" || text == "create_plugin failed" || text == "plugin init failed" {
         return reason_object("LOAD_FAILED", "plugin failed to load")
     }
     if text == "plugin activate failed" || text == "start_processing failed" {
@@ -1124,7 +1124,7 @@ pub fn project_record(entry: std.json.Value, kind: str) -> std.json.Value {
                     }
                     o.push("reason", project_reason(raw, kind))
                 } else {
-                    o.push(k.clone(), v)
+                    o.push(k, v)
                 }
             }
         },
@@ -1207,7 +1207,7 @@ pub fn js_iso_utc(t: std.time.Timestamp) -> str {
     let base: str = if dot < n { formatted[0..dot].clone() } else if formatted.byte(n - 1u64) == 90u8 { formatted[0..n - 1u64].clone() } else { formatted.clone() }
     let frac: str = if dot < n { formatted[dot + 1u64..n].clone() } else { "" }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + 5u64)
-    out.push_str(base.clone())
+    out.push_str(base)
     out.push_byte(46u8)
     let digits: u64 = 0u64
     for i in 0..frac.len() {
@@ -1229,24 +1229,24 @@ priv fn blocklist_object(rejects: Vec<Reject>) -> std.json.Value {
     for i in 0..rejects.len() {
         let r: Reject = rejects[i]
         let o: std.json.ObjectBuilder = std.json.object()
-        o.push("path", sval(r.path.clone()))
-        o.push("format", sval(r.format.clone()))
-        if r.binary_digest.len() > 0u64 { o.push("binaryDigest", sval(r.binary_digest.clone())) }
-        o.push("reason", sval(r.reason.clone()))
+        o.push("path", sval(r.path))
+        o.push("format", sval(r.format))
+        if r.binary_digest.len() > 0u64 { o.push("binaryDigest", sval(r.binary_digest)) }
+        o.push("reason", sval(r.reason))
         items.push(o.finish())
     }
     .List { items }
 }
 
 priv fn save_inventory(home: str, text: str) -> Result<(), std.json.Value> needs { std.sys.Fs } {
-    let dir: str = std.path.join(home.clone(), "plugins")
+    let dir: str = std.path.join(home, "plugins")
     try {
-        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Fs.make_dir_all(dir)?
     } catch {
         std.sys.IoError { .. } => return .Err(arg_error(.InventoryWrite, "failed to create plugin inventory directory")),
     }
     let dst: std.sys.Stat = try {
-        std.sys.Fs.lstat(dir.clone())?
+        std.sys.Fs.lstat(dir)?
     } catch {
         std.sys.IoError { .. } => return .Err(arg_error(.InventoryWrite, "failed to create plugin inventory directory")),
     }
@@ -1267,8 +1267,8 @@ pub fn scan(home: str, roots: Vec<str>) -> Result<std.json.Value, std.json.Value
 }
 
 pub fn scan_roots(home: str, roots_spec: ScanRoots) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random } {
-    let clap_host: str = clap_host_path(home.clone())
-    if !usable_file(clap_host.clone()) {
+    let clap_host: str = clap_host_path(home)
+    if !usable_file(clap_host) {
         let e: ScanError = ScanError.with_suggestion(
             ScanError.make(.MissingNativeHost, "The standalone CLI requires prebuilt plugin hosts."),
             "Build the hosts from source with buildPlugins and install clap-host and optional vst3-host under SOUNDLOOP_HOME/plugins-build (use .exe on Windows).",
@@ -1276,8 +1276,8 @@ pub fn scan_roots(home: str, roots_spec: ScanRoots) -> Result<std.json.Value, st
         return .Err(error_value(e));
     }
     let roots: Vec<str> = roots_spec.trusted.clone()
-    let vst3_host: str = vst3_host_path(home.clone())
-    let have_vst3: bool = usable_file(vst3_host.clone())
+    let vst3_host: str = vst3_host_path(home)
+    let have_vst3: bool = usable_file(vst3_host)
     let plugins: Vec<std.json.Value> = Vec.new<std.json.Value>()
     let rejects: Vec<Reject> = Vec.new<Reject>()
     let vst3_trusted: Vec<str> = Vec.new<str>()
@@ -1295,12 +1295,12 @@ pub fn scan_roots(home: str, roots_spec: ScanRoots) -> Result<std.json.Value, st
             for j in 0..bundles.paths.len() {
                 let bundle: str = bundles.paths[j].clone()
                 let is_bundle: bool = try {
-                    std.sys.Fs.stat(bundle.clone())?.kind is std.sys.FileKind.Dir
+                    std.sys.Fs.stat(bundle)?.kind is std.sys.FileKind.Dir
                 } catch {
                     std.sys.IoError { .. } => false,
                 }
                 if !is_bundle { continue }
-                let module: str = clap_module(bundle.clone())
+                let module: str = clap_module(bundle)
                 match trusted_binary(module, probe_roots) {
                     .Ok(binary) => found.paths.push(binary),
                     .Err(reason) => rejects.push(Reject { path: bundle, reason, format: "clap" }),
@@ -1339,7 +1339,7 @@ pub fn scan_roots(home: str, roots_spec: ScanRoots) -> Result<std.json.Value, st
                 upsert(mut plugins, unsupported_vst3(bundle))
                 continue
             }
-            let module: str = vst3_module(bundle.clone())
+            let module: str = vst3_module(bundle)
             match trusted_binary(module, ib_roots) {
                 .Ok(binary) => {
                     for r in 0..vst3_roots.len() {
@@ -1374,21 +1374,21 @@ pub fn scan_roots(home: str, roots_spec: ScanRoots) -> Result<std.json.Value, st
             let bundle: str = found.paths[j].clone()
             if lv2_seen.contains(bundle.clone()) { continue }
             lv2_seen.push(bundle.clone())
-            let manifest: str = std.path.join(bundle.clone(), "manifest.ttl")
+            let manifest: str = std.path.join(bundle, "manifest.ttl")
             let mst: std.sys.Stat = try {
-                std.sys.Fs.lstat(manifest.clone())?
+                std.sys.Fs.lstat(manifest)?
             } catch {
                 std.sys.IoError { .. } => continue,
             }
             if !(mst.kind is std.sys.FileKind.File) || mst.len > MAX_MANIFEST_BYTES { continue }
             let text: str = try {
-                let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(manifest.clone(), MAX_MANIFEST_BYTES)?
+                let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(manifest, MAX_MANIFEST_BYTES)?
                 raw.to_str()?
             } catch {
                 std.sys.IoError { .. } => continue,
                 std.Malformed { .. } => continue,
             }
-            upsert(mut plugins, unsupported_lv2(bundle.clone(), lv2_uri(text.clone())))
+            upsert(mut plugins, unsupported_lv2(bundle, lv2_uri(text)))
         }
     }
     let sorted: Vec<std.json.Value> = sorted_plugins(plugins)
@@ -1402,23 +1402,23 @@ pub fn scan_roots(home: str, roots_spec: ScanRoots) -> Result<std.json.Value, st
         if !trusted_out.contains(vst3_trusted[i].clone()) { trusted_out.push(vst3_trusted[i].clone()) }
     }
     doc.push("trustedRoots", str_list(trusted_out))
-    doc.push("updatedAt", sval(now.clone()))
-    doc.push("plugins", value_list(sorted.clone()))
-    doc.push("blocklist", blocklist_object(block.clone()))
-    save_inventory(home.clone(), doc.finish().encode())?
+    doc.push("updatedAt", sval(now))
+    doc.push("plugins", value_list(sorted))
+    doc.push("blocklist", blocklist_object(block))
+    save_inventory(home, doc.finish().encode())?
     let pub_plugins: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(sorted.len())
     for i in 0..sorted.len() { pub_plugins.push(project_record(sorted[i].clone(), "plugin")) }
     let pub_block: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(block.len())
     for i in 0..block.len() {
         let r: Reject = block[i]
         let o: std.json.ObjectBuilder = std.json.object()
-        o.push("format", sval(r.format.clone()))
-        if r.binary_digest.len() > 0u64 { o.push("binaryDigest", sval(r.binary_digest.clone())) }
-        o.push("reason", project_reason(r.reason.clone(), "scan"))
+        o.push("format", sval(r.format))
+        if r.binary_digest.len() > 0u64 { o.push("binaryDigest", sval(r.binary_digest)) }
+        o.push("reason", project_reason(r.reason, "scan"))
         pub_block.push(o.finish())
     }
     let out: std.json.ObjectBuilder = std.json.object()
-    out.push("updatedAt", sval(now.clone()))
+    out.push("updatedAt", sval(now))
     out.push("total", uval(sorted.len()))
     out.push("plugins", value_list(pub_plugins))
     out.push("blocklist", value_list(pub_block))
@@ -1443,7 +1443,7 @@ priv fn split_env_dirs(raw: Option<str>) -> Vec<str> {
 priv fn push_home_default(mut out: Vec<str>, home_key: str, suffix: str) needs { std.sys.Env } {
     match std.sys.Env.var(home_key) {
         .Some(h) => if h.len() > 0u64 {
-            out.push(std.path.join(h, suffix.clone()))
+            out.push(std.path.join(h, suffix))
         },
         .None => (),
     }
@@ -1453,7 +1453,7 @@ priv fn default_clap_dirs() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = Vec.new<str>()
     if std.os.windows() {
         let common: str = std.sys.Env.var("COMMONPROGRAMFILES") ?? "C:\\Program Files\\Common Files"
-        out.push(std.path.join(common.clone(), "CLAP"))
+        out.push(std.path.join(common, "CLAP"))
         match std.sys.Env.var("LOCALAPPDATA") {
             .Some(l) => out.push(std.path.join(std.path.join(l, "Programs"), "Common\\CLAP")),
             .None => (),
@@ -1477,7 +1477,7 @@ priv fn default_vst3_dirs() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = Vec.new<str>()
     if std.os.windows() {
         let common: str = std.sys.Env.var("COMMONPROGRAMFILES") ?? "C:\\Program Files\\Common Files"
-        out.push(std.path.join(common.clone(), "VST3"))
+        out.push(std.path.join(common, "VST3"))
         match std.sys.Env.var("LOCALAPPDATA") {
             .Some(l) => out.push(std.path.join(std.path.join(l, "Programs"), "Common\\VST3")),
             .None => (),
@@ -1503,7 +1503,7 @@ priv fn default_lv2_dirs() -> Vec<str> needs { std.sys.Env } {
             .None => (),
         }
         let common: str = std.sys.Env.var("COMMONPROGRAMFILES") ?? "C:\\Program Files\\Common Files"
-        out.push(std.path.join(common.clone(), "LV2"))
+        out.push(std.path.join(common, "LV2"))
     } else if std.os.macos() {
         push_home_default(mut out, "HOME", "Library/Audio/Plug-Ins/LV2")
         out.push("/Library/Audio/Plug-Ins/LV2")
@@ -1521,14 +1521,14 @@ priv fn canonical_defaults(raw: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = Vec.new<str>()
     for i in 0..raw.len() {
         let d: str = raw[i].clone()
-        if d.len() == 0u64 || has_nul(d.clone()) || has_dotdot(d.clone()) { continue }
+        if d.len() == 0u64 || has_nul(d) || has_dotdot(d) { continue }
         let resolved: str = try {
             std.sys.Fs.resolve(d)?
         } catch {
             std.sys.IoError { .. } => continue,
         }
         let st: std.sys.Stat = try {
-            std.sys.Fs.stat(resolved.clone())?
+            std.sys.Fs.stat(resolved)?
         } catch {
             std.sys.IoError { .. } => continue,
         }
@@ -1590,10 +1590,10 @@ pub fn call(
     local: bool,
 ) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random } {
     let home_text: str = home.trim()
-    if home_text.len() == 0u64 || has_nul(home_text.clone()) {
+    if home_text.len() == 0u64 || has_nul(home_text) {
         return .Err(arg_error(.BadArguments, "home directory is required"));
     }
     let req: Roots = parse_args(local, args)?
     let roots: ScanRoots = compute_roots(std.sys.Env.var("SOUNDLOOP_PLUGIN_PATH"), req)?
-    scan_roots(home_text.clone(), roots)
+    scan_roots(home_text, roots)
 }

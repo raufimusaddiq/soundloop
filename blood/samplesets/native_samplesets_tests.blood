@@ -12,7 +12,7 @@ priv fn ok_val(r: Result<std.json.Value, str>) -> std.json.Value needs { std.tes
     match r {
         .Ok(v) => v.clone(),
         .Err(e) => {
-            std.test.fail_msg(e.clone())
+            std.test.fail_msg(e)
             .Null
         },
     }
@@ -29,7 +29,7 @@ priv fn ok_bytes(r: Result<Vec<u8>, str>) -> Vec<u8> needs { std.test.Asserts } 
     match r {
         .Ok(v) => v.clone(),
         .Err(e) => {
-            std.test.fail_msg(e.clone())
+            std.test.fail_msg(e)
             Vec.new<u8>()
         },
     }
@@ -262,27 +262,27 @@ test "native-installed-read-and-remove-link-real-temp" {
             _ => assert false,
         }
         let lock: std.json.Value = make_lock("pack", "1.0.0", "sha256-${hex}")
-        let got: Vec<u8> = ok_bytes(samplesets.read(home, lock.clone()))
+        let got: Vec<u8> = ok_bytes(samplesets.read(home, lock))
         assert bytes_text(got) == payload
         assert err_bytes(samplesets.read(home, make_lock("pack", "1.0.0", "sha256-${sha_text("other")}"))).contains("pinned digest")
         assert err_bytes(samplesets.read(home, make_lock("missing", "1.0.0", "sha256-${hex}"))).contains("not installed")
         assert err_bytes(samplesets.read(home, val("{\"id\":\"pack\"}"))).contains("BAD_LOCK")
         let other_ptr: str = std.path.join(std.path.join(cache, "other"), "1.0.0")
         make_dirs(std.path.join(cache, "other"))
-        std.sys.Fs.symlink("../.objects/${hex}", other_ptr.clone())?
-        assert err_unit(samplesets.remove_link(other_ptr.clone())) == ""
-        assert !(try { std.sys.Fs.exists(other_ptr.clone())? } catch { std.sys.IoError { .. } => false })
+        std.sys.Fs.symlink("../.objects/${hex}", other_ptr)?
+        assert err_unit(samplesets.remove_link(other_ptr)) == ""
+        assert !(try { std.sys.Fs.exists(other_ptr)? } catch { std.sys.IoError { .. } => false })
         assert read_ok_text(std.path.join(obj_dir, "artifact")) == payload
         assert err_unit(samplesets.remove_link(std.path.join(home, "missing"))) == ""
         let real_dir: str = std.path.join(std.path.join(cache, "legacy"), "9.9.9")
-        assert err_unit(samplesets.remove_link(real_dir.clone())).contains("NOT_A_POINTER")
+        assert err_unit(samplesets.remove_link(real_dir)).contains("NOT_A_POINTER")
         assert read_ok_text(std.path.join(real_dir, "artifact")) == "legacy"
         let plain_file: str = std.path.join(home, "plain")
-        text_file(plain_file.clone(), "x")
-        assert err_unit(samplesets.remove_link(plain_file.clone())).contains("NOT_A_POINTER")
+        text_file(plain_file, "x")
+        assert err_unit(samplesets.remove_link(plain_file)).contains("NOT_A_POINTER")
         assert read_ok_text(plain_file) == "x"
         text_file(std.path.join(obj_dir, "artifact"), "tampered")
-        assert err_bytes(samplesets.read(home, lock.clone())).contains("pinned digest")
+        assert err_bytes(samplesets.read(home, lock)).contains("pinned digest")
         let missing_home: str = std.path.join(home, "absent-home")
         let empty: std.json.Value = ok_val(samplesets.installed(missing_home))
         assert list_ids(empty) == ""
@@ -297,42 +297,42 @@ test "native-registry-validates-license-platform-url-and-kind" {
         let home: str = std.r#test.TempDir.path(td)
         let hex: str = sha_text("payload")
         let integrity: str = "sha256-${hex}"
-        let entry_code_ccby: std.json.Value = make_entry("1.0.0", integrity.clone(), "CC-BY-4.0", .None, .Some("x"), "any", "https://example.invalid/p", .None)
+        let entry_code_ccby: std.json.Value = make_entry("1.0.0", integrity, "CC-BY-4.0", .None, .Some("x"), "any", "https://example.invalid/p", .None)
         assert err_val(samplesets.install(home, registry_one("code-ccby", entry_code_ccby), "code-ccby", .None)).contains("non-permissive license")
-        let entry_code_cc0: std.json.Value = make_entry("1.0.0", integrity.clone(), "CC0-1.0", .Some("code"), .None, "any", "https://example.invalid/p", .None)
+        let entry_code_cc0: std.json.Value = make_entry("1.0.0", integrity, "CC0-1.0", .Some("code"), .None, "any", "https://example.invalid/p", .None)
         assert err_val(samplesets.install(home, registry_one("code-cc0", entry_code_cc0), "code-cc0", .None)).contains("non-permissive license")
-        let entry_by_noattr: std.json.Value = make_entry("1.0.0", integrity.clone(), "CC-BY-4.0", .Some("instrument-pack"), .None, "any", "https://example.invalid/p", .None)
+        let entry_by_noattr: std.json.Value = make_entry("1.0.0", integrity, "CC-BY-4.0", .Some("instrument-pack"), .None, "any", "https://example.invalid/p", .None)
         assert err_val(samplesets.install(home, registry_one("by-noattr", entry_by_noattr), "by-noattr", .None)).contains("requires attribution")
-        let entry_by_blank: std.json.Value = make_entry("1.0.0", integrity.clone(), "CC-BY-4.0", .Some("ir-pack"), .Some("  "), "any", "https://example.invalid/p", .None)
+        let entry_by_blank: std.json.Value = make_entry("1.0.0", integrity, "CC-BY-4.0", .Some("ir-pack"), .Some("  "), "any", "https://example.invalid/p", .None)
         assert err_val(samplesets.install(home, registry_one("by-blank", entry_by_blank), "by-blank", .None)).contains("requires attribution")
         let long_attr: str = ""
         for _ in 0..1001 { long_attr.push_byte('a') }
-        let entry_by_long: std.json.Value = make_entry("1.0.0", integrity.clone(), "CC-BY-4.0", .Some("sample-pack"), .Some(long_attr), "any", "https://example.invalid/p", .None)
+        let entry_by_long: std.json.Value = make_entry("1.0.0", integrity, "CC-BY-4.0", .Some("sample-pack"), .Some(long_attr), "any", "https://example.invalid/p", .None)
         assert err_val(samplesets.install(home, registry_one("by-long", entry_by_long), "by-long", .None)).contains("requires attribution")
-        let entry_gpl: std.json.Value = make_entry("1.0.0", integrity.clone(), "GPL-3.0", .Some("instrument-pack"), .None, "any", "https://example.invalid/p", .None)
+        let entry_gpl: std.json.Value = make_entry("1.0.0", integrity, "GPL-3.0", .Some("instrument-pack"), .None, "any", "https://example.invalid/p", .None)
         assert err_val(samplesets.install(home, registry_one("gpl", entry_gpl), "gpl", .None)).contains("unsupported asset license")
-        let entry_nc: std.json.Value = make_entry("1.0.0", integrity.clone(), "CC-BY-NC-4.0", .Some("instrument-pack"), .Some("n"), "any", "https://example.invalid/p", .None)
+        let entry_nc: std.json.Value = make_entry("1.0.0", integrity, "CC-BY-NC-4.0", .Some("instrument-pack"), .Some("n"), "any", "https://example.invalid/p", .None)
         assert err_val(samplesets.install(home, registry_one("nc", entry_nc), "nc", .None)).contains("unsupported asset license")
-        let entry_badkind: std.json.Value = make_entry("1.0.0", integrity.clone(), "MIT", .Some("plugin"), .None, "any", "https://example.invalid/p", .None)
+        let entry_badkind: std.json.Value = make_entry("1.0.0", integrity, "MIT", .Some("plugin"), .None, "any", "https://example.invalid/p", .None)
         assert err_val(samplesets.install(home, registry_one("badkind", entry_badkind), "badkind", .None)).contains("unknown package kind")
-        let entry_plan9: std.json.Value = make_entry("1.0.0", integrity.clone(), "MIT", .None, .None, "plan9", "https://example.invalid/p", .None)
+        let entry_plan9: std.json.Value = make_entry("1.0.0", integrity, "MIT", .None, .None, "plan9", "https://example.invalid/p", .None)
         assert err_val(samplesets.install(home, registry_one("plan9", entry_plan9), "plan9", .None)).contains("build")
-        let entry_http: std.json.Value = make_entry("1.0.0", integrity.clone(), "MIT", .None, .None, "any", "http://example.invalid/p", .None)
+        let entry_http: std.json.Value = make_entry("1.0.0", integrity, "MIT", .None, .None, "any", "http://example.invalid/p", .None)
         assert err_val(samplesets.install(home, registry_one("http", entry_http), "http", .None)).contains("non-https")
-        let entry_badurl: std.json.Value = make_entry("1.0.0", integrity.clone(), "MIT", .None, .None, "any", "not a url", .None)
+        let entry_badurl: std.json.Value = make_entry("1.0.0", integrity, "MIT", .None, .None, "any", "not a url", .None)
         assert err_val(samplesets.install(home, registry_one("badurl", entry_badurl), "badurl", .None)).contains("invalid URL")
-        let entry_ok: std.json.Value = make_entry("1.0.0", integrity.clone(), "MIT", .None, .None, "any", "https://example.invalid/p", .None)
+        let entry_ok: std.json.Value = make_entry("1.0.0", integrity, "MIT", .None, .None, "any", "https://example.invalid/p", .None)
         let reg_ok: std.json.Value = registry_one("pack", entry_ok)
-        let unsafe_err: str = err_val(samplesets.install(home, reg_ok.clone(), "../evil", .None))
+        let unsafe_err: str = err_val(samplesets.install(home, reg_ok, "../evil", .None))
         assert unsafe_err.contains("unsafe package ID")
         assert !unsafe_err.contains(home)
-        assert err_val(samplesets.install(home, reg_ok.clone(), "pack", .Some("9.9.9"))).contains("unknown version")
-        let offline_err: str = err_val(samplesets.install(home, reg_ok.clone(), "pack", .None))
+        assert err_val(samplesets.install(home, reg_ok, "pack", .Some("9.9.9"))).contains("unknown version")
+        let offline_err: str = err_val(samplesets.install(home, reg_ok, "pack", .None))
         assert offline_err.contains("OFFLINE")
         assert !offline_err.contains(home)
         let entry_badint: std.json.Value = make_entry("1.0.0", "sha256-zz", "MIT", .None, .None, "any", "https://example.invalid/p", .None)
         assert err_val(samplesets.install(home, registry_one("badint", entry_badint), "badint", .None)).contains("bad integrity")
-        let entry_valid_by: std.json.Value = make_entry("1.0.0", integrity.clone(), "CC-BY-4.0", .Some("instrument-pack"), .Some("Tone by A, CC BY 4.0"), "any", "https://example.invalid/p", .None)
+        let entry_valid_by: std.json.Value = make_entry("1.0.0", integrity, "CC-BY-4.0", .Some("instrument-pack"), .Some("Tone by A, CC BY 4.0"), "any", "https://example.invalid/p", .None)
         assert err_val(samplesets.install(home, registry_one("by-ok", entry_valid_by), "by-ok", .None)).contains("OFFLINE")
     }
 }
@@ -345,7 +345,7 @@ test "native-install-with-cache-integrity-size-and-redirect-checks" {
         let payload: str = "pack-bytes"
         let hex: str = sha_text(payload)
         let integrity: str = "sha256-${hex}"
-        let entry: std.json.Value = make_entry("1.0.0", integrity.clone(), "MIT", .None, .None, "any", "https://example.invalid/pack", .None)
+        let entry: std.json.Value = make_entry("1.0.0", integrity, "MIT", .None, .None, "any", "https://example.invalid/pack", .None)
         let registry: std.json.Value = registry_one("pack", entry)
         let installed: std.json.Value = ok_val(samplesets.install_with(home, registry.clone(), "pack", .None, |url: str| -> Result<samplesets.FetchReply, str> {
             assert url == "https://example.invalid/pack"
@@ -370,7 +370,7 @@ test "native-install-with-cache-integrity-size-and-redirect-checks" {
             .Err("fetch must not run for a cache hit")
         }))
         assert bool_of(hit, "fromCache")
-        let offline_hit: std.json.Value = ok_val(samplesets.install(home, registry.clone(), "pack", .None))
+        let offline_hit: std.json.Value = ok_val(samplesets.install(home, registry, "pack", .None))
         assert bool_of(offline_hit, "fromCache")
         let listing: std.json.Value = ok_val(samplesets.installed(home))
         assert list_ids(listing) == "pack"
@@ -383,7 +383,7 @@ test "native-install-with-cache-integrity-size-and-redirect-checks" {
         })).contains("digest mismatch")
         let redir_payload: str = "redir-payload"
         let redir_hash: str = "sha256-${sha_text(redir_payload)}"
-        let redirect_entry: std.json.Value = make_entry("1.0.0", redir_hash.clone(), "MIT", .None, .None, "any", "https://example.invalid/redir", .None)
+        let redirect_entry: std.json.Value = make_entry("1.0.0", redir_hash, "MIT", .None, .None, "any", "https://example.invalid/redir", .None)
         let redirect_reg: std.json.Value = registry_one("redir", redirect_entry)
         assert err_val(samplesets.install_with(home, redirect_reg.clone(), "redir", .None, |_url: str| -> Result<samplesets.FetchReply, str> {
             let b: Vec<u8> = vbytes(redir_payload)
@@ -399,7 +399,7 @@ test "native-install-with-cache-integrity-size-and-redirect-checks" {
         })).contains("404")
         let large_payload: str = "large-payload"
         let large_hash: str = "sha256-${sha_text(large_payload)}"
-        let large_entry: std.json.Value = make_entry("1.0.0", large_hash.clone(), "MIT", .None, .None, "any", "https://example.invalid/large", .None)
+        let large_entry: std.json.Value = make_entry("1.0.0", large_hash, "MIT", .None, .None, "any", "https://example.invalid/large", .None)
         let large_reg: std.json.Value = registry_one("large", large_entry)
         assert err_val(samplesets.install_with(home, large_reg, "large", .None, |_url: str| -> Result<samplesets.FetchReply, str> {
             let b: Vec<u8> = vbytes(large_payload)
@@ -424,7 +424,7 @@ test "native-activation-repoints-preserves-objects-and-refuses-real-directories"
         let e2: std.json.Value = make_entry("1.0.0", "sha256-${h2}", "MIT", .None, .None, "any", "https://example.invalid/two", .None)
         let reg1: std.json.Value = registry_one("pack", e1)
         let reg2: std.json.Value = registry_one("pack", e2)
-        let sibling_reg: std.json.Value = registry_one("sibling", e1.clone())
+        let sibling_reg: std.json.Value = registry_one("sibling", e1)
         let first: std.json.Value = ok_val(samplesets.install_with(home, reg1.clone(), "pack", .None, |_url: str| -> Result<samplesets.FetchReply, str> {
             let b: Vec<u8> = vbytes(p1)
             .Ok(samplesets.FetchReply { status: 200u64, location: .None, content_length: .None, bytes: b })
@@ -458,7 +458,7 @@ test "native-activation-repoints-preserves-objects-and-refuses-real-directories"
         assert list_ids(listing) == "pack,sibling"
 
         let legacy_dir: str = std.path.join(std.path.join(cache, "legacy"), "1.0.0")
-        make_dirs(legacy_dir.clone())
+        make_dirs(legacy_dir)
         text_file(std.path.join(legacy_dir, "artifact"), "legacy bytes")
         text_file(std.path.join(legacy_dir, "inner"), "inner")
         let legacy_entry: std.json.Value = make_entry("1.0.0", "sha256-${h1}", "MIT", .None, .None, "any", "https://example.invalid/legacy", .None)
@@ -517,32 +517,32 @@ test "native-ensure-verifies-locks-activates-cached-objects-and-reports-missing-
         let hex: str = sha_text(payload)
         let hash: str = "sha256-${hex}"
         let obj_dir: str = std.path.join(std.path.join(cache, ".objects"), hex)
-        make_dirs(obj_dir.clone())
+        make_dirs(obj_dir)
         text_file(std.path.join(obj_dir, "artifact"), payload)
-        let entry: std.json.Value = make_entry("1.0.0", hash.clone(), "MIT", .None, .None, "any", "https://example.invalid/pre", .None)
+        let entry: std.json.Value = make_entry("1.0.0", hash, "MIT", .None, .None, "any", "https://example.invalid/pre", .None)
         let registry: std.json.Value = registry_one("pack", entry)
-        let lock: std.json.Value = make_lock("pack", "1.0.0", hash.clone())
+        let lock: std.json.Value = make_lock("pack", "1.0.0", hash)
         let locks: std.json.Value = one_list(lock.clone())
-        let res: std.json.Value = ok_val(samplesets.ensure(home, registry.clone(), locks.clone()))
+        let res: std.json.Value = ok_val(samplesets.ensure(home, registry, locks))
         assert bool_of(res, "ok")
         assert field(res, "missing").len() == 0u64
         let ptr: str = std.path.join(std.path.join(cache, "pack"), "1.0.0")
-        assert std.sys.Fs.read_link(ptr.clone())? == "../.objects/${hex}"
-        let got: Vec<u8> = ok_bytes(samplesets.read(home, lock.clone()))
+        assert std.sys.Fs.read_link(ptr)? == "../.objects/${hex}"
+        let got: Vec<u8> = ok_bytes(samplesets.read(home, lock))
         assert bytes_text(got) == payload
-        std.sys.Fs.remove(ptr.clone())?
-        let again: std.json.Value = ok_val(samplesets.ensure(home, registry.clone(), locks.clone()))
+        std.sys.Fs.remove(ptr)?
+        let again: std.json.Value = ok_val(samplesets.ensure(home, registry, locks))
         assert bool_of(again, "ok")
-        assert std.sys.Fs.read_link(ptr.clone())? == "../.objects/${hex}"
+        assert std.sys.Fs.read_link(ptr)? == "../.objects/${hex}"
 
         text_file(std.path.join(obj_dir, "artifact"), "tampered")
-        let tampered: std.json.Value = ok_val(samplesets.ensure(home, registry.clone(), locks.clone()))
+        let tampered: std.json.Value = ok_val(samplesets.ensure(home, registry, locks))
         assert !bool_of(tampered, "ok")
         assert field(tampered, "missing").len() == 1u64
         assert missing_ids(tampered) == "pack"
 
         let absent_hash: str = "sha256-${sha_text("absent")}"
-        let absent_entry: std.json.Value = make_entry("1.0.0", absent_hash.clone(), "MIT", .None, .None, "any", "https://example.invalid/absent", .None)
+        let absent_entry: std.json.Value = make_entry("1.0.0", absent_hash, "MIT", .None, .None, "any", "https://example.invalid/absent", .None)
         let absent_reg: std.json.Value = registry_one("absent", absent_entry)
         let absent_lock: std.json.Value = make_lock("absent", "1.0.0", absent_hash)
         let absent_res: std.json.Value = ok_val(samplesets.ensure(home, absent_reg, one_list(absent_lock.clone())))
@@ -551,7 +551,7 @@ test "native-ensure-verifies-locks-activates-cached-objects-and-reports-missing-
         assert missing_ids(absent_res) == "absent"
         assert !(try { std.sys.Fs.exists(std.path.join(std.path.join(cache, "absent"), "1.0.0"))? } catch { std.sys.IoError { .. } => false })
 
-        let mismatch_reg: std.json.Value = registry_one("pack", entry.clone())
+        let mismatch_reg: std.json.Value = registry_one("pack", entry)
         let mismatch_lock: std.json.Value = make_lock("pack", "1.0.0", "sha256-${sha_text("different")}")
         let mismatch: std.json.Value = ok_val(samplesets.ensure(home, mismatch_reg, one_list(mismatch_lock)))
         assert !bool_of(mismatch, "ok")
@@ -569,14 +569,14 @@ test "native-ensure-verifies-locks-activates-cached-objects-and-reports-missing-
         assert !bool_of(bad_res, "ok")
         assert field(bad_res, "missing").len() == 1u64
 
-        let unsafe_lock: std.json.Value = make_lock("../evil", "1.0.0", hash.clone())
-        let unsafe_res: std.json.Value = ok_val(samplesets.ensure(home, registry.clone(), one_list(unsafe_lock)))
+        let unsafe_lock: std.json.Value = make_lock("../evil", "1.0.0", hash)
+        let unsafe_res: std.json.Value = ok_val(samplesets.ensure(home, registry, one_list(unsafe_lock)))
         assert !bool_of(unsafe_res, "ok")
         assert field(unsafe_res, "missing").len() == 1u64
 
-        assert err_val(samplesets.ensure(home, registry.clone(), .Null)).contains("INVALID_LOCKS")
-        assert err_val(samplesets.ensure(home, .List { items: std.buf.new<std.json.Value>() }, locks.clone())).contains("INVALID_REGISTRY")
-        assert err_val(samplesets.ensure(home, registry.clone(), one_list(val("42")))).contains("INVALID_LOCKS")
+        assert err_val(samplesets.ensure(home, registry, .Null)).contains("INVALID_LOCKS")
+        assert err_val(samplesets.ensure(home, .List { items: std.buf.new<std.json.Value>() }, locks)).contains("INVALID_REGISTRY")
+        assert err_val(samplesets.ensure(home, registry, one_list(val("42")))).contains("INVALID_LOCKS")
     }
 }
 
@@ -584,12 +584,12 @@ test "native-attributions-list-ccby-notices-in-lock-order" {
     let hash: str = "sha256-${sha_text("x")}"
     let registry: std.json.Value = attributions_fixture()
     let locks_buf: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    locks_buf.push(make_lock("by-pack", "1.0.0", hash.clone()))
-    locks_buf.push(make_lock("code", "1.0.0", hash.clone()))
-    locks_buf.push(make_lock("by3", "1.0.0", hash.clone()))
-    locks_buf.push(make_lock("missing", "1.0.0", hash.clone()))
+    locks_buf.push(make_lock("by-pack", "1.0.0", hash))
+    locks_buf.push(make_lock("code", "1.0.0", hash))
+    locks_buf.push(make_lock("by3", "1.0.0", hash))
+    locks_buf.push(make_lock("missing", "1.0.0", hash))
     let locks: std.json.Value = .List { items: locks_buf }
-    let res: std.json.Value = ok_val(samplesets.attributions(registry.clone(), locks))
+    let res: std.json.Value = ok_val(samplesets.attributions(registry, locks))
     match res {
         .List { items } => {
             assert items.len() == 2u64
@@ -607,15 +607,15 @@ test "native-attributions-list-ccby-notices-in-lock-order" {
         },
         _ => assert false,
     }
-    assert err_val(samplesets.attributions(.List { items: std.buf.new<std.json.Value>() }, locks.clone())).contains("INVALID_REGISTRY")
+    assert err_val(samplesets.attributions(.List { items: std.buf.new<std.json.Value>() }, locks)).contains("INVALID_REGISTRY")
     assert err_val(samplesets.attributions(registry, .Null)).contains("INVALID_LOCKS")
 }
 
 priv fn attributions_fixture() -> std.json.Value {
     let hash: str = "sha256-${sha_text("x")}"
-    let by_entry: std.json.Value = make_entry("1.0.0", hash.clone(), "CC-BY-4.0", .Some("instrument-pack"), .Some("Tone Kit by A. Player, CC BY 4.0, https://example.test"), "any", "https://example.invalid/by", .None)
-    let code_entry: std.json.Value = make_entry("1.0.0", hash.clone(), "MIT", .None, .None, "any", "https://example.invalid/code", .None)
-    let by3_entry: std.json.Value = make_entry("1.0.0", hash.clone(), "CC-BY-3.0", .Some("sample-pack"), .Some("Hits by B, CC BY 3.0"), "any", "https://example.invalid/by3", .None)
+    let by_entry: std.json.Value = make_entry("1.0.0", hash, "CC-BY-4.0", .Some("instrument-pack"), .Some("Tone Kit by A. Player, CC BY 4.0, https://example.test"), "any", "https://example.invalid/by", .None)
+    let code_entry: std.json.Value = make_entry("1.0.0", hash, "MIT", .None, .None, "any", "https://example.invalid/code", .None)
+    let by3_entry: std.json.Value = make_entry("1.0.0", hash, "CC-BY-3.0", .Some("sample-pack"), .Some("Hits by B, CC BY 3.0"), "any", "https://example.invalid/by3", .None)
     let keys: buf<str> = std.buf.new<str>()
     let vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
     keys.push("by-pack")

@@ -418,7 +418,7 @@ test "native-commit-asset-publishes-cas-and-verifies-next" {
         let asset_path: str = std.path.join(std.path.join(session_path(root, "assets"), "assets"), hash)
         let stored: Vec<u8> = std.sys.Fs.read(asset_path)?
         assert bytes_eq(stored.view_of(), data)
-        let replay: str = okstr(store.commit_asset(root, "assets", rev, "add-asset", payload, next.clone(), data))
+        let replay: str = okstr(store.commit_asset(root, "assets", rev, "add-asset", payload, next, data))
         assert replay == rev1
         let bad_data: [u8] = [9u8, 8u8, 7u8]
         let bad_hash: str = identity.digest(bad_data)
@@ -620,7 +620,7 @@ test "native-verify-store-create-read-roundtrip" {
             let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
             let bpm: u64 = 30u64 + std.Draw.draw<u64>(mut t) % 271u64
             let score_v: std.json.Value = score_bpm(bpm)
-            let rev: str = match store.create(root, "s", score_v.clone()) {
+            let rev: str = match store.create(root, "s", score_v) {
                 .Ok(v) => v.clone(),
                 .Err(_) => return false,
             }
@@ -646,7 +646,7 @@ test "native-verify-store-commit-order-and-undo" {
             let root: str = "/root"
             let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
             let original: std.json.Value = score_bpm(120u64)
-            let head: str = match store.create(root, "s", original.clone()) {
+            let head: str = match store.create(root, "s", original) {
                 .Ok(v) => v.clone(),
                 .Err(_) => return false,
             }
@@ -662,7 +662,7 @@ test "native-verify-store-commit-order-and-undo" {
                 let next: std.json.Value = score_bpm(bpm)
                 let payload: std.json.Value = jv("{\"base\":\"${prev}\",\"step\":${i}}")
                 let req: str = "edit-${i}"
-                let rev: str = match store.commit(root, "s", prev, req, payload, next.clone()) {
+                let rev: str = match store.commit(root, "s", prev, req, payload, next) {
                     .Ok(v) => v.clone(),
                     .Err(e) => { std.test.fail_msg("commit failed: ${e}"); "" },
                 }

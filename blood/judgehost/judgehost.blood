@@ -209,7 +209,7 @@ priv fn critique_options(home: str, dir: str, score: std.json.Value, args: std.j
     let o = std.json.object()
     if has(args, "sectionBars") { o.push("sectionBars", jget(args, "sectionBars")) }
     if has(args, "sectionIntents") { o.push("sectionIntents", jget(args, "sectionIntents")) }
-    let pd: std.json.Value = plugin_defaults(home, dir, score.clone())
+    let pd: std.json.Value = plugin_defaults(home, dir, score)
     if !pd.is_null() { o.push("pluginDefaults", pd) }
     o.finish()
 }
@@ -241,7 +241,7 @@ priv fn layer_assets(dir: str, score: std.json.Value) -> Result<std.json.Value, 
 }
 
 priv fn run_preflight(home: str, revision: str, dir: str, score: std.json.Value, args: std.json.Value, mut kept: rules.Kept) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, plugrun.Plugins } {
-    let checks: std.json.Value = run_critique(home, dir, revision, score.clone(), args, mut kept)?
+    let checks: std.json.Value = run_critique(home, dir, revision, score, args, mut kept)?
     let has_from: bool = has(args, "fromBar")
     let has_until: bool = has(args, "untilBar")
     let has_against: bool = has(args, "againstBar")
@@ -602,7 +602,7 @@ priv fn build_dynamics(telemetry: std.json.Value, graph: std.json.Value) -> Resu
             o.push("fromMs", fval(c.from_ms))
             o.push("untilMs", fval(c.until_ms))
             o.push("maxDb", fval(c.max_db))
-            o.push("device", sval(c.device.clone()))
+            o.push("device", sval(c.device))
             o.push("atMs", fval(c.at_ms))
             o.push("triggerMs", fval(c.trigger_ms))
             citems.push(o.finish())
@@ -801,8 +801,8 @@ priv fn mix_warnings(home: str, score: std.json.Value) -> Vec<str> needs { std.s
             if did.len() > 0u64 && !live.contains(did.clone()) { let _ = frozen.insert(did.clone()) }
         }
     }
-    let inv_path: str = std.path.join(std.path.join(home.clone(), "plugins"), "inventory.json")
-    let inv_text: str = try { std.sys.Fs.read_text(inv_path.clone())? } catch {
+    let inv_path: str = std.path.join(std.path.join(home, "plugins"), "inventory.json")
+    let inv_text: str = try { std.sys.Fs.read_text(inv_path)? } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => "{}",
     }
     let inv_plugins: std.json.Value = if inv_text.len() > 0u64 {
@@ -1362,8 +1362,8 @@ priv fn push_unique_bar(mut bars: Vec<i64>, bar: i64) {
 
 priv fn mix_arguments(session: str, revision: str, from: u64, until: u64) -> std.json.Value {
     let call = std.json.object()
-    call.push("session", sval(session.clone()))
-    call.push("revision", sval(revision.clone()))
+    call.push("session", sval(session))
+    call.push("revision", sval(revision))
     call.push("fromFrame", uval(from))
     call.push("untilFrame", uval(until))
     call.finish()
@@ -1377,7 +1377,7 @@ priv fn mix_call(session: str, revision: str, from: u64, until: u64) -> std.json
 }
 
 priv fn name_hiss(row: std.json.Value, key: str, value: str) -> std.json.Value {
-    with_key(row.clone(), key, sval(value.clone()))
+    with_key(row, key, sval(value))
 }
 
 priv fn lift_observations(res: std.json.Value, session: str, revision: str, tm: timing.Timing, rate: u64, bar: u64, total: u64) -> Vec<std.json.Value> {
@@ -1388,7 +1388,7 @@ priv fn lift_observations(res: std.json.Value, session: str, revision: str, tm: 
         let rule = jtext(row, "rule")
         if jtext(row, "status") != "warn" || (rule != "impact.noBarLift" && rule != "impact.noAttackLift" && rule != "impact.noBassAttackLift") { continue }
         let seen = std.json.object()
-        seen.push("rule", sval(rule.clone()))
+        seen.push("rule", sval(rule))
         seen.push("measuredDb", jget(row, "value"))
         seen.push("warnsAtOrBelowDb", jget(row, "threshold"))
         let calls: Vec<std.json.Value> = []
@@ -1616,7 +1616,7 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     }
     let tm: timing.Timing = timing.parse(score)?
     let sections_value: std.json.Value = review_sections(home, revision, args, audio)?
-    let checks_base: std.json.Value = run_critique(home, dir, revision, score.clone(), args, mut kept)?
+    let checks_base: std.json.Value = run_critique(home, dir, revision, score, args, mut kept)?
     let role_opts = std.json.object()
     let no_lift: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let lift: buf<std.json.Value> = std.buf.new<std.json.Value>()
@@ -1755,7 +1755,7 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
         noted.push(sval("hiss: $windows time window(s) of steady noise above the mix.hiss threshold, so a warning each; see hiss for where. It is a measurement: leave noise that is intended."))
         warnings_value = push_value_list(noted)
     }
-    let faulty = fault_findings(hiss.view_of(), windows, voices.clone())
+    let faulty = fault_findings(hiss.view_of(), windows, voices)
     if !faulty.is_empty() {
         let merged: Vec<std.json.Value> = Vec.new()
         for i in 0..findings_v.len() { merged.push((findings_v.at(i) ?? .Null).clone()) }

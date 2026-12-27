@@ -59,7 +59,7 @@ priv fn has_id(xs: Vec<str>, id: str) -> bool {
 priv fn tap_active(home: str, dir: str, score: std.json.Value, args: std.json.Value) -> Vec<str> needs { std.sys.Fs } {
     let tap = value(args, "tap").as_str() ?? "master"
     if tap == "master" { return Vec.new<str>() }
-    let base = match renderer.tap_closure(score.clone(), 48000u64, tap.clone()) {
+    let base = match renderer.tap_closure(score, 48000u64, tap) {
         .Ok(v) => v,
         .Err(_) => return Vec.new<str>(),
     }
@@ -70,7 +70,7 @@ priv fn tap_active(home: str, dir: str, score: std.json.Value, args: std.json.Va
     }
     if all_in { return base }
     let groups = renderinputs.choke_groups(home, dir, score)
-    match renderer.tap_nodes(score.clone(), 48000u64, tap.clone(), groups) {
+    match renderer.tap_nodes(score, 48000u64, tap, groups) {
         .Ok(v) => v,
         .Err(_) => Vec.new<str>(),
     }
@@ -96,21 +96,21 @@ pub fn call(mut host: publication.Host, home: str, name: str, args: std.json.Val
         let inputs = renderinputs.metadata(home, dir, score, 48000)?
         let plan = planner.plan_memo(score, options, inputs, mut host.dsl)?
         progress.record(dir, revision, .None, "plan", .Bool { value: true })?
-        let plan_warnings: Vec<str> = planner.mix_warnings(home.clone(), score.clone())
+        let plan_warnings: Vec<str> = planner.mix_warnings(home, score)
         return .Ok(with_warnings(plan_warnings, merge("revision", .Str { value: revision }, plan)))
     }
     if name == "phase" {
         let inputs = renderinputs.collect(home, dir, score, 48000)?
         let bar = value(args, "bar").as_u64() ?? 0
-        let result = offline.phase(score, revision, inputs, text(args, "a"), text(args, "b"), bar, home.clone())?
+        let result = offline.phase(score, revision, inputs, text(args, "a"), text(args, "b"), bar, home)?
         progress.record(dir, revision, .None, "phase", .Bool { value: true })?
         return .Ok(result)
     }
     let active = tap_active(home, dir, score, args)
     let (material, inputs) = inputs_of(mut host, home, dir, score, args, active)?
     let plan = planner.bounce_plan_memo(score, options, inputs, mut host.dsl)?
-    let bounce_warnings: Vec<str> = planner.mix_warnings(home.clone(), score.clone())
-    if value(args, "verifyCache").as_bool() == .Some(true) { planner.assert_deterministic(home.clone(), score.clone())? }
+    let bounce_warnings: Vec<str> = planner.mix_warnings(home, score)
+    if value(args, "verifyCache").as_bool() == .Some(true) { planner.assert_deterministic(home, score)? }
     let result = offline.bounce(mut host, dir, revision, score, plan, args, inputs)?
     remember(mut host, move material, move inputs)
     .Ok(with_warnings(bounce_warnings, merge("blockCache", cataloghost.block_stats(blocks), result)))
@@ -127,9 +127,9 @@ pub fn call_parallel(mut host: publication.Host, home: str, name: str, args: std
     let active = tap_active(home, dir, score, args)
     let (material, inputs) = inputs_of(mut host, home, dir, score, args, active)?
     let plan = planner.bounce_plan_memo(score, plan_args(args), inputs, mut host.dsl)?
-    let bounce_warnings: Vec<str> = planner.mix_warnings(home.clone(), score.clone())
-    if value(args, "verifyCache").as_bool() == .Some(true) { planner.assert_deterministic(home.clone(), score.clone())? }
-    let result = offline.bounce_parallel(mut host, home.clone(), dir, revision, score, plan, args, inputs)?
+    let bounce_warnings: Vec<str> = planner.mix_warnings(home, score)
+    if value(args, "verifyCache").as_bool() == .Some(true) { planner.assert_deterministic(home, score)? }
+    let result = offline.bounce_parallel(mut host, home, dir, revision, score, plan, args, inputs)?
     remember(mut host, move material, move inputs)
     .Ok(with_warnings(bounce_warnings, merge("blockCache", cataloghost.block_stats(blocks), result)))
 }

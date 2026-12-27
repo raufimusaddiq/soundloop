@@ -165,7 +165,7 @@ priv fn has_nul(s: str) -> bool {
 }
 
 priv fn valid_sha256(s: str) -> bool {
-    paths.valid_digest(s.clone())
+    paths.valid_digest(s)
 }
 
 priv fn tag_text(device: str, plugin: str) -> str {
@@ -178,7 +178,7 @@ priv fn tag_text(device: str, plugin: str) -> str {
 }
 
 priv fn tag_prefix(device: str, plugin: str) -> str {
-    let t: str = tag_text(device.clone(), plugin.clone())
+    let t: str = tag_text(device, plugin)
     if t.len() > 0u64 { return "[${t}] " }
     ""
 }
@@ -207,7 +207,7 @@ priv fn mapped_message(code: str) -> Option<str> {
 priv fn fail_mapped(code: str, body_override: Option<str>, device: str, plugin: str) -> str {
     let body: str = match body_override {
         .Some(b) => b.clone(),
-        .None => match mapped_message(code.clone()) {
+        .None => match mapped_message(code) {
             .Some(b) => b.clone(),
             .None => "",
         },
@@ -221,7 +221,7 @@ priv fn render_worker_failure(e: pluginio.PluginError, device: str, plugin: str)
     if code == "UNKNOWN_OP" {
         return fail_mapped("BAD_REQUEST", .None, device, plugin)
     }
-    match mapped_message(code.clone()) {
+    match mapped_message(code) {
         .Some(_) => fail_mapped(code, .None, device, plugin),
         .None => {
             let detail: str = e.message.clone()
@@ -237,13 +237,13 @@ priv fn mismatch_error(device: str, plugin: str, expected: str, actual: str) -> 
 }
 
 priv fn inventory_path(home: str) -> str {
-    std.path.join(std.path.join(home.clone(), "plugins"), "inventory.json")
+    std.path.join(std.path.join(home, "plugins"), "inventory.json")
 }
 
 priv fn load_inventory(home: str) -> Result<Entry, str> needs { std.sys.Fs } {
     let path: str = inventory_path(home)
     let exists: bool = try {
-        std.sys.Fs.exists(path.clone())?
+        std.sys.Fs.exists(path)?
     } catch {
         std.sys.IoError { .. } => return .Ok(Entry { plugins: Vec.new<std.json.Value>(), trusted_roots: Vec.new<str>() }),
     }
@@ -251,7 +251,7 @@ priv fn load_inventory(home: str) -> Result<Entry, str> needs { std.sys.Fs } {
         return .Ok(Entry { plugins: Vec.new<std.json.Value>(), trusted_roots: Vec.new<str>() })
     }
     let raw: str = try {
-        std.sys.Fs.read_text(path.clone())?
+        std.sys.Fs.read_text(path)?
     } catch {
         std.sys.IoError { .. } => return .Err("ERROR: invalid plugin inventory"),
         std.Malformed { .. } => return .Err("ERROR: invalid plugin inventory"),
@@ -264,7 +264,7 @@ priv fn load_inventory(home: str) -> Result<Entry, str> needs { std.sys.Fs } {
     if !parsed.is_object() { return .Err("ERROR: invalid plugin inventory: ${path.clone()}") }
     let ver: f64 = match parsed.get_view("version") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 }
     if ver != 1.0 { return .Err("ERROR: invalid plugin inventory: ${path.clone()}") }
-    let pv: std.json.Value = jget(parsed.clone(), "plugins")
+    let pv: std.json.Value = jget(parsed, "plugins")
     if !pv.is_array() { return .Err("ERROR: invalid plugin inventory: ${path.clone()}") }
     let plugins: Vec<std.json.Value> = Vec.new<std.json.Value>()
     match pv {
@@ -274,11 +274,11 @@ priv fn load_inventory(home: str) -> Result<Entry, str> needs { std.sys.Fs } {
         _ => {},
     }
     let roots: Vec<str> = Vec.new<str>()
-    let rv: std.json.Value = jget(parsed.clone(), "trustedRoots")
+    let rv: std.json.Value = jget(parsed, "trustedRoots")
     if rv.is_array() {
         for i in 0..rv.len() {
             match rv.at(i) ?? .Null {
-                .Str { value } => if value.len() > 0u64 && !has_nul(value.clone()) { roots.push(value.clone()) },
+                .Str { value } => if value.len() > 0u64 && !has_nul(value) { roots.push(value.clone()) },
                 _ => {},
             }
         }
@@ -289,7 +289,7 @@ priv fn load_inventory(home: str) -> Result<Entry, str> needs { std.sys.Fs } {
 priv fn find_entry(inv: Entry, id: str) -> Option<std.json.Value> {
     for i in 0..inv.plugins.len() {
         let e: std.json.Value = inv.plugins[i].clone()
-        if text_of(e.clone(), "id") == id { return .Some(e) }
+        if text_of(e, "id") == id { return .Some(e) }
     }
     .None
 }
@@ -305,17 +305,17 @@ priv fn env_roots() -> Result<Vec<str>, str> needs { std.sys.Env, std.sys.Fs } {
                 let trimmed: str = parts[i].clone().trim()
                 if trimmed.len() == 0u64 { continue }
                 let resolved: str = try {
-                    std.sys.Fs.resolve(trimmed.clone())?
+                    std.sys.Fs.resolve(trimmed)?
                 } catch {
-                    std.sys.IoError { .. } => return .Err("ERROR: plugin root not found: ${scanhost.base_name(trimmed.clone())}"),
+                    std.sys.IoError { .. } => return .Err("ERROR: plugin root not found: ${scanhost.base_name(trimmed)}"),
                 }
                 let st: std.sys.Stat = try {
-                    std.sys.Fs.stat(resolved.clone())?
+                    std.sys.Fs.stat(resolved)?
                 } catch {
-                    std.sys.IoError { .. } => return .Err("ERROR: plugin root not found: ${scanhost.base_name(resolved.clone())}"),
+                    std.sys.IoError { .. } => return .Err("ERROR: plugin root not found: ${scanhost.base_name(resolved)}"),
                 }
                 if !(st.kind is std.sys.FileKind.Dir) {
-                    return .Err("ERROR: plugin root is not a directory: ${scanhost.base_name(resolved.clone())}")
+                    return .Err("ERROR: plugin root is not a directory: ${scanhost.base_name(resolved)}")
                 }
                 if !out.contains(resolved.clone()) { out.push(resolved) }
             }
@@ -332,14 +332,14 @@ priv fn valid_trusted_roots(roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = Vec.new<str>()
     for i in 0..roots.len() {
         let root: str = roots[i].clone()
-        if root.len() == 0u64 || has_nul(root.clone()) || scanhost.has_dotdot(root.clone()) { continue }
+        if root.len() == 0u64 || has_nul(root) || scanhost.has_dotdot(root) { continue }
         let real: str = try {
-            std.sys.Fs.resolve(root.clone())?
+            std.sys.Fs.resolve(root)?
         } catch {
             std.sys.IoError { .. } => continue,
         }
         let st: std.sys.Stat = try {
-            std.sys.Fs.stat(real.clone())?
+            std.sys.Fs.stat(real)?
         } catch {
             std.sys.IoError { .. } => continue,
         }
@@ -349,89 +349,89 @@ priv fn valid_trusted_roots(roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
 }
 
 priv fn bare_plugin_id(id: str) -> str {
-    if std.text.starts_with(id.clone(), "clap:") { return id[5..id.len()].clone() }
-    if std.text.starts_with(id.clone(), "vst3:") { return id[5..id.len()].clone() }
+    if std.text.starts_with(id, "clap:") { return id[5..id.len()].clone() }
+    if std.text.starts_with(id, "vst3:") { return id[5..id.len()].clone() }
     id.clone()
 }
 
 priv fn plugin_host_path(home: str, format: str) -> str needs { std.sys.Process, std.sys.Fs } {
-    if format == "vst3" { scanhost.vst3_host_path(home.clone()) } else { scanhost.clap_host_path(home.clone()) }
+    if format == "vst3" { scanhost.vst3_host_path(home) } else { scanhost.clap_host_path(home) }
 }
 
 priv fn resolve_target(home: str, device: str, plugin: str, binary_digest: str, check_status: bool) -> Result<Target, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let inv: Entry = load_inventory(home.clone())?
-    let entry: std.json.Value = match find_entry(copy_entry(inv), plugin.clone()) {
+    let inv: Entry = load_inventory(home)?
+    let entry: std.json.Value = match find_entry(copy_entry(inv), plugin) {
         .Some(e) => e,
-        .None => return .Err(fail_mapped("PLUGIN_MISSING", .None, device.clone(), plugin.clone())),
+        .None => return .Err(fail_mapped("PLUGIN_MISSING", .None, device, plugin)),
     }
-    let status: str = text_of(entry.clone(), "status")
+    let status: str = text_of(entry, "status")
     if check_status && status != "ok" {
-        return .Err(fail_mapped("PLUGIN_MISSING", .None, device.clone(), plugin.clone()))
+        return .Err(fail_mapped("PLUGIN_MISSING", .None, device, plugin))
     }
     let pinned: bool = binary_digest.len() > 0u64
     if pinned {
-        let actual_entry: str = match field(entry.clone(), "binaryDigest") {
+        let actual_entry: str = match field(entry, "binaryDigest") {
             .Some(dv) => match dv.as_str() {
                 .Some(s) => s.clone(),
                 .None => "unknown",
             },
             .None => "unknown",
         }
-        if !valid_sha256(binary_digest.clone()) || actual_entry != binary_digest.clone() {
-            return .Err(mismatch_error(device.clone(), plugin.clone(), binary_digest.clone(), actual_entry))
+        if !valid_sha256(binary_digest) || actual_entry != binary_digest.clone() {
+            return .Err(mismatch_error(device, plugin, binary_digest, actual_entry))
         }
     }
-    let format: str = text_or(entry.clone(), "format", "clap")
+    let format: str = text_or(entry, "format", "clap")
     if check_status && (status == "unsupported" || (format != "clap" && format != "vst3")) {
-        return .Err(fail_mapped("UNSUPPORTED", .None, device.clone(), plugin.clone()))
+        return .Err(fail_mapped("UNSUPPORTED", .None, device, plugin))
     }
-    let path: str = text_of(entry.clone(), "path")
+    let path: str = text_of(entry, "path")
     if path.len() == 0u64 {
-        return .Err(fail_mapped("NOT_FOUND", .None, device.clone(), plugin.clone()))
+        return .Err(fail_mapped("NOT_FOUND", .None, device, plugin))
     }
     let exists: bool = try {
-        std.sys.Fs.exists(path.clone())?
+        std.sys.Fs.exists(path)?
     } catch {
         std.sys.IoError { .. } => false,
     }
     if !exists {
-        return .Err(fail_mapped("PLUGIN_MISSING", .None, device.clone(), plugin.clone()))
+        return .Err(fail_mapped("PLUGIN_MISSING", .None, device, plugin))
     }
     let envr: Vec<str> = env_roots()?
     let roots: Vec<str> = effective_roots(envr, copy_entry(inv))
-    let valid_roots: Vec<str> = valid_trusted_roots(roots.clone())
+    let valid_roots: Vec<str> = valid_trusted_roots(roots)
     if valid_roots.len() == 0u64 {
         let raw: str = "untrusted plugin path: no valid trusted plugin roots"
-        return .Err("PLUGIN_UNTRUSTED: ${tag_prefix(device.clone(), plugin.clone())}${raw}")
+        return .Err("PLUGIN_UNTRUSTED: ${tag_prefix(device, plugin)}${raw}")
     }
-    let canonical: str = match scanhost.trusted_binary(path.clone(), valid_roots) {
+    let canonical: str = match scanhost.trusted_binary(path, valid_roots) {
         .Ok(p) => p,
         .Err(reason) => {
             let raw: str = "untrusted plugin path: ${reason.clone()}"
-            return .Err("PLUGIN_UNTRUSTED: ${tag_prefix(device.clone(), plugin.clone())}${raw}")
+            return .Err("PLUGIN_UNTRUSTED: ${tag_prefix(device, plugin)}${raw}")
         },
     }
     let bytes: std.bytes.Bytes = try {
-        std.sys.Fs.read_regular_bounded(canonical.clone(), MAX_BINARY_BYTES)?
+        std.sys.Fs.read_regular_bounded(canonical, MAX_BINARY_BYTES)?
     } catch {
-        std.sys.IoError { .. } => return .Err(fail_mapped("PLUGIN_MISSING", .None, device.clone(), plugin.clone())),
+        std.sys.IoError { .. } => return .Err(fail_mapped("PLUGIN_MISSING", .None, device, plugin)),
     }
     let actual: str = identity.digest(bytes.view_of())
-    if has_key(entry.clone(), "binaryDigest") {
+    if has_key(entry, "binaryDigest") {
         let expected: str = match entry.get_view("binaryDigest") {
             .Some(x) => x.as_str() ?? "",
-            .None => text_of(entry.clone(), "binaryDigest"),
+            .None => text_of(entry, "binaryDigest"),
         }
-        if !valid_sha256(expected.clone()) || expected != actual {
-            return .Err(mismatch_error(device.clone(), plugin.clone(), expected, actual))
+        if !valid_sha256(expected) || expected != actual {
+            return .Err(mismatch_error(device, plugin, expected, actual))
         }
     }
-    if pinned && (!valid_sha256(binary_digest.clone()) || binary_digest.clone() != actual) {
-        return .Err(mismatch_error(device.clone(), plugin.clone(), binary_digest.clone(), actual))
+    if pinned && (!valid_sha256(binary_digest) || binary_digest.clone() != actual) {
+        return .Err(mismatch_error(device, plugin, binary_digest, actual))
     }
-    let program: str = plugin_host_path(home, format.clone())
+    let program: str = plugin_host_path(home, format)
     let deterministic: bool = planner.determinism(entry) == "deterministic"
-    .Ok(Target { path: canonical, format, bare: bare_plugin_id(plugin.clone()), program, roots: roots, digest: actual, deterministic })
+    .Ok(Target { path: canonical, format, bare: bare_plugin_id(plugin), program, roots: roots, digest: actual, deterministic })
 }
 
 priv fn map_num_text(v: std.json.Value, key: str) -> f64 {
@@ -448,23 +448,23 @@ priv fn send_json(mut host: pluginio.PluginHost, move o: std.json.ObjectBuilder,
 
 priv fn parse_params(v: std.json.Value) -> Vec<ParamSpec> {
     let out: Vec<ParamSpec> = Vec.new<ParamSpec>()
-    let pv: std.json.Value = jget(v.clone(), "params")
+    let pv: std.json.Value = jget(v, "params")
     match pv {
         .List { items } => {
             for i in 0..items.len() {
                 let p: std.json.Value = items.get(i).clone()
                 if !p.is_object() { continue }
-                let id: str = text_of(p.clone(), "id")
+                let id: str = text_of(p, "id")
                 if id.len() == 0u64 { continue }
                 out.push(ParamSpec {
                     id: id.clone(),
-                    name: text_of(p.clone(), "name"),
-                    min: f64_value(p.clone(), "min", 0.0),
-                    max: f64_value(p.clone(), "max", 0.0),
-                    default_value: f64_value(p.clone(), "default", 0.0),
-                    stepped: bool_value(p.clone(), "stepped", false),
-                    automatable: bool_value(p.clone(), "automatable", false),
-                    readonly: bool_value(p.clone(), "readonly", false),
+                    name: text_of(p, "name"),
+                    min: f64_value(p, "min", 0.0),
+                    max: f64_value(p, "max", 0.0),
+                    default_value: f64_value(p, "default", 0.0),
+                    stepped: bool_value(p, "stepped", false),
+                    automatable: bool_value(p, "automatable", false),
+                    readonly: bool_value(p, "readonly", false),
                 })
             }
         },
@@ -479,15 +479,15 @@ priv fn build_instance(move host_in: pluginio.PluginHost, spec: OpenSpec, target
     let host: pluginio.PluginHost = host_in
     let init_o = std.json.object()
     init_o.push("op", sv("init"))
-    init_o.push("path", sv(target.path.clone()))
-    init_o.push("plugin", sv(target.bare.clone()))
-    let opened: std.json.Value = match send_json(mut host, move init_o, device.clone(), plugin.clone()) {
+    init_o.push("path", sv(target.path))
+    init_o.push("plugin", sv(target.bare))
+    let opened: std.json.Value = match send_json(mut host, move init_o, device, plugin) {
         .Ok(v) => v,
         .Err(e) => { pluginio.PluginHost.abort(move host); return .Err(e) },
     }
-    let kind: str = text_or(opened.clone(), "kind", "effect")
-    let params: Vec<ParamSpec> = parse_params(opened.clone())
-    let ports: std.json.Value = jget(opened.clone(), "ports")
+    let kind: str = text_or(opened, "kind", "effect")
+    let params: Vec<ParamSpec> = parse_params(opened)
+    let ports: std.json.Value = jget(opened, "ports")
     let has_sc: bool = match ports.get_view("audioInBuses") {
         .Some(b) => match b.get_view("hasSidechain") {
             .Some(x) => x.as_bool() ?? false,
@@ -506,7 +506,7 @@ priv fn build_instance(move host_in: pluginio.PluginHost, spec: OpenSpec, target
     act_o.push("op", sv("activate"))
     act_o.push("sampleRate", fv(spec.sample_rate.to_f64()))
     act_o.push("maxFrames", uv(spec.max_frames))
-    let activated: std.json.Value = match send_json(mut host, move act_o, device.clone(), plugin.clone()) {
+    let activated: std.json.Value = match send_json(mut host, move act_o, device, plugin) {
         .Ok(v) => v,
         .Err(e) => { pluginio.PluginHost.abort(move host); return .Err(e) },
     }
@@ -515,21 +515,21 @@ priv fn build_instance(move host_in: pluginio.PluginHost, spec: OpenSpec, target
         .None => 0u64,
     }
     if spec.state.len() > 0u64 {
-        let state_b64: str = match inventory.read_state(spec.objects_dir.clone(), spec.state.clone()) {
+        let state_b64: str = match inventory.read_state(spec.objects_dir, spec.state) {
             .Ok(s) => s,
             .Err(e) => { pluginio.PluginHost.abort(move host); return .Err(e) },
         }
         match pluginio.PluginHost.load_state(mut host, state_b64) {
             .Ok(_) => {},
             .Err(e) => {
-                let msg: str = render_worker_failure(e, device.clone(), plugin.clone())
+                let msg: str = render_worker_failure(e, device, plugin)
                 pluginio.PluginHost.abort(move host)
                 return .Err(msg)
             },
         }
         let p_o = std.json.object()
         p_o.push("op", sv("params"))
-        match send_json(mut host, move p_o, device.clone(), plugin.clone()) {
+        match send_json(mut host, move p_o, device, plugin) {
             .Ok(v) => {
                 let refreshed: Vec<ParamSpec> = parse_params(v)
                 if refreshed.len() == params.len() {
@@ -552,15 +552,15 @@ priv fn build_instance(move host_in: pluginio.PluginHost, spec: OpenSpec, target
             .Some(s) => s,
             .None => {
                 pluginio.PluginHost.abort(move host)
-                return .Err(fail_mapped("NOT_FOUND", .None, device.clone(), plugin.clone()))
+                return .Err(fail_mapped("NOT_FOUND", .None, device, plugin))
             },
         }
         if !std.f64.is_finite(pv.value) {
             pluginio.PluginHost.abort(move host)
-            return .Err(fail_mapped("BAD_REQUEST", .None, device.clone(), plugin.clone()))
+            return .Err(fail_mapped("BAD_REQUEST", .None, device, plugin))
         }
         let clamped: f64 = std.num.clamp<f64>(pv.value, ps.min, ps.max)
-        let id_num: f64 = try { std.num.parse_f64(pv.id.clone())? } catch { std.Malformed { .. } => -1.0 }
+        let id_num: f64 = try { std.num.parse_f64(pv.id)? } catch { std.Malformed { .. } => -1.0 }
         let set_o = std.json.object()
         set_o.push("op", sv("set_param"))
         set_o.push("id", fv(id_num))
@@ -592,12 +592,12 @@ priv fn copy_spec(s: OpenSpec) -> OpenSpec {
 
 priv fn open_key(spec: OpenSpec, target: Target) -> str {
     let o = std.json.object()
-    o.push("digest", sv(target.digest.clone()))
-    o.push("path", sv(target.path.clone()))
-    o.push("format", sv(target.format.clone()))
-    o.push("plugin", sv(target.bare.clone()))
-    o.push("program", sv(target.program.clone()))
-    o.push("state", sv(spec.state.clone()))
+    o.push("digest", sv(target.digest))
+    o.push("path", sv(target.path))
+    o.push("format", sv(target.format))
+    o.push("plugin", sv(target.bare))
+    o.push("program", sv(target.program))
+    o.push("state", sv(spec.state))
     o.push("rate", uv(spec.sample_rate))
     o.push("maxFrames", uv(spec.max_frames))
     for i in 0..spec.params.len() {
@@ -608,8 +608,8 @@ priv fn open_key(spec: OpenSpec, target: Target) -> str {
 
 priv fn instance_identity(slot: Instance) -> str {
     let o = std.json.object()
-    o.push("key", sv(slot.key.clone()))
-    o.push("kind", sv(slot.kind.clone()))
+    o.push("key", sv(slot.key))
+    o.push("kind", sv(slot.kind))
     o.push("latency", uv(slot.latency))
     o.push("sidechain", bv(slot.sidechain))
     o.push("outBuses", uv(slot.out_buses))
@@ -628,13 +628,13 @@ priv fn known_index(st: LiveState, key: str) -> Option<u64> {
 }
 
 priv fn remember(mut st: LiveState, slot: Instance) {
-    if known_index(st, slot.key.clone()) is .Some(_) { return }
+    if known_index(st, slot.key) is .Some(_) { return }
     if st.known.len() >= MAX_KNOWN { st.known.clear() }
     st.known.push(Known { key: slot.key.clone(), kind: slot.kind.clone(), latency: slot.latency, sidechain: slot.sidechain, out_buses: slot.out_buses, params: copy_params(slot.params) })
 }
 
 priv fn start_instance(spec: OpenSpec, target: Target) -> Result<Instance, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    let host: pluginio.PluginHost = start_plugin_host(copy_target(target), spec.device.clone(), spec.plugin.clone())?
+    let host: pluginio.PluginHost = start_plugin_host(copy_target(target), spec.device, spec.plugin)?
     build_instance(move host, spec, target)
 }
 
@@ -660,7 +660,7 @@ priv fn wake(mut st: LiveState, id: u64) -> Result<(), str> needs { std.sys.Proc
 }
 
 priv fn start_plugin_host(target: Target, device: str, plugin: str) -> Result<pluginio.PluginHost, str> needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env } {
-    let cfg: pluginio.HostConfig = pluginio.HostConfig.defaults(target.program.clone())
+    let cfg: pluginio.HostConfig = pluginio.HostConfig.defaults(target.program)
     cfg.timeout_ms = DEFAULT_TIMEOUT_MS
     cfg.startup_timeout_ms = STARTUP_TIMEOUT_MS
     cfg.trusted_roots = target.roots.clone()
@@ -671,13 +671,13 @@ priv fn start_plugin_host(target: Target, device: str, plugin: str) -> Result<pl
 }
 
 priv fn open_live(mut st: LiveState, spec: OpenSpec) -> Result<u64, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    let target: Target = resolve_target(spec.home.clone(), spec.device.clone(), spec.plugin.clone(), spec.binary_digest.clone(), true)?
+    let target: Target = resolve_target(spec.home, spec.device, spec.plugin, spec.binary_digest, true)?
     let key: str = open_key(spec, target)
-    let found: Option<u64> = if target.deterministic { known_index(st, key.clone()) } else { .None }
+    let found: Option<u64> = if target.deterministic { known_index(st, key) } else { .None }
     let inst: Instance = match found {
         .Some(k) => {
             if spec.state.len() > 0u64 {
-                match inventory.read_state(spec.objects_dir.clone(), spec.state.clone()) {
+                match inventory.read_state(spec.objects_dir, spec.state) {
                     .Ok(_) => {},
                     .Err(e) => return .Err(e),
                 }
@@ -743,7 +743,7 @@ priv fn build_process_line(params: Vec<ParamSpec>, pending: Vec<ParamValue>, out
         } else if ev.kind == EV_BEND {
             o.push("pitchBend", fv(std.num.clamp<f64>(ev.value, -12.0, 12.0)))
         } else {
-            o.push("noteExpr", sv(ev.name.clone()))
+            o.push("noteExpr", sv(ev.name))
             o.push("pitch", uv(ev.pitch.to_u64()))
             o.push("value", fv(ev.value))
         }
@@ -761,7 +761,7 @@ priv fn build_process_line(params: Vec<ParamSpec>, pending: Vec<ParamValue>, out
             if params[j].id == ev.name { found = true; break }
         }
         if !found { continue }
-        let id_num: f64 = try { std.num.parse_f64(ev.name.clone())? } catch { std.Malformed { .. } => -1.0 }
+        let id_num: f64 = try { std.num.parse_f64(ev.name)? } catch { std.Malformed { .. } => -1.0 }
         let min_v: f64 = -1.0e300
         let max_v: f64 = 1.0e300
         for j in 0..params.len() {
@@ -778,7 +778,7 @@ priv fn build_process_line(params: Vec<ParamSpec>, pending: Vec<ParamValue>, out
     let params_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for i in 0..pending.len() {
         let pv: ParamValue = copy_pvalue(pending[i])
-        let id_num: f64 = try { std.num.parse_f64(pv.id.clone())? } catch { std.Malformed { .. } => -1.0 }
+        let id_num: f64 = try { std.num.parse_f64(pv.id)? } catch { std.Malformed { .. } => -1.0 }
         let o = std.json.object()
         o.push("id", fv(id_num))
         o.push("value", fv(pv.value))
@@ -841,7 +841,7 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
             let plugin: str = st.slots[idx].plugin.clone()
             let host: pluginio.PluginHost = match std.mem.replace<Option<pluginio.PluginHost>>(mut st.slots[idx].host, .None) {
                 .Some(h) => h,
-                .None => return .Err("PLUGIN_CRASHED: ${tag_prefix(device.clone(), plugin.clone())}plugin crashed"),
+                .None => return .Err("PLUGIN_CRASHED: ${tag_prefix(device, plugin)}plugin crashed"),
             }
             let frames: u64 = block.left.len()
             let sc_present: bool = sidechain is .Some(_)
@@ -916,7 +916,7 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
             let plugin: str = st.slots[idx].plugin.clone()
             let host: pluginio.PluginHost = match std.mem.replace<Option<pluginio.PluginHost>>(mut st.slots[idx].host, .None) {
                 .Some(h) => h,
-                .None => return .Err("PLUGIN_CRASHED: ${tag_prefix(device.clone(), plugin.clone())}plugin crashed"),
+                .None => return .Err("PLUGIN_CRASHED: ${tag_prefix(device, plugin)}plugin crashed"),
             }
             let o = std.json.object()
             o.push("op", sv("reset"))
@@ -936,7 +936,7 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
             let plugin: str = st.slots[idx].plugin.clone()
             let host: pluginio.PluginHost = match std.mem.replace<Option<pluginio.PluginHost>>(mut st.slots[idx].host, .None) {
                 .Some(h) => h,
-                .None => return .Err("PLUGIN_CRASHED: ${tag_prefix(device.clone(), plugin.clone())}plugin crashed"),
+                .None => return .Err("PLUGIN_CRASHED: ${tag_prefix(device, plugin)}plugin crashed"),
             }
             let pending: Vec<ParamValue> = copy_pvalues(st.slots[idx].pending)
             let fail_msg: Option<str> = .None
@@ -979,7 +979,7 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
             let plugin: str = st.slots[idx].plugin.clone()
             let host: pluginio.PluginHost = match std.mem.replace<Option<pluginio.PluginHost>>(mut st.slots[idx].host, .None) {
                 .Some(h) => h,
-                .None => return .Err("PLUGIN_CRASHED: ${tag_prefix(device.clone(), plugin.clone())}plugin crashed"),
+                .None => return .Err("PLUGIN_CRASHED: ${tag_prefix(device, plugin)}plugin crashed"),
             }
             st.slots[idx].pending.clear()
             let res: Result<(), pluginio.PluginError> = pluginio.PluginHost.load_state(mut host, state_b64)
@@ -1011,7 +1011,7 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
             let clamped: f64 = std.num.clamp<f64>(value, ps.min, ps.max)
             let host: pluginio.PluginHost = match std.mem.replace<Option<pluginio.PluginHost>>(mut st.slots[idx].host, .None) {
                 .Some(h) => h,
-                .None => return .Err("PLUGIN_CRASHED: ${tag_prefix(device.clone(), plugin.clone())}plugin crashed"),
+                .None => return .Err("PLUGIN_CRASHED: ${tag_prefix(device, plugin)}plugin crashed"),
             }
             match std.mem.replace<Option<pluginio.PluginHost>>(mut st.slots[idx].host, .Some(host)) {
                 .Some(old_h) => pluginio.PluginHost.dispose(move old_h),
@@ -1059,17 +1059,17 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
         })
     }
     fn meta(home: str, device: str, plugin: str, binary_digest: str) -> Result<Meta, str> {
-        let target: Target = resolve_target(home.clone(), device.clone(), plugin.clone(), binary_digest, true)?
+        let target: Target = resolve_target(home, device, plugin, binary_digest, true)?
         let inv: Entry = load_inventory(home)?
-        let entry: std.json.Value = match find_entry(copy_entry(inv), plugin.clone()) {
+        let entry: std.json.Value = match find_entry(copy_entry(inv), plugin) {
             .Some(e) => e,
             .None => return .Err(fail_mapped("PLUGIN_MISSING", .None, device, plugin)),
         }
         let _ = target
-        let kind: str = text_or(entry.clone(), "kind", "effect")
-        let lat_f: f64 = f64_value(entry.clone(), "latency", 0.0)
+        let kind: str = text_or(entry, "kind", "effect")
+        let lat_f: f64 = f64_value(entry, "latency", 0.0)
         let latency: u64 = if lat_f > 0.0 { lat_f.to_u64() } else { 0u64 }
-        let ports: std.json.Value = jget(entry.clone(), "ports")
+        let ports: std.json.Value = jget(entry, "ports")
         let sidechain_note: bool = match ports.get_view("audioInBuses") {
             .Some(b) => match b.get_view("hasSidechain") {
                 .Some(x) => x.as_bool() ?? false,

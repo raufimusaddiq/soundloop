@@ -78,7 +78,7 @@ priv fn nested(v: std.json.Value, key: str, sub: str) -> std.json.Value {
 }
 
 priv fn mkdir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists(path.clone())? {
+    if !std.sys.Fs.exists(path)? {
         std.sys.Fs.create_dir(path)?
     }
 }
@@ -105,12 +105,12 @@ priv fn executable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     bytes[1] = 0x45u8
     bytes[2] = 0x4cu8
     bytes[3] = 0x46u8
-    write_bytes(path.clone(), bytes.view_of())?
+    write_bytes(path, bytes.view_of())?
     chmod_exec(path)?
 }
 
 priv fn executable_text(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    write_text(path.clone(), "#!/bin/sh\necho nope\n")?
+    write_text(path, "#!/bin/sh\necho nope\n")?
     chmod_exec(path)?
 }
 
@@ -150,7 +150,7 @@ priv fn status_of(r: std.json.Value, id: str) -> str {
         .List { items } => {
             for i in 0..items.len() {
                 let e: std.json.Value = items.get(i).clone()
-                if fs(e.clone(), "id") == id { return fs(e, "status") }
+                if fs(e, "id") == id { return fs(e, "status") }
             }
         },
         _ => {},
@@ -163,7 +163,7 @@ priv fn reason_of(r: std.json.Value, id: str) -> str {
         .List { items } => {
             for i in 0..items.len() {
                 let e: std.json.Value = items.get(i).clone()
-                if fs(e.clone(), "id") == id { return fs(e, "reason") }
+                if fs(e, "id") == id { return fs(e, "reason") }
             }
         },
         _ => {},
@@ -250,28 +250,28 @@ test "native-inventory-unscanned-and-invalid-state" {
         let dir = std.r#test.TempDir.with_prefix("inventory")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = std.r#test.TempDir.path(dir)
-        let empty = okv(inventory.readiness(home.clone()))
-        assert fs(empty.clone(), "inventoryState") == "unscanned"
-        assert !fb(empty.clone(), "scanned")
-        assert f(empty.clone(), "scannedAt").is_null()
-        assert nested(empty.clone(), "installed", "clap").as_bool() == .Some(false)
-        assert fu(empty.clone(), "supportedEntries") == 0u64
-        assert fu(empty.clone(), "inventoryEntries") == 0u64
+        let empty = okv(inventory.readiness(home))
+        assert fs(empty, "inventoryState") == "unscanned"
+        assert !fb(empty, "scanned")
+        assert f(empty, "scannedAt").is_null()
+        assert nested(empty, "installed", "clap").as_bool() == .Some(false)
+        assert fu(empty, "supportedEntries") == 0u64
+        assert fu(empty, "inventoryEntries") == 0u64
         assert f(empty, "entries").len() == 0u64
 
         assert fs(okv(inventory.readiness("")), "inventoryState") == "unscanned"
 
-        mkdir(std.path.join(home.clone(), "plugins"))?
-        write_text(std.path.join(home.clone(), "plugins/inventory.json"), "{not json")?
-        let bad = okv(inventory.readiness(home.clone()))
-        assert fs(bad.clone(), "inventoryState") == "invalid"
-        assert !fb(bad.clone(), "scanned")
+        mkdir(std.path.join(home, "plugins"))?
+        write_text(std.path.join(home, "plugins/inventory.json"), "{not json")?
+        let bad = okv(inventory.readiness(home))
+        assert fs(bad, "inventoryState") == "invalid"
+        assert !fb(bad, "scanned")
         assert f(bad, "entries").len() == 0u64
 
-        write_text(std.path.join(home.clone(), "plugins/inventory.json"), "{\"version\":1,\"plugins\":[null]}")?
-        assert fs(okv(inventory.readiness(home.clone())), "inventoryState") == "invalid"
-        write_text(std.path.join(home.clone(), "plugins/inventory.json"), "{\"version\":2,\"plugins\":[]}")?
-        assert fs(okv(inventory.readiness(home.clone())), "inventoryState") == "invalid"
+        write_text(std.path.join(home, "plugins/inventory.json"), "{\"version\":1,\"plugins\":[null]}")?
+        assert fs(okv(inventory.readiness(home)), "inventoryState") == "invalid"
+        write_text(std.path.join(home, "plugins/inventory.json"), "{\"version\":2,\"plugins\":[]}")?
+        assert fs(okv(inventory.readiness(home)), "inventoryState") == "invalid"
     }
 }
 
@@ -280,62 +280,62 @@ test "native-inventory-usable-hosts-and-readiness-states" {
         let dir = std.r#test.TempDir.with_prefix("inventory")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = std.r#test.TempDir.path(dir)
-        let roots = std.path.join(home.clone(), "roots")
-        let build = std.path.join(home.clone(), "plugins-build")
-        mkdir(build.clone())?
-        mkdir(roots.clone())?
-        let clap_host = std.path.join(build.clone(), "clap-host")
-        let vst3_host = std.path.join(build.clone(), "vst3-host")
-        executable(clap_host.clone())?
-        write_bytes(vst3_host.clone(), "short")?
-        let no_host = okv(inventory.readiness(home.clone()))
-        assert nested(no_host.clone(), "installed", "clap").as_bool() == .Some(true)
+        let roots = std.path.join(home, "roots")
+        let build = std.path.join(home, "plugins-build")
+        mkdir(build)?
+        mkdir(roots)?
+        let clap_host = std.path.join(build, "clap-host")
+        let vst3_host = std.path.join(build, "vst3-host")
+        executable(clap_host)?
+        write_bytes(vst3_host, "short")?
+        let no_host = okv(inventory.readiness(home))
+        assert nested(no_host, "installed", "clap").as_bool() == .Some(true)
         assert nested(no_host, "installed", "vst3").as_bool() == .Some(false)
 
-        executable_text(vst3_host.clone())?
-        assert nested(okv(inventory.readiness(home.clone())), "installed", "vst3").as_bool() == .Some(false)
-        executable(vst3_host.clone())?
-        assert nested(okv(inventory.readiness(home.clone())), "installed", "vst3").as_bool() == .Some(true)
+        executable_text(vst3_host)?
+        assert nested(okv(inventory.readiness(home)), "installed", "vst3").as_bool() == .Some(false)
+        executable(vst3_host)?
+        assert nested(okv(inventory.readiness(home)), "installed", "vst3").as_bool() == .Some(true)
 
-        let good = std.path.join(roots.clone(), "good.clap")
-        write_text(good.clone(), "plugin-good")?
-        let vst = std.path.join(roots.clone(), "good.vst3")
-        write_text(vst.clone(), "plugin-vst")?
-        let bad = std.path.join(roots.clone(), "bad.clap")
-        write_text(bad.clone(), "plugin-bad")?
-        let lv2 = std.path.join(roots.clone(), "one.lv2")
-        write_text(lv2.clone(), "plugin-lv2")?
+        let good = std.path.join(roots, "good.clap")
+        write_text(good, "plugin-good")?
+        let vst = std.path.join(roots, "good.vst3")
+        write_text(vst, "plugin-vst")?
+        let bad = std.path.join(roots, "bad.clap")
+        write_text(bad, "plugin-bad")?
+        let lv2 = std.path.join(roots, "one.lv2")
+        write_text(lv2, "plugin-lv2")?
         let e_good = entry("clap:good", good, "plugin-good")
         let e_bad = with_status(entry("clap:bad", bad, "plugin-bad"), "unsupported", "unsupported audio port layout: 3 input ports")
-        let e_lv2 = with_format(entry("lv2:urn:test", lv2.clone(), "plugin-lv2"), "unsupported", "lv2", "LV2 host not built")
-        let e_vst = with_format(entry("vst3:good", vst.clone(), "plugin-vst"), "ok", "vst3", "")
+        let e_lv2 = with_format(entry("lv2:urn:test", lv2, "plugin-lv2"), "unsupported", "lv2", "LV2 host not built")
+        let e_vst = with_format(entry("vst3:good", vst, "plugin-vst"), "ok", "vst3", "")
         let e_scan = with_format(entry("vst3:scan", vst, "plugin-vst"), "unsupported", "vst3", "VST3 host not built: this build supports discovery only")
         let plugins: str = "${e_good.encode()},${e_vst.encode()},${e_bad.encode()},${e_lv2.encode()},${e_scan.encode()}"
-        write_inventory(home.clone(), inventory_json("\"${roots}\"", plugins, "2026-12-19T00:00:00.000Z"))?
-        let r = okv(inventory.readiness(home.clone()))
-        assert fs(r.clone(), "inventoryState") == "scanned"
-        assert fb(r.clone(), "scanned")
-        assert fs(r.clone(), "scannedAt") == "2026-12-19T00:00:00.000Z"
-        assert fu(r.clone(), "inventoryEntries") == 5u64
-        assert fu(r.clone(), "supportedEntries") == 2u64
-        assert status_of(r.clone(), "clap:good") == "verified"
-        assert contains(reason_of(r.clone(), "clap:good"), "playback not tested")
-        assert status_of(r.clone(), "vst3:good") == "verified"
-        assert status_of(r.clone(), "clap:bad") == "unsupported"
-        assert reason_of(r.clone(), "clap:bad") == "unsupported audio port layout: 3 input ports"
-        assert status_of(r.clone(), "lv2:urn:test") == "detection-only"
-        assert reason_of(r.clone(), "lv2:urn:test") == "LV2 is detection only: no LV2 host is available"
-        assert status_of(r.clone(), "vst3:scan") == "detection-only"
+        write_inventory(home, inventory_json("\"${roots}\"", plugins, "2026-12-19T00:00:00.000Z"))?
+        let r = okv(inventory.readiness(home))
+        assert fs(r, "inventoryState") == "scanned"
+        assert fb(r, "scanned")
+        assert fs(r, "scannedAt") == "2026-12-19T00:00:00.000Z"
+        assert fu(r, "inventoryEntries") == 5u64
+        assert fu(r, "supportedEntries") == 2u64
+        assert status_of(r, "clap:good") == "verified"
+        assert contains(reason_of(r, "clap:good"), "playback not tested")
+        assert status_of(r, "vst3:good") == "verified"
+        assert status_of(r, "clap:bad") == "unsupported"
+        assert reason_of(r, "clap:bad") == "unsupported audio port layout: 3 input ports"
+        assert status_of(r, "lv2:urn:test") == "detection-only"
+        assert reason_of(r, "lv2:urn:test") == "LV2 is detection only: no LV2 host is available"
+        assert status_of(r, "vst3:scan") == "detection-only"
         assert reason_of(r, "vst3:scan") == "VST3 detection only: host is not built"
 
-        std.sys.Fs.remove_tree(vst3_host.clone())?
-        let no_vst = okv(inventory.readiness(home.clone()))
-        assert status_of(no_vst.clone(), "vst3:good") == "host-unusable"
+        std.sys.Fs.remove_tree(vst3_host)?
+        let no_vst = okv(inventory.readiness(home))
+        assert status_of(no_vst, "vst3:good") == "host-unusable"
         assert status_of(no_vst, "vst3:scan") == "detection-only"
-        std.sys.Fs.remove_tree(clap_host.clone())?
-        let no_clap = okv(inventory.readiness(home.clone()))
-        assert nested(no_clap.clone(), "installed", "clap").as_bool() == .Some(false)
-        assert status_of(no_clap.clone(), "clap:good") == "host-unusable"
+        std.sys.Fs.remove_tree(clap_host)?
+        let no_clap = okv(inventory.readiness(home))
+        assert nested(no_clap, "installed", "clap").as_bool() == .Some(false)
+        assert status_of(no_clap, "clap:good") == "host-unusable"
         assert fu(no_clap, "supportedEntries") == 0u64
     }
 }
@@ -345,49 +345,49 @@ test "native-inventory-digest-binary-and-trust-distinctions" {
         let dir = std.r#test.TempDir.with_prefix("inventory")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = std.r#test.TempDir.path(dir)
-        let roots = std.path.join(home.clone(), "roots")
-        let build = std.path.join(home.clone(), "plugins-build")
-        mkdir(build.clone())?
-        mkdir(roots.clone())?
-        executable(std.path.join(build.clone(), "clap-host"))?
-        let stale = std.path.join(roots.clone(), "stale.clap")
-        write_text(stale.clone(), "plugin-stale")?
-        let gone = std.path.join(roots.clone(), "gone.clap")
-        write_text(gone.clone(), "plugin-gone")?
-        let no_digest = without_digest(entry("clap:no-digest", stale.clone(), "plugin-stale"))
-        let stale_e = entry("clap:stale", stale.clone(), "plugin-stale")
-        let gone_e = entry("clap:gone", gone.clone(), "plugin-gone")
+        let roots = std.path.join(home, "roots")
+        let build = std.path.join(home, "plugins-build")
+        mkdir(build)?
+        mkdir(roots)?
+        executable(std.path.join(build, "clap-host"))?
+        let stale = std.path.join(roots, "stale.clap")
+        write_text(stale, "plugin-stale")?
+        let gone = std.path.join(roots, "gone.clap")
+        write_text(gone, "plugin-gone")?
+        let no_digest = without_digest(entry("clap:no-digest", stale, "plugin-stale"))
+        let stale_e = entry("clap:stale", stale, "plugin-stale")
+        let gone_e = entry("clap:gone", gone, "plugin-gone")
         let plugins: str = "${no_digest.encode()},${stale_e.encode()},${gone_e.encode()}"
-        write_inventory(home.clone(), inventory_json("\"${roots}\"", plugins, "2026-12-19T00:00:00.000Z"))?
-        let r = okv(inventory.readiness(home.clone()))
-        assert status_of(r.clone(), "clap:no-digest") == "digest-missing"
-        assert status_of(r.clone(), "clap:stale") == "verified"
+        write_inventory(home, inventory_json("\"${roots}\"", plugins, "2026-12-19T00:00:00.000Z"))?
+        let r = okv(inventory.readiness(home))
+        assert status_of(r, "clap:no-digest") == "digest-missing"
+        assert status_of(r, "clap:stale") == "verified"
         assert status_of(r, "clap:gone") == "verified"
 
-        write_text(stale.clone(), "tampered bytes")?
-        std.sys.Fs.remove(gone.clone())?
-        let r2 = okv(inventory.readiness(home.clone()))
-        assert status_of(r2.clone(), "clap:no-digest") == "digest-missing"
-        assert status_of(r2.clone(), "clap:stale") == "digest-mismatch"
-        assert status_of(r2.clone(), "clap:gone") == "binary-missing"
+        write_text(stale, "tampered bytes")?
+        std.sys.Fs.remove(gone)?
+        let r2 = okv(inventory.readiness(home))
+        assert status_of(r2, "clap:no-digest") == "digest-missing"
+        assert status_of(r2, "clap:stale") == "digest-mismatch"
+        assert status_of(r2, "clap:gone") == "binary-missing"
         assert fu(r2, "supportedEntries") == 0u64
 
-        let outside = std.path.join(home.clone(), "outside.bin")
-        write_text(outside.clone(), "plugin-outside")?
-        let escaped = entry("clap:escaped", outside.clone(), "plugin-outside")
-        let bad_digest = with_digest(entry("clap:bad-digest", stale.clone(), "plugin-stale"), "not-a-sha")
-        let leaky = with_status(entry("clap:leaky", stale.clone(), "plugin-stale"), "unsupported", "cannot load ${outside} from ${home}/secret and C:\\Users\\me\\plugin.clap")
+        let outside = std.path.join(home, "outside.bin")
+        write_text(outside, "plugin-outside")?
+        let escaped = entry("clap:escaped", outside, "plugin-outside")
+        let bad_digest = with_digest(entry("clap:bad-digest", stale, "plugin-stale"), "not-a-sha")
+        let leaky = with_status(entry("clap:leaky", stale, "plugin-stale"), "unsupported", "cannot load ${outside} from ${home}/secret and C:\\Users\\me\\plugin.clap")
         let plugins3: str = "${escaped.encode()},${bad_digest.encode()},${leaky.encode()}"
-        write_inventory(home.clone(), inventory_json("\"${roots}\"", plugins3, "2026-12-19T00:00:00.000Z"))?
-        let r3 = okv(inventory.readiness(home.clone()))
-        assert status_of(r3.clone(), "clap:escaped") == "untrusted"
-        assert status_of(r3.clone(), "clap:bad-digest") == "digest-missing"
-        assert status_of(r3.clone(), "clap:leaky") == "unsupported"
+        write_inventory(home, inventory_json("\"${roots}\"", plugins3, "2026-12-19T00:00:00.000Z"))?
+        let r3 = okv(inventory.readiness(home))
+        assert status_of(r3, "clap:escaped") == "untrusted"
+        assert status_of(r3, "clap:bad-digest") == "digest-missing"
+        assert status_of(r3, "clap:leaky") == "unsupported"
         let serialized: str = r3.encode()
-        assert !contains(serialized.clone(), home.clone())
-        assert !contains(serialized.clone(), roots.clone())
-        assert !contains(serialized, outside.clone())
-        assert !contains(reason_of(r3.clone(), "clap:leaky"), "C:\\Users")
+        assert !contains(serialized, home)
+        assert !contains(serialized, roots)
+        assert !contains(serialized, outside)
+        assert !contains(reason_of(r3, "clap:leaky"), "C:\\Users")
         assert contains(reason_of(r3, "clap:leaky"), "<path>")
     }
 }
@@ -397,77 +397,77 @@ test "native-inventory-list-pages-filters-and-projects" {
         let dir = std.r#test.TempDir.with_prefix("inventory")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = std.r#test.TempDir.path(dir)
-        let roots = std.path.join(home.clone(), "roots")
-        let build = std.path.join(home.clone(), "plugins-build")
-        mkdir(build.clone())?
-        mkdir(roots.clone())?
-        mkdir(build.clone())?
-        executable(std.path.join(build.clone(), "clap-host"))?
-        let a = std.path.join(roots.clone(), "a.clap")
-        let b = std.path.join(roots.clone(), "b.vst3")
-        let c = std.path.join(roots.clone(), "c.clap")
-        write_text(a.clone(), "plugin-a")?
-        write_text(b.clone(), "plugin-b")?
-        write_text(c.clone(), "plugin-c")?
+        let roots = std.path.join(home, "roots")
+        let build = std.path.join(home, "plugins-build")
+        mkdir(build)?
+        mkdir(roots)?
+        mkdir(build)?
+        executable(std.path.join(build, "clap-host"))?
+        let a = std.path.join(roots, "a.clap")
+        let b = std.path.join(roots, "b.vst3")
+        let c = std.path.join(roots, "c.clap")
+        write_text(a, "plugin-a")?
+        write_text(b, "plugin-b")?
+        write_text(c, "plugin-c")?
         let ea = entry("clap:alpha", a, "plugin-a")
         let eb = with_format(entry("vst3:beta", b, "plugin-b"), "unsupported", "vst3", "VST3 host not built: this build supports discovery only")
         let ec = with_status(entry("clap:gamma", c, "plugin-c"), "unsupported", "unsupported audio port layout: no audio output port")
         let plugins: str = "${ea.encode()},${eb.encode()},${ec.encode()}"
-        write_inventory(home.clone(), inventory_json("\"${roots}\"", plugins, "2026-12-19T01:02:03Z"))?
+        write_inventory(home, inventory_json("\"${roots}\"", plugins, "2026-12-19T01:02:03Z"))?
 
-        let page = okv(inventory.list(home.clone(), obj()))
-        assert fu(page.clone(), "total") == 3u64
-        assert fu(page.clone(), "offset") == 0u64
-        assert fu(page.clone(), "limit") == 50u64
-        assert fs(page.clone(), "scannedAt") == "2026-12-19T01:02:03.000Z"
-        let list = f(page.clone(), "plugins")
+        let page = okv(inventory.list(home, obj()))
+        assert fu(page, "total") == 3u64
+        assert fu(page, "offset") == 0u64
+        assert fu(page, "limit") == 50u64
+        assert fs(page, "scannedAt") == "2026-12-19T01:02:03.000Z"
+        let list = f(page, "plugins")
         assert list.len() == 3u64
         let first: std.json.Value = list.at(0u64) ?? .Null
-        assert fs(first.clone(), "id") == "clap:alpha"
-        assert f(first.clone(), "path").is_null()
-        assert fs(first.clone(), "description") == "A test plugin"
-        assert f(first.clone(), "features").len() == 2u64
-        assert f(first.clone(), "reason").is_null()
-        assert fs(f(first.clone(), "readiness"), "status") == "verified"
+        assert fs(first, "id") == "clap:alpha"
+        assert f(first, "path").is_null()
+        assert fs(first, "description") == "A test plugin"
+        assert f(first, "features").len() == 2u64
+        assert f(first, "reason").is_null()
+        assert fs(f(first, "readiness"), "status") == "verified"
         let beta: std.json.Value = list.at(1u64) ?? .Null
-        assert fs(f(beta.clone(), "reason"), "code") == "UNSUPPORTED_FORMAT"
-        assert fs(f(beta.clone(), "readiness"), "status") == "detection-only"
-        assert fs(f(beta.clone(), "readiness"), "id") == "vst3:beta"
+        assert fs(f(beta, "reason"), "code") == "UNSUPPORTED_FORMAT"
+        assert fs(f(beta, "readiness"), "status") == "detection-only"
+        assert fs(f(beta, "readiness"), "id") == "vst3:beta"
         let gamma: std.json.Value = list.at(2u64) ?? .Null
-        assert fs(f(gamma.clone(), "reason"), "code") == "UNSUPPORTED_LAYOUT"
-        assert fs(f(gamma.clone(), "reason"), "message") == "unsupported audio port layout: no audio output port"
+        assert fs(f(gamma, "reason"), "code") == "UNSUPPORTED_LAYOUT"
+        assert fs(f(gamma, "reason"), "message") == "unsupported audio port layout: no audio output port"
         assert fs(f(gamma, "readiness"), "status") == "unsupported"
 
-        let filtered = okv(inventory.list(home.clone(), json("{\"query\":\"  ALP \"}")))
-        assert fu(filtered.clone(), "total") == 1u64
-        let none = okv(inventory.list(home.clone(), json("{\"query\":\"zzz\"}")))
-        assert fu(none.clone(), "total") == 0u64
+        let filtered = okv(inventory.list(home, json("{\"query\":\"  ALP \"}")))
+        assert fu(filtered, "total") == 1u64
+        let none = okv(inventory.list(home, json("{\"query\":\"zzz\"}")))
+        assert fu(none, "total") == 0u64
         assert f(none, "plugins").len() == 0u64
-        let by_kind = okv(inventory.list(home.clone(), json("{\"kind\":\"effect\"}")))
-        assert fu(by_kind.clone(), "total") == 3u64
-        let by_format = okv(inventory.list(home.clone(), json("{\"format\":\"vst3\"}")))
-        assert fu(by_format.clone(), "total") == 1u64
+        let by_kind = okv(inventory.list(home, json("{\"kind\":\"effect\"}")))
+        assert fu(by_kind, "total") == 3u64
+        let by_format = okv(inventory.list(home, json("{\"format\":\"vst3\"}")))
+        assert fu(by_format, "total") == 1u64
         let vst_list = f(by_format, "plugins")
         assert fs(vst_list.at(0u64) ?? .Null, "id") == "vst3:beta"
 
-        let paged = okv(inventory.list(home.clone(), json("{\"offset\":1,\"limit\":1}")))
-        assert fu(paged.clone(), "total") == 3u64
-        assert fu(paged.clone(), "offset") == 1u64
-        assert fu(paged.clone(), "limit") == 1u64
-        let one = f(paged.clone(), "plugins")
+        let paged = okv(inventory.list(home, json("{\"offset\":1,\"limit\":1}")))
+        assert fu(paged, "total") == 3u64
+        assert fu(paged, "offset") == 1u64
+        assert fu(paged, "limit") == 1u64
+        let one = f(paged, "plugins")
         assert one.len() == 1u64
         assert fs(one.at(0u64) ?? .Null, "id") == "vst3:beta"
-        let beyond = okv(inventory.list(home.clone(), json("{\"offset\":9}")))
-        assert fu(beyond.clone(), "total") == 3u64
+        let beyond = okv(inventory.list(home, json("{\"offset\":9}")))
+        assert fu(beyond, "total") == 3u64
         assert f(beyond, "plugins").len() == 0u64
 
-        assert errv(inventory.list(home.clone(), .Null)) == "BAD_ARGUMENTS: Expected a JSON object"
-        assert contains(errv(inventory.list(home.clone(), json("{\"extra\":1}"))), "UNKNOWN_ARGUMENT: Invalid argument extra")
-        assert contains(errv(inventory.list(home.clone(), json("{\"query\":5}"))), "INVALID_ARGUMENT: Invalid argument query")
-        assert contains(errv(inventory.list(home.clone(), json("{\"offset\":-1}"))), "offset must be a non-negative integer, got -1")
-        assert contains(errv(inventory.list(home.clone(), json("{\"offset\":1.5}"))), "offset must be a non-negative integer, got 1.5")
-        assert contains(errv(inventory.list(home.clone(), json("{\"limit\":0}"))), "limit must be 1..500, got 0")
-        assert contains(errv(inventory.list(home.clone(), json("{\"limit\":501}"))), "limit must be 1..500, got 501")
+        assert errv(inventory.list(home, .Null)) == "BAD_ARGUMENTS: Expected a JSON object"
+        assert contains(errv(inventory.list(home, json("{\"extra\":1}"))), "UNKNOWN_ARGUMENT: Invalid argument extra")
+        assert contains(errv(inventory.list(home, json("{\"query\":5}"))), "INVALID_ARGUMENT: Invalid argument query")
+        assert contains(errv(inventory.list(home, json("{\"offset\":-1}"))), "offset must be a non-negative integer, got -1")
+        assert contains(errv(inventory.list(home, json("{\"offset\":1.5}"))), "offset must be a non-negative integer, got 1.5")
+        assert contains(errv(inventory.list(home, json("{\"limit\":0}"))), "limit must be 1..500, got 0")
+        assert contains(errv(inventory.list(home, json("{\"limit\":501}"))), "limit must be 1..500, got 501")
     }
 }
 
@@ -476,14 +476,14 @@ test "native-inventory-list-missing-and-invalid-inventory" {
         let dir = std.r#test.TempDir.with_prefix("inventory")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = std.r#test.TempDir.path(dir)
-        assert contains(errv(inventory.list(home.clone(), obj())), "INVENTORY_MISSING")
-        mkdir(std.path.join(home.clone(), "plugins"))?
-        write_text(std.path.join(home.clone(), "plugins/inventory.json"), "{\"version\":1,\"plugins\":[]}")?
-        let empty = okv(inventory.list(home.clone(), obj()))
-        assert fu(empty.clone(), "total") == 0u64
+        assert contains(errv(inventory.list(home, obj())), "INVENTORY_MISSING")
+        mkdir(std.path.join(home, "plugins"))?
+        write_text(std.path.join(home, "plugins/inventory.json"), "{\"version\":1,\"plugins\":[]}")?
+        let empty = okv(inventory.list(home, obj()))
+        assert fu(empty, "total") == 0u64
         assert f(empty, "plugins").len() == 0u64
-        write_text(std.path.join(home.clone(), "plugins/inventory.json"), "{\"version\":1,\"plugins\":[{\"id\":\"x\",\"name\":\"n\",\"vendor\":\"v\",\"path\":\"p\",\"format\":\"clap\",\"kind\":\"effect\",\"status\":\"bad\"}]}")?
-        assert contains(errv(inventory.list(home.clone(), obj())), "INVENTORY_INVALID")
+        write_text(std.path.join(home, "plugins/inventory.json"), "{\"version\":1,\"plugins\":[{\"id\":\"x\",\"name\":\"n\",\"vendor\":\"v\",\"path\":\"p\",\"format\":\"clap\",\"kind\":\"effect\",\"status\":\"bad\"}]}")?
+        assert contains(errv(inventory.list(home, obj())), "INVENTORY_INVALID")
     }
 }
 
@@ -492,33 +492,33 @@ test "native-inventory-describe-and-state-objects" {
         let dir = std.r#test.TempDir.with_prefix("inventory")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = std.r#test.TempDir.path(dir)
-        let roots = std.path.join(home.clone(), "roots")
-        let build = std.path.join(home.clone(), "plugins-build")
-        mkdir(roots.clone())?
-        mkdir(build.clone())?
-        executable(std.path.join(build.clone(), "clap-host"))?
-        let a = std.path.join(roots.clone(), "a.clap")
-        write_text(a.clone(), "plugin-a")?
+        let roots = std.path.join(home, "roots")
+        let build = std.path.join(home, "plugins-build")
+        mkdir(roots)?
+        mkdir(build)?
+        executable(std.path.join(build, "clap-host"))?
+        let a = std.path.join(roots, "a.clap")
+        write_text(a, "plugin-a")?
         let ea = entry("clap:alpha", a, "plugin-a")
-        write_inventory(home.clone(), inventory_json("\"${roots}\"", ea.encode(), "2026-12-19T00:00:00.000Z"))?
-        let d = okv(inventory.describe(home.clone(), "clap:alpha"))
-        assert fs(d.clone(), "id") == "clap:alpha"
-        assert fs(f(d.clone(), "readiness"), "status") == "verified"
-        assert f(d.clone(), "path").is_null()
-        assert fs(d.clone(), "description") == "A test plugin"
-        assert contains(errv(inventory.describe(home.clone(), "clap:nope")), "NOT_FOUND")
+        write_inventory(home, inventory_json("\"${roots}\"", ea.encode(), "2026-12-19T00:00:00.000Z"))?
+        let d = okv(inventory.describe(home, "clap:alpha"))
+        assert fs(d, "id") == "clap:alpha"
+        assert fs(f(d, "readiness"), "status") == "verified"
+        assert f(d, "path").is_null()
+        assert fs(d, "description") == "A test plugin"
+        assert contains(errv(inventory.describe(home, "clap:nope")), "NOT_FOUND")
 
-        let objects = std.path.join(home.clone(), "objects")
-        mkdir(objects.clone())?
+        let objects = std.path.join(home, "objects")
+        mkdir(objects)?
         let raw = std.bytes.of_str("state-bytes").view_of()
         let hash = identity.digest(raw)
-        write_bytes(std.path.join(objects.clone(), hash.clone()), raw)?
-        assert okstr(inventory.read_state(objects.clone(), hash.clone())) == std.enc.base64_str(raw, std.enc.Base64.Standard)
-        assert contains(errstr(inventory.read_state(objects.clone(), "not-a-digest")), "PLUGIN_STATE_MISSING")
-        assert contains(errstr(inventory.read_state("", hash.clone())), "PLUGIN_STATE_MISSING")
-        assert contains(errstr(inventory.read_state(objects.clone(), "0000000000000000000000000000000000000000000000000000000000000000")), "is missing")
-        write_bytes(std.path.join(objects.clone(), hash.clone()), "tampered")?
-        assert contains(errstr(inventory.read_state(objects.clone(), hash.clone())), "is corrupted")
+        write_bytes(std.path.join(objects, hash), raw)?
+        assert okstr(inventory.read_state(objects, hash)) == std.enc.base64_str(raw, std.enc.Base64.Standard)
+        assert contains(errstr(inventory.read_state(objects, "not-a-digest")), "PLUGIN_STATE_MISSING")
+        assert contains(errstr(inventory.read_state("", hash)), "PLUGIN_STATE_MISSING")
+        assert contains(errstr(inventory.read_state(objects, "0000000000000000000000000000000000000000000000000000000000000000")), "is missing")
+        write_bytes(std.path.join(objects, hash), "tampered")?
+        assert contains(errstr(inventory.read_state(objects, hash)), "is corrupted")
     }
 }
 

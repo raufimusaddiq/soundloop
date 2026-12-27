@@ -566,13 +566,13 @@ priv fn find_ffmpeg() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
             let configured: str = raw.trim()
             if configured.len() > 0u64 {
                 if configured.contains("://") { return .Err(sf_fail("SOUNDLOOP_FFMPEG must be a local executable, not a URL")) }
-                if !configured.contains("/") && !has_backslash(configured.clone()) && !configured.contains(":") {
+                if !configured.contains("/") && !has_backslash(configured) && !configured.contains(":") {
                     match std.sys.which(configured, std.sys.WhichMode.BinaryOnly) {
                         .Some(w) => return .Ok(w),
                         .None => return .Err(sf_fail("SOUNDLOOP_FFMPEG not found on PATH")),
                     }
                 }
-                let has_ffmpeg: bool = try { std.sys.Fs.exists(configured.clone())? } catch { std.sys.IoError { .. } => false }
+                let has_ffmpeg: bool = try { std.sys.Fs.exists(configured)? } catch { std.sys.IoError { .. } => false }
                 if !has_ffmpeg { return .Err(sf_fail("SOUNDLOOP_FFMPEG path does not exist")) }
                 return .Ok(configured)
             }
@@ -624,7 +624,7 @@ priv fn run_ffmpeg_ogg(ogg: [u8], timeout_ms: u64) -> Result<Vec<u8>, str> needs
     }
     let owned: Vec<u8> = Vec.with_capacity<u8>(ogg.len())
     for i in 0..ogg.len() { owned.push(ogg[i]) }
-    try { std.sys.Fs.write(inp.clone(), owned)? } catch {
+    try { std.sys.Fs.write(inp, owned)? } catch {
         std.sys.IoError { .. } => return .Err(sf_fail("SF3: could not launch ffmpeg: write failed")),
     }
     let cmd: std.sys.Command = std.sys.command(bin)
@@ -662,7 +662,7 @@ priv fn run_ffmpeg_ogg(ogg: [u8], timeout_ms: u64) -> Result<Vec<u8>, str> needs
         }
         return .Err(sf_fail("SF3: ffmpeg Ogg decode failed (exit ${code_txt})${if err_text.len() > 0u64 { ": ${err_text}" } else { "" }}"))
     }
-    let files: Vec<u8> = try { std.sys.Fs.read(outp.clone())? } catch {
+    let files: Vec<u8> = try { std.sys.Fs.read(outp)? } catch {
         std.sys.IoError { .. } => return .Err(sf_fail("SF3: ffmpeg produced no output")),
     }
     .Ok(files)
@@ -891,7 +891,7 @@ pub fn sound_font_instrument(bytes: [u8], bank: u64, program: u64) -> Result<SfI
     let pre_global: Vec<GenRec> = Vec.new<GenRec>()
     let pz_start: u64 = preset.bag_start
     if preset.bag_start < preset.bag_end {
-        let first_p: Vec<GenRec> = read_bag(bytes, h.pgen_off, pgen_total, h.pbag.clone(), preset.bag_start)?
+        let first_p: Vec<GenRec> = read_bag(bytes, h.pgen_off, pgen_total, h.pbag, preset.bag_start)?
         let has_inst: bool = false
         for i in 0..first_p.len() { if first_p[i].oper == 41u64 { has_inst = true } }
         if !has_inst { pre_global = first_p; pz_start = preset.bag_start + 1u64 }
@@ -1171,7 +1171,7 @@ pub fn soundfont_import(home: str, args: std.json.Value) -> Result<std.json.Valu
     }
     let mapping: Vec<u8> = std.text.into_bytes(move mapped).into_vec()
     let asset: str = sf_digest(mapping.view_of())
-    let score: std.json.Value = match store.read(home, session, head.clone()) {
+    let score: std.json.Value = match store.read(home, session, head) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }

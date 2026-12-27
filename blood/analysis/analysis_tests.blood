@@ -59,7 +59,7 @@ priv fn mono_audio(sr: u64, samples: Vec<f32>) -> wav.Audio {
 }
 
 priv fn pair_audio(sr: u64, samples: Vec<f32>) -> wav.Audio {
-    stereo_audio(sr, samples.clone(), samples)
+    stereo_audio(sr, samples, samples)
 }
 
 priv fn find_verdict(verdicts: std.json.Value, check: str) -> std.json.Value {
@@ -109,7 +109,7 @@ priv fn clicks_vec(sr: u64, seconds: f64, bpm: f64) -> Vec<f32> {
 
 test "native-inspect-silence-empty-and-schema" {
     let zeros = Vec.filled(4000, 0.0f32)
-    let audio = stereo_audio(8000, zeros.clone(), zeros.clone())
+    let audio = stereo_audio(8000, zeros, zeros)
     let r = inspect(audio)
     assert text(r, "analyzer") == "dsp-v2"
     assert num(r, "sampleRate") == 8000.0
@@ -169,7 +169,7 @@ test "native-inspect-tone-levels-spectrum-and-stereo" {
     let sr: u64 = 48000
     let n: u64 = 19200
     let x = tone_vec(sr, 1000.0, 0.5, n, std.f64.PI / 2.0)
-    let audio = stereo_audio(sr, x.clone(), x.clone())
+    let audio = stereo_audio(sr, x, x)
     let r = inspect(audio)
     let lv = field(r, "levels")
     let expect_lufs = levels.lufs(x.view_of(), x.view_of(), sr) ?? 0.0
@@ -204,7 +204,7 @@ test "native-inspect-tone-levels-spectrum-and-stereo" {
     let rs = inspect(pair_audio(sr, short))
     assert text(field(field(rs, "levels"), "lufs"), "reason") == "too_short"
     let high = tone_vec(sr, 12000.0, 1.0, 4608, std.f64.PI / 4.0)
-    let rh = inspect(pair_audio(sr, high.clone()))
+    let rh = inspect(pair_audio(sr, high))
     let expected_high = levels.true_peak_dbtp(high.view_of(), high.view_of()) ?? -99.0
     assert close(num(field(field(rh, "levels"), "truePeakDbtp"), "value"), expected_high, 1e-9)
     let sample_peak = levels.sample_peak(high.view_of(), high.view_of())
@@ -218,7 +218,7 @@ test "native-inspect-polarity-stereo-and-multichannel-ragged" {
     let mono = tone_vec(sr, 1000.0, 0.5, n, 0.0)
     let inv: Vec<f32> = Vec.with_capacity(n)
     for i in 0..n { inv.push(-mono[i]) }
-    let r = inspect(stereo_audio(sr, mono.clone(), inv))
+    let r = inspect(stereo_audio(sr, mono, inv))
     let st = field(r, "stereo")
     assert text(field(st, "correlation"), "kind") == "measured"
     assert close(num(field(st, "correlation"), "value"), -1.0, 1e-9)
@@ -341,7 +341,7 @@ priv fn verify_err(audio: wav.Audio, limits: std.json.Value) -> str {
 test "native-verify-and-compare-validation-errors" {
     let sr: u64 = 48000
     let x = tone_vec(sr, 1000.0, 0.5, 1000, 0.0)
-    let audio = pair_audio(sr, x.clone())
+    let audio = pair_audio(sr, x)
     assert verify_err(audio, std.json.Value.Null) == "limits must be an object with keys: minLufs, maxLufs, maxTruePeakDbtp, maxSamplePeakDbfs, minDurationMs, maxDurationMs, maxTailMs, maxTrailingSilenceMs, maxEndPeakDbfs, lufsTolerance"
     assert verify_err(audio, jparse("[1]")) != ""
     assert (verify_err(audio, jparse("{\"bogus\":1}"))).contains("Unknown limit key")
@@ -491,10 +491,10 @@ priv fn compare_err(a: wav.Audio, b: wav.Audio, args: std.json.Value) -> str {
 test "native-compare-validation-errors" {
     let sr: u64 = 48000
     let x = tone_vec(sr, 1000.0, 0.5, 1000, 0.0)
-    let a = pair_audio(sr, x.clone())
-    let b = pair_audio(sr, x.clone())
-    let mono = mono_audio(sr, x.clone())
-    assert compare_err(a, pair_audio(44100, x.clone()), jparse("{}")) == "Comparison requires matching sample rates"
+    let a = pair_audio(sr, x)
+    let b = pair_audio(sr, x)
+    let mono = mono_audio(sr, x)
+    assert compare_err(a, pair_audio(44100, x), jparse("{}")) == "Comparison requires matching sample rates"
     assert compare_err(a, mono, jparse("{}")) == "Comparison requires b to have at least as many channels as a (a has 2, b has 1): swap a and b, or give both files the same channel count"
     let mixed = match compare(mono, b, jparse("{}")) {
         .Ok(v) => v,

@@ -181,7 +181,7 @@ priv fn build_detail(devices: Vec<std.json.Value>) -> Map<str, std.json.Value> {
         if map.contains(typ.clone()) { continue }
         if typ == "dsl" || typ == "plugin" { continue }
         let args = std.json.object()
-        args.push("type", sval(typ.clone()))
+        args.push("type", sval(typ))
         match catalog.query("device", args.finish()) {
             .Ok(v) => map.insert(typ.clone(), v),
             .Err(_) => map.insert(typ.clone(), .Null),
@@ -352,7 +352,7 @@ priv fn check_tracks(mut errs: Vec<str>, m: Model, ids: Map<str, bool>) {
         if has(t, "gainDb") && !number_finite(t, "gainDb") {
             errs.push("track ${id}: gainDb ${js_field(t, "gainDb")}")
         }
-        check_pan(mut errs, t.clone(), "track", id.clone())
+        check_pan(mut errs, t, "track", id)
         let mute_bad = has(t, "mute") && !(match t.get_view("mute") { .Some(x) => x.is_bool(), .None => false })
         let solo_bad = has(t, "solo") && !(match t.get_view("solo") { .Some(x) => x.is_bool(), .None => false })
         if mute_bad || solo_bad {
@@ -376,7 +376,7 @@ priv fn check_buses(mut errs: Vec<str>, m: Model, ids: Map<str, bool>, kinds: Ma
             if !ok { errs.push("bus ${id}: name must be a non-empty string") }
         }
         match text_opt(b, "output") {
-            .Some(o) => check_node(mut errs, ids, o.clone(), "bus ${id} output"),
+            .Some(o) => check_node(mut errs, ids, o, "bus ${id} output"),
             .None => check_node(mut errs, ids, "undefined", "bus ${id} output"),
         }
         let out_text = js_field(b, "output")
@@ -406,7 +406,7 @@ priv fn check_buses(mut errs: Vec<str>, m: Model, ids: Map<str, bool>, kinds: Ma
         if has(b, "gainDb") && !number_finite(b, "gainDb") {
             errs.push("bus ${id}: gainDb ${js_field(b, "gainDb")}")
         }
-        check_pan(mut errs, b.clone(), "bus", id.clone())
+        check_pan(mut errs, b, "bus", id)
     }
 }
 
@@ -415,13 +415,13 @@ priv fn check_returns(mut errs: Vec<str>, m: Model, ids: Map<str, bool>) {
         let r = m.returns[i].clone()
         let id = id_of(r)
         match text_opt(r, "output") {
-            .Some(o) => check_node(mut errs, ids, o.clone(), "return ${id} output"),
+            .Some(o) => check_node(mut errs, ids, o, "return ${id} output"),
             .None => check_node(mut errs, ids, "undefined", "return ${id} output"),
         }
         if has(r, "gainDb") && !number_finite(r, "gainDb") {
             errs.push("return ${id}: gainDb ${js_field(r, "gainDb")}")
         }
-        check_pan(mut errs, r.clone(), "return", id.clone())
+        check_pan(mut errs, r, "return", id)
     }
 }
 
@@ -467,7 +467,7 @@ priv fn check_chains(mut errs: Vec<str>, m: Model, live: Live, mut counts: Map<s
         let c = m.chains[i].clone()
         let cid = id_of(c)
         let owner = text(c, "owner", "undefined")
-        check_node(mut errs, ids, owner.clone(), "chain ${cid} owner")
+        check_node(mut errs, ids, owner, "chain ${cid} owner")
         let same: u64 = 0
         for j in 0..m.chains.len() {
             if text(m.chains[j], "owner", "undefined") == owner { same += 1 }
@@ -479,7 +479,7 @@ priv fn check_chains(mut errs: Vec<str>, m: Model, live: Live, mut counts: Map<s
         let seen: Set<str> = Set.new()
         for k in 0..order.len() {
             let did = order[k].clone()
-            match device_of(m, did.clone()) {
+            match device_of(m, did) {
                 .Some(device) => {
                     let is_instrument = match device_kind(m, device) {
                         .Some(k) => k == "instrument",
@@ -543,9 +543,9 @@ priv fn check_key(mut errs: Vec<str>, m: Model, d: std.json.Value, id: str, allo
             .Some(x) => x.to_owned(),
             .None => std.json.Value.Null,
         }
-        let exists = if field == "track" { row_exists(m.tracks, node_val.clone()) }
-            else if field == "bus" { row_exists(m.buses, node_val.clone()) }
-            else { row_exists(m.returns, node_val.clone()) }
+        let exists = if field == "track" { row_exists(m.tracks, node_val) }
+            else if field == "bus" { row_exists(m.buses, node_val) }
+            else { row_exists(m.returns, node_val) }
         if !exists {
             errs.push("device ${id}: key ${field} missing ${js_show(node_val)}")
         }
@@ -729,7 +729,7 @@ priv fn check_multisampler(mut errs: Vec<str>, m: Model, d: std.json.Value, id: 
     }
     if has(d, "pack") {
         let pack = text(d, "pack", "")
-        if !row_exists_text(m.packages, pack.clone()) {
+        if !row_exists_text(m.packages, pack) {
             errs.push("device ${id}: pack ${quoted(pack)} is not in score.packages (install it, then lock it)")
         }
     }
@@ -752,7 +752,7 @@ priv fn check_dsl(mut errs: Vec<str>, m: Model, d: std.json.Value, id: str) {
     let resolved: Option<str> = .None
     if has(d, "patch") {
         let name = text(d, "patch", "undefined")
-        match catalog.patch_source(name.clone()) {
+        match catalog.patch_source(name) {
             .Some(src) => resolved = .Some(src),
             .None => {
                 errs.push("device ${id}: unknown built-in patch ${quoted(name)}; see patches")
@@ -768,15 +768,15 @@ priv fn check_dsl(mut errs: Vec<str>, m: Model, d: std.json.Value, id: str) {
             .Some(src) => {
                 if src.starts_with("patch:") {
                     let rest: str = src[6..src.len()].clone()
-                    match catalog.patch_source(rest.clone()) {
+                    match catalog.patch_source(rest) {
                         .Some(x) => resolved = .Some(x),
                         .None => {
                             errs.push("device ${id}: unknown built-in patch ${quoted(rest)}; see patches")
                             return
                         },
                     }
-                } else if bare_patch_name(src.clone()) {
-                    match catalog.patch_source(src.clone()) {
+                } else if bare_patch_name(src) {
+                    match catalog.patch_source(src) {
                         .Some(x) => resolved = .Some(x),
                         .None => resolved = .Some(src.clone()),
                     }
@@ -850,7 +850,7 @@ priv fn check_plugin(mut errs: Vec<str>, d: std.json.Value, id: str) {
     }
     let ok_plugin = match d.get_view("plugin") {
         .Some(x) => match x.as_str() {
-            .Some(s) => plugin_id_ok(s.clone()),
+            .Some(s) => plugin_id_ok(s),
             .None => false,
         },
         .None => false,
@@ -876,7 +876,7 @@ priv fn check_plugin(mut errs: Vec<str>, d: std.json.Value, id: str) {
                         let v = values.slice(i, i + 1)[0].clone()
                         if k.len() == 0 { errs.push("${label}: params contains an empty parameter ID") }
                         let finite = match v.as_f64() { .Some(x) => true, .None => false }
-                        if !finite { errs.push("${label}: param ${quoted(k.clone())} must be a finite number") }
+                        if !finite { errs.push("${label}: param ${quoted(k)} must be a finite number") }
                     }
                 },
                 _ => errs.push("${label}: params must be an object mapping param IDs to numbers"),
@@ -950,7 +950,7 @@ priv fn check_devices(mut errs: Vec<str>, m: Model, live: Live, ids: Map<str, bo
                 for j in 0..n {
                     let name = keys.get(j).clone()
                     let value = values.get(j).clone()
-                    match param_spec(spec_params, name.clone()) {
+                    match param_spec(spec_params, name) {
                         .None => errs.push("device ${id}: unknown param ${name}"),
                         .Some(p) => match param_error(p, value, m.bpm) {
                             .Some(msg) => errs.push("device ${id}: ${msg}"),
@@ -1030,7 +1030,7 @@ priv fn check_lanes(mut errs: Vec<str>, m: Model, live: Live) {
         let lid = id_of(lane)
         let unit = text(lane, "unit", "undefined")
         let curve = text(lane, "curve", "undefined")
-        if !curve_ok(curve.clone()) {
+        if !curve_ok(curve) {
             errs.push("automation ${lid}: bad curve")
         }
         if has(lane, "target") {
@@ -1056,16 +1056,16 @@ priv fn check_lanes(mut errs: Vec<str>, m: Model, live: Live) {
                 .None => std.json.Value.Null,
             }
             let exists = if target_id is .Null { false }
-                else if kind == "track" { row_exists(m.tracks, target_id.clone()) }
-                else if kind == "bus" { row_exists(m.buses, target_id.clone()) }
-                else if kind == "return" { row_exists(m.returns, target_id.clone()) }
-                else { row_exists(m.sends, target_id.clone()) }
+                else if kind == "track" { row_exists(m.tracks, target_id) }
+                else if kind == "bus" { row_exists(m.buses, target_id) }
+                else if kind == "return" { row_exists(m.returns, target_id) }
+                else { row_exists(m.sends, target_id) }
             if !exists {
                 errs.push("automation ${lid}: target ${kind} missing ${js_field(target, "id")}")
                 continue
             }
             let param = text(target, "parameter", "undefined")
-            match control_spec(param.clone()) {
+            match control_spec(param) {
                 .Some(c) => {
                     if kind != "track" {
                         errs.push("automation ${lid}: ${param} lanes target tracks")
@@ -1076,7 +1076,7 @@ priv fn check_lanes(mut errs: Vec<str>, m: Model, live: Live) {
                     }
                     let lo = if unit == "normalized" { 0.0 } else { c.min }
                     let hi = if unit == "normalized" { 1.0 } else { c.max }
-                    check_points(mut errs, lid.clone(), rows_of(lane, "points"), lo, hi)
+                    check_points(mut errs, lid, rows_of(lane, "points"), lo, hi)
                     continue
                 },
                 .None => {},
@@ -1095,7 +1095,7 @@ priv fn check_lanes(mut errs: Vec<str>, m: Model, live: Live) {
             }
             let lo = if unit == "normalized" { 0.0 } else if param == "gainDb" { -96.0 } else { -1.0 }
             let hi = if unit == "normalized" { 1.0 } else if param == "gainDb" { 24.0 } else { 1.0 }
-            check_points(mut errs, lid.clone(), rows_of(lane, "points"), lo, hi)
+            check_points(mut errs, lid, rows_of(lane, "points"), lo, hi)
             continue
         }
         if !has(lane, "device") {
@@ -1103,7 +1103,7 @@ priv fn check_lanes(mut errs: Vec<str>, m: Model, live: Live) {
             continue
         }
         let device_id = text(lane, "device", "undefined")
-        let device = match device_of(m, device_id.clone()) {
+        let device = match device_of(m, device_id) {
             .Some(x) => x,
             .None => {
                 errs.push("automation ${lid}: device missing ${js_field(lane, "device")}")
@@ -1119,7 +1119,7 @@ priv fn check_lanes(mut errs: Vec<str>, m: Model, live: Live) {
         if typ == "dsl" {
             let description = m.dsl.lookup(device_id.clone()) ?? .Null
             if !flag(description, "ok") { continue }
-            let spec = match param_spec(description.get("params") ?? .Null, param.clone()) {
+            let spec = match param_spec(description.get("params") ?? .Null, param) {
                 .Some(found) => found,
                 .None => {
                     errs.push("automation ${lid}: unknown parameter ${param} on dsl")
@@ -1131,7 +1131,7 @@ priv fn check_lanes(mut errs: Vec<str>, m: Model, live: Live) {
             let normalized = unit == "normalized"
             let lo = if normalized { 0.0 } else { num_of(spec, "min", 0.0) }
             let hi = if normalized { 1.0 } else { num_of(spec, "max", 1.0) }
-            check_points(mut errs, lid.clone(), rows_of(lane, "points"), lo, hi)
+            check_points(mut errs, lid, rows_of(lane, "points"), lo, hi)
             continue
         }
         if typ == "plugin" {
@@ -1148,14 +1148,14 @@ priv fn check_lanes(mut errs: Vec<str>, m: Model, live: Live) {
                 .Some(found) => {
                     for line in found.errs { errs.push(line.clone()) }
                     match found.bounds {
-                        .Some(b) => check_points(mut errs, lid.clone(), rows_of(lane, "points"), b.lo, b.hi),
+                        .Some(b) => check_points(mut errs, lid, rows_of(lane, "points"), b.lo, b.hi),
                         .None => {},
                     }
                     continue
                 },
                 .None => {},
             }
-            check_points(mut errs, lid.clone(), rows_of(lane, "points"), lo, hi)
+            check_points(mut errs, lid, rows_of(lane, "points"), lo, hi)
             continue
         }
         let detail = match m.detail.lookup(typ.clone()) {
@@ -1166,14 +1166,14 @@ priv fn check_lanes(mut errs: Vec<str>, m: Model, live: Live) {
             .Some(x) => x.to_owned(),
             .None => .List { items: std.buf.new<std.json.Value>() },
         }
-        let p = match param_spec(spec_params, param.clone()) {
+        let p = match param_spec(spec_params, param) {
             .Some(x) => x,
             .None => {
                 errs.push("automation ${lid}: unknown parameter ${param} on ${typ}")
                 continue
             },
         }
-        let p_unit = text(p.clone(), "unit", "")
+        let p_unit = text(p, "unit", "")
         if unit != "normalized" && unit != p_unit {
             errs.push("automation ${lid}: unit ${unit} != ${p_unit}")
         }
@@ -1192,14 +1192,14 @@ priv fn check_lanes(mut errs: Vec<str>, m: Model, live: Live) {
         if not_auto {
             errs.push("automation ${lid}: parameter ${param} is not automatable (latency-changing)")
         }
-        let min = num_of(p.clone(), "min", 0.0)
-        let max = num_of(p.clone(), "max", 0.0)
+        let min = num_of(p, "min", 0.0)
+        let max = num_of(p, "max", 0.0)
         let lo = if unit == "normalized" { 0.0 } else { min }
         let hi = if unit == "normalized" { 1.0 } else { max }
         if step_only && curve != "step" {
             errs.push("automation ${lid}: requires step curve")
         }
-        check_points(mut errs, lid.clone(), rows_of(lane, "points"), lo, hi)
+        check_points(mut errs, lid, rows_of(lane, "points"), lo, hi)
     }
 }
 

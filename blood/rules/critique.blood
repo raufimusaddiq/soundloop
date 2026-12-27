@@ -123,7 +123,7 @@ priv fn index_of(xs: Vec<str>, s: str) -> Option<u64> {
 }
 
 priv fn add_unique(mut xs: Vec<str>, s: str) {
-    match index_of(xs.clone(), s) {
+    match index_of(xs, s) {
         .Some(_) => {}
         .None => xs.push(s.clone()),
     }
@@ -283,15 +283,13 @@ priv fn analyse_audibility(score: std.json.Value) -> Audibility {
     let edges: Vec<Edge> = Vec.new()
     for i in 0..tracks.len() { add_edge(mut edges, tracks[i].id.clone(), tracks[i].output.clone(), nodes) }
     for b in json_rows(jv(score, "buses", NIL)) {
-        match jv(b, "output", NIL) {
-            .Str { value } => add_edge(mut edges, jtext(jv(b, "id", NIL)), value.clone(), nodes),
-            _ => {}
+        if jv(b, "output", NIL).as_str() is .Some(output) {
+            add_edge(mut edges, jtext(jv(b, "id", NIL)), output, nodes)
         }
     }
     for r in json_rows(jv(score, "returns", NIL)) {
-        match jv(r, "output", NIL) {
-            .Str { value } => add_edge(mut edges, jtext(jv(r, "id", NIL)), value.clone(), nodes),
-            _ => {}
+        if jv(r, "output", NIL).as_str() is .Some(output) {
+            add_edge(mut edges, jtext(jv(r, "id", NIL)), output, nodes)
         }
     }
     add_edge(mut edges, "premaster", "master", nodes)
@@ -321,8 +319,8 @@ priv fn analyse_audibility(score: std.json.Value) -> Audibility {
         for i in 0..edges.len() {
             if edges[i].from != cur { continue }
             let to: str = edges[i].to.clone()
-            if has_str(live, to.clone()) { continue }
-            match track_find(tracks, to.clone()) {
+            if has_str(live, to) { continue }
+            match track_find(tracks, to) {
                 .Some(tt) => {
                     if tt.mute || (any_solo && !tt.solo) { continue }
                 },
@@ -341,7 +339,7 @@ priv fn analyse_audibility(score: std.json.Value) -> Audibility {
         for i in 0..edges.len() {
             if edges[i].to != cur { continue }
             let from: str = edges[i].from.clone()
-            if !has_str(reach, from.clone()) {
+            if !has_str(reach, from) {
                 reach.push(from.clone())
             }
         }
@@ -376,10 +374,10 @@ priv fn analyse_audibility(score: std.json.Value) -> Audibility {
                 reasons.push(DeviceOwner { id: did, owner: "not in any chain" })
             },
             .Some(own) => {
-                if !node_has(nodes, own.clone()) {
+                if !node_has(nodes, own) {
                     reasons.push(DeviceOwner { id: did, owner: "chain owner ${own} does not exist" })
-                } else if !has_str(live, own.clone()) {
-                    let why: str = match track_find(tracks, own.clone()) {
+                } else if !has_str(live, own) {
+                    let why: str = match track_find(tracks, own) {
                         .Some(tr) => match track_silent_reason(tr, patterns, any_solo) {
                             .Some(w) => w,
                             .None => "owner ${own} receives no audible signal",
@@ -387,7 +385,7 @@ priv fn analyse_audibility(score: std.json.Value) -> Audibility {
                         .None => "owner ${own} receives no audible signal",
                     }
                     reasons.push(DeviceOwner { id: did, owner: why })
-                } else if !has_str(reach, own.clone()) {
+                } else if !has_str(reach, own) {
                     reasons.push(DeviceOwner { id: did, owner: "owner ${own} is not routed to master" })
                 } else {
                     devices.push(did.clone())
@@ -403,10 +401,10 @@ priv fn expand_events(score: std.json.Value, audible: Vec<str>, patterns: Vec<Pa
     let evs: Vec<Ev> = Vec.new()
     for t in json_rows(jv(score, "tracks", NIL)) {
         let tid: str = jtext(jv(t, "id", NIL))
-        if !has_str(audible, tid.clone()) { continue }
+        if !has_str(audible, tid) { continue }
         for clip in json_rows(jv(t, "clips", NIL)) {
             let pid: str = jtext(jv(clip, "pattern", NIL))
-            let pat: PatternRow = match find_pattern(patterns, pid.clone()) {
+            let pat: PatternRow = match find_pattern(patterns, pid) {
                 .Some(p) => p,
                 .None => continue,
             }

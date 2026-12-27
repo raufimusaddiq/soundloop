@@ -865,7 +865,7 @@ priv fn plugin_warn(mut warnings: Vec<str>, dev: view std.json.Value, label: str
 pub fn mix_warnings(home: str, score: std.json.Value) -> Vec<str> needs { std.sys.Fs } {
     let warnings: Vec<str> = Vec.new()
     let live: Set<str> = Set.new()
-    let chains: std.json.Value = warn_get(score.clone(), "chains")
+    let chains: std.json.Value = warn_get(score, "chains")
     for ci in 0..chains.len() {
         let order: std.json.Value = warn_get(chains.at(ci) ?? .Null, "order")
         for oi in 0..order.len() {
@@ -874,7 +874,7 @@ pub fn mix_warnings(home: str, score: std.json.Value) -> Vec<str> needs { std.sy
         }
     }
     let frozen: Set<str> = Set.new()
-    let tracks: std.json.Value = warn_get(score.clone(), "tracks")
+    let tracks: std.json.Value = warn_get(score, "tracks")
     for ti in 0..tracks.len() {
         let tr: std.json.Value = tracks.at(ti) ?? .Null
         let order: std.json.Value = warn_get(warn_get(warn_get(tr, "frozen"), "chain"), "order")
@@ -883,14 +883,14 @@ pub fn mix_warnings(home: str, score: std.json.Value) -> Vec<str> needs { std.sy
             if did.len() > 0u64 && !live.contains(did.clone()) { let _ = frozen.insert(did.clone()) }
         }
     }
-    let inv_path: str = std.path.join(std.path.join(home.clone(), "plugins"), "inventory.json")
-    let inv_text: str = try { std.sys.Fs.read_text(inv_path.clone())? } catch {
+    let inv_path: str = std.path.join(std.path.join(home, "plugins"), "inventory.json")
+    let inv_text: str = try { std.sys.Fs.read_text(inv_path)? } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => "{}",
     }
     let inv_plugins: std.json.Value = if inv_text.len() > 0u64 {
         try { warn_get(std.json.Value.parse(inv_text)?, "plugins") } catch { std.json.Bad { .. } => .Null }
     } else { .Null }
-    let devs: std.json.Value = warn_get(score.clone(), "devices")
+    let devs: std.json.Value = warn_get(score, "devices")
     for di in 0..devs.len() {
         let dev: std.json.Value = devs.at(di) ?? .Null
         if (dev.get("type") ?? .Null).as_str() == .Some("plugin") {
@@ -898,7 +898,7 @@ pub fn mix_warnings(home: str, score: std.json.Value) -> Vec<str> needs { std.sy
             plugin_warn(mut warnings, dev, "device ${dev_label}", inv_plugins, frozen)
         }
     }
-    let autos: std.json.Value = warn_get(score.clone(), "automation")
+    let autos: std.json.Value = warn_get(score, "automation")
     for ai in 0..autos.len() {
         let lane: std.json.Value = autos.at(ai) ?? .Null
         if !warn_get(lane, "target").is_null() { continue }
@@ -919,9 +919,9 @@ pub fn mix_warnings(home: str, score: std.json.Value) -> Vec<str> needs { std.sy
 }
 
 pub fn determinism(entry: std.json.Value) -> str {
-    let flag = warn_get(entry.clone(), "nondeterministic").as_bool()
-    let claimed = warn_get(entry.clone(), "deterministic").as_bool()
-    let exact = warn_get(entry.clone(), "bitExact").as_bool()
+    let flag = warn_get(entry, "nondeterministic").as_bool()
+    let claimed = warn_get(entry, "deterministic").as_bool()
+    let exact = warn_get(entry, "bitExact").as_bool()
     let features = warn_get(entry, "features")
     let denied = false
     let listed = false
@@ -938,7 +938,7 @@ pub fn determinism(entry: std.json.Value) -> str {
 
 pub fn assert_deterministic(home: str, score: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
     let live: Set<str> = Set.new()
-    let chains: std.json.Value = warn_get(score.clone(), "chains")
+    let chains: std.json.Value = warn_get(score, "chains")
     for ci in 0..chains.len() {
         let order: std.json.Value = warn_get(chains.at(ci) ?? .Null, "order")
         for oi in 0..order.len() {
@@ -946,14 +946,14 @@ pub fn assert_deterministic(home: str, score: std.json.Value) -> Result<(), str>
             let _ = live.insert(did.clone())
         }
     }
-    let inv_path: str = std.path.join(std.path.join(home.clone(), "plugins"), "inventory.json")
-    let inv_text: str = try { std.sys.Fs.read_text(inv_path.clone())? } catch {
+    let inv_path: str = std.path.join(std.path.join(home, "plugins"), "inventory.json")
+    let inv_text: str = try { std.sys.Fs.read_text(inv_path)? } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => "{}",
     }
     let inv_plugins: std.json.Value = if inv_text.len() > 0u64 {
         try { warn_get(std.json.Value.parse(inv_text)?, "plugins") } catch { std.json.Bad { .. } => .Null }
     } else { .Null }
-    let devs: std.json.Value = warn_get(score.clone(), "devices")
+    let devs: std.json.Value = warn_get(score, "devices")
     for di in 0..devs.len() {
         let dev: std.json.Value = devs.at(di) ?? .Null
         if (dev.get("type") ?? .Null).as_str() != .Some("plugin") { continue }

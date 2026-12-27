@@ -376,7 +376,7 @@ priv fn midi_limit_details(message: str) -> Option<std.json.Value> {
     let at: u64 = message.find(marker) ?? message.len()
     if at >= message.len() { return .None }
     let tail: str = message[at + marker.len()..message.len()].clone()
-    let actual: std.json.Value = try { std.json.Value.parse(tail.clone())? } catch {
+    let actual: std.json.Value = try { std.json.Value.parse(tail)? } catch {
         std.json.Bad { .. } => .Null,
     }
     if actual.is_null() { return .None }
@@ -403,7 +403,7 @@ priv fn bad_intent_details(message: str) -> Option<std.json.Value> {
             let t_at: u64 = rest.find(tail_marker) ?? rest.len()
             if t_at < rest.len() {
                 let raw_key: str = rest[0..t_at].clone()
-                let key: std.json.Value = try { std.json.Value.parse(raw_key.clone())? } catch {
+                let key: std.json.Value = try { std.json.Value.parse(raw_key)? } catch {
                     std.json.Bad { .. } => .Str { value: raw_key.clone() },
                 }
                 let entity = std.json.object()
@@ -423,7 +423,7 @@ priv fn bad_intent_details(message: str) -> Option<std.json.Value> {
         return .None
     }
     let tail: str = message[at + marker.len()..message.len()].clone()
-    let actual: std.json.Value = try { std.json.Value.parse(tail.clone())? } catch {
+    let actual: std.json.Value = try { std.json.Value.parse(tail)? } catch {
         std.json.Bad { .. } => .Str { value: tail.clone() },
     }
     let expected_items: [str; 6] = ["lift", "contrast", "reduction", "sustain", "release", "breakdown"]
@@ -486,7 +486,7 @@ pub fn project_details(reason: str, head: str, details: std.json.Value) -> std.j
     let carried: str = if sep_at < reason.len() { reason[sep_at + 1u64..reason.len()].clone() } else { "" }
     let code: str = "ERROR"
     let message: str = body.clone()
-    match valid_code_end(body.clone()) {
+    match valid_code_end(body) {
         .Some(end) => {
             code = body[0..end].clone()
             message = body[end + 2u64..body.len()].clone()
@@ -497,22 +497,22 @@ pub fn project_details(reason: str, head: str, details: std.json.Value) -> std.j
     let resolved: std.json.Value = details.clone()
     if resolved.is_null() {
         if sep_at < reason.len() && carried.starts_with("{") {
-            resolved = try { std.json.Value.parse(carried.clone())? } catch {
+            resolved = try { std.json.Value.parse(carried)? } catch {
                 std.json.Bad { .. } => .Null,
             }
         } else if sep_at < reason.len() && code == "BAD_AUDIO_ID" {
-            resolved = bad_audio_details(carried.clone())
+            resolved = bad_audio_details(carried)
         } else if code == "MIDI_TRACK_LIMIT" {
-            match midi_limit_details(message.clone()) {
+            match midi_limit_details(message) {
                 .Some(d) => resolved = d,
                 .None => {},
             }
         } else if code == "BAD_INTENT" {
-            match bad_intent_details(message.clone()) {
+            match bad_intent_details(message) {
                 .Some(d) => resolved = d,
                 .None => {},
             }
         }
     }
-    public_error(code, message, head, plugin_error_details(code.clone(), message.clone(), resolved))
+    public_error(code, message, head, plugin_error_details(code, message, resolved))
 }
