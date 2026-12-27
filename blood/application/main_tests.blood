@@ -187,8 +187,8 @@ test "native-application-soundfont-list-and-import-recorded-legacy" {
         let bank: Vec<u8> = sf_bank()
         assert bank.len() == 364u64
         assert sf_digest(bank.view_of()) == "bc288665d878c23d80070b14869a352421f874d1610bd4b2ae1a2e677f807ff5"
-        let bank_path: str = std.path.join(home.clone(), "test.sf2")
-        std.sys.Fs.write(bank_path.clone(), bank)?
+        let bank_path: str = std.path.join(home, "test.sf2")
+        std.sys.Fs.write(bank_path, bank)?
         let list_args: std.json.Value = std.json.Value.parse("{\"path\":\"${bank_path}\"}")?
         let listed: std.json.Value = match soundfont_list(list_args) {
             .Ok(v) => v,
@@ -196,18 +196,18 @@ test "native-application-soundfont-list-and-import-recorded-legacy" {
         }
         assert listed.encode() == "[{\"bank\":0,\"program\":0,\"name\":\"Piano\"}]"
         let score: std.json.Value = std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")?
-        let base: str = match store.create(home.clone(), "s1", score) {
+        let base: str = match store.create(home, "s1", score) {
             .Ok(r) => r,
             .Err(e) => { std.test.fail_msg(e); "" },
         }
         assert base == "654ae98f475160812000cfed87aaf98ab5c48c94f8b32a9da297a33ec037fd8d"
         let import_args: std.json.Value = std.json.Value.parse("{\"session\":\"s1\",\"path\":\"${bank_path}\",\"bank\":0,\"program\":0}")?
-        let imported: std.json.Value = match soundfont_import(home.clone(), import_args) {
+        let imported: std.json.Value = match soundfont_import(home, import_args) {
             .Ok(v) => v,
             .Err(e) => { std.test.fail_msg(e); .Null },
         }
         assert imported.encode() == "{\"revision\":\"bede88d687ee4ad2bddeff514e43ad8e74026e1727a3428c0c13c9247adcf815\",\"asset\":\"75f4fe90744302dfbff98accb533a49b7b52c18d188678b8c12956e04b2e3fb0\",\"samples\":1,\"regions\":1,\"warnings\":[],\"device\":{\"id\":\"instrument\",\"type\":\"stock.multisampler\",\"asset\":\"75f4fe90744302dfbff98accb533a49b7b52c18d188678b8c12956e04b2e3fb0\",\"params\":{}}}"
-        let asset_path: str = std.path.join(std.path.join(std.path.join(home.clone(), "sessions"), "s1"), "assets/75f4fe90744302dfbff98accb533a49b7b52c18d188678b8c12956e04b2e3fb0")
+        let asset_path: str = std.path.join(std.path.join(std.path.join(home, "sessions"), "s1"), "assets/75f4fe90744302dfbff98accb533a49b7b52c18d188678b8c12956e04b2e3fb0")
         let sfz_text: str = std.sys.Fs.read_text(asset_path)?
         assert sfz_text == "// soundfont bank 0 program 0 Piano\n<region> sample=d3d5e0905837ecec283579692d97d0ba9dca22ea427156ddbcc9965f4a481f10 lokey=60 hikey=60 lovel=0 hivel=127 pitch_keycenter=60 pitch_keytrack=100 tune=0 transpose=0 amp_veltrack=100 volume=0 pan=0 offset=0 end=3 ampeg_delay=0 ampeg_attack=0 ampeg_hold=0 ampeg_decay=0 ampeg_sustain=100 ampeg_release=0\n"
     }

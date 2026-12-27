@@ -112,7 +112,8 @@ priv shareable extern service ClapCall {
     @indirect priv fn u8_u32_u64_u64(fp: u64, a: u64, b: u32, c: u64, d: u64) -> u8;
     @indirect priv fn u8_u32_f64_u64_u32(fp: u64, a: u64, b: u32, v: f64, c: u64, d: u32) -> u8;
     @indirect priv fn u64_idx(fp: u64, a: u64, b: u32) -> u64;
-    @indirect priv fn u8_u32_u8_u64(fp: u64, a: u64, b: u32, c: u8, d: u64) -> u8;
+    @indirect priv fn get_audio_port(fp: u64, plugin: u64, index: u32, input: u8, mut info: ClapAudioPortInfo) -> u8;
+    @indirect priv fn get_param_info(fp: u64, plugin: u64, index: u32, mut info: ClapParamInfo) -> u8;
     @indirect priv fn u8_act(fp: u64, a: u64, rate: f64, b: u32, c: u32) -> u8;
     @indirect priv fn u32_1(fp: u64, a: u64) -> u32;
     @indirect priv fn u32_seek(fp: u64, a: u64, b: u64) -> u32;
@@ -124,6 +125,14 @@ priv shareable extern service ClapCall {
 }
 
 priv shareable extern service ClapSys {
+    fn read_plugin(mut dst: ClapPlugin, src: u64, bytes: u64) -> u64 = "memcpy"
+    fn read_descriptor(mut dst: ClapPluginDescriptor, src: u64, bytes: u64) -> u64 = "memcpy"
+    fn write_descriptor(dst: u64, src: ClapPluginDescriptor, bytes: u64) -> u64 = "memcpy"
+    fn write_host(dst: u64, src: ClapHost, bytes: u64) -> u64 = "memcpy"
+    fn read_host(mut dst: ClapHost, src: u64, bytes: u64) -> u64 = "memcpy"
+    fn write_transport(dst: u64, src: ClapEventTransport, bytes: u64) -> u64 = "memcpy"
+    fn write_indexer(dst: u64, src: ClapPresetDiscoveryIndexer, bytes: u64) -> u64 = "memcpy"
+    fn write_receiver(dst: u64, src: ClapPresetDiscoveryMetadataReceiver, bytes: u64) -> u64 = "memcpy"
     fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
     fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
     fn dlclose(handle: u64) -> i32 = "dlclose"
@@ -158,6 +167,18 @@ priv shareable extern service ClapSys {
     @c_symbol("claphost_rec_add_extra_info") fn rec_add_extra_info_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
 }
 
+priv fn read_plugin(ptr: u64) -> ClapPlugin needs { ClapSys } {
+    let plugin = ClapPlugin.default()
+    let _ = ClapSys.read_plugin(mut plugin, ptr, std.mem.size_of<ClapPlugin>())
+    plugin
+}
+
+priv fn read_descriptor(ptr: u64) -> ClapPluginDescriptor needs { ClapSys } {
+    let desc = ClapPluginDescriptor.default()
+    let _ = ClapSys.read_descriptor(mut desc, ptr, std.mem.size_of<ClapPluginDescriptor>())
+    desc
+}
+
 priv fn dlopen_probe(path: str) -> u64 needs { ClapSys } {
     provide { std.mem.Arena } {
         let c: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return 0u64 }
@@ -169,7 +190,7 @@ priv fn callback_probe() -> u64 needs { ClapSys } {
     ClapSys.host_get_extension_fn().raw()
 }
 
-priv fn alloc_probe() -> (u64, u64, u64) needs { ClapSys, std.Unsafe } {
+priv fn alloc_probe() -> (u64, u64, u64) needs { ClapSys } {
     let p: u64 = ClapSys.malloc(std.mem.size_of<ClapHost>())
     if p == 0u64 { return (0u64, 0u64, 0u64) }
     let host: ClapHost = ClapHost {
@@ -184,8 +205,9 @@ priv fn alloc_probe() -> (u64, u64, u64) needs { ClapSys, std.Unsafe } {
         request_process: ClapSys.host_request_process_fn().raw(),
         request_callback: ClapSys.host_request_callback_fn().raw(),
     }
-    std.ffi.MutPtr.from_raw<ClapHost>(p).write(host)
-    let rd: ClapHost = std.ffi.Ptr.from_raw<ClapHost>(p).read()
+    let _ = ClapSys.write_host(p, host, std.mem.size_of<ClapHost>())
+    let rd = ClapHost.default()
+    let _ = ClapSys.read_host(mut rd, p, std.mem.size_of<ClapHost>())
     ClapSys.free(p)
     (rd.host_data, rd.get_extension, rd.clap_version.revision.to_u64())
 }

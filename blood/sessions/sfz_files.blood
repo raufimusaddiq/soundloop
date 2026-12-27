@@ -288,15 +288,15 @@ priv fn bundle_samples(score: std.json.Value, instrument: sfz.Instrument, move s
     .Ok(SfzBundle { asset, bytes: mapping_bytes, warnings: instrument.warnings.clone(), rows, files, samples: listed })
 }
 
-priv fn import_sfz_file(home: str, session: str, base: str, request_id: str, original: std.json.Value, path: str) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn import_sfz_file(home: str, session: str, request: store.WriteRequest, original: std.json.Value, path: str) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let found: SfzBundle = match bundle_sfz(original, path) {
         .Ok(value) => value,
         .Err(reason) => return .Err(if reason.starts_with("SFZ") { sfz_refusal(reason) } else { errors.project(reason, "") }),
     }
     let payload = std.json.object()
-    payload.push("base", .Str { value: base.clone() })
+    payload.push("base", .Str { value: request.base.to_owned() })
     payload.push("replace", .List { items: found.rows })
-    let revision = save_assets(home, session, base, request_id, original, payload.finish(), move found.files)?
+    let revision = save_assets(home, session, request, original, payload.finish(), move found.files)?
     let warnings: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for warning in found.warnings { warnings.push(.Str { value: warning.clone() }) }
     let summary = std.json.object()

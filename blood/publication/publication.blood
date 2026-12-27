@@ -109,14 +109,21 @@ priv fn render_job(mut host: Host, key: str, revision: str, score: std.json.Valu
     }
 }
 
-priv fn record_window(project: str, id: str, revision: str, tap: str, start: u64) -> bool needs { std.sys.Fs } {
+@derive(Copy)
+priv struct RenderWindow {
+    revision: view str
+    tap: view str
+    start: u64
+}
+
+priv fn record_window(project: str, id: str, window: RenderWindow) -> bool needs { std.sys.Fs } {
     let dir = std.path.join(project, "faults")
     let path = std.path.join(dir, "$id.window.json")
     try {
         let held = std.json.object()
-        held.push("revision", .Str { value: revision.clone() })
-        held.push("tap", .Str { value: tap.clone() })
-        held.push("fromFrame", std.json.Value.from_u64(start))
+        held.push("revision", .Str { value: window.revision.to_owned() })
+        held.push("tap", .Str { value: window.tap.to_owned() })
+        held.push("fromFrame", std.json.Value.from_u64(window.start))
         std.sys.Fs.make_dir_all(dir)?
         std.sys.write_text(path, held.finish().encode())?
     } catch { std.sys.IoError { .. } => return false }
@@ -235,7 +242,7 @@ pub fn Host.bounce(mut host: Host, project: str, revision: str, score: std.json.
     out.push("tailFrames", std.json.Value.from_u64(tail))
     out.push("tailNote", .Str { value: "Estimated release/effect allowance after the last scheduled note. frames already includes any rendered tail; untilFrame sets an explicit end." })
     if plan.get_view("warning").is_some() { out.push("warning", plan.get("warning") ?? .Null) }
-    if !record_window(project, id, revision, tap, start) && (start > 0 || tap != "master") {
+    if !record_window(project, id, RenderWindow { revision, tap, start }) && (start > 0 || tap != "master") {
         out.push("windowNote", .Str { value: "The start and node of this render could not be saved. A review of this file counts time from its beginning and does not know its node." })
     }
     let notes = report_stolen(project, id, score, heard_in(score, tap, move stolen), rate, start, end)?

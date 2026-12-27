@@ -556,13 +556,13 @@ pub fn alloc_host_struct() -> u64 needs { ClapSys, std.Unsafe } {
         request_process: ClapSys.host_request_process_fn().raw(),
         request_callback: ClapSys.host_request_callback_fn().raw(),
     }
-    std.ffi.MutPtr.from_raw<ClapHost>(base).write(host)
+    let _ = ClapSys.write_host(base, host, std.mem.size_of<ClapHost>())
     base
 }
 
 pub fn close_binary(mut host: Host) needs { ClapCall, ClapSys, std.Unsafe } {
     if host.plugin != 0u64 {
-        let p: ClapPlugin = std.ffi.Ptr.from_raw<ClapPlugin>(host.plugin).read()
+        let p: ClapPlugin = read_plugin(host.plugin)
         if host.active {
             if host.processing && p.stop_processing != 0u64 {
                 ClapCall.v_1(p.stop_processing, host.plugin)
@@ -654,7 +654,7 @@ pub fn open_binary(mut host: Host, path: str) needs { ClapCall, ClapSys, std.Uns
         let _ = ClapSys.dlclose(handle)
         fail HostErr.make(.LoadFailed, msg)
     }
-    let init_path: str = if std.os.macos() { mac_bundle_of(path.clone()) ?? path.clone() } else { path.clone() }
+    let init_path: str = if std.os.macos() { mac_bundle_of(path) ?? path.clone() } else { path.clone() }
     if call_entry_init(entry.init, init_path) == 0u8 {
         let _ = ClapSys.dlclose(handle)
         fail HostErr.make(.LoadFailed, "clap_entry.init failed")
@@ -686,12 +686,12 @@ pub fn factory_descriptor(factory: u64, index: u32) -> u64 needs { ClapCall, std
     ClapCall.u64_idx(f.get_plugin_descriptor, factory, index)
 }
 
-pub fn desc_to_json(ptr: u64) -> std.json.Value needs { std.Unsafe } {
+pub fn desc_to_json(ptr: u64) -> std.json.Value needs { ClapSys, std.Unsafe } {
     if ptr == 0u64 {
         let o: std.json.ObjectBuilder = std.json.object()
         return o.finish()
     }
-    let d: ClapPluginDescriptor = std.ffi.Ptr.from_raw<ClapPluginDescriptor>(ptr).read()
+    let d: ClapPluginDescriptor = read_descriptor(ptr)
     let o: std.json.ObjectBuilder = std.json.object()
     o.push("id", nv_str(read_cstr(d.id, MAX_DESC_STR)))
     o.push("name", nv_str(read_cstr(d.name, MAX_DESC_STR)))
@@ -713,9 +713,9 @@ pub fn desc_to_json(ptr: u64) -> std.json.Value needs { std.Unsafe } {
     o.finish()
 }
 
-pub fn desc_has_feature(ptr: u64, feat: str) -> bool needs { std.Unsafe } {
+pub fn desc_has_feature(ptr: u64, feat: str) -> bool needs { ClapSys, std.Unsafe } {
     if ptr == 0u64 { return false }
-    let d: ClapPluginDescriptor = std.ffi.Ptr.from_raw<ClapPluginDescriptor>(ptr).read()
+    let d: ClapPluginDescriptor = read_descriptor(ptr)
     if d.features == 0u64 { return false }
     let fp = std.ffi.Ptr.from_raw<u64>(d.features)
     let i: u64 = 0u64
@@ -728,14 +728,14 @@ pub fn desc_has_feature(ptr: u64, feat: str) -> bool needs { std.Unsafe } {
     false
 }
 
-pub fn find_descriptor(factory: u64, want: Option<str>) -> u64 needs { ClapCall, std.Unsafe } {
+pub fn find_descriptor(factory: u64, want: Option<str>) -> u64 needs { ClapCall, ClapSys, std.Unsafe } {
     let n: u32 = factory_count(factory)
     let lim: u32 = if n > 4096u32 { 4096u32 } else { n }
     let i: u32 = 0u32
     while i < lim {
         let d: u64 = factory_descriptor(factory, i)
         if d != 0u64 {
-            let desc: ClapPluginDescriptor = std.ffi.Ptr.from_raw<ClapPluginDescriptor>(d).read()
+            let desc: ClapPluginDescriptor = read_descriptor(d)
             if desc.id != 0u64 {
                 let want_str: str = match want {
                     .Some(s) => s,
@@ -790,16 +790,14 @@ priv fn print_params(host: Host) -> std.json.Value needs { ClapCall, ClapSys, st
     if host.params != 0u64 && host.plugin != 0u64 {
         let p: ClapPluginParams = std.ffi.Ptr.from_raw<ClapPluginParams>(host.params).read()
         if p.count != 0u64 && p.get_info != 0u64 {
-            let info_addr: u64 = ClapSys.malloc(std.mem.size_of<ClapParamInfo>())
             let val_addr: u64 = ClapSys.malloc(8u64)
-            if info_addr != 0u64 && val_addr != 0u64 {
+            if val_addr != 0u64 {
                 let n: u32 = ClapCall.u32_1(p.count, host.plugin)
                 let lim: u32 = if n > 4096u32 { 4096u32 } else { n }
                 let i: u32 = 0u32
                 while i < lim {
-                    std.ffi.MutPtr.from_raw<ClapParamInfo>(info_addr).write(zero_param_info())
-                    if ClapCall.u8_u32_u64(p.get_info, host.plugin, i, info_addr) != 0u8 {
-                        let info: ClapParamInfo = std.ffi.Ptr.from_raw<ClapParamInfo>(info_addr).read()
+                    let info = zero_param_info()
+                    if ClapCall.get_param_info(p.get_info, host.plugin, i, mut info) != 0u8 {
                         let cur: f64 = info.default_value
                         if p.get_value != 0u64 {
                             std.ffi.MutPtr.from_raw<f64>(val_addr).write(info.default_value)
@@ -830,44 +828,38 @@ priv fn print_params(host: Host) -> std.json.Value needs { ClapCall, ClapSys, st
                     i += 1u32
                 }
             }
-            if info_addr != 0u64 { ClapSys.free(info_addr) }
             if val_addr != 0u64 { ClapSys.free(val_addr) }
         }
     }
     .List { items: out }
 }
 
-priv fn print_bus_list(host: Host, is_in: bool, dir_in: u8) -> std.json.Value needs { ClapCall, ClapSys, std.Unsafe } {
+priv fn print_bus_list(host: Host, is_in: bool, dir_in: u8) -> std.json.Value needs { ClapCall, std.Unsafe } {
     let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
     if host.audio_ports != 0u64 && host.plugin != 0u64 {
         let ap: ClapPluginAudioPorts = std.ffi.Ptr.from_raw<ClapPluginAudioPorts>(host.audio_ports).read()
         if ap.count != 0u64 && ap.get != 0u64 {
             let n: u32 = ClapCall.u32_u8(ap.count, host.plugin, dir_in)
             let lim: u32 = if n > 32u32 { 32u32 } else { n }
-            let pi_addr: u64 = ClapSys.malloc(std.mem.size_of<ClapAudioPortInfo>())
-            if pi_addr != 0u64 {
-                let i: u32 = 0u32
-                while i < lim {
-                    std.ffi.MutPtr.from_raw<ClapAudioPortInfo>(pi_addr).write(zero_audio_port_info())
-                    if ClapCall.u8_u32_u8_u64(ap.get, host.plugin, i, dir_in, pi_addr) != 0u8 {
-                        let pi: ClapAudioPortInfo = std.ffi.Ptr.from_raw<ClapAudioPortInfo>(pi_addr).read()
-                        let o: std.json.ObjectBuilder = std.json.object()
-                        o.push("id", nv_u64(pi.id.to_u64()))
-                        o.push("name", nv_str(fixed_cstr(pi.name, 256u64)))
-                        o.push("channels", nv_u64(pi.channel_count.to_u64()))
-                        o.push("type", nv_str(read_cstr(pi.port_type, 256u64)))
-                        out.push(o.finish())
-                    }
-                    i += 1u32
+            let i: u32 = 0u32
+            while i < lim {
+                let pi = zero_audio_port_info()
+                if ClapCall.get_audio_port(ap.get, host.plugin, i, dir_in, mut pi) != 0u8 {
+                    let o: std.json.ObjectBuilder = std.json.object()
+                    o.push("id", nv_u64(pi.id.to_u64()))
+                    o.push("name", nv_str(fixed_cstr(pi.name, 256u64)))
+                    o.push("channels", nv_u64(pi.channel_count.to_u64()))
+                    o.push("type", nv_str(read_cstr(pi.port_type, 256u64)))
+                    out.push(o.finish())
                 }
-                ClapSys.free(pi_addr)
+                i += 1u32
             }
         }
     }
     .List { items: out }
 }
 
-priv fn print_buses(host: Host, is_in: bool) -> std.json.Value needs { ClapCall, ClapSys, std.Unsafe } {
+priv fn print_buses(host: Host, is_in: bool) -> std.json.Value needs { ClapCall, std.Unsafe } {
     let dir_in: u8 = if is_in { 1u8 } else { 0u8 }
     let n_total: u32 = if host.audio_ports != 0u64 && host.plugin != 0u64 {
         let ap: ClapPluginAudioPorts = std.ffi.Ptr.from_raw<ClapPluginAudioPorts>(host.audio_ports).read()
@@ -878,20 +870,15 @@ priv fn print_buses(host: Host, is_in: bool) -> std.json.Value needs { ClapCall,
     if host.audio_ports != 0u64 && host.plugin != 0u64 {
         let ap: ClapPluginAudioPorts = std.ffi.Ptr.from_raw<ClapPluginAudioPorts>(host.audio_ports).read()
         if ap.get != 0u64 && lim > 0u32 {
-            let pi_addr: u64 = ClapSys.malloc(std.mem.size_of<ClapAudioPortInfo>())
-            if pi_addr != 0u64 {
-                let i: u32 = 0u32
-                while i < lim {
-                    std.ffi.MutPtr.from_raw<ClapAudioPortInfo>(pi_addr).write(zero_audio_port_info())
-                    if ClapCall.u8_u32_u8_u64(ap.get, host.plugin, i, dir_in, pi_addr) != 0u8 {
-                        let pi: ClapAudioPortInfo = std.ffi.Ptr.from_raw<ClapAudioPortInfo>(pi_addr).read()
-                        names.push(nv_str(fixed_cstr(pi.name, 256u64)))
-                    } else {
-                        names.push(nv_str(""))
-                    }
-                    i += 1u32
+            let i: u32 = 0u32
+            while i < lim {
+                let pi = zero_audio_port_info()
+                if ClapCall.get_audio_port(ap.get, host.plugin, i, dir_in, mut pi) != 0u8 {
+                    names.push(nv_str(fixed_cstr(pi.name, 256u64)))
+                } else {
+                    names.push(nv_str(""))
                 }
-                ClapSys.free(pi_addr)
+                i += 1u32
             }
         }
     }
@@ -907,7 +894,7 @@ priv fn print_buses(host: Host, is_in: bool) -> std.json.Value needs { ClapCall,
     o.finish()
 }
 
-priv fn print_ports(host: Host) -> std.json.Value needs { ClapCall, ClapSys, std.Unsafe } {
+priv fn print_ports(host: Host) -> std.json.Value needs { ClapCall, std.Unsafe } {
     let note_in: u64 = if host.note_ports != 0u64 && host.plugin != 0u64 {
         let np: ClapPluginNotePorts = std.ffi.Ptr.from_raw<ClapPluginNotePorts>(host.note_ports).read()
         if np.count != 0u64 { ClapCall.u32_u8(np.count, host.plugin, 1u8).to_u64() } else { 0u64 }

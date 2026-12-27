@@ -151,19 +151,19 @@ test "native-fixture-create-snapshot-edit-noop-restore-exact-manifests" {
         assert manifest_at(root, "fixture") == fixture_manifest(storage, 1u64)
         let edit_payload: std.json.Value = fixture_request(storage, 2u64)
         let edited: std.json.Value = fixture_score(storage, "17aa3b80fb070e0d74c88593dab50344f56573f9d90ef8ca4da3f3ca2c65b0b6")
-        let rev1: str = okstr(store.commit(root, "fixture", base, "x", edit_payload, edited))
+        let rev1: str = okstr(store.commit(root, "fixture", store.WriteRequest { base, request_id: "x" }, edit_payload, edited))
         assert rev1 == fixture_revision(storage, 2u64)
         assert manifest_at(root, "fixture") == fixture_manifest(storage, 2u64)
-        let replay: str = okstr(store.commit(root, "fixture", base, "x", edit_payload, edited))
+        let replay: str = okstr(store.commit(root, "fixture", store.WriteRequest { base, request_id: "x" }, edit_payload, edited))
         assert replay == rev1
         assert manifest_at(root, "fixture") == fixture_manifest(storage, 3u64)
         let noop_payload: std.json.Value = fixture_request(storage, 4u64)
-        let noop: str = okstr(store.commit(root, "fixture", rev1, "noop", noop_payload, edited))
+        let noop: str = okstr(store.commit(root, "fixture", store.WriteRequest { base: rev1, request_id: "noop" }, noop_payload, edited))
         assert noop == rev1
         assert manifest_at(root, "fixture") == fixture_manifest(storage, 4u64)
         let original: std.json.Value = fixture_score(storage, "2f5e2e92969bdfa66f6794f2d12157aee639a1ed5c027a8877082c7f6a21cdf5")
         let restore_payload: std.json.Value = jv("{\"base\":\"${rev1}\",\"snapshot\":\"original\"}")
-        let rev2: str = okstr(store.commit(root, "fixture", rev1, "return", restore_payload, original))
+        let rev2: str = okstr(store.commit(root, "fixture", store.WriteRequest { base: rev1, request_id: "return" }, restore_payload, original))
         assert rev2 == fixture_revision(storage, 5u64)
         assert manifest_at(root, "fixture") == fixture_manifest(storage, 5u64)
         assert okstr(store.head(root, "fixture")) == rev2
@@ -198,24 +198,24 @@ test "native-idempotency-before-stale-conflict-and-failure-leaves-disk-unchanged
         let rev: str = okstr(store.create(root, "s1", score))
         let payload: std.json.Value = jv("{\"base\":\"${rev}\",\"bpm\":120}")
         let before: str = manifest_at(root, "s1")
-        let same: str = okstr(store.commit(root, "s1", rev, "noop", payload, score))
+        let same: str = okstr(store.commit(root, "s1", store.WriteRequest { base: rev, request_id: "noop" }, payload, score))
         assert same == rev
         assert manifest_at(root, "s1") != before
         let after_noop: str = manifest_at(root, "s1")
-        let replay: str = okstr(store.commit(root, "s1", "0000000000000000000000000000000000000000000000000000000000000000", "noop", payload, score))
+        let replay: str = okstr(store.commit(root, "s1", store.WriteRequest { base: "0000000000000000000000000000000000000000000000000000000000000000", request_id: "noop" }, payload, score))
         assert replay == rev
         assert manifest_at(root, "s1") == after_noop
-        let conflict: str = errstr(store.commit(root, "s1", rev, "noop", jv("{\"base\":\"${rev}\",\"bpm\":121}"), score))
+        let conflict: str = errstr(store.commit(root, "s1", store.WriteRequest { base: rev, request_id: "noop" }, jv("{\"base\":\"${rev}\",\"bpm\":121}"), score))
         assert conflict.starts_with("CONFLICT:")
         assert manifest_at(root, "s1") == after_noop
         let stale_payload: std.json.Value = jv("{\"base\":\"${rev}\",\"bpm\":122}")
-        let stale: str = errstr(store.commit(root, "s1", "0000000000000000000000000000000000000000000000000000000000000000", "new-request", stale_payload, score))
+        let stale: str = errstr(store.commit(root, "s1", store.WriteRequest { base: "0000000000000000000000000000000000000000000000000000000000000000", request_id: "new-request" }, stale_payload, score))
         assert stale.starts_with("STALE_REVISION:")
         assert manifest_at(root, "s1") == after_noop
-        let bad_next: str = errstr(store.commit(root, "s1", rev, "bad-next", payload, .Null))
+        let bad_next: str = errstr(store.commit(root, "s1", store.WriteRequest { base: rev, request_id: "bad-next" }, payload, .Null))
         assert bad_next.starts_with("ERROR:")
         assert manifest_at(root, "s1") == after_noop
-        let bad_req: str = errstr(store.commit(root, "s1", rev, "   ", payload, score))
+        let bad_req: str = errstr(store.commit(root, "s1", store.WriteRequest { base: rev, request_id: "   " }, payload, score))
         assert bad_req.starts_with("BAD_REQUEST_ID:")
         assert manifest_at(root, "s1") == after_noop
         assert okstr(store.head(root, "s1")) == rev
@@ -254,39 +254,39 @@ test "native-lock-honors-live-legacy-token-and-reclaims-dead-or-empty-token" {
         let lock_path: str = std.path.join(session_path(root, "locked"), ".lock")
         let before: str = manifest_at(root, "locked")
         std.sys.write_text(lock_path, current_token())?
-        let locked: str = errstr(store.commit(root, "locked", rev, "blocked", payload, score))
+        let locked: str = errstr(store.commit(root, "locked", store.WriteRequest { base: rev, request_id: "blocked" }, payload, score))
         assert locked.starts_with("LOCKED:")
         assert manifest_at(root, "locked") == before
         age_lock(lock_path)?
-        let live_aged: str = errstr(store.commit(root, "locked", rev, "aged-live", payload, score))
+        let live_aged: str = errstr(store.commit(root, "locked", store.WriteRequest { base: rev, request_id: "aged-live" }, payload, score))
         assert live_aged.starts_with("LOCKED:")
         assert manifest_at(root, "locked") == before
         std.sys.Fs.remove(lock_path)?
         std.sys.write_text(lock_path, "unknown-token")?
-        let fresh_unknown: str = errstr(store.commit(root, "locked", rev, "fresh-unknown", payload, score))
+        let fresh_unknown: str = errstr(store.commit(root, "locked", store.WriteRequest { base: rev, request_id: "fresh-unknown" }, payload, score))
         assert fresh_unknown.starts_with("LOCKED:")
         assert manifest_at(root, "locked") == before
         assert std.sys.Fs.read_text(lock_path)? == "unknown-token"
         age_lock(lock_path)?
-        let aged_unknown: str = okstr(store.commit(root, "locked", rev, "aged-unknown", payload, score))
+        let aged_unknown: str = okstr(store.commit(root, "locked", store.WriteRequest { base: rev, request_id: "aged-unknown" }, payload, score))
         assert aged_unknown == rev
         let after_unknown: str = manifest_at(root, "locked")
         assert !std.sys.Fs.exists(lock_path)?
         std.sys.write_text(lock_path, "")?
-        let fresh_empty: str = errstr(store.commit(root, "locked", rev, "fresh-empty", payload, score))
+        let fresh_empty: str = errstr(store.commit(root, "locked", store.WriteRequest { base: rev, request_id: "fresh-empty" }, payload, score))
         assert fresh_empty.starts_with("LOCKED:")
         assert manifest_at(root, "locked") == after_unknown
         age_lock(lock_path)?
-        let empty: str = okstr(store.commit(root, "locked", rev, "empty-lock", payload, score))
+        let empty: str = okstr(store.commit(root, "locked", store.WriteRequest { base: rev, request_id: "empty-lock" }, payload, score))
         assert empty == rev
         let after_empty: str = manifest_at(root, "locked")
         assert !std.sys.Fs.exists(lock_path)?
         std.sys.write_text(lock_path, "999999999-dead")?
-        let fresh_dead: str = errstr(store.commit(root, "locked", rev, "fresh-dead", payload, score))
+        let fresh_dead: str = errstr(store.commit(root, "locked", store.WriteRequest { base: rev, request_id: "fresh-dead" }, payload, score))
         assert fresh_dead.starts_with("LOCKED:")
         assert manifest_at(root, "locked") == after_empty
         age_lock(lock_path)?
-        let dead: str = okstr(store.commit(root, "locked", rev, "dead-lock", payload, score))
+        let dead: str = okstr(store.commit(root, "locked", store.WriteRequest { base: rev, request_id: "dead-lock" }, payload, score))
         assert dead == rev
     }
 }
@@ -370,7 +370,7 @@ test "native-request-pruning-preserves-js-integer-like-property-order" {
         }
         okunit(save_manifest(dir, m))
         let payload: std.json.Value = jv("{\"base\":\"${rev}\"}")
-        let final_rev: str = okstr(store.commit(root, "prune", rev, "final", payload, score))
+        let final_rev: str = okstr(store.commit(root, "prune", store.WriteRequest { base: rev, request_id: "final" }, payload, score))
         assert final_rev == rev
         let after: Manifest = match load_manifest(dir) {
             .Ok(v) => v,
@@ -412,23 +412,48 @@ test "native-commit-asset-publishes-cas-and-verifies-next" {
         let hash: str = identity.digest(data)
         let next: std.json.Value = jv("{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${hash}\",\"hash\":\"${hash}\",\"meta\":{}}]}")
         let payload: std.json.Value = jv("{\"base\":\"${rev}\",\"asset\":\"${hash}\"}")
-        let rev1: str = okstr(store.commit_asset(root, "assets", rev, "add-asset", payload, next, data))
+        let rev1: str = okstr(store.commit_asset(root, "assets", store.WriteRequest { base: rev, request_id: "add-asset" }, payload, next, data))
         assert rev1 != rev
         assert okstr(store.head(root, "assets")) == rev1
         let asset_path: str = std.path.join(std.path.join(session_path(root, "assets"), "assets"), hash)
         let stored: Vec<u8> = std.sys.Fs.read(asset_path)?
         assert bytes_eq(stored.view_of(), data)
-        let replay: str = okstr(store.commit_asset(root, "assets", rev, "add-asset", payload, next.clone(), data))
+        let replay: str = okstr(store.commit_asset(root, "assets", store.WriteRequest { base: rev, request_id: "add-asset" }, payload, next, data))
         assert replay == rev1
         let bad_data: [u8] = [9u8, 8u8, 7u8]
         let bad_hash: str = identity.digest(bad_data)
         let bad_next: std.json.Value = jv("{\"version\":1,\"assets\":[{\"id\":\"${hash}\",\"hash\":\"${hash}\",\"meta\":{}}]}")
         let bad_payload: std.json.Value = jv("{\"base\":\"${rev1}\",\"asset\":\"${bad_hash}\"}")
-        let bad: str = errstr(store.commit_asset(root, "assets", rev1, "missing-hash", bad_payload, bad_next, bad_data))
+        let bad: str = errstr(store.commit_asset(root, "assets", store.WriteRequest { base: rev1, request_id: "missing-hash" }, bad_payload, bad_next, bad_data))
         assert bad.starts_with("BAD_ASSET:")
         assert okstr(store.head(root, "assets")) == rev1
         let bad_path: str = std.path.join(std.path.join(session_path(root, "assets"), "assets"), bad_hash)
         assert !std.sys.Fs.exists(bad_path)?
+    }
+}
+
+test "native-asset-rollback-reports-a-second-directory-sync-failure" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test, StoreFaultCtrlLive } {
+        provide { StoreFaultFs } {
+            let root = "/root"
+            let session = "rollback"
+            let base = okstr(store.create(root, session, synthetic_score()))
+            let assets = std.path.join(session_path(root, session), "assets")
+            let data: [u8] = "asset"
+            let hash = identity.digest(data)
+            let next = jv("{\"version\":1,\"assets\":[{\"id\":\"${hash}\",\"hash\":\"${hash}\",\"meta\":{}}]}")
+            let payload = jv("{\"base\":\"${base}\",\"asset\":\"${hash}\"}")
+            let request = store.WriteRequest { base, request_id: "retry" }
+            StoreFaultCtrl.reset(assets, 0, 4)
+            let reason = errstr(store.commit_asset(root, session, request, payload, next, data))
+            assert reason.starts_with("IO_ERROR: could not sync asset directory")
+            assert reason.contains("rollback sync failed")
+            assert okstr(store.head(root, session)) == base
+            assert !std.sys.Fs.exists(std.path.join(assets, hash))?
+            StoreFaultCtrl.reset("", 0, 0)
+            assert okstr(store.commit_asset(root, session, request, payload, next, data)) != base
+            assert bytes_eq(std.sys.Fs.read(std.path.join(assets, hash))?.view_of(), data)
+        }
     }
 }
 
@@ -447,7 +472,7 @@ test "native-commit-asset-failed-cas-and-late-cleanup-preserve-head" {
         let next1: std.json.Value = jv("{\"version\":1,\"assets\":[{\"id\":\"${hash1}\",\"hash\":\"${hash1}\",\"meta\":{}}]}")
         let payload1: std.json.Value = jv("{\"base\":\"${rev}\",\"asset\":\"${hash1}\"}")
         let before: str = manifest_at(root, "cas")
-        let cas_err: str = errstr(store.commit_asset(root, "cas", rev, "cas-bad", payload1, next1, data1))
+        let cas_err: str = errstr(store.commit_asset(root, "cas", store.WriteRequest { base: rev, request_id: "cas-bad" }, payload1, next1, data1))
         assert cas_err.starts_with("CORRUPT:")
         assert okstr(store.head(root, "cas")) == rev
         assert manifest_at(root, "cas") == before
@@ -459,7 +484,7 @@ test "native-commit-asset-failed-cas-and-late-cleanup-preserve-head" {
         let object_hash: str = identity.digest(identity.canonical(next2))
         let corrupt_object: str = std.path.join(std.path.join(dir, "objects"), object_hash)
         std.sys.write_text(corrupt_object, "{}")?
-        let late: str = errstr(store.commit_asset(root, "cas", rev, "late-fail", payload2, next2, data2))
+        let late: str = errstr(store.commit_asset(root, "cas", store.WriteRequest { base: rev, request_id: "late-fail" }, payload2, next2, data2))
         assert late.starts_with("CORRUPT:")
         assert okstr(store.head(root, "cas")) == rev
         assert manifest_at(root, "cas") == before
@@ -494,7 +519,7 @@ test "native-session-symlinks-are-refused" {
             std.sys.Fs.symlink("/outside", assets_link)?
             let next: std.json.Value = jv("{\"version\":1,\"assets\":[{\"id\":\"${hash}\",\"hash\":\"${hash}\",\"meta\":{}}]}")
             let payload: std.json.Value = jv("{\"base\":\"${rev}\"}")
-            let asset_err: str = errstr(store.commit_asset(root, "real", rev, "sym-asset", payload, next, data))
+            let asset_err: str = errstr(store.commit_asset(root, "real", store.WriteRequest { base: rev, request_id: "sym-asset" }, payload, next, data))
             assert asset_err.starts_with("SYMLINK:")
             assert !std.sys.Fs.exists("/outside")?
         }
@@ -512,13 +537,13 @@ test "native-lock-sync-dir-failure-does-not-strand-lock" {
             let next: std.json.Value = jv("{\"bpm\":121,\"patterns\":[],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}]}")
             let payload: std.json.Value = jv("{\"base\":\"${rev}\",\"bpm\":121}")
             StoreFaultCtrl.reset(dir, 0u64, 2u64)
-            let failed: str = errstr(store.commit(root, "lock-sync", rev, "lock-sync-fail", payload, next))
+            let failed: str = errstr(store.commit(root, "lock-sync", store.WriteRequest { base: rev, request_id: "lock-sync-fail" }, payload, next))
             assert failed.starts_with("IO_ERROR:")
             assert !std.sys.Fs.exists(std.path.join(dir, ".lock"))?
             assert manifest_at(root, "lock-sync") == before
             assert okstr(store.head(root, "lock-sync")) == rev
             StoreFaultCtrl.reset("", 0u64, 0u64)
-            let committed: str = okstr(store.commit(root, "lock-sync", rev, "lock-sync-fail", payload, next))
+            let committed: str = okstr(store.commit(root, "lock-sync", store.WriteRequest { base: rev, request_id: "lock-sync-fail" }, payload, next))
             assert committed != rev
             assert okstr(store.head(root, "lock-sync")) == committed
             assert !std.sys.Fs.exists(std.path.join(dir, ".lock"))?
@@ -545,7 +570,7 @@ test "native-commit-revision-sync-dir-failure-keeps-object-and-revision" {
             assert !std.sys.Fs.exists(obj_path)?
             assert !std.sys.Fs.exists(rev_path)?
             StoreFaultCtrl.reset(std.path.join(dir, "revisions"), 0u64, 2u64)
-            let failed: str = errstr(store.commit(root, "rev-sync", rev0, "rev-sync-fail", payload, next))
+            let failed: str = errstr(store.commit(root, "rev-sync", store.WriteRequest { base: rev0, request_id: "rev-sync-fail" }, payload, next))
             assert failed.starts_with("IO_ERROR:")
             assert manifest_at(root, "rev-sync") == before
             assert okstr(store.head(root, "rev-sync")) == rev0
@@ -553,7 +578,7 @@ test "native-commit-revision-sync-dir-failure-keeps-object-and-revision" {
             assert std.sys.Fs.exists(rev_path)?
             assert std.sys.Fs.read_text(obj_path)? == canonical
             StoreFaultCtrl.reset("", 0u64, 0u64)
-            let committed: str = okstr(store.commit(root, "rev-sync", rev0, "rev-sync-fail", payload, next))
+            let committed: str = okstr(store.commit(root, "rev-sync", store.WriteRequest { base: rev0, request_id: "rev-sync-fail" }, payload, next))
             assert committed == rev1
             assert okstr(store.head(root, "rev-sync")) == rev1
             assert !std.sys.Fs.exists(std.path.join(dir, ".lock"))?
@@ -569,12 +594,12 @@ test "native-commit-is-not-reported-saved-until-the-disk-confirms-it" {
             let dir: str = session_path(root, "confirm")
             let payload: std.json.Value = jv("{\"base\":\"${rev0}\",\"bpm\":121}")
             StoreFaultCtrl.reset(dir, 1u64, 4u64)
-            let failed: str = errstr(store.commit(root, "confirm", rev0, "edit", payload, score_bpm(121u64)))
+            let failed: str = errstr(store.commit(root, "confirm", store.WriteRequest { base: rev0, request_id: "edit" }, payload, score_bpm(121u64)))
             assert failed.starts_with("IO_ERROR:")
             StoreFaultCtrl.reset(dir, 1u64, 4u64)
-            assert errstr(store.commit(root, "confirm", rev0, "edit", payload, score_bpm(121u64))).starts_with("IO_ERROR:")
+            assert errstr(store.commit(root, "confirm", store.WriteRequest { base: rev0, request_id: "edit" }, payload, score_bpm(121u64))).starts_with("IO_ERROR:")
             StoreFaultCtrl.reset("", 0u64, 0u64)
-            let saved: str = okstr(store.commit(root, "confirm", rev0, "edit", payload, score_bpm(121u64)))
+            let saved: str = okstr(store.commit(root, "confirm", store.WriteRequest { base: rev0, request_id: "edit" }, payload, score_bpm(121u64)))
             assert saved != rev0
             assert okstr(store.head(root, "confirm")) == saved
         }
@@ -620,7 +645,7 @@ test "native-verify-store-create-read-roundtrip" {
             let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
             let bpm: u64 = 30u64 + std.Draw.draw<u64>(mut t) % 271u64
             let score_v: std.json.Value = score_bpm(bpm)
-            let rev: str = match store.create(root, "s", score_v.clone()) {
+            let rev: str = match store.create(root, "s", score_v) {
                 .Ok(v) => v.clone(),
                 .Err(_) => return false,
             }
@@ -646,7 +671,7 @@ test "native-verify-store-commit-order-and-undo" {
             let root: str = "/root"
             let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
             let original: std.json.Value = score_bpm(120u64)
-            let head: str = match store.create(root, "s", original.clone()) {
+            let head: str = match store.create(root, "s", original) {
                 .Ok(v) => v.clone(),
                 .Err(_) => return false,
             }
@@ -662,7 +687,7 @@ test "native-verify-store-commit-order-and-undo" {
                 let next: std.json.Value = score_bpm(bpm)
                 let payload: std.json.Value = jv("{\"base\":\"${prev}\",\"step\":${i}}")
                 let req: str = "edit-${i}"
-                let rev: str = match store.commit(root, "s", prev, req, payload, next.clone()) {
+                let rev: str = match store.commit(root, "s", store.WriteRequest { base: prev, request_id: req }, payload, next) {
                     .Ok(v) => v.clone(),
                     .Err(e) => { std.test.fail_msg("commit failed: ${e}"); "" },
                 }
@@ -681,7 +706,7 @@ test "native-verify-store-commit-order-and-undo" {
             }
             if ok {
                 let top: str = okstr(store.head(root, "s"))
-                let undone: str = match store.restore(root, "s", top, "undo", "v0") {
+                let undone: str = match store.restore(root, "s", store.WriteRequest { base: top, request_id: "undo" }, "v0") {
                     .Ok(v) => v.clone(),
                     .Err(_) => "",
                 }

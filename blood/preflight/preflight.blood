@@ -12,10 +12,10 @@ priv struct RuleMeta {
     unit: str,
     comparison: str,
     threshold: f64,
-    minimum_mean_db: Option<f64>,
-    minimum_prominence_db: Option<f64>,
-    minimum_signal_dbfs: Option<f64>,
-    minimum_relative_db: Option<f64>,
+    minimum_mean_db: Option<f64> = .None,
+    minimum_prominence_db: Option<f64> = .None,
+    minimum_signal_dbfs: Option<f64> = .None,
+    minimum_relative_db: Option<f64> = .None,
     reason: str,
     check: str,
 }
@@ -39,79 +39,62 @@ priv fn split_tools(text: str) -> Vec<str> {
     out
 }
 
-priv fn mk_rule(id: str, tools: str, metric: str, unit: str, comparison: str, threshold: f64, reason: str, check: str) -> RuleMeta {
-    RuleMeta {
-        id: id.clone(),
-        tools: split_tools(tools),
-        metric: metric.clone(),
-        unit: unit.clone(),
-        comparison: comparison.clone(),
-        threshold: threshold,
-        minimum_mean_db: .None,
-        minimum_prominence_db: .None,
-        minimum_signal_dbfs: .None,
-        minimum_relative_db: .None,
-        reason: reason.clone(),
-        check: check.clone(),
-    }
-}
-
 priv fn all_rules() -> Vec<RuleMeta> {
     let rules: Vec<RuleMeta> = []
-    rules.push(mk_rule("impact.gap", "impact,review", "gapMs", "ms", ">=", 50.0, "A quiet run (below gapThresholdDbfs = max(-60, active baseline RMS - 20 dB)) ends at the boundary and inflates raw downbeat deltas.", "Judge sustained change with baseline.full.barLiftDb, not downbeat.full.deltaDb."))
-    rules.push(mk_rule("impact.noBaseline", "impact,review", "baseline.full.before", "RMS dBFS", "<", std.f64.NEG_INFINITY, "The baseline window has no measurable signal.", "Increase baselineBars or check the audioStartBar alignment."))
-    rules.push(mk_rule("impact.silentDestination", "impact,review", "bars.full.after", "RMS dBFS", "<", std.f64.NEG_INFINITY, "The destination bar is digital silence.", "Check routing, mutes and the WAV range; silence may be intended."))
-    rules.push(mk_rule("impact.noBarLift", "impact,review", "bars.full.deltaDb", "dB", "<=", 0.0, "The destination bar is no louder than the preceding bar.", "If a lift was intended, compare arrangement density and contribution; otherwise pass an intent."))
-    rules.push(mk_rule("impact.noAttackLift", "impact,review", "downbeat.full.deltaDb", "dB", "<=", 0.0, "The 30 ms after the downbeat is no louder than the 55 ms before it.", "Check the downbeat hit, pre-boundary tails and sidechain timing."))
-    rules.push(mk_rule("impact.noBassAttackLift", "impact,review", "downbeat.low.deltaDb", "dB", "<=", 0.0, "Below 120 Hz the downbeat does not rise over the preceding 55 ms.", "Check bass tails, buildup low end and kick/bass entries."))
-    rules.push(mk_rule("impact.liftExpected", "impact,review", "baseline.full.barLiftDb", "dB", "<=", 0.0, "Intent lift: the destination bar is not louder than the active baseline.", "Add energy, density or register, or reconsider the intent."))
-    rules.push(mk_rule("impact.liftAttackExpected", "impact,review", "baseline.full.attackLiftDb", "dB", "<=", 0.0, "Intent lift: the downbeat attack is not louder than the active baseline.", "Check the entrance hit and pre-boundary tails."))
-    rules.push(mk_rule("impact.contrastExpected", "impact,review", "maxBandChangeDb", "dB", "|x|<", 1.5, "Intent contrast: no band (full, low, mid, high) changes by at least the threshold against the active baseline.", "Change level, register, density or spectrum at the boundary, or use arrangement to compare parts."))
-    rules.push(mk_rule("impact.reductionExpected", "impact,review", "baseline.full.barLiftDb", "dB", ">", -1.0, "Intent reduction/breakdown: the destination bar is not at least 1 dB quieter than the active baseline.", "Thin the arrangement or lower levels if a reduction was intended; check that the right bar was selected."))
-    rules.push(mk_rule("impact.sustainExpected", "impact,review", "baseline.full.barLiftDb", "dB", "|x|>=", 3.0, "Intent sustain: the level jumps across the boundary although continuity was intended.", "Check for unintended entries, exits or automation steps at this bar."))
-    rules.push(mk_rule("impact.releaseExpected", "impact,review", "baseline.full.barLiftDb", "dB", ">", 1.5, "Intent release: energy rises after the boundary instead of easing or holding.", "Check for an unintended entrance or fader step; a release may still keep its downbeat."))
-    rules.push(mk_rule("master.peakGainReduction", "master", "gainReduction.maxDb", "dB", ">", 6.0, "The limiter's largest block gain reduction is high; peaks may flatten audibly.", "Audition the loudest passage; lower targetLufs or reduce the peak sources before the limiter."))
-    rules.push(RuleMeta { minimum_mean_db: .Some(2.0), ..mk_rule("master.sustainedLimiting", "master", "gainReduction.activeShare", "share", ">=", 0.5, "The limiter reduces gain (>0.1 dB) in at least half of all render blocks while mean reduction is at least 2 dB.", "Compare with a lower target or with bus compression earlier; listen for pumping and lost punch. Without audio input: compare the gain reduction in the mix tool's dynamics list and run transients before and after.") })
-    rules.push(RuleMeta { minimum_mean_db: .Some(3.0), ..mk_rule("master.sustainedCompression", "master", "compressor.activeShare", "share", ">=", 0.5, "A master-chain compressor reduces gain in at least half of the blocks while mean reduction is at least 3 dB.", "Check threshold, ratio and release; confirm the density is deliberate.") })
-    rules.push(mk_rule("master.crestLoss", "master", "crestLossDb", "dB", ">=", 3.0, "Whole-signal crest factor (sample peak minus RMS) fell by at least the threshold from premaster to master.", "Audition drums and accents before and after; the loss may be acceptable for the material."))
-    rules.push(mk_rule("master.transientLoss", "master", "transientLossDb.median", "dB", ">=", 2.0, "In the most transient premaster windows, the local peak-to-RMS ratio fell by at least the threshold after mastering.", "Audition the listed windows; lower targetLufs, raise the ceiling or shape transients before the limiter."))
-    rules.push(mk_rule("master.tonalShift", "master", "centroid.ratio - 1", "ratio", "|x|>=", 0.1, "Spectral centroid moved by at least 10% between premaster and master (|ratio - 1|).", "Check saturation or EQ on the master chain."))
-    rules.push(mk_rule("translation.cancelled", "translation,review", "rmsDbfs", "RMS dBFS", "<", std.f64.NEG_INFINITY, "The playback profile cancels the signal to digital silence.", "Check polarity and mid/side processing."))
-    rules.push(RuleMeta { minimum_prominence_db: .Some(12.0), ..mk_rule("translation.monoTone", "mix,master,translation,review", "sustainedToneDbfs", "RMS dBFS", ">=", -20.0, "A sustained narrow peak exceeds the level and local prominence thresholds. A solo can do this intentionally.", "Compare the named frequency and window at matched level. Check source dynamics and doubling before changing the master.") })
-    rules.push(mk_rule("translation.loss", "translation,review", "levelChangeDb", "dB", "<", -6.0, "Unmatched RMS falls by more than the threshold under this playback profile.", "Compare the foreground with audition on the same profile; loss outside the playback band can be intentional."))
-    rules.push(RuleMeta { minimum_signal_dbfs: .Some(-60.0), minimum_relative_db: .Some(-30.0), ..mk_rule("translation.monoBass", "translation,review", "monoBassLossDb", "dB", "<", -6.0, "Below 120 Hz, mono fold-down falls by more than the threshold while original bass exceeds the level gate; broadband RMS can still pass.", "Check polarity and stereo processing below 120 Hz; sum bass and kick to mono and compare phase.") })
-    rules.push(mk_rule("masking.directional", "masking", "atRiskShare", "share", ">=", 0.25, "At least a quarter of the target's ERB-band energy sits below the estimated masked threshold of the other part.", "Check the more exposed part with contribution; consider register, timing or spectral separation."))
-    rules.push(mk_rule("masking.similarity", "masking", "similarity", "0..1", ">=", 0.35, "Normalized spectral overlap while both parts sound is high.", "Check separation by ear; overlap is not proof of masking. Without audio input: run masking on the same bars and contribution on one of the parts, and report the separation as not proven."))
-    rules.push(mk_rule("audibility.masked", "audibility,contribution,vocalSpace", "atRiskShare", "share", ">=", 0.75, "Most of the target energy is below the estimated masking threshold.", "Compare the most and least masked windows. Check timing, overlapping registers and downstream gain."))
-    rules.push(mk_rule("audibility.quiet", "audibility,contribution,vocalSpace", "relativeToRestDb", "dB", "<", -24.0, "The target is quiet relative to the remaining signal.", "Check send and track level during an active phrase. A quiet part in an open register can still be audible."))
-    rules.push(mk_rule("review.dcOffset", "review", "channelMean", "linear", "|x|>=", 0.005, "A channel mean departs from zero.", "Probe excitation, waveshaping and releases; remove DC at its source."))
-    rules.push(mk_rule("review.headroom", "review", "truePeakDbtp", "dBTP", ">", 0.0, "True peak exceeds 0 dBTP.", "Check loud inserts and gain staging before setting a delivery ceiling."))
-    rules.push(mk_rule("review.lowConcentration", "review", "lowShare", "share", ">=", 0.75, "Most spectral power sits below 250 Hz.", "Check band leaders and upper partials of the foreground; may be deliberate."))
-    rules.push(mk_rule("review.sharedStereo", "review", "correlation", "-1..1", ">=", 0.9, "The two channels are strongly correlated.", "A centered mix can be intentional; compare against mono if width matters."))
-    rules.push(mk_rule("reference.toneBand", "reference,review", "tone.bands.smoothedDeltaDb", "dB", "|x|>=", 2.5, "A run of 1/3-octave bands differs from the reference by at least the threshold (level-normalized, 3-tap smoothed); reported as an EQ hint.", "Find the source layers in that range with mix.bandLeaders before equalizing; keep the difference if it is the intent of this mix."))
-    rules.push(mk_rule("reference.toneBandStrong", "reference,review", "eqHint.measuredDeltaDb", "dB", "|x|>=", 5.0, "The mean band difference of an EQ hint is large; the finding is raised from context to investigate.", "Audition the range against the reference at matched loudness."))
-    rules.push(mk_rule("reference.plr", "reference,review", "dynamics.deltaPlrDb", "dB", "|x|>=", 1.5, "Peak-to-loudness ratio (true peak - integrated LUFS) differs from the reference by at least the threshold.", "Compare limiter and bus-compressor gain reduction, and transients, before changing loudness."))
-    rules.push(mk_rule("reference.plrDense", "reference,review", "dynamics.deltaPlrDb", "dB", "<=", -3.0, "The mix is markedly denser (lower PLR) than the reference; the finding is raised to investigate.", "Check limiter gain reduction and transient loss with master and transients."))
-    rules.push(mk_rule("reference.subCorrelation", "reference,review", "stereo.zones.sub.correlation", "-1..1", "<", 0.85, "Below 120 Hz the channels are not strongly correlated (one of two width conditions).", "Check mono translation of bass and kick."))
-    rules.push(mk_rule("reference.subSideToMid", "reference,review", "stereo.zones.sub.sideToMidDb", "dB", ">", -12.0, "Below 120 Hz side energy is within the threshold of mid energy (one of two width conditions).", "Check for stereo widening, chorus or panned low parts."))
-    rules.push(mk_rule("reference.subWiderThanRef", "reference,review", "stereo.zones.sub.deltaCorrelation", "-1..1", "<", -0.1, "Below 120 Hz the mix correlation is lower than the reference by more than the threshold. Required together with a width condition.", "Compare the sub range of both files in mono."))
-    rules.push(mk_rule("reference.subOutOfPhase", "reference,review", "stereo.zones.sub.correlation", "-1..1", "<", 0.5, "Sub correlation is low enough that mono playback can cancel bass; a triggered sub-width finding is raised to repair.", "Sum the sub range to mono and check polarity with phase."))
-    rules.push(mk_rule("reference.zoneWidth", "reference,review", "stereo.zones.deltaSideToMidDb", "dB", "|x|>=", 6.0, "Side/mid ratio in a zone above 120 Hz differs from the reference by at least the threshold.", "Compare pan pairs, wideners and the room return in this range by ear. Without audio input: change one of them at a time, bounce, run the same comparison again, and report width and placement as unheard."))
-    rules.push(mk_rule("reference.arcContrast", "reference,review", "arc.deltaContrastDb", "dB", "|x|>=", 3.0, "The spread of the 16-point short-term loudness arc differs from the reference by at least the threshold.", "Compare section energy with fingerprint; a different arc is a structural choice, not an error."))
-    rules.push(mk_rule("reference.arcShape", "reference,review", "arc.envelopeCorrelation", "-1..1", "<", 0.3, "The normalized-time loudness envelopes of mix and reference are weakly correlated.", "Different forms produce different arcs; compare only if the forms are meant to match."))
-    rules.push(mk_rule("vocal.sibilance", "vocal,review", "sibilance.peakIndexDb", "dB", ">", -6.0, "A 4-10 kHz frame exceeds the voiced-body reference by more than the threshold (overridable with sibilanceThresholdDb).", "Try stock.deesser with the suggested settings in listen mode, or automate the sibilant syllables."))
-    rules.push(mk_rule("vocal.sibilanceStrong", "vocal,review", "sibilance.peakIndexDb", "dB", ">=", 6.0, "The strongest sibilant burst is well above the voiced body; the finding is raised to repair.", "Audition the listed events; check that de-essing does not lisp the consonants."))
-    rules.push(mk_rule("vocal.maskedBand", "vocal,review", "intelligibility.band.maskedShare", "share", ">=", 0.5, "Within 1-5 kHz, at least half of a band's vocal energy (bands with >= 3% of vocal energy) sits below the bed's masking threshold.", "Carve the bed at the listed frequencies (dynamic EQ keyed by the vocal) or move the competing part."))
-    rules.push(mk_rule("vocal.maskedShare", "vocal,review", "intelligibility.maskedShare", "share", ">=", 0.5, "At least half of all 1-5 kHz vocal energy is masked; the finding is raised to investigate.", "Confirm with contribution and masking on the vocal track."))
-    rules.push(mk_rule("vocal.unvoiced", "vocal,review", "pitch.voicedRatio", "share", "<", 0.2, "Few active frames are pitched; pitch metrics are unreliable.", "The stem may be spoken, whispered, heavily effected or not a lead vocal."))
-    rules.push(mk_rule("vocal.pitchDrift", "vocal,review", "pitch.driftCentsPerSecond", "cents/s", ">=", 15.0, "The median slope of sustained voiced runs is high.", "Compare against the intended melody; scoops and slides also read as drift."))
-    rules.push(mk_rule("vocal.pitchSpread", "vocal,review", "pitch.stabilityCents", "cents", ">=", 30.0, "The median spread of sustained voiced runs is wide.", "Compare against the intended melody; vibrato and ornaments widen the spread."))
-    rules.push(mk_rule("section.setupPeak", "section,review", "peakDbfs", "dBFS", ">", -1.0, "A section judged as setup (intro/breakdown/outro/interlude role, a quiet intent or expectLift:false) peaks near full scale.", "Check which element peaks; headroom here leaves room for later lifts. A loud setup can be deliberate."))
-    rules.push(mk_rule("section.liftLoudness", "section,review", "deltaLufs", "LU", "<", 1.0, "A section expected to lift is less than the threshold louder than the comparison section (one of three lift axes).", "Add level or density, or mark the plateau with expectLift:false or an intent."))
-    rules.push(mk_rule("section.liftBrightness", "section,review", "centroidRatio - 1", "ratio", "<", 0.05, "A section expected to lift is less than 5% brighter (spectral centroid) than the comparison section (one of three lift axes).", "Consider brighter or denser upper parts if a lift was intended."))
-    rules.push(mk_rule("section.liftWidth", "section,review", "deltaSideToMidDb", "dB", "<", 1.0, "A section expected to lift is less than the threshold wider (side/mid) than the comparison section (one of three lift axes).", "Consider wider layers if a lift was intended; width is optional."))
-    rules.push(mk_rule("section.prepBuild", "section,review", "lastQuarterMinusFirstQuarterDb", "dB", "<", 1.0, "Before a section expected to lift, level rises by less than the threshold from the first to the last quarter (one of two preparation cues).", "A ramp (filter, level, density) is one way to prepare; a deliberate pull-back is another."))
-    rules.push(mk_rule("section.prepPullback", "section,review", "lastTenthMinusSectionDb", "dB", ">", -6.0, "Before a section expected to lift, the final tenth does not drop by the threshold below the section level (one of two preparation cues).", "If a flat approach is intended, set intent sustain or expectLift:false on the next section."))
+    rules.push(RuleMeta { id: "impact.gap", tools: split_tools("impact,review"), metric: "gapMs", unit: "ms", comparison: ">=", threshold: 50.0, reason: "A quiet run (below gapThresholdDbfs = max(-60, active baseline RMS - 20 dB)) ends at the boundary and inflates raw downbeat deltas.", check: "Judge sustained change with baseline.full.barLiftDb, not downbeat.full.deltaDb." })
+    rules.push(RuleMeta { id: "impact.noBaseline", tools: split_tools("impact,review"), metric: "baseline.full.before", unit: "RMS dBFS", comparison: "<", threshold: std.f64.NEG_INFINITY, reason: "The baseline window has no measurable signal.", check: "Increase baselineBars or check the audioStartBar alignment." })
+    rules.push(RuleMeta { id: "impact.silentDestination", tools: split_tools("impact,review"), metric: "bars.full.after", unit: "RMS dBFS", comparison: "<", threshold: std.f64.NEG_INFINITY, reason: "The destination bar is digital silence.", check: "Check routing, mutes and the WAV range; silence may be intended." })
+    rules.push(RuleMeta { id: "impact.noBarLift", tools: split_tools("impact,review"), metric: "bars.full.deltaDb", unit: "dB", comparison: "<=", threshold: 0.0, reason: "The destination bar is no louder than the preceding bar.", check: "If a lift was intended, compare arrangement density and contribution; otherwise pass an intent." })
+    rules.push(RuleMeta { id: "impact.noAttackLift", tools: split_tools("impact,review"), metric: "downbeat.full.deltaDb", unit: "dB", comparison: "<=", threshold: 0.0, reason: "The 30 ms after the downbeat is no louder than the 55 ms before it.", check: "Check the downbeat hit, pre-boundary tails and sidechain timing." })
+    rules.push(RuleMeta { id: "impact.noBassAttackLift", tools: split_tools("impact,review"), metric: "downbeat.low.deltaDb", unit: "dB", comparison: "<=", threshold: 0.0, reason: "Below 120 Hz the downbeat does not rise over the preceding 55 ms.", check: "Check bass tails, buildup low end and kick/bass entries." })
+    rules.push(RuleMeta { id: "impact.liftExpected", tools: split_tools("impact,review"), metric: "baseline.full.barLiftDb", unit: "dB", comparison: "<=", threshold: 0.0, reason: "Intent lift: the destination bar is not louder than the active baseline.", check: "Add energy, density or register, or reconsider the intent." })
+    rules.push(RuleMeta { id: "impact.liftAttackExpected", tools: split_tools("impact,review"), metric: "baseline.full.attackLiftDb", unit: "dB", comparison: "<=", threshold: 0.0, reason: "Intent lift: the downbeat attack is not louder than the active baseline.", check: "Check the entrance hit and pre-boundary tails." })
+    rules.push(RuleMeta { id: "impact.contrastExpected", tools: split_tools("impact,review"), metric: "maxBandChangeDb", unit: "dB", comparison: "|x|<", threshold: 1.5, reason: "Intent contrast: no band (full, low, mid, high) changes by at least the threshold against the active baseline.", check: "Change level, register, density or spectrum at the boundary, or use arrangement to compare parts." })
+    rules.push(RuleMeta { id: "impact.reductionExpected", tools: split_tools("impact,review"), metric: "baseline.full.barLiftDb", unit: "dB", comparison: ">", threshold: -1.0, reason: "Intent reduction/breakdown: the destination bar is not at least 1 dB quieter than the active baseline.", check: "Thin the arrangement or lower levels if a reduction was intended; check that the right bar was selected." })
+    rules.push(RuleMeta { id: "impact.sustainExpected", tools: split_tools("impact,review"), metric: "baseline.full.barLiftDb", unit: "dB", comparison: "|x|>=", threshold: 3.0, reason: "Intent sustain: the level jumps across the boundary although continuity was intended.", check: "Check for unintended entries, exits or automation steps at this bar." })
+    rules.push(RuleMeta { id: "impact.releaseExpected", tools: split_tools("impact,review"), metric: "baseline.full.barLiftDb", unit: "dB", comparison: ">", threshold: 1.5, reason: "Intent release: energy rises after the boundary instead of easing or holding.", check: "Check for an unintended entrance or fader step; a release may still keep its downbeat." })
+    rules.push(RuleMeta { id: "master.peakGainReduction", tools: split_tools("master"), metric: "gainReduction.maxDb", unit: "dB", comparison: ">", threshold: 6.0, reason: "The limiter's largest block gain reduction is high; peaks may flatten audibly.", check: "Audition the loudest passage; lower targetLufs or reduce the peak sources before the limiter." })
+    rules.push(RuleMeta { minimum_mean_db: .Some(2.0), id: "master.sustainedLimiting", tools: split_tools("master"), metric: "gainReduction.activeShare", unit: "share", comparison: ">=", threshold: 0.5, reason: "The limiter reduces gain (>0.1 dB) in at least half of all render blocks while mean reduction is at least 2 dB.", check: "Compare with a lower target or with bus compression earlier; listen for pumping and lost punch. Without audio input: compare the gain reduction in the mix tool's dynamics list and run transients before and after." })
+    rules.push(RuleMeta { minimum_mean_db: .Some(3.0), id: "master.sustainedCompression", tools: split_tools("master"), metric: "compressor.activeShare", unit: "share", comparison: ">=", threshold: 0.5, reason: "A master-chain compressor reduces gain in at least half of the blocks while mean reduction is at least 3 dB.", check: "Check threshold, ratio and release; confirm the density is deliberate." })
+    rules.push(RuleMeta { id: "master.crestLoss", tools: split_tools("master"), metric: "crestLossDb", unit: "dB", comparison: ">=", threshold: 3.0, reason: "Whole-signal crest factor (sample peak minus RMS) fell by at least the threshold from premaster to master.", check: "Audition drums and accents before and after; the loss may be acceptable for the material." })
+    rules.push(RuleMeta { id: "master.transientLoss", tools: split_tools("master"), metric: "transientLossDb.median", unit: "dB", comparison: ">=", threshold: 2.0, reason: "In the most transient premaster windows, the local peak-to-RMS ratio fell by at least the threshold after mastering.", check: "Audition the listed windows; lower targetLufs, raise the ceiling or shape transients before the limiter." })
+    rules.push(RuleMeta { id: "master.tonalShift", tools: split_tools("master"), metric: "centroid.ratio - 1", unit: "ratio", comparison: "|x|>=", threshold: 0.1, reason: "Spectral centroid moved by at least 10% between premaster and master (|ratio - 1|).", check: "Check saturation or EQ on the master chain." })
+    rules.push(RuleMeta { id: "translation.cancelled", tools: split_tools("translation,review"), metric: "rmsDbfs", unit: "RMS dBFS", comparison: "<", threshold: std.f64.NEG_INFINITY, reason: "The playback profile cancels the signal to digital silence.", check: "Check polarity and mid/side processing." })
+    rules.push(RuleMeta { minimum_prominence_db: .Some(12.0), id: "translation.monoTone", tools: split_tools("mix,master,translation,review"), metric: "sustainedToneDbfs", unit: "RMS dBFS", comparison: ">=", threshold: -20.0, reason: "A sustained narrow peak exceeds the level and local prominence thresholds. A solo can do this intentionally.", check: "Compare the named frequency and window at matched level. Check source dynamics and doubling before changing the master." })
+    rules.push(RuleMeta { id: "translation.loss", tools: split_tools("translation,review"), metric: "levelChangeDb", unit: "dB", comparison: "<", threshold: -6.0, reason: "Unmatched RMS falls by more than the threshold under this playback profile.", check: "Compare the foreground with audition on the same profile; loss outside the playback band can be intentional." })
+    rules.push(RuleMeta { minimum_signal_dbfs: .Some(-60.0), minimum_relative_db: .Some(-30.0), id: "translation.monoBass", tools: split_tools("translation,review"), metric: "monoBassLossDb", unit: "dB", comparison: "<", threshold: -6.0, reason: "Below 120 Hz, mono fold-down falls by more than the threshold while original bass exceeds the level gate; broadband RMS can still pass.", check: "Check polarity and stereo processing below 120 Hz; sum bass and kick to mono and compare phase." })
+    rules.push(RuleMeta { id: "masking.directional", tools: split_tools("masking"), metric: "atRiskShare", unit: "share", comparison: ">=", threshold: 0.25, reason: "At least a quarter of the target's ERB-band energy sits below the estimated masked threshold of the other part.", check: "Check the more exposed part with contribution; consider register, timing or spectral separation." })
+    rules.push(RuleMeta { id: "masking.similarity", tools: split_tools("masking"), metric: "similarity", unit: "0..1", comparison: ">=", threshold: 0.35, reason: "Normalized spectral overlap while both parts sound is high.", check: "Check separation by ear; overlap is not proof of masking. Without audio input: run masking on the same bars and contribution on one of the parts, and report the separation as not proven." })
+    rules.push(RuleMeta { id: "audibility.masked", tools: split_tools("audibility,contribution,vocalSpace"), metric: "atRiskShare", unit: "share", comparison: ">=", threshold: 0.75, reason: "Most of the target energy is below the estimated masking threshold.", check: "Compare the most and least masked windows. Check timing, overlapping registers and downstream gain." })
+    rules.push(RuleMeta { id: "audibility.quiet", tools: split_tools("audibility,contribution,vocalSpace"), metric: "relativeToRestDb", unit: "dB", comparison: "<", threshold: -24.0, reason: "The target is quiet relative to the remaining signal.", check: "Check send and track level during an active phrase. A quiet part in an open register can still be audible." })
+    rules.push(RuleMeta { id: "review.dcOffset", tools: split_tools("review"), metric: "channelMean", unit: "linear", comparison: "|x|>=", threshold: 0.005, reason: "A channel mean departs from zero.", check: "Probe excitation, waveshaping and releases; remove DC at its source." })
+    rules.push(RuleMeta { id: "review.headroom", tools: split_tools("review"), metric: "truePeakDbtp", unit: "dBTP", comparison: ">", threshold: 0.0, reason: "True peak exceeds 0 dBTP.", check: "Check loud inserts and gain staging before setting a delivery ceiling." })
+    rules.push(RuleMeta { id: "review.lowConcentration", tools: split_tools("review"), metric: "lowShare", unit: "share", comparison: ">=", threshold: 0.75, reason: "Most spectral power sits below 250 Hz.", check: "Check band leaders and upper partials of the foreground; may be deliberate." })
+    rules.push(RuleMeta { id: "review.sharedStereo", tools: split_tools("review"), metric: "correlation", unit: "-1..1", comparison: ">=", threshold: 0.9, reason: "The two channels are strongly correlated.", check: "A centered mix can be intentional; compare against mono if width matters." })
+    rules.push(RuleMeta { id: "reference.toneBand", tools: split_tools("reference,review"), metric: "tone.bands.smoothedDeltaDb", unit: "dB", comparison: "|x|>=", threshold: 2.5, reason: "A run of 1/3-octave bands differs from the reference by at least the threshold (level-normalized, 3-tap smoothed); reported as an EQ hint.", check: "Find the source layers in that range with mix.bandLeaders before equalizing; keep the difference if it is the intent of this mix." })
+    rules.push(RuleMeta { id: "reference.toneBandStrong", tools: split_tools("reference,review"), metric: "eqHint.measuredDeltaDb", unit: "dB", comparison: "|x|>=", threshold: 5.0, reason: "The mean band difference of an EQ hint is large; the finding is raised from context to investigate.", check: "Audition the range against the reference at matched loudness." })
+    rules.push(RuleMeta { id: "reference.plr", tools: split_tools("reference,review"), metric: "dynamics.deltaPlrDb", unit: "dB", comparison: "|x|>=", threshold: 1.5, reason: "Peak-to-loudness ratio (true peak - integrated LUFS) differs from the reference by at least the threshold.", check: "Compare limiter and bus-compressor gain reduction, and transients, before changing loudness." })
+    rules.push(RuleMeta { id: "reference.plrDense", tools: split_tools("reference,review"), metric: "dynamics.deltaPlrDb", unit: "dB", comparison: "<=", threshold: -3.0, reason: "The mix is markedly denser (lower PLR) than the reference; the finding is raised to investigate.", check: "Check limiter gain reduction and transient loss with master and transients." })
+    rules.push(RuleMeta { id: "reference.subCorrelation", tools: split_tools("reference,review"), metric: "stereo.zones.sub.correlation", unit: "-1..1", comparison: "<", threshold: 0.85, reason: "Below 120 Hz the channels are not strongly correlated (one of two width conditions).", check: "Check mono translation of bass and kick." })
+    rules.push(RuleMeta { id: "reference.subSideToMid", tools: split_tools("reference,review"), metric: "stereo.zones.sub.sideToMidDb", unit: "dB", comparison: ">", threshold: -12.0, reason: "Below 120 Hz side energy is within the threshold of mid energy (one of two width conditions).", check: "Check for stereo widening, chorus or panned low parts." })
+    rules.push(RuleMeta { id: "reference.subWiderThanRef", tools: split_tools("reference,review"), metric: "stereo.zones.sub.deltaCorrelation", unit: "-1..1", comparison: "<", threshold: -0.1, reason: "Below 120 Hz the mix correlation is lower than the reference by more than the threshold. Required together with a width condition.", check: "Compare the sub range of both files in mono." })
+    rules.push(RuleMeta { id: "reference.subOutOfPhase", tools: split_tools("reference,review"), metric: "stereo.zones.sub.correlation", unit: "-1..1", comparison: "<", threshold: 0.5, reason: "Sub correlation is low enough that mono playback can cancel bass; a triggered sub-width finding is raised to repair.", check: "Sum the sub range to mono and check polarity with phase." })
+    rules.push(RuleMeta { id: "reference.zoneWidth", tools: split_tools("reference,review"), metric: "stereo.zones.deltaSideToMidDb", unit: "dB", comparison: "|x|>=", threshold: 6.0, reason: "Side/mid ratio in a zone above 120 Hz differs from the reference by at least the threshold.", check: "Compare pan pairs, wideners and the room return in this range by ear. Without audio input: change one of them at a time, bounce, run the same comparison again, and report width and placement as unheard." })
+    rules.push(RuleMeta { id: "reference.arcContrast", tools: split_tools("reference,review"), metric: "arc.deltaContrastDb", unit: "dB", comparison: "|x|>=", threshold: 3.0, reason: "The spread of the 16-point short-term loudness arc differs from the reference by at least the threshold.", check: "Compare section energy with fingerprint; a different arc is a structural choice, not an error." })
+    rules.push(RuleMeta { id: "reference.arcShape", tools: split_tools("reference,review"), metric: "arc.envelopeCorrelation", unit: "-1..1", comparison: "<", threshold: 0.3, reason: "The normalized-time loudness envelopes of mix and reference are weakly correlated.", check: "Different forms produce different arcs; compare only if the forms are meant to match." })
+    rules.push(RuleMeta { id: "vocal.sibilance", tools: split_tools("vocal,review"), metric: "sibilance.peakIndexDb", unit: "dB", comparison: ">", threshold: -6.0, reason: "A 4-10 kHz frame exceeds the voiced-body reference by more than the threshold (overridable with sibilanceThresholdDb).", check: "Try stock.deesser with the suggested settings in listen mode, or automate the sibilant syllables." })
+    rules.push(RuleMeta { id: "vocal.sibilanceStrong", tools: split_tools("vocal,review"), metric: "sibilance.peakIndexDb", unit: "dB", comparison: ">=", threshold: 6.0, reason: "The strongest sibilant burst is well above the voiced body; the finding is raised to repair.", check: "Audition the listed events; check that de-essing does not lisp the consonants." })
+    rules.push(RuleMeta { id: "vocal.maskedBand", tools: split_tools("vocal,review"), metric: "intelligibility.band.maskedShare", unit: "share", comparison: ">=", threshold: 0.5, reason: "Within 1-5 kHz, at least half of a band's vocal energy (bands with >= 3% of vocal energy) sits below the bed's masking threshold.", check: "Carve the bed at the listed frequencies (dynamic EQ keyed by the vocal) or move the competing part." })
+    rules.push(RuleMeta { id: "vocal.maskedShare", tools: split_tools("vocal,review"), metric: "intelligibility.maskedShare", unit: "share", comparison: ">=", threshold: 0.5, reason: "At least half of all 1-5 kHz vocal energy is masked; the finding is raised to investigate.", check: "Confirm with contribution and masking on the vocal track." })
+    rules.push(RuleMeta { id: "vocal.unvoiced", tools: split_tools("vocal,review"), metric: "pitch.voicedRatio", unit: "share", comparison: "<", threshold: 0.2, reason: "Few active frames are pitched; pitch metrics are unreliable.", check: "The stem may be spoken, whispered, heavily effected or not a lead vocal." })
+    rules.push(RuleMeta { id: "vocal.pitchDrift", tools: split_tools("vocal,review"), metric: "pitch.driftCentsPerSecond", unit: "cents/s", comparison: ">=", threshold: 15.0, reason: "The median slope of sustained voiced runs is high.", check: "Compare against the intended melody; scoops and slides also read as drift." })
+    rules.push(RuleMeta { id: "vocal.pitchSpread", tools: split_tools("vocal,review"), metric: "pitch.stabilityCents", unit: "cents", comparison: ">=", threshold: 30.0, reason: "The median spread of sustained voiced runs is wide.", check: "Compare against the intended melody; vibrato and ornaments widen the spread." })
+    rules.push(RuleMeta { id: "section.setupPeak", tools: split_tools("section,review"), metric: "peakDbfs", unit: "dBFS", comparison: ">", threshold: -1.0, reason: "A section judged as setup (intro/breakdown/outro/interlude role, a quiet intent or expectLift:false) peaks near full scale.", check: "Check which element peaks; headroom here leaves room for later lifts. A loud setup can be deliberate." })
+    rules.push(RuleMeta { id: "section.liftLoudness", tools: split_tools("section,review"), metric: "deltaLufs", unit: "LU", comparison: "<", threshold: 1.0, reason: "A section expected to lift is less than the threshold louder than the comparison section (one of three lift axes).", check: "Add level or density, or mark the plateau with expectLift:false or an intent." })
+    rules.push(RuleMeta { id: "section.liftBrightness", tools: split_tools("section,review"), metric: "centroidRatio - 1", unit: "ratio", comparison: "<", threshold: 0.05, reason: "A section expected to lift is less than 5% brighter (spectral centroid) than the comparison section (one of three lift axes).", check: "Consider brighter or denser upper parts if a lift was intended." })
+    rules.push(RuleMeta { id: "section.liftWidth", tools: split_tools("section,review"), metric: "deltaSideToMidDb", unit: "dB", comparison: "<", threshold: 1.0, reason: "A section expected to lift is less than the threshold wider (side/mid) than the comparison section (one of three lift axes).", check: "Consider wider layers if a lift was intended; width is optional." })
+    rules.push(RuleMeta { id: "section.prepBuild", tools: split_tools("section,review"), metric: "lastQuarterMinusFirstQuarterDb", unit: "dB", comparison: "<", threshold: 1.0, reason: "Before a section expected to lift, level rises by less than the threshold from the first to the last quarter (one of two preparation cues).", check: "A ramp (filter, level, density) is one way to prepare; a deliberate pull-back is another." })
+    rules.push(RuleMeta { id: "section.prepPullback", tools: split_tools("section,review"), metric: "lastTenthMinusSectionDb", unit: "dB", comparison: ">", threshold: -6.0, reason: "Before a section expected to lift, the final tenth does not drop by the threshold below the section level (one of two preparation cues).", check: "If a flat approach is intended, set intent sustain or expectLift:false on the next section." })
     rules
 }
 
@@ -140,22 +123,22 @@ priv fn rule_json(r: RuleMeta) -> std.json.Value {
     if r.id == "translation.monoBass" {
         push_optional_num(mut out, "minimumRelativeDb", r.minimum_relative_db)
     }
-    out.push("id", json_str(r.id.clone()))
+    out.push("id", json_str(r.id))
     let tool_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for tool in r.tools {
-        tool_items.push(json_str(tool.clone()))
+        tool_items.push(json_str(tool))
     }
     out.push("tools", .List { items: move tool_items })
-    out.push("metric", json_str(r.metric.clone()))
-    out.push("unit", json_str(r.unit.clone()))
-    out.push("comparison", json_str(r.comparison.clone()))
+    out.push("metric", json_str(r.metric))
+    out.push("unit", json_str(r.unit))
+    out.push("comparison", json_str(r.comparison))
     if std.f64.is_finite(r.threshold) {
         out.push("threshold", json_num(r.threshold))
     } else {
         out.push("threshold", .Null)
     }
-    out.push("reason", json_str(r.reason.clone()))
-    out.push("check", json_str(r.check.clone()))
+    out.push("reason", json_str(r.reason))
+    out.push("check", json_str(r.check))
     push_optional_num(mut out, "minimumMeanDb", r.minimum_mean_db)
     push_optional_num(mut out, "minimumProminenceDb", r.minimum_prominence_db)
     push_optional_num(mut out, "minimumSignalDbfs", r.minimum_signal_dbfs)
@@ -252,7 +235,7 @@ priv fn shown_json(value: Option<std.json.Value>) -> str {
 }
 
 priv fn quoted_str(text: str) -> str {
-    json_str(text.clone()).encode()
+    json_str(text).encode()
 }
 
 priv fn parse_digits(text: str) -> Option<u64> {
@@ -366,7 +349,7 @@ priv fn parse_intents_value(value: std.json.Value) -> Result<std.json.Value, str
             for i in 0..count {
                 let row: std.json.Value = items.get(i)
                 let bar_value: Option<std.json.Value> = match row.clone() {
-                    .Object { .. } => member_opt(row.clone(), "bar"),
+                    .Object { .. } => member_opt(row, "bar"),
                     _ => .None,
                 }
                 let bar: Option<u64> = match bar_value.clone() {
@@ -380,7 +363,7 @@ priv fn parse_intents_value(value: std.json.Value) -> Result<std.json.Value, str
                     .None => return .Err("BAD_INTENT: sectionIntents bar ${shown_json(bar_value)} must be an integer >= 2 (a transition into that bar)"),
                 }
                 let intent_opt: Option<std.json.Value> = match row.clone() {
-                    .Object { .. } => member_opt(row.clone(), "intent"),
+                    .Object { .. } => member_opt(row, "intent"),
                     _ => .None,
                 }
                 let where: str = "sectionIntents[${bar_num}]"
@@ -396,14 +379,12 @@ priv fn parse_intents_value(value: std.json.Value) -> Result<std.json.Value, str
             for i in 0..n {
                 let k: str = keys.get(i)
                 let v: std.json.Value = values.get(i)
-                let hit: bool = false
-                for j in 0..ukeys.len() {
+                let hit: bool = for j in 0..ukeys.len() {
                     if ukeys[j] == k {
                         uvals[j] = v.clone()
-                        hit = true
-                        break
+                        break true
                     }
-                }
+                } else { false }
                 if !hit {
                     ukeys.push(k.clone())
                     uvals.push(v.clone())
@@ -442,8 +423,8 @@ priv fn parse_intents_value(value: std.json.Value) -> Result<std.json.Value, str
             }
             for p in order {
                 let k: str = ukeys[p].clone()
-                let shown: str = quoted_str(k.clone())
-                let parsed: Option<u64> = parse_digits(k.clone())
+                let shown: str = quoted_str(k)
+                let parsed: Option<u64> = parse_digits(k)
                 let bar_num: u64 = match parsed {
                     .Some(b) => if b >= 2 { b } else {
                         return .Err("BAD_INTENT: sectionIntents bar ${shown} must be an integer >= 2 (a transition into that bar)")
@@ -538,8 +519,8 @@ priv fn normalize_section_bars(raw: std.json.Value, total_bars: u64) -> Result<V
     for i in 0..count {
         let row: std.json.Value = items.get(i)
         let bar: Option<u64> = match row.clone() {
-            .Number { .. } => safe_bar_number(row.clone()),
-            .Object { .. } => match member_opt(row.clone(), "bar") {
+            .Number { .. } => safe_bar_number(row),
+            .Object { .. } => match member_opt(row, "bar") {
                 .Some(v) => match v {
                     .Number { .. } => safe_bar_number(v),
                     _ => .None,
@@ -556,7 +537,7 @@ priv fn normalize_section_bars(raw: std.json.Value, total_bars: u64) -> Result<V
         if i > 0 && bar_num <= out[i - 1].bar { return .Err(section_bar_error(total_bars)) }
         let role: Option<str> = current_section_role(row)
         match role {
-            .Some(r) => if !valid_role(r.clone()) {
+            .Some(r) => if !valid_role(r) {
                 return .Err("sectionBars role must match ^[a-z][a-z0-9-]{0,63}$, got ${quoted_str(r)}")
             },
             .None => {}
@@ -616,7 +597,7 @@ pub fn section_ranges(args: std.json.Value) -> Result<std.json.Value, str> {
         let until: u64 = if i + 1 < starts.len() { starts[i + 1].bar } else { total_bars + 1 }
         out.push("untilBar", std.json.Value.from_u64(until))
         match starts[i].role {
-            .Some(role) => out.push("role", json_str(role.clone())),
+            .Some(role) => out.push("role", json_str(role)),
             .None => {}
         }
         ranges.push(out.finish())
@@ -642,8 +623,8 @@ priv fn priority_code(value: Option<std.json.Value>) -> u8 {
 priv fn push_finding(value: std.json.Value, mut priorities: Vec<u8>, mut values: Vec<std.json.Value>) -> Result<(), str> {
     match value {
         .Object { .. } => {
-            let priority_value: Option<std.json.Value> = member_opt(value.clone(), "priority")
-            let code: u8 = priority_code(priority_value.clone())
+            let priority_value: Option<std.json.Value> = member_opt(value, "priority")
+            let code: u8 = priority_code(priority_value)
             if code == 0 {
                 return .Err("BAD_FINDING: finding priority must be repair, investigate or context; got ${shown_json(priority_value)}")
             }
@@ -656,11 +637,11 @@ priv fn push_finding(value: std.json.Value, mut priorities: Vec<u8>, mut values:
 }
 
 priv fn has_report_shape(report: std.json.Value) -> bool {
-    if member_opt(report.clone(), "findings") is .Some(_) { return true }
-    if member_opt(report.clone(), "reference") is .Some(_) { return true }
-    if member_opt(report.clone(), "vocal") is .Some(_) { return true }
-    if member_opt(report.clone(), "report") is .Some(_) { return true }
-    if member_opt(report.clone(), "lists") is .Some(_) { return true }
+    if member_opt(report, "findings") is .Some(_) { return true }
+    if member_opt(report, "reference") is .Some(_) { return true }
+    if member_opt(report, "vocal") is .Some(_) { return true }
+    if member_opt(report, "report") is .Some(_) { return true }
+    if member_opt(report, "lists") is .Some(_) { return true }
     false
 }
 
@@ -671,9 +652,9 @@ priv fn collect_list(items: buf<std.json.Value>, mut priorities: Vec<u8>, mut va
         match item.clone() {
             .List { items: nested } => collect_list(nested, mut priorities, mut values)?,
             .Object { .. } => {
-                if member_opt(item.clone(), "priority") is .Some(_) {
+                if member_opt(item, "priority") is .Some(_) {
                     push_finding(item, mut priorities, mut values)?
-                } else if has_report_shape(item.clone()) {
+                } else if has_report_shape(item) {
                     collect_report_object(item, mut priorities, mut values)?
                 } else {
                     push_finding(item, mut priorities, mut values)?
@@ -695,11 +676,11 @@ priv fn collect_nested(container: std.json.Value, mut priorities: Vec<u8>, mut v
 }
 
 priv fn collect_report_object(report: std.json.Value, mut priorities: Vec<u8>, mut values: Vec<std.json.Value>) -> Result<(), str> {
-    if member_opt(report.clone(), "priority") is .Some(_) {
+    if member_opt(report, "priority") is .Some(_) {
         return push_finding(report, mut priorities, mut values)
     }
     let has_any: bool = false
-    match member_opt(report.clone(), "findings") {
+    match member_opt(report, "findings") {
         .Some(f) => {
             has_any = true
             match f {
@@ -709,28 +690,28 @@ priv fn collect_report_object(report: std.json.Value, mut priorities: Vec<u8>, m
         },
         .None => {}
     }
-    match member_opt(report.clone(), "reference") {
+    match member_opt(report, "reference") {
         .Some(ref_report) => {
             has_any = true
             collect_nested(ref_report, mut priorities, mut values)?
         },
         .None => {}
     }
-    match member_opt(report.clone(), "vocal") {
+    match member_opt(report, "vocal") {
         .Some(vocal_report) => {
             has_any = true
             collect_nested(vocal_report, mut priorities, mut values)?
         },
         .None => {}
     }
-    match member_opt(report.clone(), "report") {
+    match member_opt(report, "report") {
         .Some(nested_report) => {
             has_any = true
             collect_nested(nested_report, mut priorities, mut values)?
         },
         .None => {}
     }
-    match member_opt(report.clone(), "lists") {
+    match member_opt(report, "lists") {
         .Some(lists) => {
             has_any = true
             match lists {
@@ -752,7 +733,7 @@ pub fn rank(args: std.json.Value) -> Result<std.json.Value, str> {
     match args {
         .List { items } => collect_list(items, mut priorities, mut values)?,
         .Object { .. } => {
-            if member_opt(args.clone(), "priority") is .Some(_) {
+            if member_opt(args, "priority") is .Some(_) {
                 push_finding(args, mut priorities, mut values)?
             } else {
                 collect_report_object(args, mut priorities, mut values)?

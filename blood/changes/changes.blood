@@ -1,5 +1,20 @@
 namespace changes
 
+@derive(Copy)
+priv enum ChangeOp {
+    Change,
+    Add,
+    Remove,
+}
+
+priv fn change_op_str(op: ChangeOp) -> str {
+    match op {
+        .Change => "change",
+        .Add => "add",
+        .Remove => "remove",
+    }
+}
+
 priv fn sval(s: str) -> std.json.Value {
     .Str { value: s.clone() }
 }
@@ -778,12 +793,12 @@ priv fn sub_path(path: str, key: str) -> str {
     }
 }
 
-priv fn push_change(mut out: buf<std.json.Value>, kind: str, id: str, path: str, op: str, from: Option<std.json.Value>, to: Option<std.json.Value>) {
+priv fn push_change(mut out: buf<std.json.Value>, kind: str, id: str, path: str, op: ChangeOp, from: Option<std.json.Value>, to: Option<std.json.Value>) {
     let o = std.json.object()
     o.push("kind", sval(kind))
     o.push("id", sval(id))
     o.push("path", sval(path))
-    o.push("op", sval(op))
+    o.push("op", sval(change_op_str(op)))
     match from {
         .Some(v) => o.push("from", v),
         .None => {}
@@ -953,7 +968,7 @@ priv fn walk(mut out: buf<std.json.Value>, kind: str, id: str, path: str, a: Opt
         }
         return
     }
-    push_change(mut out, kind, id, path, "change", a, b)
+    push_change(mut out, kind, id, path, .Change, a, b)
 }
 
 priv fn object_or_list_keys(o: Option<std.json.Value>) -> Vec<str> {
@@ -1583,7 +1598,7 @@ pub fn diff(before: std.json.Value, after: std.json.Value) -> std.json.Value {
     let bpm_a = field(before, "bpm")
     let bpm_b = field(after, "bpm")
     if !js_strict_eq_opt(bpm_a, bpm_b) {
-        push_change(mut out, "score", "", "bpm", "change", bpm_a, bpm_b)
+        push_change(mut out, "score", "", "bpm", .Change, bpm_a, bpm_b)
     }
     walk(mut out, "score", "", "tempoMap", field(before, "tempoMap"), field(after, "tempoMap"))
     walk(mut out, "score", "", "meterMap", field(before, "meterMap"), field(after, "meterMap"))
@@ -1598,14 +1613,14 @@ pub fn diff(before: std.json.Value, after: std.json.Value) -> std.json.Value {
         for pair in ma.clone() {
             let id = pair.0
             if !assoc_has(mb, id) {
-                push_change(mut out, kind, id, "", "remove", .Some(pair.1.clone()), .None)
+                push_change(mut out, kind, id, "", .Remove, .Some(pair.1.clone()), .None)
             }
         }
         for pair in mb {
             let id = pair.0
             let ea = assoc_get(ma, id)
             match ea {
-                .None => push_change(mut out, kind, id, "", "add", .None, .Some(pair.1.clone())),
+                .None => push_change(mut out, kind, id, "", .Add, .None, .Some(pair.1.clone())),
                 .Some(old) => walk(mut out, kind, id, "", .Some(old), .Some(pair.1.clone())),
             }
         }

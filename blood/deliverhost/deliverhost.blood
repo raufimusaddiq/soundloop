@@ -441,7 +441,7 @@ priv fn device_kind(d: std.json.Value, home: str) -> str needs { std.sys.Fs } {
     let typ: str = text(d, "type")
     if typ == "plugin" {
         let plug: str = text(d, "plugin")
-        let path: str = std.path.join(std.path.join(home.clone(), "plugins"), "inventory.json")
+        let path: str = std.path.join(std.path.join(home, "plugins"), "inventory.json")
         let raw: str = try { std.sys.Fs.read_text(path)? } catch {
             std.sys.IoError { .. } => return "unknown",
             std.Malformed { .. } => return "unknown",
@@ -451,7 +451,7 @@ priv fn device_kind(d: std.json.Value, home: str) -> str needs { std.sys.Fs } {
         if pv.is_array() {
             for i in 0..pv.len() {
                 let e: std.json.Value = pv.at(i) ?? .Null
-                if text(e.clone(), "id") == plug {
+                if text(e, "id") == plug {
                     let k: str = text(e, "kind")
                     if k == "instrument" || k == "effect" { return k }
                 }
@@ -653,7 +653,7 @@ priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> ne
         }
         .None => {}
     }
-    let impulse: bool = if has_source { source_kind == "effect" } else { device_kind(chain[0].clone(), home.clone()) == "effect" }
+    let impulse: bool = if has_source { source_kind == "effect" } else { device_kind(chain[0].clone(), home) == "effect" }
     if impulse && args.get_view("notes").is_some() {
         return .Err("ERROR: For custom notes, place an instrument before the effects")
     }
@@ -869,7 +869,7 @@ priv fn without_effect(score: std.json.Value, effect: str, home: str) -> Result<
     }
     match dev {
         .None => return .Err("ERROR: Expected an attached effect device ID"),
-        .Some(d) => if device_kind(d, home.clone()) != "effect" {
+        .Some(d) => if device_kind(d, home) != "effect" {
             return .Err("ERROR: Expected an attached effect device ID")
         },
     }
@@ -986,7 +986,7 @@ priv fn contribution(home: str, args: std.json.Value, metadata_only: bool) -> Re
         },
         .None => "original",
     }
-    planner.assert_deterministic(home.clone(), score.clone())?
+    planner.assert_deterministic(home, score)?
     let inputs = renderinputs.collect(home, dir, score, SAMPLE_RATE)?
     let omitted: str = match node_opt {
         .Some(s) => s.clone(),
@@ -1000,7 +1000,7 @@ priv fn contribution(home: str, args: std.json.Value, metadata_only: bool) -> Re
             .Some(s) => s.clone(),
             .None => "",
         }
-        without_effect(score, effect_id, home.clone())?
+        without_effect(score, effect_id, home)?
     }
     let full: wav.Audio = render_window(score, inputs, from, until, "master", renderer.Disk.open(home))?
     let cut: wav.Audio = render_omitting(without, inputs, from, until, "master", omitted, renderer.Disk.open(home))?
@@ -1489,8 +1489,8 @@ priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> n
     let sized: std.json.Value = planner.plan(master_score(source_score, stage_devices, lim_id, base_params, initial_gain, ceiling, chain_id, order), sizing.finish(), inputs)?
     if renderer.retention(sized, inputs)? < 2 { return .Err("RENDER_MEMORY: render memory budget exceeded: retained outputs for 2 taps need ${(value(sized, "frames").as_u64() ?? 0) * 16} bytes > ${renderer.MAX_OUTPUT_BYTES} bytes") }
     if max_iterations > 1 {
-        let first = master_score(source_score.clone(), stage_devices.clone(), lim_id.clone(), base_params.clone(), initial_gain, ceiling, chain_id.clone(), order.clone())
-        planner.assert_deterministic(home.clone(), first)?
+        let first = master_score(source_score, stage_devices, lim_id, base_params, initial_gain, ceiling, chain_id, order)
+        planner.assert_deterministic(home, first)?
     }
     let predicted: Vec<M> = Vec.new<M>()
     let cached: Cached = Cached { capture: .None, premaster: Vec.new<wav.Audio>(), telemetry: .Null, last_gain: 0.0, last: Vec.new<wav.Audio>() }
@@ -1778,7 +1778,7 @@ priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> n
     let payload: std.json.ObjectBuilder = std.json.object()
     payload.push("base", .Str { value: base.clone() })
     payload.push("replace", .List { items: payload_replace })
-    let revision: str = store.commit(home, session, base, request_id, payload.finish(), final_score)?
+    let revision: str = store.commit(home, session, store.WriteRequest { base, request_id }, payload.finish(), final_score)?
     let out: std.json.ObjectBuilder = std.json.object()
     out.push("ok", .Bool { value: true })
     out.push("committed", .Bool { value: true })

@@ -83,7 +83,7 @@ pub fn score_findings(checks_value: std.json.Value) -> Result<std.json.Value, st
             .List { items } => if items.len() > 0 { .Some(.List { items: items.clone() }) } else { .None },
             _ => .None,
         }
-        out.push(finding_make("score-${cid}", priority.clone(), jtext(jv(c.clone(), "evidence", NIL)), ev_o.finish(), jtext(jv(c.clone(), "suggestion", NIL)), tools_vec, rules_v))
+        out.push(finding_make("score-${cid}", priority, jtext(jv(c.clone(), "evidence", NIL)), ev_o.finish(), jtext(jv(c.clone(), "suggestion", NIL)), tools_vec, rules_v))
     }
     .Ok(.List { items: out })
 }
@@ -115,7 +115,7 @@ pub fn reference_findings(reference: std.json.Value) -> Result<std.json.Value, s
         let gain: f64 = jnum(jv(h.clone(), "suggestedGainDb", NIL))
         let delta: f64 = jnum(jv(h.clone(), "measuredDeltaDb", NIL))
         let strong: std.json.Value = maybe_rule("reference.toneBandStrong", .Some(delta), false, .None)
-        let prio: str = if rule_status(strong.clone()) == "warn" { "investigate" } else { "context" }
+        let prio: str = if rule_status(strong) == "warn" { "investigate" } else { "context" }
         let from_hz: f64 = jnum(jv(h.clone(), "fromHz", NIL))
         let to_hz: f64 = jnum(jv(h.clone(), "toHz", NIL))
         let center: f64 = jnum(jv(h.clone(), "centerHz", NIL))
@@ -137,9 +137,9 @@ pub fn reference_findings(reference: std.json.Value) -> Result<std.json.Value, s
     let delta_plr_opt: Option<f64> = joptnum(jv(dynamics.clone(), "deltaPlrDb", NIL))
     let plr: std.json.Value = maybe_rule("reference.plr", delta_plr_opt, false, .None)
     match delta_plr_opt {
-        .Some(dp) => if rule_status(plr.clone()) == "warn" {
+        .Some(dp) => if rule_status(plr) == "warn" {
             let dense: std.json.Value = maybe_rule("reference.plrDense", .Some(dp), false, .None)
-            let prio: str = if rule_status(dense.clone()) == "warn" { "investigate" } else { "context" }
+            let prio: str = if rule_status(dense) == "warn" { "investigate" } else { "context" }
             let dir: str = if dp < 0.0 { "lower (denser, more limited)" } else { "higher (more dynamic)" }
             let obs: str = "Peak-to-loudness ratio is ${js_number_text(abs_f_d2(dp))} dB ${dir} than the reference."
             let ev_o: std.json.ObjectBuilder = std.json.object()
@@ -167,15 +167,15 @@ pub fn reference_findings(reference: std.json.Value) -> Result<std.json.Value, s
         let corr: std.json.Value = maybe_rule("reference.subCorrelation", joptnum(jv(sub.clone(), "correlation", NIL)), false, .None)
         let side: std.json.Value = maybe_rule("reference.subSideToMid", joptnum(jv(sub.clone(), "sideToMidDb", NIL)), false, .None)
         let wider: std.json.Value = maybe_rule("reference.subWiderThanRef", joptnum(jv(sub.clone(), "deltaCorrelation", NIL)), false, .None)
-        if (rule_status(corr.clone()) == "warn" || rule_status(side.clone()) == "warn") && rule_status(wider.clone()) == "warn" {
+        if (rule_status(corr) == "warn" || rule_status(side) == "warn") && rule_status(wider) == "warn" {
             let phase_v: std.json.Value = maybe_rule("reference.subOutOfPhase", joptnum(jv(sub.clone(), "correlation", NIL)), false, .None)
-            let prio: str = if rule_status(phase_v.clone()) == "warn" { "repair" } else { "investigate" }
+            let prio: str = if rule_status(phase_v) == "warn" { "repair" } else { "investigate" }
             let sc: str = match joptnum(jv(sub.clone(), "correlation", NIL)) { .Some(v) => js_number_text(v), .None => "n/a" }
             let rc: str = match joptnum(jv(sub.clone(), "refCorrelation", NIL)) { .Some(v) => js_number_text(v), .None => "n/a" }
             let sm: str = match joptnum(jv(sub.clone(), "sideToMidDb", NIL)) { .Some(v) => js_number_text(v), .None => "n/a" }
             let obs: str = "Below 120 Hz the mix is wider than the reference (correlation ${sc} vs ${rc}, side/mid ${sm} dB)."
             let ev_o: std.json.ObjectBuilder = std.json.object()
-            ev_o.push("zone", sub.clone())
+            ev_o.push("zone", sub)
             ev_o.push("condition", .Str { value: "(subCorrelation or subSideToMid) and subWiderThanRef" })
             let rules_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
             rules_arr.push(corr); rules_arr.push(side); rules_arr.push(wider); rules_arr.push(phase_v)
@@ -190,7 +190,7 @@ pub fn reference_findings(reference: std.json.Value) -> Result<std.json.Value, s
         let delta_opt: Option<f64> = joptnum(jv(z.clone(), "deltaSideToMidDb", NIL))
         let width: std.json.Value = maybe_rule("reference.zoneWidth", delta_opt, false, .None)
         match delta_opt {
-            .Some(dz) => if rule_status(width.clone()) == "warn" {
+            .Some(dz) => if rule_status(width) == "warn" {
                 let name: str = jtext(jv(z.clone(), "name", NIL))
                 let lo: str = js_number_text(jnum(jv(z.clone(), "loHz", NIL)))
                 let hi: str = js_number_text(jnum(jv(z.clone(), "hiHz", NIL)))
@@ -209,7 +209,7 @@ pub fn reference_findings(reference: std.json.Value) -> Result<std.json.Value, s
     }
     let contrast: std.json.Value = maybe_rule("reference.arcContrast", joptnum(jv(arc.clone(), "deltaContrastDb", NIL)), false, .None)
     let shape: std.json.Value = maybe_rule("reference.arcShape", joptnum(jv(arc.clone(), "envelopeCorrelation", NIL)), false, .None)
-    if rule_status(contrast.clone()) == "warn" || rule_status(shape.clone()) == "warn" {
+    if rule_status(contrast) == "warn" || rule_status(shape) == "warn" {
         let obs: str = "Loudness arc differs from the reference (contrast ${opt_text(jv(arc.clone(), "mixContrastDb", NIL))} vs ${opt_text(jv(arc.clone(), "refContrastDb", NIL))} dB, envelope correlation ${opt_text(jv(arc.clone(), "envelopeCorrelation", NIL))})."
         let ev_o: std.json.ObjectBuilder = std.json.object()
         let arc_o: std.json.ObjectBuilder = std.json.object()
@@ -252,9 +252,9 @@ pub fn vocal_findings(vocal: std.json.Value) -> Result<std.json.Value, str> {
     let sib_e: std.json.Value = maybe_rule("vocal.sibilance", peak_opt, false, threshold_opt)
     let event_count: i64 = jint(jv(sib.clone(), "eventCount", NIL))
     let has_suggestion: bool = !(jv(sib.clone(), "suggestion", NIL) is .Null)
-    if event_count > 0 && peak_opt is .Some && has_suggestion && rule_status(sib_e.clone()) == "warn" {
+    if event_count > 0 && peak_opt is .Some && has_suggestion && rule_status(sib_e) == "warn" {
         let strong: std.json.Value = maybe_rule("vocal.sibilanceStrong", peak_opt, false, .None)
-        let prio: str = if rule_status(strong.clone()) == "warn" { "repair" } else { "investigate" }
+        let prio: str = if rule_status(strong) == "warn" { "repair" } else { "investigate" }
         let events: Vec<view std.json.Value> = json_rows(jv(sib.clone(), "events", NIL))
         let first_peak_hz: str = if events.len() > 0 { js_number_text(jnum(jv(events[0].clone(), "peakHz", NIL))) } else { "?" }
         let first_at_ms: str = if events.len() > 0 { js_number_text(jnum(jv(events[0].clone(), "atMs", NIL))) } else { "?" }
@@ -275,7 +275,7 @@ pub fn vocal_findings(vocal: std.json.Value) -> Result<std.json.Value, str> {
     if masked_bands.len() > 0 {
         let share_opt: Option<f64> = joptnum(jv(intel.clone(), "maskedShare", NIL))
         let share: std.json.Value = maybe_rule("vocal.maskedShare", share_opt, false, .None)
-        let prio: str = if rule_status(share.clone()) == "warn" { "investigate" } else { "context" }
+        let prio: str = if rule_status(share) == "warn" { "investigate" } else { "context" }
         let pct: f64 = std.f64.round((share_opt ?? 0.0) * 100.0)
         let worst_hz: str = js_number_text(jnum(jv(masked_bands[0].clone(), "centerHz", NIL)))
         let obs: str = "${js_number_text(pct)}% of 1-5 kHz vocal energy sits below the bed's masking threshold, worst near ${worst_hz} Hz."
@@ -295,7 +295,7 @@ pub fn vocal_findings(vocal: std.json.Value) -> Result<std.json.Value, str> {
     let unvoiced: std.json.Value = maybe_rule("vocal.unvoiced", joptnum(jv(pitch.clone(), "voicedRatio", NIL)), false, .None)
     let drift: std.json.Value = maybe_rule("vocal.pitchDrift", joptnum(jv(pitch.clone(), "driftCentsPerSecond", NIL)), false, .None)
     let spread: std.json.Value = maybe_rule("vocal.pitchSpread", joptnum(jv(pitch.clone(), "stabilityCents", NIL)), false, .None)
-    if rule_status(unvoiced.clone()) == "warn" && joptnum(jv(pitch.clone(), "voicedRatio", NIL)) is .Some {
+    if rule_status(unvoiced) == "warn" && joptnum(jv(pitch.clone(), "voicedRatio", NIL)) is .Some {
         let vr: f64 = joptnum(jv(pitch.clone(), "voicedRatio", NIL)) ?? 0.0
         let pct: f64 = std.f64.round(vr * 100.0)
         let obs: str = "Only ${js_number_text(pct)}% of active frames are pitched."
@@ -307,7 +307,7 @@ pub fn vocal_findings(vocal: std.json.Value) -> Result<std.json.Value, str> {
         let tools: Vec<str> = Vec.new()
         tools.push("inspect")
         out.push(finding_make("vocal-unvoiced", "context", obs, ev_o.finish(), "The stem may be spoken, whispered, heavily effected or not a lead vocal; pitch metrics are unreliable here.", tools, .Some(.List { items: rules_arr })))
-    } else if rule_status(drift.clone()) == "warn" || rule_status(spread.clone()) == "warn" {
+    } else if rule_status(drift) == "warn" || rule_status(spread) == "warn" {
         let obs: str = "Sustained pitch wanders (drift ${opt_text(jv(pitch.clone(), "driftCentsPerSecond", NIL))} cents/s, spread ${opt_text(jv(pitch.clone(), "stabilityCents", NIL))} cents)."
         let ev_o: std.json.ObjectBuilder = std.json.object()
         ev_o.push("drift", jv(pitch.clone(), "driftCentsPerSecond", NIL))

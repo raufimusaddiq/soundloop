@@ -627,8 +627,8 @@ priv fn object_state(cache: str, hex: str) -> Result<Option<Vec<u8>>, str> needs
     .Ok(.Some(bytes))
 }
 
-priv fn cached_hit(cache: str, id: str, version: str, hex: str) -> bool needs { std.sys.Fs } {
-    let ptr: str = std.path.join(std.path.join(cache, id), version)
+priv fn cached_hit(cache: str, id: str, resolved: ResolvedVersion, hex: str) -> bool needs { std.sys.Fs } {
+    let ptr: str = std.path.join(std.path.join(cache, id), resolved.version)
     let st_opt: Result<Option<std.sys.Stat>, str> = lstat_opt(ptr)
     let st: std.sys.Stat = match st_opt {
         .Ok(.Some(s)) => s,
@@ -650,18 +650,18 @@ priv fn cached_hit(cache: str, id: str, version: str, hex: str) -> bool needs { 
     sha256_hex(bytes.view_of()) == hex
 }
 
-priv fn activate(cache: str, id: str, version: str, hex: str) -> Result<(), str> needs { std.sys.Fs } {
+priv fn activate(cache: str, id: str, resolved: ResolvedVersion, hex: str) -> Result<(), str> needs { std.sys.Fs } {
     if std.os.target() is .Windows {
         return .Err("UNSUPPORTED: directory junction activation is unavailable on this platform")
     }
     let id_dir: str = std.path.join(cache, id)
-    let ptr: str = std.path.join(id_dir, version)
+    let ptr: str = std.path.join(id_dir, resolved.version)
     let st_opt: Result<Option<std.sys.Stat>, str> = lstat_opt(ptr)
     match st_opt {
         .Err(_) => return .Err("IO_ERROR: package pointer could not be inspected"),
         .Ok(.Some(st)) => {
             if !(st.kind is std.sys.FileKind.Symlink) {
-                return .Err("NOT_A_POINTER: refusing to replace ${id}@${version}: not a package pointer")
+                return .Err("NOT_A_POINTER: refusing to replace ${id}@${resolved.version}: not a package pointer")
             }
         },
         .Ok(.None) => {},
@@ -751,13 +751,13 @@ pub fn install(home: str, registry: std.json.Value, id: str, version: Option<str
     let v: ResolvedVersion = resolve(registry, id, version)?
     let cache: str = cache_dir(home)
     let hex: str = hex_of(v.integrity)
-    if cached_hit(cache, id, v.version, hex) {
+    if cached_hit(cache, id, v, hex) {
         return .Ok(installed_json(cache, id, v, true))
     }
     let state: Result<Option<Vec<u8>>, str> = object_state(cache, hex)
     match state {
         .Ok(.Some(_)) => {
-            activate(cache, id, v.version, hex)?
+            activate(cache, id, v, hex)?
             return .Ok(installed_json(cache, id, v, true))
         },
         .Err(e) => return .Err(e.clone()),
@@ -777,13 +777,13 @@ pub fn install_with(
     let v: ResolvedVersion = resolve(registry, id, version)?
     let cache: str = cache_dir(home)
     let hex: str = hex_of(v.integrity)
-    if cached_hit(cache, id, v.version, hex) {
+    if cached_hit(cache, id, v, hex) {
         return .Ok(installed_json(cache, id, v, true))
     }
     let state: Result<Option<Vec<u8>>, str> = object_state(cache, hex)
     match state {
         .Ok(.Some(_)) => {
-            activate(cache, id, v.version, hex)?
+            activate(cache, id, v, hex)?
             return .Ok(installed_json(cache, id, v, true))
         },
         .Err(e) => return .Err(e.clone()),
@@ -815,7 +815,7 @@ pub fn install_with(
         return .Err("DIGEST_MISMATCH: digest mismatch for ${id}@${v.version}")
     }
     store_object(cache, hex, reply.bytes)?
-    activate(cache, id, v.version, hex)?
+    activate(cache, id, v, hex)?
     .Ok(installed_json(cache, id, v, false))
 }
 
@@ -912,7 +912,7 @@ pub fn ensure(home: str, registry: std.json.Value, locks: std.json.Value) -> Res
             let n: u64 = items.len()
             for i in 0..n {
                 let raw: std.json.Value = items.get(i).clone()
-                let want: LockWant = parse_want(raw.clone())?
+                let want: LockWant = parse_want(raw)?
                 let resolved: ResolvedVersion = match resolve(registry, want.id, want.version) {
                     .Ok(v) => v,
                     .Err(_) => {
@@ -929,10 +929,10 @@ pub fn ensure(home: str, registry: std.json.Value, locks: std.json.Value) -> Res
                     continue
                 }
                 let hex: str = hex_of(resolved.integrity)
-                if cached_hit(cache, want.id, resolved.version, hex) { continue }
+                if cached_hit(cache, want.id, resolved, hex) { continue }
                 let state: Result<Option<Vec<u8>>, str> = object_state(cache, hex)
                 let activated: bool = match state {
-                    .Ok(.Some(_)) => match activate(cache, want.id, resolved.version, hex) {
+                    .Ok(.Some(_)) => match activate(cache, want.id, resolved, hex) {
                         .Ok(_) => true,
                         .Err(_) => false,
                     },

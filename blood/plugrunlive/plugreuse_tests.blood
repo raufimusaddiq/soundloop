@@ -58,7 +58,7 @@ priv fn reuse_states(home: str, objects: str) -> Result<Vec<str>, str> needs { s
         Plugins.close(id)
         let bytes: Vec<u8> = try { std.enc.base64_decode_vec(text, .Standard)? } catch { std.Malformed { .. } => return .Err("state") }
         let hash = identity.digest(bytes.view_of())
-        try { std.sys.Fs.write(std.path.join(objects, hash.clone()), bytes)? } catch { std.sys.IoError { .. } => return .Err("write state") }
+        try { std.sys.Fs.write(std.path.join(objects, hash), bytes)? } catch { std.sys.IoError { .. } => return .Err("write state") }
         out.push(hash)
     }
     .Ok(out)
@@ -66,10 +66,10 @@ priv fn reuse_states(home: str, objects: str) -> Result<Vec<str>, str> needs { s
 
 priv fn reuse_render(home: str, dir: str, edit: ReuseEdit, states: Vec<str>, cached: bool, mut stems: cache.StemCache) -> Result<str, str> needs { std.sys.Fs, plugrun.Plugins } {
     let score: std.json.Value = std.json.Value.parse(reuse_score(edit, states)) ?? std.json.Value.Null
-    let inputs: renderinputs.Inputs = renderinputs.metadata(home, dir, score.clone(), 48000u64)?
+    let inputs: renderinputs.Inputs = renderinputs.metadata(home, dir, score, 48000u64)?
     let tap = std.json.object()
     tap.push("tap", .Str { value: "master" })
-    let plan: std.json.Value = planner.plan(score.clone(), tap.finish(), inputs)?
+    let plan: std.json.Value = planner.plan(score, tap.finish(), inputs)?
     let audio: wav.Audio = if cached {
         renderer.render_cached(score, plan, inputs, mut stems)?
     } else {
@@ -146,14 +146,14 @@ test "native-plugin-reuse-skips-the-start-and-every-change-renders-again" {
             assert reuse_render(home, dir, edit, states, true, mut stems).is_err()
         }
         let gain_file: str = std.path.join(clap, "testgain.clap")
-        let binary: Vec<u8> = reuse_read(gain_file.clone())
+        let binary: Vec<u8> = reuse_read(gain_file)
         let changed: Vec<u8> = binary.clone()
         changed.push(0u8)
-        assert reuse_write(gain_file.clone(), changed.clone())
+        assert reuse_write(gain_file, changed)
         assert reuse_render(home, dir, base, states, true, mut stems).is_err()
         assert reuse_inventory(home, identity.digest(binary.view_of()), identity.digest(changed.view_of()))
         assert reuse_render(home, dir, base, states, true, mut stems).is_err()
-        assert reuse_write(gain_file, binary.clone())
+        assert reuse_write(gain_file, binary)
         assert reuse_inventory(home, identity.digest(changed.view_of()), identity.digest(binary.view_of()))
         assert reuse_render(home, dir, base, states, true, mut stems).is_ok()
         assert reuse_inventory(home, "\"latency\":64", "\"latency\":96")

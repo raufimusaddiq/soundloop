@@ -15,7 +15,9 @@ priv const SF_MAX_DECODED_FRAMES: u64 = 8000000
 priv const SF_MAX_DECODED_BYTES: u64 = 268435456
 priv const SF_FFMPEG_MS: u64 = 10000
 
+@derive(Copy)
 priv struct Slice { off: u64, size: u64 }
+@derive(Copy)
 priv struct Bag { gen_ndx: u64, mod_ndx: u64 }
 @derive(Copy)
 priv struct GenRec { oper: u64, raw: u64, sval: i64 }
@@ -58,7 +60,6 @@ priv struct Hydra {
     sm24: Option<Slice>,
     has_mods: bool,
 }
-@derive(Copy)
 priv struct ZoneState {
     key_lo: i64,
     key_hi: i64,
@@ -143,7 +144,7 @@ priv fn check_adv(off: u64, size: u64, end: u64, what: str) -> Result<u64, str> 
     .Ok(next)
 }
 priv fn slice_found(found: bool, sl: Slice, name: str) -> Result<Slice, str> {
-    if found { .Ok(sl.clone()) } else { .Err(sf_fail("missing ${name} chunk")) }
+    if found { .Ok(sl) } else { .Err(sf_fail("missing ${name} chunk")) }
 }
 
 priv fn parse_riff(b: [u8]) -> Result<Chunks, str> {
@@ -547,11 +548,9 @@ priv fn gens_effective(global: Vec<GenRec>, local: Vec<GenRec>) -> Vec<GenRec> {
     let out: Vec<GenRec> = global.clone()
     for i in 0..local.len() {
         let g: GenRec = local[i]
-        let found: bool = false
         for j in 0..out.len() {
-            if out[j].oper == g.oper { out[j] = g; found = true; break }
-        }
-        if !found { out.push(g) }
+            if out[j].oper == g.oper { out[j] = g; break }
+        } else { out.push(g) }
     }
     out
 }
@@ -566,13 +565,13 @@ priv fn find_ffmpeg() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
             let configured: str = raw.trim()
             if configured.len() > 0u64 {
                 if configured.contains("://") { return .Err(sf_fail("SOUNDLOOP_FFMPEG must be a local executable, not a URL")) }
-                if !configured.contains("/") && !has_backslash(configured.clone()) && !configured.contains(":") {
+                if !configured.contains("/") && !has_backslash(configured) && !configured.contains(":") {
                     match std.sys.which(configured, std.sys.WhichMode.BinaryOnly) {
                         .Some(w) => return .Ok(w),
                         .None => return .Err(sf_fail("SOUNDLOOP_FFMPEG not found on PATH")),
                     }
                 }
-                let has_ffmpeg: bool = try { std.sys.Fs.exists(configured.clone())? } catch { std.sys.IoError { .. } => false }
+                let has_ffmpeg: bool = try { std.sys.Fs.exists(configured)? } catch { std.sys.IoError { .. } => false }
                 if !has_ffmpeg { return .Err(sf_fail("SOUNDLOOP_FFMPEG path does not exist")) }
                 return .Ok(configured)
             }
@@ -624,7 +623,7 @@ priv fn run_ffmpeg_ogg(ogg: [u8], timeout_ms: u64) -> Result<Vec<u8>, str> needs
     }
     let owned: Vec<u8> = Vec.with_capacity<u8>(ogg.len())
     for i in 0..ogg.len() { owned.push(ogg[i]) }
-    try { std.sys.Fs.write(inp.clone(), owned)? } catch {
+    try { std.sys.Fs.write(inp, owned)? } catch {
         std.sys.IoError { .. } => return .Err(sf_fail("SF3: could not launch ffmpeg: write failed")),
     }
     let cmd: std.sys.Command = std.sys.command(bin)
@@ -662,13 +661,14 @@ priv fn run_ffmpeg_ogg(ogg: [u8], timeout_ms: u64) -> Result<Vec<u8>, str> needs
         }
         return .Err(sf_fail("SF3: ffmpeg Ogg decode failed (exit ${code_txt})${if err_text.len() > 0u64 { ": ${err_text}" } else { "" }}"))
     }
-    let files: Vec<u8> = try { std.sys.Fs.read(outp.clone())? } catch {
+    let files: Vec<u8> = try { std.sys.Fs.read(outp)? } catch {
         std.sys.IoError { .. } => return .Err(sf_fail("SF3: ffmpeg produced no output")),
     }
     .Ok(files)
 }
 priv struct FileRec { name: str, bytes: Vec<u8>, frames: u64, rate: u64, channels: u64 }
 priv struct SfInstrument { sfz: str, files: Vec<FileRec>, warnings: Vec<str> }
+@derive(Copy)
 priv struct SampleMeta { sample: u64, compressed: bool, pcm_frames: u64 }
 priv struct DecodedSample { sample: u64, sample_rate: u64, channels: u64, frames: u64, pcm: Vec<u8> }
 
@@ -891,7 +891,7 @@ pub fn sound_font_instrument(bytes: [u8], bank: u64, program: u64) -> Result<SfI
     let pre_global: Vec<GenRec> = Vec.new<GenRec>()
     let pz_start: u64 = preset.bag_start
     if preset.bag_start < preset.bag_end {
-        let first_p: Vec<GenRec> = read_bag(bytes, h.pgen_off, pgen_total, h.pbag.clone(), preset.bag_start)?
+        let first_p: Vec<GenRec> = read_bag(bytes, h.pgen_off, pgen_total, h.pbag, preset.bag_start)?
         let has_inst: bool = false
         for i in 0..first_p.len() { if first_p[i].oper == 41u64 { has_inst = true } }
         if !has_inst { pre_global = first_p; pz_start = preset.bag_start + 1u64 }
@@ -1171,7 +1171,7 @@ pub fn soundfont_import(home: str, args: std.json.Value) -> Result<std.json.Valu
     }
     let mapping: Vec<u8> = std.text.into_bytes(move mapped).into_vec()
     let asset: str = sf_digest(mapping.view_of())
-    let score: std.json.Value = match store.read(home, session, head.clone()) {
+    let score: std.json.Value = match store.read(home, session, head) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -1251,7 +1251,7 @@ pub fn soundfont_import(home: str, args: std.json.Value) -> Result<std.json.Valu
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    let revision: str = match store.commit_assets(home, session, head, request_id, payload_v, next, move contents) {
+    let revision: str = match store.commit_assets(home, session, store.WriteRequest { base: head, request_id }, payload_v, next, move contents) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }

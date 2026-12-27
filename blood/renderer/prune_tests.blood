@@ -123,15 +123,15 @@ test "native-tap-pruning-skips-nodes-outside-closure-but-keeps-full-validation" 
         let score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pg\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]},{\"id\":\"pb\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"good\",\"name\":\"Good\",\"clips\":[{\"pattern\":\"pg\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"bad\",\"name\":\"Bad\",\"gainDb\":12,\"clips\":[{\"pattern\":\"pb\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"sg\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"sb\",\"type\":\"stock.sampler\",\"params\":{}}],\"chains\":[{\"id\":\"cg\",\"owner\":\"good\",\"order\":[\"sg\"]},{\"id\":\"cb\",\"owner\":\"bad\",\"order\":[\"sb\"]}]}"
         let args = "{\"samples\":{\"sb\":{\"generator\":{\"frames\":64,\"value\":3e38}}}}"
         let plan = pr_plan("good", 512u64)
-        let pruned = match pr_render(score.clone(), plan.clone(), "good", args.clone(), true) {
+        let pruned = match pr_render(score, plan, "good", args, true) {
             .Ok(a) => a,
             .Err(e) => { std.test.fail_msg("pruned tap: ${e}"); return },
         }
         assert pr_energy(pruned) > 0.0
-        let full = pr_render(score.clone(), plan.clone(), "good", args.clone(), false)
+        let full = pr_render(score, plan, "good", args, false)
         assert full.is_err()
         let missing = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pg\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]},{\"id\":\"pb\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"good\",\"name\":\"Good\",\"clips\":[{\"pattern\":\"pg\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"bad\",\"name\":\"Bad\",\"clips\":[{\"pattern\":\"pb\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"sg\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"sb\",\"type\":\"stock.sampler\",\"params\":{}}],\"chains\":[{\"id\":\"cg\",\"owner\":\"good\",\"order\":[\"sg\"]},{\"id\":\"cb\",\"owner\":\"bad\",\"order\":[\"sb\"]}]}"
-        let refused = pr_render(missing, plan.clone(), "good", "{}", true)
+        let refused = pr_render(missing, plan, "good", "{}", true)
         assert refused.is_err()
     }
 }
@@ -147,14 +147,14 @@ test "native-tap-pruning-matches-full-on-generated-graphs" {
                 let taps: [str; 9] = ["t1", "t2", "c1", "c2", "b1", "b2", "rv", "premaster", "master"]
                 let tap = taps[p[0]].clone()
                 let score = pr_score(p[1], p[2], p[3], 48 + p[4], 55 + p[5], p[6], p[7], p[8])
-                let plan = pr_plan(tap.clone(), 1024u64)
+                let plan = pr_plan(tap, 1024u64)
                 pr_digest(score, plan, tap, pr_args(), true)
             },
             { p: Vec<u64> =>
                 let taps: [str; 9] = ["t1", "t2", "c1", "c2", "b1", "b2", "rv", "premaster", "master"]
                 let tap = taps[p[0]].clone()
                 let score = pr_score(p[1], p[2], p[3], 48 + p[4], 55 + p[5], p[6], p[7], p[8])
-                let plan = pr_plan(tap.clone(), 1024u64)
+                let plan = pr_plan(tap, 1024u64)
                 pr_digest(score, plan, tap, pr_args(), false)
             },
         )
@@ -167,7 +167,7 @@ test "native-tap-pruning-keeps-stem-cache-when-enabled-and-repeats-identically" 
         let plan = parse(pr_plan("t1", 2048u64))
         let inputs = args_inputs(parse(pr_args()), 48000u64)
         let stems = cache.StemCache.default()
-        let first = match render_cached(score.clone(), plan.clone(), inputs, mut stems) {
+        let first = match render_cached(score, plan, inputs, mut stems) {
             .Ok(a) => a,
             .Err(e) => { std.test.fail_msg(e); return },
         }
@@ -198,8 +198,8 @@ test "native-tap-pruning-validates-inactive-audio-clips" {
         let score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pg\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"good\",\"name\":\"G\",\"clips\":[{\"pattern\":\"pg\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"bad\",\"name\":\"B\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]}],\"devices\":[{\"id\":\"sg\",\"type\":\"stock.synth\",\"params\":{}}],\"chains\":[{\"id\":\"cg\",\"owner\":\"good\",\"order\":[\"sg\"]}]}"
         let args = "{\"assets\":{\"${A64}\":\"${b64}\"}}"
         let plan = pr_plan("good", 512u64)
-        let pruned = pr_render(score.clone(), plan.clone(), "good", args.clone(), true)
-        let full = pr_render(score.clone(), plan.clone(), "good", args.clone(), false)
+        let pruned = pr_render(score, plan, "good", args, true)
+        let full = pr_render(score, plan, "good", args, false)
         match pruned {
             .Err(e) => assert e.contains("resample ratio"),
             .Ok(_) => std.test.fail_msg("pruned render accepted malformed inactive audio clip"),
@@ -214,7 +214,7 @@ test "native-tap-pruning-keeps-master-stem-cache-with-muted-track" {
         let plan = parse(pr_plan("master", 2048u64))
         let inputs = args_inputs(parse("{}"), 48000u64)
         let stems = cache.StemCache.default()
-        let first = match render_cached(score.clone(), plan.clone(), inputs, mut stems) {
+        let first = match render_cached(score, plan, inputs, mut stems) {
             .Ok(a) => a,
             .Err(e) => { std.test.fail_msg(e); return },
         }
@@ -233,8 +233,8 @@ test "native-tap-pruning-executes-choke-partner" {
         let score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p1\",\"length\":3840,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]},{\"id\":\"p2\",\"length\":3840,\"notes\":[{\"id\":\"a\",\"at\":10,\"duration\":240,\"pitch\":62,\"velocity\":100}]}],\"tracks\":[{\"id\":\"c1\",\"name\":\"C1\",\"clips\":[{\"pattern\":\"p1\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"c2\",\"name\":\"C2\",\"gainDb\":12,\"clips\":[{\"pattern\":\"p2\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"ms1\",\"type\":\"stock.multisampler\",\"params\":{}},{\"id\":\"ms2\",\"type\":\"stock.multisampler\",\"params\":{}}],\"chains\":[{\"id\":\"cc1\",\"owner\":\"c1\",\"order\":[\"ms1\"]},{\"id\":\"cc2\",\"owner\":\"c2\",\"order\":[\"ms2\"]}]}"
         let args = "{\"samples\":{\"ms1\":{\"name\":\"s1\",\"generator\":{\"frames\":16,\"value\":0.4},\"regions\":[{\"sample\":\"s1\",\"lokey\":60,\"hikey\":60,\"group\":1,\"offBy\":2,\"offTime\":0.002,\"loopMode\":\"loop_continuous\",\"loopStart\":1,\"loopEnd\":12,\"ampeg\":{\"release\":0.01}}]},\"ms2\":{\"name\":\"s2\",\"generator\":{\"frames\":16,\"value\":3e38},\"regions\":[{\"sample\":\"s2\",\"lokey\":62,\"hikey\":62,\"group\":2,\"offBy\":1,\"offTime\":0.002,\"loopMode\":\"loop_continuous\",\"loopStart\":1,\"loopEnd\":12,\"ampeg\":{\"release\":0.01}}]}}}"
         let plan = pr_plan("c1", 512u64)
-        let pruned = pr_render(score.clone(), plan.clone(), "c1", args.clone(), true)
-        let full = pr_render(score.clone(), plan.clone(), "c1", args.clone(), false)
+        let pruned = pr_render(score, plan, "c1", args, true)
+        let full = pr_render(score, plan, "c1", args, false)
         assert pruned.is_err()
         assert full.is_err()
     }
@@ -267,7 +267,7 @@ test "native-tap-pruning-parallel-matches-full" {
     provide { plugrun.Unavailable } {
         let score = pr_base_score()
         let plan = pr_plan("c1", 1024u64)
-        let full = match pr_render(score.clone(), plan.clone(), "c1", pr_args(), false) {
+        let full = match pr_render(score, plan, "c1", pr_args(), false) {
             .Ok(a) => a,
             .Err(e) => { std.test.fail_msg("full: ${e}"); return },
         }
@@ -451,21 +451,21 @@ test "native-tap-pruning-validates-inactive-sampler-params-and-finite-pcm" {
         let score_bad_param = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pg\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"good\",\"name\":\"G\",\"clips\":[{\"pattern\":\"pg\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"bad\",\"name\":\"B\",\"clips\":[{\"pattern\":\"pg\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"sg\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"sb\",\"type\":\"stock.sampler\",\"params\":{\"maxVoices\":0}}],\"chains\":[{\"id\":\"cg\",\"owner\":\"good\",\"order\":[\"sg\"]},{\"id\":\"cb\",\"owner\":\"bad\",\"order\":[\"sb\"]}]}"
         let args = "{\"samples\":{\"sb\":{\"generator\":{\"frames\":64,\"value\":0.5}}}}"
         let plan = pr_plan("good", 512u64)
-        match pr_render(score_bad_param.clone(), plan, "good", args, true) {
+        match pr_render(score_bad_param, plan, "good", args, true) {
             .Err(e) => assert e.contains("sampler.open: parameter maxVoices out of range"),
             .Ok(_) => std.test.fail_msg("pruned render accepted invalid inactive sampler param"),
         }
         assert pr_render(score_bad_param, plan, "good", args, false).is_err()
         let score_nan = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pg\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"good\",\"name\":\"G\",\"clips\":[{\"pattern\":\"pg\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"bad\",\"name\":\"B\",\"clips\":[{\"pattern\":\"pg\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"sg\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"sb\",\"type\":\"stock.sampler\",\"params\":{}}],\"chains\":[{\"id\":\"cg\",\"owner\":\"good\",\"order\":[\"sg\"]},{\"id\":\"cb\",\"owner\":\"bad\",\"order\":[\"sb\"]}]}"
         let nan_args = "{\"samples\":{\"sb\":{\"generator\":{\"frames\":64,\"value\":1e39}}}}"
-        match pr_render(score_nan.clone(), plan, "good", nan_args, true) {
+        match pr_render(score_nan, plan, "good", nan_args, true) {
             .Err(e) => assert e.contains("sampler.set_sample: sample contains a non-finite value"),
             .Ok(_) => std.test.fail_msg("pruned render accepted non-finite inactive sampler PCM"),
         }
         assert pr_render(score_nan, plan, "good", nan_args, false).is_err()
         let score_ms = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pg\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"good\",\"name\":\"G\",\"clips\":[{\"pattern\":\"pg\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"bad\",\"name\":\"B\",\"clips\":[{\"pattern\":\"pg\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"sg\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"msb\",\"type\":\"stock.multisampler\",\"params\":{}}],\"chains\":[{\"id\":\"cg\",\"owner\":\"good\",\"order\":[\"sg\"]},{\"id\":\"cb\",\"owner\":\"bad\",\"order\":[\"msb\"]}]}"
         let ms_args = "{\"samples\":{\"msb\":{\"name\":\"s\",\"generator\":{\"frames\":64,\"value\":1e39},\"regions\":[{\"sample\":\"s\",\"lokey\":60,\"hikey\":60}]}}}"
-        match pr_render(score_ms.clone(), plan, "good", ms_args, true) {
+        match pr_render(score_ms, plan, "good", ms_args, true) {
             .Err(e) => assert e.contains("sampler.add_sample: sample contains a non-finite value"),
             .Ok(_) => std.test.fail_msg("pruned render accepted non-finite inactive multisampler PCM"),
         }
@@ -477,7 +477,7 @@ test "native-tap-pruning-refuses-inactive-sidechain-unsupported-device" {
     provide { plugrun.Unavailable } {
         let score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"good\",\"name\":\"G\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"bad\",\"name\":\"B\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"sg\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"d\",\"type\":\"stock.delay\",\"params\":{},\"key\":{\"track\":\"good\",\"tap\":\"postFader\"}}],\"chains\":[{\"id\":\"cg\",\"owner\":\"good\",\"order\":[\"sg\"]},{\"id\":\"cb\",\"owner\":\"bad\",\"order\":[\"d\"]}]}"
         let plan = pr_plan("good", 512u64)
-        match pr_render(score.clone(), plan, "good", "{}", true) {
+        match pr_render(score, plan, "good", "{}", true) {
             .Err(e) => assert e.contains("sidechain is unsupported for stock.delay"),
             .Ok(_) => std.test.fail_msg("pruned render accepted unsupported inactive sidechain device"),
         }
@@ -579,7 +579,7 @@ test "native-tap-pruning-shared-multisampler-choke-owners" {
         let score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pa\",\"length\":3840,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]},{\"id\":\"pc\",\"length\":3840,\"notes\":[{\"id\":\"c\",\"at\":10,\"duration\":240,\"pitch\":62,\"velocity\":100}]}],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[{\"pattern\":\"pa\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"b\",\"name\":\"B\",\"clips\":[{\"pattern\":\"pa\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"c\",\"name\":\"C\",\"gainDb\":12,\"clips\":[{\"pattern\":\"pc\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"ms\",\"type\":\"stock.multisampler\",\"params\":{}},{\"id\":\"msc\",\"type\":\"stock.multisampler\",\"params\":{}}],\"chains\":[{\"id\":\"ca\",\"owner\":\"a\",\"order\":[\"ms\"]},{\"id\":\"cb\",\"owner\":\"b\",\"order\":[\"ms\"]},{\"id\":\"cc\",\"owner\":\"c\",\"order\":[\"msc\"]}]}"
         let args = "{\"samples\":{\"ms\":{\"name\":\"s\",\"generator\":{\"frames\":16,\"value\":0.4},\"regions\":[{\"sample\":\"s\",\"lokey\":60,\"hikey\":60,\"group\":1,\"offBy\":2,\"offTime\":0.002,\"loopMode\":\"loop_continuous\",\"loopStart\":1,\"loopEnd\":12,\"ampeg\":{\"release\":0.01}}]},\"msc\":{\"name\":\"sc\",\"generator\":{\"frames\":16,\"value\":3e38},\"regions\":[{\"sample\":\"sc\",\"lokey\":62,\"hikey\":62,\"group\":2,\"offBy\":1,\"offTime\":0.002,\"loopMode\":\"loop_continuous\",\"loopStart\":1,\"loopEnd\":12,\"ampeg\":{\"release\":0.01}}]}}}"
         let plan = pr_plan("a", 1024u64)
-        assert pr_render(score.clone(), plan, "a", args, true).is_err()
+        assert pr_render(score, plan, "a", args, true).is_err()
         assert pr_render(score, plan, "a", args, false).is_err()
     }
 }

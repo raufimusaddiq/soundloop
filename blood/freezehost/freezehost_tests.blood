@@ -167,16 +167,16 @@ test "native-freezehost-freeze-thaw-matches-legacy-fixture" {
             .Err(e) => { std.test.fail_msg("create failed: ${e}"); "" },
         }
         let host: publication.Host = publication.Host.new()
-        let res: std.json.Value = ok_of(freezehost.call(mut host, home.clone(), "freeze", change_args("s", base.clone(), "r1", "lead")))
+        let res: std.json.Value = ok_of(freezehost.call(mut host, home, "freeze", change_args("s", base, "r1", "lead")))
         let frozen_view: std.json.Value = ok_of(store.read(home.clone(), "s", res.get("revision")?.as_str() ?? ""))
         compare_value(res.clone(), fx.get("freeze")?, "freeze")
         compare_value(frozen_view.clone(), fx.get("frozenScore")?, "frozenScore")
-        let replay: std.json.Value = ok_of(freezehost.call(mut host, home.clone(), "freeze", change_args("s", base.clone(), "r1", "lead")))
+        let replay: std.json.Value = ok_of(freezehost.call(mut host, home, "freeze", change_args("s", base, "r1", "lead")))
         compare_value(replay, fx.get("freeze")?, "freezeReplay")
         let errors_v: std.json.Value = fx.get("errors")?
         let already: str = err_of(freezehost.call(mut host, home.clone(), "freeze", change_args("s", res.get("revision")?.as_str() ?? "", "r2", "lead")))
         assert already == ((errors_v.get("freezeAlreadyFrozen") ?? .Null).as_str() ?? "")
-        let missing: str = err_of(freezehost.call(mut host, home.clone(), "freeze", change_args("s", base.clone(), "r3", "nope")))
+        let missing: str = err_of(freezehost.call(mut host, home, "freeze", change_args("s", base, "r3", "nope")))
         assert missing == ((errors_v.get("freezeMissingTrack") ?? .Null).as_str() ?? "")
         let frozen_cons: str = err_of(freezehost.call(mut host, home.clone(), "consolidate", change_args("s", res.get("revision")?.as_str() ?? "", "cf", "lead")))
         assert frozen_cons == ((errors_v.get("consolidateFrozen") ?? .Null).as_str() ?? "")
@@ -228,15 +228,15 @@ test "native-freezehost-consolidate-matches-legacy-fixture" {
         let bytes: Vec<u8> = consolidate_wav()
         let got_hash: str = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
         if got_hash != hash { std.test.fail_msg("audio generator hash mismatch: ${got_hash} != ${hash}") }
-        let assets_dir: str = std.path.join(std.path.join(std.path.join(home.clone(), "sessions"), "s"), "assets")
-        std.sys.Fs.make_dir_all(assets_dir.clone())?
+        let assets_dir: str = std.path.join(std.path.join(std.path.join(home, "sessions"), "s"), "assets")
+        std.sys.Fs.make_dir_all(assets_dir)?
         std.sys.Fs.write(std.path.join(assets_dir, hash), bytes)?
         let host: publication.Host = publication.Host.new()
-        let res: std.json.Value = ok_of(freezehost.call(mut host, home.clone(), "consolidate", change_args("s", base.clone(), "c1", "a")))
+        let res: std.json.Value = ok_of(freezehost.call(mut host, home, "consolidate", change_args("s", base, "c1", "a")))
         compare_value(res.clone(), cons.get("result")?, "consolidate")
         let view: std.json.Value = ok_of(store.read(home.clone(), "s", res.get("revision")?.as_str() ?? ""))
         compare_value(view, cons.get("after")?, "consolidateAfter")
-        let replay: std.json.Value = ok_of(freezehost.call(mut host, home.clone(), "consolidate", change_args("s", base.clone(), "c1", "a")))
+        let replay: std.json.Value = ok_of(freezehost.call(mut host, home, "consolidate", change_args("s", base, "c1", "a")))
         compare_value(replay, cons.get("result")?, "consolidateReplay")
     }
     }
@@ -255,14 +255,14 @@ test "native-freezehost-ensure-matches-legacy-fixture" {
         }
         let host: publication.Host = publication.Host.new()
         let args: std.json.Value = std.json.Value.parse("{\"session\":\"s\"}")?
-        let res: std.json.Value = ok_of(freezehost.call(mut host, home.clone(), "ensure", args))
+        let res: std.json.Value = ok_of(freezehost.call(mut host, home, "ensure", args))
         compare_value(res, fx.get("ensure")?.get("ok")?, "ensure")
         let _: str = match store.create(home, "p", with_packages(fx.get("score")?)) {
             .Ok(r) => r,
             .Err(e) => { std.test.fail_msg("create failed: ${e}"); "" },
         }
         let pargs: std.json.Value = std.json.Value.parse("{\"session\":\"p\"}")?
-        let pres: std.json.Value = ok_of(freezehost.call(mut host, home.clone(), "ensure", pargs))
+        let pres: std.json.Value = ok_of(freezehost.call(mut host, home, "ensure", pargs))
         compare_value(pres, fx.get("ensure")?.get("missingPackage")?, "ensureMissingPackage")
     }
     }
@@ -281,7 +281,7 @@ test "native-freezehost-simple-freeze-thaw-and-routing-error" {
             .Err(e) => { std.test.fail_msg("create failed: ${e}"); "" },
         }
         let host: publication.Host = publication.Host.new()
-        let res: std.json.Value = ok_of(freezehost.call(mut host, home.clone(), "freeze", change_args("s", base, "r1", "t")))
+        let res: std.json.Value = ok_of(freezehost.call(mut host, home, "freeze", change_args("s", base, "r1", "t")))
         let view: std.json.Value = ok_of(store.read(home.clone(), "s", res.get("revision")?.as_str() ?? ""))
         compare_value(res.clone(), simple.get("freeze")?, "simpleFreeze")
         compare_value(view, simple.get("frozenScore")?, "simpleFrozenScore")
@@ -293,7 +293,7 @@ test "native-freezehost-simple-freeze-thaw-and-routing-error" {
             .Ok(r) => r,
             .Err(e) => { std.test.fail_msg("create failed: ${e}"); "" },
         }
-        let err: str = err_of(freezehost.call(mut host, home.clone(), "freeze", change_args("r", rbase, "r1", "lead")))
+        let err: str = err_of(freezehost.call(mut host, home, "freeze", change_args("r", rbase, "r1", "lead")))
         assert err == ((fx.get("errors")?.get("incomingRouting") ?? .Null).as_str() ?? "")
     }
     }
@@ -313,13 +313,13 @@ test "native-freezehost-bad-base-matches-legacy-revision-error" {
         }
         let host: publication.Host = publication.Host.new()
         let args: std.json.Value = change_args("s", "bad", "r1", "t")
-        let freeze_err: str = err_of(freezehost.call(mut host, home.clone(), "freeze", args.clone()))
+        let freeze_err: str = err_of(freezehost.call(mut host, home, "freeze", args))
         assert freeze_err == "BAD_REVISION: revision bad is not a digest"
-        let cons_err: str = err_of(freezehost.call(mut host, home.clone(), "consolidate", args.clone()))
+        let cons_err: str = err_of(freezehost.call(mut host, home, "consolidate", args))
         assert cons_err == "BAD_REVISION: revision bad is not a digest"
-        let thaw_err: str = err_of(freezehost.call(mut host, home.clone(), "thaw", args))
+        let thaw_err: str = err_of(freezehost.call(mut host, home, "thaw", args))
         assert thaw_err == "BAD_REVISION: revision bad is not a digest"
-        let head: str = match store.head(home.clone(), "s") {
+        let head: str = match store.head(home, "s") {
             .Ok(h) => h,
             .Err(e) => { std.test.fail_msg("head failed: ${e}"); "" },
         }

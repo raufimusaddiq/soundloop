@@ -50,7 +50,7 @@ priv fn track_details(message: str, args: std.json.Value, score: std.json.Value)
     if message.starts_with("Unknown track: ") {
         let id = message[15..message.len()]
         out.push("entity", track_entity(id, ""))
-        out.push("expected", texts(known.clone(), 32))
+        out.push("expected", texts(known, 32))
         let hint = match protocol.closest(id, known) {
             .Some(name) => "Use track $name.",
             .None => "Pass a track id from read.",
@@ -63,7 +63,7 @@ priv fn track_details(message: str, args: std.json.Value, score: std.json.Value)
     let suggestions: Vec<str> = []
     for id in ids {
         if known.contains(id) { continue }
-        entities.push(track_entity(id.clone(), "unknown"))
+        entities.push(track_entity(id, "unknown"))
         suggestions.push(match protocol.closest(id, known) {
             .Some(name) => "Use track $name instead of $id.",
             .None => "Track $id does not exist.",
@@ -80,7 +80,7 @@ priv fn track_details(message: str, args: std.json.Value, score: std.json.Value)
     }
     if duplicated { suggestions.push("List each track once.") }
     out.push("entities", .List { items: entities })
-    out.push("expected", texts(known.clone(), 32))
+    out.push("expected", texts(known, 32))
     out.push("total", std.json.Value.from_u64(known.len()))
     out.push("suggestions", texts(suggestions, 8))
     out.finish()
@@ -98,7 +98,7 @@ priv fn bar_details(name: str, message: str, args: std.json.Value) -> std.json.V
     let until = if single { std.json.Value.from_f64(first + 1.0) } else { args.get("untilBar") ?? .Null }
     let entity = std.json.object()
     entity.push("kind", text("bars"))
-    if !from.is_null() { entity.push("fromBar", from.clone()) }
+    if !from.is_null() { entity.push("fromBar", from) }
     if single && first == std.f64.floor(first) && std.f64.abs(first) < 9007199254740991.0 {
         entity.push("untilBar", std.json.Value.from_i64(first.to_i64() + 1))
     } else if !until.is_null() { entity.push("untilBar", until) }
@@ -129,8 +129,8 @@ priv fn profile_details(args: std.json.Value) -> std.json.Value {
     let actual = args.get("profile") ?? .Null
     let out = std.json.object()
     out.push("entity", argument("profile"))
-    out.push("expected", texts(names.clone(), 32))
-    out.push("actual", actual.clone())
+    out.push("expected", texts(names, 32))
+    out.push("actual", actual)
     let hint = match protocol.closest(actual.as_str() ?? "", names) {
         .Some(name) => "Use profile $name.",
         .None => "Omit profile for original.",

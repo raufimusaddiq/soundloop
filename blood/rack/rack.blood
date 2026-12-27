@@ -354,7 +354,17 @@ pub fn open_inactive(kind: str, params: std.json.Value, rate: u64) -> Result<Dev
     .Ok(Device { kind: kind.clone(), tag: tag, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .None, dsl_meta: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
 }
 
-pub fn open_plugin(handle: u64, latency: u64, instrument: bool, sidechain: bool, out_buses: u64, params: u64) -> Device {
+@derive(Copy)
+pub struct PluginConfig {
+    pub handle: u64,
+    pub latency: u64,
+    pub instrument: bool,
+    pub sidechain: bool,
+    pub out_buses: u64,
+    pub params: u64,
+}
+
+pub fn open_plugin(config: PluginConfig) -> Device {
     Device {
         kind: "plugin",
         tag: PLUGIN,
@@ -366,7 +376,7 @@ pub fn open_plugin(handle: u64, latency: u64, instrument: bool, sidechain: bool,
         dsl: .None, dsl_meta: .None,
         dsl_peak: 0.0,
         dsl_calls: 0,
-        pl: .Some(PluginState { handle: handle, latency: latency, instrument: instrument, sidechain: sidechain, out_buses: out_buses, params: params, frames: 0u64, blocks: 0u64, left: Vec.new<f32>(), right: Vec.new<f32>() }),
+        pl: .Some(PluginState { handle: config.handle, latency: config.latency, instrument: config.instrument, sidechain: config.sidechain, out_buses: config.out_buses, params: config.params, frames: 0u64, blocks: 0u64, left: Vec.new<f32>(), right: Vec.new<f32>() }),
     }
 }
 
@@ -684,13 +694,13 @@ priv fn dsl_process(mut inst: dspvm.Instance, mut block: signal.Block, ctx: view
         let eo = if ib < expr_events.len() { expr_events[ib].offset } else { std.u64.MAX }
         let co = if ic < ctrl_events.len() { ctrl_events[ic].offset } else { std.u64.MAX }
         if no <= eo && no <= co {
-            events.push(note_events[ia])
+            events.push(note_events[ia].clone())
             ia += 1
         } else if eo <= co {
-            events.push(expr_events[ib])
+            events.push(expr_events[ib].clone())
             ib += 1
         } else {
-            events.push(ctrl_events[ic])
+            events.push(ctrl_events[ic].clone())
             ic += 1
         }
     }
@@ -725,6 +735,7 @@ pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> R
     res
 }
 
+@derive(Copy)
 pub struct ProcessFaults {
     pub input: Option<signal.ChannelFault>,
     pub output: Option<signal.ChannelFault>,
