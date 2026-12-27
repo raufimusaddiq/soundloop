@@ -17,6 +17,12 @@ pub enum Media {
     Image { mime_type: str, data: str, text_only: bool }
 }
 
+@derive(Copy)
+pub struct ReplyFlags {
+    pub modern: bool,
+    pub text_only: bool,
+}
+
 priv fn vstr(s: str) -> std.json.Value {
     .Str { value: s.clone() }
 }
@@ -214,13 +220,13 @@ pub fn respond(id: std.json.Value, modern: bool, move result: Result<std.json.Va
     reply_text(id, modern, move result, Media.None)
 }
 
-pub fn respond_media(id: std.json.Value, modern: bool, move result: Result<std.json.Value, std.json.Value>, media_type: str, media_data: str, text_only: bool) -> str {
+pub fn respond_media(id: std.json.Value, move result: Result<std.json.Value, std.json.Value>, media_type: str, media_data: str, flags: ReplyFlags) -> str {
     let media: Media = if media_type.starts_with("image/") {
-        Media.Image { mime_type: media_type.clone(), data: media_data.clone(), text_only }
+        Media.Image { mime_type: media_type.clone(), data: media_data.clone(), text_only: flags.text_only }
     } else {
-        Media.Audio { mime_type: media_type.clone(), data: media_data.clone(), text_only }
+        Media.Audio { mime_type: media_type.clone(), data: media_data.clone(), text_only: flags.text_only }
     }
-    reply_text(id, modern, move result, media)
+    reply_text(id, flags.modern, move result, media)
 }
 
 priv fn fail_text(id: std.json.Value, code: i64, message: str) -> str {

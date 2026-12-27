@@ -427,27 +427,27 @@ test "native-swap-grid-and-quantize-failure" {
     assert empty.quantum == .Loop
     assert empty.bar_frames == 500.0 && empty.bars == 1
 
-    let refused = schedule_swap(true, true, .Some(.Loop), false)
+    let refused = schedule_swap(SwapFlags { quantize: true, playing: true, has_loop: false }, .Some(.Loop))
     match refused {
         .Err(msg) => assert msg == "TRANSPORT_SWAP_UNQUANTIZABLE: Bars in this window have unequal lengths (tempoMap/meterMap change), so the monitor can only swap on a loop wrap, and no loop is set"
         .Ok(_) => assert false
     }
-    let loop_ok = schedule_swap(true, true, .Some(.Loop), true)
+    let loop_ok = schedule_swap(SwapFlags { quantize: true, playing: true, has_loop: true }, .Some(.Loop))
     match loop_ok {
         .Ok(schedule) => assert schedule == .AtLoop
         .Err(_) => assert false
     }
-    let bar_ok = schedule_swap(true, true, .Some(.Bar), false)
+    let bar_ok = schedule_swap(SwapFlags { quantize: true, playing: true, has_loop: false }, .Some(.Bar))
     match bar_ok {
         .Ok(schedule) => assert schedule == .AtBar
         .Err(_) => assert false
     }
-    let unquantized = schedule_swap(false, true, .Some(.Loop), false)
+    let unquantized = schedule_swap(SwapFlags { quantize: false, playing: true, has_loop: false }, .Some(.Loop))
     match unquantized {
         .Ok(schedule) => assert schedule == .Immediate
         .Err(_) => assert false
     }
-    let stopped = schedule_swap(true, false, .Some(.Loop), false)
+    let stopped = schedule_swap(SwapFlags { quantize: true, playing: false, has_loop: false }, .Some(.Loop))
     match stopped {
         .Ok(schedule) => assert schedule == .Immediate
         .Err(_) => assert false

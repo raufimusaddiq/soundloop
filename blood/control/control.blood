@@ -503,18 +503,23 @@ pub enum SwapSchedule {
     AtLoop
 }
 
+@derive(Copy)
+pub struct SwapFlags {
+    pub quantize: bool
+    pub playing: bool
+    pub has_loop: bool
+}
+
 pub fn schedule_swap(
-    quantize: bool,
-    playing: bool,
+    flags: SwapFlags,
     quantum: Option<SwapQuantum>,
-    has_loop: bool,
 ) -> Result<SwapSchedule, str> {
-    if !quantize || !playing {
+    if !flags.quantize || !flags.playing {
         return .Ok(.Immediate)
     }
     match quantum {
         .Some(.Loop) => {
-            if !has_loop {
+            if !flags.has_loop {
                 return .Err("TRANSPORT_SWAP_UNQUANTIZABLE: Bars in this window have unequal lengths (tempoMap/meterMap change), so the monitor can only swap on a loop wrap, and no loop is set")
             }
             .Ok(.AtLoop)
@@ -532,5 +537,5 @@ pub fn Transport.swap_schedule(
         .Some(_) => true
         .None => false
     }
-    schedule_swap(quantize, t.state == .Playing, quantum, has_loop)
+    schedule_swap(SwapFlags { quantize: quantize, playing: t.state == .Playing, has_loop: has_loop }, quantum)
 }
