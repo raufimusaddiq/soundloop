@@ -465,7 +465,7 @@ priv fn populate_stage(
             std.NotFound { .. } => break,
         };
         try {
-            std.sys.Fs.write_durable(std.path.join(objects_dir, e.key), std.bytes.of_str(e.value), std.os.SyncMode.Stable)?;
+            std.sys.Fs.write_durable(std.path.join(objects_dir, e.key), e.value, std.os.SyncMode.Stable)?;
         } catch {
             std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not write object", kind)),
         };
@@ -490,7 +490,7 @@ priv fn populate_stage(
         };
         let name: str = "${e.key}.json";
         try {
-            std.sys.Fs.write_durable(std.path.join(revisions_dir, name), std.bytes.of_str(e.value), std.os.SyncMode.Stable)?;
+            std.sys.Fs.write_durable(std.path.join(revisions_dir, name), e.value, std.os.SyncMode.Stable)?;
         } catch {
             std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not write revision", kind)),
         };
@@ -509,9 +509,9 @@ priv fn populate_stage(
     }
     try {
         if !credits.is_empty() {
-            std.sys.Fs.write_durable(std.path.join(stage, "attributions.json"), std.bytes.of_str(credits), std.os.SyncMode.Stable)?
+            std.sys.Fs.write_durable(std.path.join(stage, "attributions.json"), credits, std.os.SyncMode.Stable)?
         }
-        std.sys.Fs.write_durable(std.path.join(stage, "project.json"), std.bytes.of_str(manifest_text), std.os.SyncMode.Stable)?;
+        std.sys.Fs.write_durable(std.path.join(stage, "project.json"), manifest_text, std.os.SyncMode.Stable)?;
     } catch {
         std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not write project manifest", kind)),
     };

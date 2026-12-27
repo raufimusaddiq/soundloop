@@ -31,7 +31,7 @@ priv fn one_frame(kind: ErrorKind, code: str) -> bool {
 }
 
 priv fn valid_utf8_text(s: str) -> bool {
-    let raw: Vec<u8> = str_to_vec(s)
+    let raw: Vec<u8> = std.bytes.of_str(s)
     try {
         std.bytes.validate_utf8(raw.view_of())?
         true
@@ -100,14 +100,14 @@ test "native-line-encoding-size-limits" {
         },
         .Err(_) => assert false,
     }
-    let nl: Vec<u8> = str_to_vec("bad\nline")
+    let nl: Vec<u8> = std.bytes.of_str("bad\nline")
     assert rcode(encode_request_line(nl.view_of())) == "BAD_REQUEST"
     let big: str = std.text.repeat("a", REQ_MAX + 1u64)
-    let bigb: Vec<u8> = str_to_vec(big)
+    let bigb: Vec<u8> = std.bytes.of_str(big)
     assert rcode(encode_request_line(bigb.view_of())) == "BAD_REQUEST"
     assert rcode(encode_response_line(bigb.view_of())) == "BAD_REQUEST"
     assert validate_response_size(bigb.view_of()).is_err()
-    let exact: Vec<u8> = str_to_vec(std.text.repeat("a", REQ_MAX))
+    let exact: Vec<u8> = std.bytes.of_str(std.text.repeat("a", REQ_MAX))
     assert validate_request_size(exact.view_of()).is_ok()
     assert validate_response_size(exact.view_of()).is_ok()
 }
@@ -392,8 +392,8 @@ test "native-init-path-trust-validation-fails-closed" {
     provide { std.sys.MemFs } {
         std.sys.Fs.create_dir_mode("/plugins", 448u32)?
         std.sys.Fs.create_dir_mode("/elsewhere", 448u32)?
-        std.sys.Fs.write("/plugins/ok.clap", str_to_vec("x"))?
-        std.sys.Fs.write("/elsewhere/evil.clap", str_to_vec("x"))?
+        std.sys.Fs.write("/plugins/ok.clap", std.bytes.of_str("x"))?
+        std.sys.Fs.write("/elsewhere/evil.clap", std.bytes.of_str("x"))?
         std.sys.Fs.symlink("/plugins/ok.clap", "/plugins/link-inside.clap")?
         std.sys.Fs.symlink("/elsewhere/evil.clap", "/plugins/link-outside.clap")?
         std.sys.Fs.symlink("/plugins", "/rootlink")?
@@ -453,12 +453,12 @@ test "native-stderr-tail-bounded-utf8-safe" {
     assert STDERR_TAIL_MAX == 2048u64
     let small: [u8; 3] = [97u8, 98u8, 99u8]
     assert append_stderr_tail("", small) == "abc"
-    let big: Vec<u8> = str_to_vec(std.text.repeat("a", 3000u64))
+    let big: Vec<u8> = std.bytes.of_str(std.text.repeat("a", 3000u64))
     let tail: str = append_stderr_tail("", big.view_of())
     assert tail.len == 2048u64
     assert valid_utf8_text(tail)
     assert tail == std.text.repeat("a", 2048u64)
-    let multibyte: Vec<u8> = str_to_vec("\u{e9}${std.text.repeat("a", 2047u64)}")
+    let multibyte: Vec<u8> = std.bytes.of_str("\u{e9}${std.text.repeat("a", 2047u64)}")
     let mb_tail: str = append_stderr_tail("", multibyte.view_of())
     assert mb_tail.len <= 2048u64
     assert valid_utf8_text(mb_tail)
@@ -468,7 +468,7 @@ test "native-stderr-tail-bounded-utf8-safe" {
     assert valid_utf8_text(lossy)
     assert lossy.ends_with("ab")
     let acc: str = ""
-    let chunk: Vec<u8> = str_to_vec(std.text.repeat("z", 500u64))
+    let chunk: Vec<u8> = std.bytes.of_str(std.text.repeat("z", 500u64))
     for _ in 0..10u64 {
         acc = append_stderr_tail(acc, chunk.view_of())
     }
@@ -492,7 +492,7 @@ test "native-private-child-diagnostics-not-in-public-error" {
     assert public.contains("PLUGIN_CRASHED")
     assert !public.contains("private tail")
     assert !public.contains("/secret")
-    let parsed: ReplyMeta = match parse_reply(str_to_vec(public).view_of()) {
+    let parsed: ReplyMeta = match parse_reply(std.bytes.of_str(public).view_of()) {
         .Ok(r) => r,
         .Err(_) => { assert false; ReplyMeta { ok: false, code: .None, error: .None, value: .Null } },
     }
@@ -561,7 +561,7 @@ case "$$FAKE_MODE" in
     ;;
 esac
 """
-    let bytes: Vec<u8> = str_to_vec(script)
+    let bytes: Vec<u8> = std.bytes.of_str(script)
     let staged: std.sys.AtomicFile = std.sys.AtomicFile.create(std.path.join(dir, "fake-worker.sh"), 493u32)?
     let write_err: Option<std.sys.IoError> = try {
         std.sys.AtomicFile.write_all(staged, bytes.view_of())?
@@ -603,14 +603,14 @@ test "native-plugin-host-process-start-init-quit-and-cleanup" {
         assert PluginHost.is_alive(host)
         let state_dir: str = host.state_dir()
         assert std.path.is_under_in(std.path.host_flavor(), state_dir, root)
-        let init_line: Vec<u8> = str_to_vec("{\"op\":\"init\",\"path\":\"${worker}\"}")
+        let init_line: Vec<u8> = std.bytes.of_str("{\"op\":\"init\",\"path\":\"${worker}\"}")
         match host.request(init_line.view_of(), .None) {
             .Ok(res) => {
                 assert json_get(res.reply, "init").as_bool() == .Some(true)
             },
             .Err(_) => assert false,
         }
-        let reset_line: Vec<u8> = str_to_vec("{\"op\":\"reset\"}")
+        let reset_line: Vec<u8> = std.bytes.of_str("{\"op\":\"reset\"}")
         match host.request(reset_line.view_of(), .None) {
             .Ok(res) => assert json_get(res.reply, "ok").as_bool() == .Some(true),
             .Err(_) => assert false,
@@ -636,7 +636,7 @@ test "native-plugin-host-process-startup-runtime-timeout-budgets" {
         let state_dir: str = host.state_dir()
         let audio: Vec<StereoFrames> = Vec.with_capacity<StereoFrames>(1)
         audio.push(stereo([0.0f32], [0.0f32]))
-        let process_line: Vec<u8> = str_to_vec("{\"op\":\"process\",\"frames\":1}")
+        let process_line: Vec<u8> = std.bytes.of_str("{\"op\":\"process\",\"frames\":1}")
         let t0: u64 = std.sys.Clock.now()
         let result: Result<CallResult, PluginError> = host.request(process_line.view_of(), .Some(move audio))
         let runtime_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
@@ -657,7 +657,7 @@ test "native-plugin-host-process-startup-runtime-timeout-budgets" {
         cfg2.startup_timeout_ms = 180u64
         let host2: PluginHost = PluginHost.start(cfg2)?
         let state_dir2: str = host2.state_dir()
-        let init_line: Vec<u8> = str_to_vec("{\"op\":\"init\",\"path\":\"${worker}\"}")
+        let init_line: Vec<u8> = std.bytes.of_str("{\"op\":\"init\",\"path\":\"${worker}\"}")
         let t1: u64 = std.sys.Clock.now()
         let result2: Result<CallResult, PluginError> = host2.request(init_line.view_of(), .None)
         let startup_ms: u64 = (std.sys.Clock.now() - t1) / 1_000_000u64
@@ -688,7 +688,7 @@ test "native-plugin-host-process-crash-stderr-drain" {
         cfg.startup_timeout_ms = 1500u64
         let host: PluginHost = PluginHost.start(cfg)?
         let state_dir: str = host.state_dir()
-        let line: Vec<u8> = str_to_vec("{\"op\":\"reset\"}")
+        let line: Vec<u8> = std.bytes.of_str("{\"op\":\"reset\"}")
         let result: Result<CallResult, PluginError> = host.request(line.view_of(), .None)
         match result {
             .Err(e) => {
@@ -719,14 +719,14 @@ test "native-plugin-host-process-stderr-flood-then-stdout-and-exit" {
         cfg.startup_timeout_ms = 2000u64
         let host: PluginHost = PluginHost.start(cfg)?
         let state_dir: str = host.state_dir()
-        let init_line: Vec<u8> = str_to_vec("{\"op\":\"init\",\"path\":\"${worker}\"}")
+        let init_line: Vec<u8> = std.bytes.of_str("{\"op\":\"init\",\"path\":\"${worker}\"}")
         match host.request(init_line.view_of(), .None) {
             .Ok(res) => {
                 assert json_get(res.reply, "stream").as_str() == .Some("clean")
             },
             .Err(_) => assert false,
         }
-        let next_line: Vec<u8> = str_to_vec("{\"op\":\"reset\"}")
+        let next_line: Vec<u8> = std.bytes.of_str("{\"op\":\"reset\"}")
         let result: Result<CallResult, PluginError> = host.request(next_line.view_of(), .None)
         match result {
             .Err(e) => {

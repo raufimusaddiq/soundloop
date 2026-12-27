@@ -125,11 +125,6 @@ priv fn write_durable_bytes(path: str, bytes: [u8], label: str) -> Result<WriteO
     }
 }
 
-priv fn write_durable_text(path: str, content: str, label: str) -> Result<WriteOutcome, str> needs { std.sys.Fs } {
-    let bytes: Vec<u8> = std.bytes.of_str(content)
-    write_durable_bytes(path, bytes.view_of(), label)
-}
-
 priv fn manifest_visible(path: str) -> bool needs { std.sys.Fs } {
     match lstat_opt(path) {
         .Ok(.Some(_)) => true,
@@ -241,7 +236,7 @@ priv fn claim_lock(dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clo
         remove_file(lock_path, "project lock")?
     };
     let token: str = make_lock_token()
-    let outcome: WriteOutcome = write_durable_text(lock_path, token, "project lock")?
+    let outcome: WriteOutcome = write_durable_bytes(lock_path, token, "project lock")?
     match outcome {
         WriteOutcome.Synced => {},
         WriteOutcome.PublishedUnsynced { kind } => {
@@ -556,7 +551,7 @@ priv fn save_manifest(dir: str, m: Manifest) -> Result<(), str> needs { std.sys.
     if existing is .Some(old) {
         if old == text { return confirm_dir(dir, "project manifest") }
     }
-    match write_durable_text(path, text, "project manifest")? {
+    match write_durable_bytes(path, text, "project manifest")? {
         WriteOutcome.Synced => .Ok(()),
         WriteOutcome.PublishedUnsynced { .. } => confirm_dir(dir, "project manifest"),
     }
@@ -570,7 +565,7 @@ priv fn write_cas(path: str, content: str, label: str, max_bytes: u64) -> Result
         confirm_dir(std.path.parent(path) ?? ".", label)?
         return .Ok(CasWrite.Existing)
     }
-    match write_durable_text(path, content, label)? {
+    match write_durable_bytes(path, content, label)? {
         WriteOutcome.Synced => .Ok(CasWrite.Created),
         WriteOutcome.PublishedUnsynced { kind } => .Ok(CasWrite.CreatedUnsynced { kind }),
     }

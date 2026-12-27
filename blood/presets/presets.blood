@@ -197,14 +197,13 @@ priv fn read_regular(home: str, path: str, max_bytes: u64, label: str) -> Result
 }
 
 priv fn write_atomic(home: str, path: str, content: str, label: str) -> Result<(), std.json.Value> needs { std.sys.Fs } {
-    let bytes: Vec<u8> = std.bytes.of_str(content)
     let staged: std.sys.AtomicFile = try {
         std.sys.AtomicFile.create(path, 420u32)?
     } catch {
         std.sys.IoError { kind, .. } => return .Err(err_code(home, "IO_ERROR", "could not write ${label}: ${kind.message()}")),
     }
     let write_err: Option<std.sys.IoError> = try {
-        std.sys.AtomicFile.write_all(staged, bytes.view_of())?
+        std.sys.AtomicFile.write_all(staged, content)?
         .None
     } catch {
         e => .Some { value: e },

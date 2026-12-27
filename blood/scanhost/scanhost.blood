@@ -757,8 +757,7 @@ priv fn start_probe(program: str, roots: Vec<str>) -> Result<pluginio.PluginHost
 }
 
 priv fn host_call(mut host: pluginio.PluginHost, line: str) -> Result<std.json.Value, pluginio.PluginError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    let raw: Vec<u8> = pluginio.str_to_vec(line)
-    match host.request_timeout(raw.view_of(), .None, PROBE_TIMEOUT_MS) {
+    match host.request_timeout(line, .None, PROBE_TIMEOUT_MS) {
         .Ok(res) => .Ok(res.reply.clone()),
         .Err(e) => .Err(e),
     }
@@ -1255,9 +1254,8 @@ priv fn save_inventory(home: str, text: str) -> Result<(), std.json.Value> needs
         return .Err(arg_error(.InventoryWrite, "plugin inventory storage must not be a symbolic link"))
     }
     let path: str = inventory_path(home)
-    let bytes: Vec<u8> = std.bytes.of_str(text)
     try {
-        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        std.sys.Fs.write_atomic(path, text)?
     } catch {
         std.sys.IoError { .. } => return .Err(arg_error(.InventoryWrite, "failed to write plugin inventory")),
     }

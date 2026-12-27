@@ -1248,18 +1248,12 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
         }
     }
     let inserts = parse_inserts(node)?
-    let opened: Vec<Option<rack.Device>> = Vec.with_capacity<Option<rack.Device>>(inserts.len())
-    let opened_params: Vec<Vec<plugrun.ParamSpec>> = Vec.with_capacity<Vec<plugrun.ParamSpec>>(inserts.len())
-    let identities: Vec<str> = Vec.with_capacity<str>(inserts.len())
+    let opened: Vec<(InsertDef, OpenedDev)> = Vec.with_capacity(inserts.len())
     let mut_has_instrument = false
-    let shared: Vec<u64> = Vec.with_capacity<u64>(inserts.len())
-    for i in 0..inserts.len() {
-        let od = open_device(inserts[i], rate, inputs, score, ms_to_frames(inserts[i].latency_ms, rate), mut handles, mut dsl_cache, active)?
-        shared.push(od.bank)
+    for ins in move inserts {
+        let od = open_device(ins, rate, inputs, score, ms_to_frames(ins.latency_ms, rate), mut handles, mut dsl_cache, active)?
         if rack.is_device_instrument(od.dev) { mut_has_instrument = true }
-        opened.push(.Some(od.dev))
-        opened_params.push(od.plugin_params)
-        identities.push(od.identity)
+        opened.push((ins, od))
     }
     let runs_source2 = mut_note_count > 0 && (!silent || det_src)
     let slots: Vec<Slot> = Vec.new<Slot>()
@@ -1288,12 +1282,9 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
         mut_source_assigned = true
     }
     let mut_cum_latency: f64 = 0.0
-    for i in 0..inserts.len() {
-        let ins = inserts[i]
-        let dev = match std.mem.replace<Option<rack.Device>>(mut opened[i], .None) {
-            .Some(x) => x,
-            .None => return .Err("renderer: missing device state for ${ins.id}"),
-        }
+    for pair in move opened {
+        let (ins, od) = pair
+        let dev = od.dev
         let is_src = runs_source2 && !mut_source_assigned && rack.is_device_instrument(dev)
         if is_src { mut_source_assigned = true }
         let det_dev: Option<rack.Device> = if det_src && !rack.is_device_instrument(dev) {
@@ -1310,21 +1301,21 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
             ins_key_node = pair.0
             ins_key_active = pair.1
         }
-        let slot_params: Vec<plugrun.ParamSpec> = std.mem.replace<Vec<plugrun.ParamSpec>>(mut opened_params[i], [])
+        let has_auto = device_has_automation(score, ins.id)
         slots.push(Slot {
             id: ins.id,
             kind: ins.kind,
-            plugin_id: ins.plugin.clone(),
-            plugin_params: slot_params,
-            identity: identities[i].clone(),
+            plugin_id: ins.plugin,
+            plugin_params: od.plugin_params,
+            identity: od.identity,
             is_source: is_src,
             keyed: ins.keyed,
-            has_auto: device_has_automation(score, ins.id),
+            has_auto,
             offset_frames: offset_frames,
             dev: dev,
             det_dev: det_dev,
-            bank: shared[i],
-            params: ins.params.clone(),
+            bank: od.bank,
+            params: ins.params,
             key_node: ins_key_node,
             key_active: ins_key_active,
         })

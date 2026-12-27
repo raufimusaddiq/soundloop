@@ -212,3 +212,23 @@ test "native-application-soundfont-list-and-import-recorded-legacy" {
         assert sfz_text == "// soundfont bank 0 program 0 Piano\n<region> sample=d3d5e0905837ecec283579692d97d0ba9dca22ea427156ddbcc9965f4a481f10 lokey=60 hikey=60 lovel=0 hivel=127 pitch_keycenter=60 pitch_keytrack=100 tune=0 transpose=0 amp_veltrack=100 volume=0 pan=0 offset=0 end=3 ampeg_delay=0 ampeg_attack=0 ampeg_hold=0 ampeg_decay=0 ampeg_sustain=100 ampeg_release=0\n"
     }
 }
+
+test "native-soundfont-header-bag-boundaries" {
+    let bank = sf_bank()
+    let .Ok(c) = parse_riff(bank.view_of()) else { assert false; return }
+    let .Ok(parsed) = parse_bank(bank.view_of()) else { assert false; return }
+    assert parsed.presets.len() == 1 && parsed.insts.len() == 1
+    assert parsed.presets[0].bag_start == 0 && parsed.presets[0].bag_end == 1
+    assert parsed.insts[0].bag_start == 0 && parsed.insts[0].bag_end == 1
+    for pair in [
+        (c.phdr.off + 24, "first preset bag index is not 0"),
+        (c.phdr.off + 38 + 24, "terminal preset bag index is invalid"),
+        (c.inst.off + 20, "first instrument bag index is not 0"),
+        (c.inst.off + 22 + 20, "terminal instrument bag index is invalid")
+    ] {
+        let bad = bank.clone()
+        bad[pair.0] = 2
+        let .Err(reason) = parse_bank(bad.view_of()) else { assert false; return }
+        assert reason == sf_fail(pair.1)
+    }
+}

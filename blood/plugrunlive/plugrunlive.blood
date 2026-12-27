@@ -440,8 +440,7 @@ priv fn map_num_text(v: std.json.Value, key: str) -> f64 {
 
 priv fn send_json(mut host: pluginio.PluginHost, move o: std.json.ObjectBuilder, device: str, plugin: str) -> Result<std.json.Value, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let line: str = o.finish().encode()
-    let raw: Vec<u8> = pluginio.str_to_vec(line)
-    match host.request_timeout(raw.view_of(), .None, 0u64) {
+    match host.request_timeout(line, .None, 0u64) {
         .Ok(res) => .Ok(res.reply.clone()),
         .Err(e) => .Err(render_worker_failure(e, device, plugin)),
     }
@@ -868,8 +867,7 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
                 }
                 audio_in.push(pluginio.StereoFrames { left: sl, right: sr })
             }
-            let raw: Vec<u8> = pluginio.str_to_vec(line)
-            let outcome: Result<pluginio.CallResult, pluginio.PluginError> = pluginio.PluginHost.request_timeout(mut host, raw.view_of(), .Some(audio_in), 0u64)
+            let outcome: Result<pluginio.CallResult, pluginio.PluginError> = pluginio.PluginHost.request_timeout(mut host, line, .Some(audio_in), 0u64)
             match std.mem.replace<Option<pluginio.PluginHost>>(mut st.slots[idx].host, .Some(host)) {
                 .Some(old_h) => pluginio.PluginHost.dispose(move old_h),
                 .None => {},
