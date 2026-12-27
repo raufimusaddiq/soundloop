@@ -310,45 +310,38 @@ priv fn parse_bank(b: [u8]) -> Result<Hydra, str> {
         let p: u64 = c.ibag.off + i * 4u64
         ibag.push(Bag { gen_ndx: u16le(b, p), mod_ndx: u16le(b, p + 2u64) })
     }
-    let pmod_n: u64 = mod_count(pmod_raw, pbag.clone(), "pbag")?
-    let imod_n: u64 = mod_count(imod_raw, ibag.clone(), "ibag")?
-    check_bags(pbag.clone(), pgen_n, pmod_n, "pbag")?
-    check_bags(ibag.clone(), igen_n, imod_n, "ibag")?
-    let phdr_bag: Vec<(u64, u64, str, u64)> = Vec.new<(u64, u64, str, u64)>()
-    for i in 0..phdr_n {
-        let p: u64 = c.phdr.off + i * 38u64
-        phdr_bag.push((u16le(b, p + 22u64), u16le(b, p + 20u64), read_name(b, p, 20u64), u16le(b, p + 24u64)))
+    let pmod_n: u64 = mod_count(pmod_raw, pbag, "pbag")?
+    let imod_n: u64 = mod_count(imod_raw, ibag, "ibag")?
+    check_bags(pbag, pgen_n, pmod_n, "pbag")?
+    check_bags(ibag, igen_n, imod_n, "ibag")?
+    let preset_end = c.phdr.off + (phdr_n - 1) * 38 + 24
+    if u16le(b, c.phdr.off + 24) != 0 { return .Err(sf_fail("first preset bag index is not 0")) }
+    if u16le(b, preset_end) != pbag_n - 1 { return .Err(sf_fail("terminal preset bag index is invalid")) }
+    let presets: Vec<PresetRec> = Vec.with_capacity(phdr_n - 1)
+    let pstart: u64 = 0
+    for i in 0..phdr_n - 1 {
+        let p = c.phdr.off + i * 38
+        let pend = u16le(b, p + 38 + 24)
+        if pend >= pbag_n { return .Err(sf_fail("preset bag index out of bounds")) }
+        if pend < pstart { return .Err(sf_fail("preset bag indices are not monotonic")) }
+        presets.push(PresetRec {
+            bank: u16le(b, p + 22), program: u16le(b, p + 20), name: read_name(b, p, 20),
+            bag_start: pstart, bag_end: pend,
+        })
+        pstart = pend
     }
-    if phdr_bag[0u64].3 != 0u64 { return .Err(sf_fail("first preset bag index is not 0")) }
-    if phdr_bag[phdr_n - 1u64].3 != pbag_n - 1u64 { return .Err(sf_fail("terminal preset bag index is invalid")) }
-    for i in 0..phdr_bag.len() {
-        if phdr_bag[i].3 > pbag_n - 1u64 { return .Err(sf_fail("preset bag index out of bounds")) }
-        if i > 0u64 && phdr_bag[i].3 < phdr_bag[i - 1u64].3 { return .Err(sf_fail("preset bag indices are not monotonic")) }
-    }
-    let presets: Vec<PresetRec> = Vec.new<PresetRec>()
-    for i in 0..phdr_n - 1u64 {
-        let r: (u64, u64, str, u64) = phdr_bag[i]
-        let nx: (u64, u64, str, u64) = phdr_bag[i + 1u64]
-        if r.3 > nx.3 { return .Err(sf_fail("preset bag range is reversed")) }
-        if presets.len() > SF_MAX_PRESETS { return .Err(sf_fail("preset count exceeds limit")) }
-        presets.push(PresetRec { bank: r.0, program: r.1, name: r.2, bag_start: r.3, bag_end: nx.3 })
-    }
-    let inst_bag: Vec<(str, u64)> = Vec.new<(str, u64)>()
-    for i in 0..inst_n {
-        let p: u64 = c.inst.off + i * 22u64
-        inst_bag.push((read_name(b, p, 20u64), u16le(b, p + 20u64)))
-    }
-    if inst_bag[0u64].1 != 0u64 { return .Err(sf_fail("first instrument bag index is not 0")) }
-    if inst_bag[inst_n - 1u64].1 != ibag_n - 1u64 { return .Err(sf_fail("terminal instrument bag index is invalid")) }
-    for i in 0..inst_bag.len() {
-        if inst_bag[i].1 > ibag_n - 1u64 { return .Err(sf_fail("instrument bag index out of bounds")) }
-        if i > 0u64 && inst_bag[i].1 < inst_bag[i - 1u64].1 { return .Err(sf_fail("instrument bag indices are not monotonic")) }
-    }
-    let insts: Vec<InstRec> = Vec.new<InstRec>()
-    for i in 0..inst_n - 1u64 {
-        let r: (str, u64) = inst_bag[i]
-        let nx: (str, u64) = inst_bag[i + 1u64]
-        insts.push(InstRec { name: r.0, bag_start: r.1, bag_end: nx.1 })
+    let instrument_end = c.inst.off + (inst_n - 1) * 22 + 20
+    if u16le(b, c.inst.off + 20) != 0 { return .Err(sf_fail("first instrument bag index is not 0")) }
+    if u16le(b, instrument_end) != ibag_n - 1 { return .Err(sf_fail("terminal instrument bag index is invalid")) }
+    let insts: Vec<InstRec> = Vec.with_capacity(inst_n - 1)
+    let istart: u64 = 0
+    for i in 0..inst_n - 1 {
+        let p = c.inst.off + i * 22
+        let iend = u16le(b, p + 22 + 20)
+        if iend >= ibag_n { return .Err(sf_fail("instrument bag index out of bounds")) }
+        if iend < istart { return .Err(sf_fail("instrument bag indices are not monotonic")) }
+        insts.push(InstRec { name: read_name(b, p, 20), bag_start: istart, bag_end: iend })
+        istart = iend
     }
     let samples: Vec<Shdr> = Vec.new<Shdr>()
     for i in 0..shdr_n - 1u64 {
@@ -846,7 +839,7 @@ pub fn sound_font_presets(bytes: [u8]) -> Result<std.json.Value, str> {
         let o: std.json.ObjectBuilder = std.json.object()
         o.push("bank", std.json.Value.from_u64(p.bank))
         o.push("program", std.json.Value.from_u64(p.program))
-        o.push("name", .Str { value: p.name })
+        o.push("name", .Str { value: p.name.clone() })
         out.push(o.finish())
     }
     .Ok(.List { items: out })
@@ -1156,19 +1149,18 @@ pub fn soundfont_import(home: str, args: std.json.Value) -> Result<std.json.Valu
     let aliases: Vec<(str, str)> = Vec.new<(str, str)>()
     let samples: Vec<(str, Vec<u8>)> = Vec.new<(str, Vec<u8>)>()
     let remaining: i64 = 67108864i64
-    for i in 0..inst.files.len() {
-        let fr: FileRec = inst.files[i]
+    for fr in move inst.files {
         let scaled: f64 = std.f64.ceil(fr.frames.to_f64() * 48000.0 / fr.rate.to_f64())
         remaining -= (scaled * fr.channels.to_f64()).to_i64()
         if remaining < 0i64 { return .Err("SoundFont: converted samples exceed 256 MiB") }
         let hash: str = sf_digest(fr.bytes.view_of())
-        aliases.push((fr.name.clone(), hash.clone()))
+        aliases.push((fr.name, hash.clone()))
         if !sf_contains_hash(samples, hash) {
             samples.push((hash, fr.bytes))
         }
     }
     let mapped: str = sf_rewrite_sfz(inst.sfz, aliases)?
-    let parsed: sfz.Instrument = match sfz.parse(mapped.clone()) {
+    let parsed: sfz.Instrument = match sfz.parse(mapped) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -1177,7 +1169,7 @@ pub fn soundfont_import(home: str, args: std.json.Value) -> Result<std.json.Valu
             return .Err("Unresolved SoundFont region")
         }
     }
-    let mapping: Vec<u8> = std.bytes.of_str(mapped.clone())
+    let mapping: Vec<u8> = std.text.into_bytes(move mapped).into_vec()
     let asset: str = sf_digest(mapping.view_of())
     let score: std.json.Value = match store.read(home, session, head.clone()) {
         .Ok(v) => v,
@@ -1185,7 +1177,8 @@ pub fn soundfont_import(home: str, args: std.json.Value) -> Result<std.json.Valu
     }
     let known: std.json.Value = score.get("assets") ?? .Null
     let known_len: u64 = if known.is_array() { known.len() } else { 0u64 }
-    let added: Vec<(str, Vec<u8>)> = Vec.new<(str, Vec<u8>)>()
+    let added: Vec<str> = []
+    let contents: Vec<Vec<u8>> = []
     let existing: Vec<str> = Vec.new<str>()
     if known.is_array() {
         for i in 0..known.len() {
@@ -1194,13 +1187,17 @@ pub fn soundfont_import(home: str, args: std.json.Value) -> Result<std.json.Valu
             existing.push(h)
         }
     }
-    for i in 0..samples.len() {
-        if !existing.contains(samples[i].0.clone()) { added.push(samples[i].clone()) }
+    let sample_count = samples.len()
+    let all_hashes: Vec<str> = Vec.with_capacity(sample_count + 1)
+    for sample in move samples {
+        if !existing.contains(sample.0) {
+            added.push(sample.0.clone())
+            contents.push(sample.1)
+        }
+        all_hashes.push(sample.0)
     }
-    if !existing.contains(asset.clone()) { added.push((asset.clone(), mapping.clone())) }
+    if !existing.contains(asset) { added.push(asset.clone()) }
     if known_len + added.len() > 1024u64 { return .Err("SoundFont exceeds project limit of 1024 assets") }
-    let all_hashes: Vec<str> = Vec.new<str>()
-    for i in 0..samples.len() { all_hashes.push(samples[i].0.clone()) }
     all_hashes.push(asset.clone())
     if known.is_array() {
         for i in 0..known.len() {
@@ -1213,10 +1210,7 @@ pub fn soundfont_import(home: str, args: std.json.Value) -> Result<std.json.Valu
         }
     }
     let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    let sample_count: u64 = samples.len()
-    let mut_added: Vec<(str, Vec<u8>)> = added.clone()
-    for i in 0..mut_added.len() {
-        let hash: str = mut_added[i].0.clone()
+    for hash in added {
         let row: std.json.ObjectBuilder = std.json.object()
         row.push("kind", .Str { value: "asset" })
         row.push("id", .Str { value: hash.clone() })
@@ -1251,10 +1245,6 @@ pub fn soundfont_import(home: str, args: std.json.Value) -> Result<std.json.Valu
             let message: str = (e.get("message") ?? .Null).as_str() ?? "invalid score"
             return .Err("${code}: ${message}")
         },
-    }
-    let contents: Vec<Vec<u8>> = []
-    for i in 0..mut_added.len() {
-        if mut_added[i].0 != asset { contents.push(mut_added[i].1.clone()) }
     }
     contents.push(mapping)
     let request_id: str = match paths.new_id() {

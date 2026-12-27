@@ -14,12 +14,6 @@ pub fn str_has_nul(s: str) -> bool {
     false
 }
 
-pub fn str_to_vec(s: str) -> Vec<u8> {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
-    out.push_str(s)
-    out.into_vec()
-}
-
 pub fn StateDir.create(parent: str) -> Result<StateDir, PluginError> needs { std.sys.Fs, std.sys.Random } {
     if parent.len() == 0 || str_has_nul(parent) {
         return .Err(PluginError.make(.StateFailed, "invalid state directory parent"))
@@ -683,9 +677,9 @@ pub fn PluginHost.save_state(mut host: PluginHost) -> Result<str, PluginError> n
     let o = std.json.object()
     o.push("op", .Str { value: "save_state" })
     o.push("file", .Str { value: name.clone() })
-    let line: Vec<u8> = str_to_vec(o.finish().encode())
+    let line = o.finish().encode()
     let timeout: u64 = host.config.startup_timeout_ms
-    let result: Result<CallResult, PluginError> = host.request_timeout(line.view_of(), .None, timeout)
+    let result: Result<CallResult, PluginError> = host.request_timeout(line, .None, timeout)
     let out: Result<str, PluginError> = match result {
         .Ok(res) => {
             let state_val: std.json.Value = json_get(res.reply, "state")
@@ -714,8 +708,8 @@ pub fn PluginHost.save_state(mut host: PluginHost) -> Result<str, PluginError> n
 }
 
 priv fn reset_request(mut host: PluginHost) -> Result<(), PluginError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    let line: Vec<u8> = str_to_vec("{\"op\":\"reset\"}")
-    match host.request(line.view_of(), .None) {
+    let line = "{\"op\":\"reset\"}"
+    match host.request(line, .None) {
         .Ok(_) => .Ok(()),
         .Err(e) => .Err(e),
     }
@@ -733,8 +727,8 @@ pub fn PluginHost.load_state(mut host: PluginHost, state: str) -> Result<(), Plu
             let o = std.json.object()
             o.push("op", .Str { value: "load_state" })
             o.push("state", .Str { value: state.clone() })
-            let line: Vec<u8> = str_to_vec(o.finish().encode())
-            result = match host.request_timeout(line.view_of(), .None, timeout) {
+            let line = o.finish().encode()
+            result = match host.request_timeout(line, .None, timeout) {
                 .Ok(_) => .Ok(()),
                 .Err(e) => .Err(e),
             }
@@ -748,8 +742,8 @@ pub fn PluginHost.load_state(mut host: PluginHost, state: str) -> Result<(), Plu
                     let o = std.json.object()
                     o.push("op", .Str { value: "load_state" })
                     o.push("file", .Str { value: name.clone() })
-                    let line: Vec<u8> = str_to_vec(o.finish().encode())
-                    match host.request_timeout(line.view_of(), .None, timeout) {
+                    let line = o.finish().encode()
+                    match host.request_timeout(line, .None, timeout) {
                         .Ok(_) => .Ok(()),
                         .Err(e) => .Err(e),
                     }

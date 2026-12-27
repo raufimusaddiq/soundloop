@@ -86,16 +86,9 @@ priv fn project_value(v: std.json.Value) -> std.json.Value {
     }
 }
 
-priv fn write_line(text: str) -> bool needs { std.sys.Stdio } {
-    let out: str = text.clone()
-    out.push("\n")
-    let bytes: Vec<u8> = std.bytes.of_str(out)
-    try {
-        std.sys.Stdio.write_out(bytes.view_of())?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
+priv fn write_line(move text: str) -> bool needs { std.sys.Stdio } {
+    text.push("\n")
+    write_raw(text)
 }
 
 priv fn write_raw(bytes: [u8]) -> bool needs { std.sys.Stdio } {
@@ -745,11 +738,11 @@ priv fn mcp_serve() -> u8 needs { entry.Operations, std.sys.Env, std.sys.Stdio }
         }
         if n == 0u64 {
             if overflow {
-                if !write_line(OVERSIZED_REPLY) { return 1u8 }
+                if !write_line(OVERSIZED_REPLY.clone()) { return 1u8 }
             } else if line.len() > 0u64 {
                 let text: str = std.text.from_utf8_lossy(line.view_of())
                 match mcp_handle_line(text, tools) {
-                    .Some(reply) => if !write_line(reply) { return 1u8 },
+                    .Some(reply) => if !write_line(move reply) { return 1u8 },
                     .None => {},
                 }
             }
@@ -761,13 +754,13 @@ priv fn mcp_serve() -> u8 needs { entry.Operations, std.sys.Env, std.sys.Stdio }
             if overflow {
                 if b == 10u8 {
                     overflow = false
-                    if !write_line(OVERSIZED_REPLY) { return 1u8 }
+                    if !write_line(OVERSIZED_REPLY.clone()) { return 1u8 }
                 }
             } else if b == 10u8 {
                 let text: str = std.text.from_utf8_lossy(line.view_of())
                 line.clear()
                 match mcp_handle_line(text, tools) {
-                    .Some(reply) => if !write_line(reply) { return 1u8 },
+                    .Some(reply) => if !write_line(move reply) { return 1u8 },
                     .None => {},
                 }
             } else {
@@ -1200,7 +1193,7 @@ pub fn run() -> u8 needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.St
             .Ok(v) => {
                 if raw {
                     match v.as_str() {
-                        .Some(s) => if write_line(s) { return 0u8 } else { return 1u8 },
+                        .Some(s) => if write_line(move s) { return 0u8 } else { return 1u8 },
                         .None => if write_line(v.encode()) { return 0u8 } else { return 1u8 },
                     }
                 } else {

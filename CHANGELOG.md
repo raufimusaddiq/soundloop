@@ -7,6 +7,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Build with Blood 0.0.24. SoundFont import avoids copying decoded samples
+  between staging lists. Sidechain alignment reuses its output buffers.
+- Reduce copying when saving projects, sending plugin requests, writing
+  CLI and MCP replies, and exporting MIDI, DAWproject and film files.
 - Removed migration notes for the retired app and the `examples/mix.js`
   demo that depended on its scripting host.
 

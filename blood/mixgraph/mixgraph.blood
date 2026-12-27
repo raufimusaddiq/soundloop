@@ -1145,8 +1145,8 @@ pub fn sidechain(mut m: Mixer, device: str, frames: u64) -> Result<Option<signal
     let key_idx = m.edges[edge_idx].from_idx
     let post_insert = m.edges[edge_idx].tap_post_insert
     let key_det = m.nodes[key_idx].det_src
-    let base_l: Vec<f32> = Vec.with_capacity(frames)
-    let base_r: Vec<f32> = Vec.with_capacity(frames)
+    let base_l: Vec<f32> = []
+    let base_r: Vec<f32> = []
     if key_det {
         if m.nodes[key_idx].det_seq != m.seq {
             return .Err("node ${m.nodes[key_idx].id} detector input missing for this block")
@@ -1162,6 +1162,8 @@ pub fn sidechain(mut m: Mixer, device: str, frames: u64) -> Result<Option<signal
             base_l = m.nodes[key_idx].det_l.clone()
             base_r = m.nodes[key_idx].det_r.clone()
         } else {
+            base_l.reserve(frames)
+            base_r.reserve(frames)
             let key_path = m.nodes[key_idx].path_frames
             for i in 0..frames {
                 let probe = m.frame.to_f64() + i.to_f64() - key_path.to_f64()
@@ -1195,8 +1197,6 @@ pub fn sidechain(mut m: Mixer, device: str, frames: u64) -> Result<Option<signal
         base_l = m.nodes[key_idx].post_l.clone()
         base_r = m.nodes[key_idx].post_r.clone()
     }
-    let out_l: Vec<f32> = if m.edges[edge_idx].alignment_frames > 0 { Vec.with_capacity(frames) } else { base_l }
-    let out_r: Vec<f32> = if m.edges[edge_idx].alignment_frames > 0 { Vec.with_capacity(frames) } else { base_r }
     if m.edges[edge_idx].alignment_frames > 0 {
         let local = std.mem.replace<Delay>(mut m.edges[edge_idx].shadow, delay_new(0))
         delay_sync(mut local, m.edges[edge_idx].delay)
@@ -1211,8 +1211,8 @@ pub fn sidechain(mut m: Mixer, device: str, frames: u64) -> Result<Option<signal
                 bad_frame = i
                 break
             }
-            out_l.push(ol)
-            out_r.push(or)
+            base_l[i] = ol
+            base_r[i] = or
         }
         m.edges[edge_idx].shadow = local
         if !ok {
@@ -1220,10 +1220,10 @@ pub fn sidechain(mut m: Mixer, device: str, frames: u64) -> Result<Option<signal
         }
         delay_swap(mut m.edges[edge_idx].delay, mut m.edges[edge_idx].shadow)
     }
-    store_f32(mut m.edges[edge_idx].sc_l, out_l.view_of())
-    store_f32(mut m.edges[edge_idx].sc_r, out_r.view_of())
+    store_f32(mut m.edges[edge_idx].sc_l, base_l.view_of())
+    store_f32(mut m.edges[edge_idx].sc_r, base_r.view_of())
     m.edges[edge_idx].sc_seq = m.seq
-    .Ok(.Some(signal.Block { left: out_l, right: out_r }))
+    .Ok(.Some(signal.Block { left: base_l, right: base_r }))
 }
 
 priv fn valid_stamp(m: Mixer, stamp: u64) -> bool {

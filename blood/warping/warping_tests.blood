@@ -119,6 +119,26 @@ test "native-poly-formant-and-beats-stretch" {
     assert rms(beats) > 0.1
 }
 
+test "native-stereo-warp-retains-independent-channels" {
+    let a = tone(8192, 320.0, 48000)
+    let b = tone(8192, 710.0, 48000)
+    let stereo = signal.Block { left: a.left, right: b.right }
+    let swapped = signal.Block { left: b.left, right: a.right }
+    for mode in ["poly", "vocal", "repitch"] {
+        let x = ok(warping.warp(stereo, 48000, mode, 9301, 3.0, false, []))
+        let y = ok(warping.warp(swapped, 48000, mode, 9301, 3.0, false, []))
+        assert x.left.len() == 9301 && x.right.len() == 9301
+        assert rms(x) > 0.05 && rms(y) > 0.05
+        let distinct = false
+        for i in 0..9301 {
+            assert absf(x.left[i].to_f64() - y.right[i].to_f64()) <= 1e-6
+            assert absf(x.right[i].to_f64() - y.left[i].to_f64()) <= 1e-6
+            if absf(x.left[i].to_f64() - x.right[i].to_f64()) > 0.1 { distinct = true }
+        }
+        assert distinct
+    }
+}
+
 test "native-map-follows-knots" {
     let rate = 48000u64
     let inp = tone(4096, 500.0, rate)

@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ps=02a954549d25e0fe9feaaa66fe1cdd1566300155
-bl=0d07ddcf89721ce27cff19f8a346029fc0f28937
+bl=41b020de0f8213cccfbd1d538d937ca0eb4b9c1a
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/soundloop/sources
 export GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1
 
@@ -42,8 +42,11 @@ mkdir -p "$stage/out/psychoscript"
 git -C "$ps_repo" archive "$ps" blood/psychoscript/package.blood blood/psychoscript/src |
   tar -xf - -C "$stage/out/psychoscript" --strip-components=2
 git -C "$ps_repo" show "$ps:LICENSE" > "$stage/out/psychoscript/LICENSE"
-git -C "$bl_repo" archive "$bl" pkg/regex pkg/verify | tar -xf - -C "$stage/out" --strip-components=1
-for pkg in regex verify; do git -C "$bl_repo" show "$bl:LICENSE" > "$stage/out/$pkg/LICENSE"; done
+for pkg in regex verify; do
+  mkdir "$stage/out/$pkg"
+  git -C "$bl_repo" archive "$bl:pkg/$pkg" | tar -xf - -C "$stage/out/$pkg"
+  git -C "$bl_repo" show "$bl:LICENSE" > "$stage/out/$pkg/LICENSE"
+done
 
 if [[ -e $vendor ]]; then
   [[ -d $vendor ]] || die 'unexpected vendor path'

@@ -67,36 +67,33 @@ priv fn fit(x: Vec<f64>, n: u64) -> Vec<f64> {
     out
 }
 
-priv fn resample(x: Vec<f64>, from: f64, to: f64) -> Vec<f64> {
-    if from == to { return x.clone() }
-    let nl = (x.len().to_f64() * to) / from
-    if !(nl > 0.0) { return Vec.new() }
-    let n: u64 = std.f64.floor(nl).to_u64()
-    let fc = minf(1.0, to / from) * 0.95
-    let table = sinc_table(fc)
+priv fn varispeed(l: Vec<f64>, r: Vec<f64>, factor: f64, frames: u64) -> Pair {
+    if factor == 1.0 { return Pair { l: fit(l, frames), r: fit(r, frames) } }
+    let table = sinc_table(minf(1.0, 1.0 / factor) * 0.95)
     let stride = 2 * SRC_HALF
-    let out: Vec<f64> = Vec.filled(n, 0.0)
+    let left: Vec<f64> = Vec.filled(frames, 0.0)
+    let right: Vec<f64> = Vec.filled(frames, 0.0)
+    let n = std.num.min(frames, std.f64.floor(l.len().to_f64() / factor).to_u64())
     for j in 0..n {
-        let t = (j.to_f64() * from) / to
+        let t = j.to_f64() * factor
         let i0 = std.f64.floor(t)
         let phase = js_round((t - i0) * SRC_PHASES.to_f64()).to_u64()
         let base = phase * stride
-        let i0i = i0.to_i64()
-        let sum = 0.0
+        let start = i0.to_i64() + 1 - SRC_HALF.to_i64()
+        let sum_l = 0.0
+        let sum_r = 0.0
         for k in 0..stride {
-            let idx = i0i + k.to_i64() + 1 - SRC_HALF.to_i64()
-            if idx >= 0 && idx < x.len().to_i64() {
-                sum += x[idx.to_u64()] * table[base + k].to_f64()
+            let idx = start + k.to_i64()
+            if idx >= 0 && idx < l.len().to_i64() {
+                let weight = table[base + k].to_f64()
+                sum_l += l[idx.to_u64()] * weight
+                sum_r += r[idx.to_u64()] * weight
             }
         }
-        out[j] = round_f32(sum)
+        left[j] = round_f32(sum_l)
+        right[j] = round_f32(sum_r)
     }
-    out
-}
-
-priv fn varispeed(x: Vec<f64>, factor: f64, n: u64) -> Vec<f64> {
-    if factor == 1.0 { return fit(x, n) }
-    fit(resample(x, factor, 1.0), n)
+    Pair { l: left, r: right }
 }
 
 priv fn src_for_dst(map: Vec<clips.Knot>, j: f64) -> f64 {
@@ -239,6 +236,18 @@ priv fn phase_rotation(
     }
 }
 
+@inline
+priv fn rotate_bin(mut re: Vec<f64>, mut im: Vec<f64>, b: u64, sn: f64, cs: f64) {
+    let ar = re[b] * cs - im[b] * sn
+    let ai = re[b] * sn + im[b] * cs
+    re[b] = ar
+    im[b] = ai
+    if b > 0 && b < PV_N / 2 {
+        re[PV_N - b] = ar
+        im[PV_N - b] = -ai
+    }
+}
+
 priv fn pv_stretch(
     l: Vec<f64>,
     r: Vec<f64>,
@@ -270,8 +279,6 @@ priv fn pv_stretch(
     let im_r: Vec<f64> = Vec.filled(PV_N, 0.0)
     let mre: Vec<f64> = Vec.filled(bins, 0.0)
     let mim: Vec<f64> = Vec.filled(bins, 0.0)
-    let mre = mre
-    let mim = mim
     let prev_center: i64 = 0
     let ratio = out_len.to_f64() / in_len.to_f64()
     for k in 0..frames {
@@ -311,47 +318,18 @@ priv fn pv_stretch(
             phase_rotation(re_r, im_r, mut pr, mut orr, mut tr, ha, k == 0)
         }
         for b in 0..bins {
-            let csl = std.f64.cos(tl[b])
-            let snl = std.f64.sin(tl[b])
-            let ar = re_l[b] * csl - im_l[b] * snl
-            let ai = re_l[b] * snl + im_l[b] * csl
-            re_l[b] = ar
-            im_l[b] = ai
-            if b > 0 && b < PV_N / 2 {
-                re_l[PV_N - b] = ar
-                im_l[PV_N - b] = -ai
+            let (sn, cs) = std.f64.sin_cos(tl[b])
+            rotate_bin(mut re_l, mut im_l, b, sn, cs)
+            if coherent {
+                rotate_bin(mut re_r, mut im_r, b, sn, cs)
+            } else {
+                let (sin_r, cos_r) = std.f64.sin_cos(tr[b])
+                rotate_bin(mut re_r, mut im_r, b, sin_r, cos_r)
             }
         }
         im_l[0] = 0.0
         im_l[PV_N / 2] = 0.0
         spectral.fft_exec(mut re_l, mut im_l, plan, true)
-        if coherent {
-            for b in 0..bins {
-                let csl = std.f64.cos(tl[b])
-                let snl = std.f64.sin(tl[b])
-                let ar = re_r[b] * csl - im_r[b] * snl
-                let ai = re_r[b] * snl + im_r[b] * csl
-                re_r[b] = ar
-                im_r[b] = ai
-                if b > 0 && b < PV_N / 2 {
-                    re_r[PV_N - b] = ar
-                    im_r[PV_N - b] = -ai
-                }
-            }
-        } else {
-            for b in 0..bins {
-                let csr = std.f64.cos(tr[b])
-                let snr = std.f64.sin(tr[b])
-                let ar = re_r[b] * csr - im_r[b] * snr
-                let ai = re_r[b] * snr + im_r[b] * csr
-                re_r[b] = ar
-                im_r[b] = ai
-                if b > 0 && b < PV_N / 2 {
-                    re_r[PV_N - b] = ar
-                    im_r[PV_N - b] = -ai
-                }
-            }
-        }
         im_r[0] = 0.0
         im_r[PV_N / 2] = 0.0
         spectral.fft_exec(mut re_r, mut im_r, plan, true)
@@ -617,8 +595,6 @@ priv fn formant_correct(
     let im: Vec<f64> = Vec.filled(FC_N, 0.0)
     let er: Vec<f64> = Vec.filled(FC_N, 0.0)
     let ei: Vec<f64> = Vec.filled(FC_N, 0.0)
-    let er = er
-    let ei = ei
     let frames = (n + FC_H - 1) / FC_H + 2
     for k in 0..frames {
         let center = k * FC_H
@@ -859,7 +835,7 @@ priv fn beats_stretch(
             wsola(seg_l, seg_r, need)
         } else {
             let factor = (b - a).to_f64() / need.to_f64()
-            Pair { l: varispeed(seg_l, factor, need), r: varispeed(seg_r, factor, need) }
+            varispeed(seg_l, seg_r, factor, need)
         }
         if s > 0 {
             let lim = if need < ramp { need } else { ramp }
@@ -1007,9 +983,13 @@ pub fn warp(
         return to_f32_pair(fit(l, frames), fit(r, frames), frames)
     }
     if mode == "repitch" {
-        let ol: Vec<f64> = if has_map { varispeed_mapped(l, map_v, frames) } else { varispeed(l, in_len.to_f64() / frames.to_f64(), frames) }
-        let orr: Vec<f64> = if has_map { varispeed_mapped(r, map_v, frames) } else { varispeed(r, in_len.to_f64() / frames.to_f64(), frames) }
-        return to_f32_pair(ol, orr, frames)
+        if has_map {
+            let ol = varispeed_mapped(l, map_v, frames)
+            let orr = varispeed_mapped(r, map_v, frames)
+            return to_f32_pair(ol, orr, frames)
+        }
+        let pair = varispeed(l, r, in_len.to_f64() / frames.to_f64(), frames)
+        return to_f32_pair(pair.l, pair.r, frames)
     }
     let f = std.f64.pow(2.0, pitch_st / 12.0)
     if f == 1.0 && frames == in_len && !has_map {
@@ -1060,11 +1040,10 @@ pub fn warp(
         return to_f32_pair(fit(stretched.l, frames), fit(stretched.r, frames), frames)
     }
     let eff_f = if mid_f == mid_raw { f } else { mid.to_f64() / frames.to_f64() }
-    let sl = varispeed(stretched.l, eff_f, frames)
-    let sr = varispeed(stretched.r, eff_f, frames)
+    let shifted = varispeed(stretched.l, stretched.r, eff_f, frames)
     if mode != "beats" && formant {
-        let corrected = formant_correct(sl, sr, stretched.l, stretched.r, eff_f, rate, mode == "poly")
+        let corrected = formant_correct(shifted.l, shifted.r, stretched.l, stretched.r, eff_f, rate, mode == "poly")
         return to_f32_pair(corrected.l, corrected.r, frames)
     }
-    to_f32_pair(sl, sr, frames)
+    to_f32_pair(shifted.l, shifted.r, frames)
 }
