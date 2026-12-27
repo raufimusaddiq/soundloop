@@ -7,6 +7,16 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-28
+
+### Changed
+
+- Build with Blood 0.0.25.
+- Film export plans the render once. Film and DAWproject exports avoid
+  copying WAV buffers and compute each ZIP entry's checksum once.
+- Plugin processing reads parameters and events directly from each block
+  and sorts automation by index to avoid copying event data.
+
 ## [0.2.3] - 2026-12-27
 
 ### Changed
@@ -148,6 +158,7 @@ First release of the Soundloop agent-native audio workstation.
   enforcing a studio-quality bar across sound design, effects, mixing,
   mastering and spatial/stereo spacing.
 
+[0.2.4]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.4
 [0.2.3]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.3
 [0.2.2]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.2
 [0.2.1]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.1
