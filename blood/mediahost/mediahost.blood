@@ -353,27 +353,37 @@ priv fn reference_sections(home: str, session: str, revision: str, mix: wav.Audi
     }
 }
 
-priv fn reference_report(home: str, session: str, revision: str, project_dir: str, audio_id: str, summary_only: bool, reference_id: str) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
-    let loaded_mix: (wav.Audio, std.json.Value) = load_project_audio(home, project_dir, audio_id, MAX_ANALYSIS_BYTES)?
-    let loaded_ref: (wav.Audio, std.json.Value) = load_project_audio(home, project_dir, reference_id, MAX_ANALYSIS_BYTES)?
+priv struct ReferenceRequest {
+    home: view str
+    session: view str
+    revision: view str
+    project_dir: view str
+    audio_id: view str
+    summary_only: bool
+    reference_id: view str
+}
+
+priv fn reference_report(req: ReferenceRequest) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    let loaded_mix: (wav.Audio, std.json.Value) = load_project_audio(req.home, req.project_dir, req.audio_id, MAX_ANALYSIS_BYTES)?
+    let loaded_ref: (wav.Audio, std.json.Value) = load_project_audio(req.home, req.project_dir, req.reference_id, MAX_ANALYSIS_BYTES)?
     let mix: wav.Audio = loaded_mix.0
     let ref_audio: wav.Audio = loaded_ref.0
     if mix.rate != ref_audio.rate {
-        return .Err(err_value(home, "Reference comparison requires matching sample rates"))
+        return .Err(err_value(req.home, "Reference comparison requires matching sample rates"))
     }
     if mix.channels.len() > 2u64 || ref_audio.channels.len() > 2u64 {
-        return .Err(err_value(home, "Reference comparison requires mono or stereo audio"))
+        return .Err(err_value(req.home, "Reference comparison requires mono or stereo audio"))
     }
     let opts = std.json.object()
     opts.push("sampleRate", std.json.Value.from_u64(mix.rate))
-    opts.push("summaryOnly", std.json.Value.Bool { value: summary_only })
-    match reference_sections(home, session, revision, mix) {
+    opts.push("summaryOnly", std.json.Value.Bool { value: req.summary_only })
+    match reference_sections(req.home, req.session, req.revision, mix) {
         .Some(secs) => opts.push("sections", secs),
         .None => {},
     }
     match reference.compare(mix, ref_audio, opts.finish()) {
         .Ok(v) => .Ok(v),
-        .Err(e) => .Err(err_value(home, e)),
+        .Err(e) => .Err(err_value(req.home, e)),
     }
 }
 
@@ -476,7 +486,7 @@ priv fn tool_compare(home: str, args: std.json.Value) -> Result<std.json.Value, 
                     .Some(v) => v.as_bool() ?? false,
                     .None => false,
                 }
-                return reference_report(home, session, revision, project_dir, audio_id, summary_only, other_id)
+                return reference_report(ReferenceRequest { home, session, revision, project_dir, audio_id, summary_only, reference_id: other_id })
             }
             return .Err(err_code(home, "INVALID_ARGUMENT", "Unknown compare mode (expected reference)"))
         },
@@ -526,7 +536,7 @@ priv fn tool_reference(home: str, args: std.json.Value) -> Result<std.json.Value
     let revision: str = resolved.1
     check_digest(home, reference_id, "reference")?
     check_digest(home, audio_id, "audio")?
-    reference_report(home, session, revision, project_dir, audio_id, summary_only, reference_id)
+    reference_report(ReferenceRequest { home, session, revision, project_dir, audio_id, summary_only, reference_id })
 }
 
 priv fn tool_vocal(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {

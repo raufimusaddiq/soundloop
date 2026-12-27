@@ -157,7 +157,7 @@ priv fn push_value_list(items: Vec<std.json.Value>) -> std.json.Value {
     .List { items: b }
 }
 
-priv fn plugin_defaults(home: str, dir: str, score: std.json.Value) -> std.json.Value needs { std.sys.Fs, plugrun.Plugins } {
+priv fn plugin_defaults(home: str, dir: str, score: std.json.Value) -> std.json.Value needs { plugrun.Plugins } {
     let keys: buf<str> = std.buf.new<str>()
     let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let devs: std.json.Value = jget(score, "devices")
@@ -205,7 +205,7 @@ priv fn plugin_defaults(home: str, dir: str, score: std.json.Value) -> std.json.
     .Object { keys: keys, values: values }
 }
 
-priv fn critique_options(home: str, dir: str, score: std.json.Value, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, plugrun.Plugins } {
+priv fn critique_options(home: str, dir: str, score: std.json.Value, args: std.json.Value) -> std.json.Value needs { plugrun.Plugins } {
     let o = std.json.object()
     if has(args, "sectionBars") { o.push("sectionBars", jget(args, "sectionBars")) }
     if has(args, "sectionIntents") { o.push("sectionIntents", jget(args, "sectionIntents")) }
@@ -1546,7 +1546,13 @@ priv fn normalize_section_checks(checks: Vec<std.json.Value>) -> Vec<std.json.Va
     out
 }
 
-priv fn rendered_window(dir: str, audio_id: str) -> (str, u64, str) needs { std.sys.Fs } {
+priv struct RenderedWindow {
+    tap: str
+    origin: u64
+    revision: str
+}
+
+priv fn rendered_window(dir: str, audio_id: str) -> RenderedWindow needs { std.sys.Fs } {
     let path: str = std.path.join(std.path.join(dir, "faults"), "${audio_id}.window.json")
     let held: std.json.Value = .Null
     try {
@@ -1555,15 +1561,19 @@ priv fn rendered_window(dir: str, audio_id: str) -> (str, u64, str) needs { std.
         }
     } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { held = .Null } }
     let tap = jtext(held, "tap")
-    (if tap.is_empty() { "master" } else { tap }, jget(held, "fromFrame").as_u64() ?? 0u64, jtext(held, "revision"))
+    RenderedWindow {
+        tap: if tap.is_empty() { "master" } else { tap },
+        origin: jget(held, "fromFrame").as_u64() ?? 0,
+        revision: jtext(held, "revision"),
+    }
 }
 
-priv fn audio_revision(dir: str, audio_id: str, head: str, rendered: str) -> str needs { std.sys.Fs } {
+priv fn audio_revision(dir: str, audio_id: str, head: str, window: RenderedWindow) -> str needs { std.sys.Fs } {
     let root: str = std.path.join(std.path.join(dir, "production"), "v1")
-    let found = if rendered.is_empty() { head.clone() } else { rendered.clone() }
+    let found = if window.revision.is_empty() { head.clone() } else { window.revision.clone() }
     try {
         if std.sys.Fs.exists(std.path.join(std.path.join(std.path.join(root, head), audio_id), "bounce.json"))? { return head.clone() }
-        if rendered.is_empty() && std.sys.Fs.exists(root)? {
+        if window.revision.is_empty() && std.sys.Fs.exists(root)? {
             for name in std.sys.Fs.list(root)? {
                 if std.sys.Fs.exists(std.path.join(std.path.join(std.path.join(root, name.name), audio_id), "bounce.json"))? { return name.name.clone() }
             }
@@ -1736,16 +1746,17 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     let meter = faults.Hiss.new(audio.rate)
     faults.Hiss.push(mut meter, audio.channels[0].view_of(), audio.channels[audio.channels.len() - 1u64].view_of())
     let noise = faults.Hiss.finish(mut meter)
-    let (tap, origin, rendered) = rendered_window(dir, audio_id)
+    let window = rendered_window(dir, audio_id)
+    let origin = window.origin
     let hiss = faults.hiss_findings(noise, [], tm, audio.rate, origin)
-    let tapped = track_named(score, tap)
+    let tapped = track_named(score, window.tap)
     let asked = jtext(args, "session")
     for i in 0..hiss.len() {
         let .Some((from, until)) = faults.hiss_window(noise, i) else { continue }
         if tapped {
-            hiss[i] = name_hiss(hiss[i], "loudestSource", tap)
+            hiss[i] = name_hiss(hiss[i], "loudestSource", window.tap)
         } else {
-            hiss[i] = with_key(hiss[i].clone(), "nameSource", mix_call(asked, audio_revision(dir, audio_id, revision, rendered), origin + from, origin + std.num.min<u64>(until, audio.channels[0].len())))
+            hiss[i] = with_key(hiss[i].clone(), "nameSource", mix_call(asked, audio_revision(dir, audio_id, revision, window), origin + from, origin + std.num.min<u64>(until, audio.channels[0].len())))
         }
     }
     let windows = faults.hiss_count(noise)

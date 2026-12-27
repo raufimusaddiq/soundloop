@@ -66,7 +66,7 @@ priv layer NoSystemPluginsFs: std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
-priv fn prepare_assets() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } {
+priv fn prepare_assets() -> bool needs { std.sys.Env, std.sys.Process, std.test.Asserts } {
     let root: str = assets_root()
     let cmd = std.sys.command("/bin/bash")
     std.sys.arg(mut cmd, "pluginhost/prepare-assets.sh")
@@ -146,7 +146,7 @@ priv fn built_digest(recorded: str, path: str) -> str needs { std.sys.Fs, std.sy
     table[at + 65u64..at + 129u64].clone()
 }
 
-priv fn rec_base() -> str needs { std.sys.Fs } {
+priv fn rec_base() -> str {
     "pluginhost/testdata/record"
 }
 
@@ -224,28 +224,28 @@ priv fn assert_num(actual: f64, expected: f64, path: str) needs { std.test.Asser
 }
 
 priv fn compare_value(actual: std.json.Value, expected: std.json.Value, path: str) needs { std.sys.Fs, std.sys.Env, std.test.Asserts } {
-    let actual: std.json.Value = rebase_fixtures(actual)
+    let rebased: std.json.Value = rebase_fixtures(actual)
     match expected {
-        .Null => match actual {
+        .Null => match rebased {
             .Null => (),
-            _ => std.test.fail_msg("expected null at ${path}, got ${actual.encode()}"),
+            _ => std.test.fail_msg("expected null at ${path}, got ${rebased.encode()}"),
         },
-        .Bool { value } => match actual {
+        .Bool { value } => match rebased {
             .Bool { value: av } => if av != value { std.test.fail_msg("bool mismatch at ${path}") },
-            _ => std.test.fail_msg("expected bool at ${path}, got ${actual.encode()}"),
+            _ => std.test.fail_msg("expected bool at ${path}, got ${rebased.encode()}"),
         },
-        .Str { value } => match actual {
+        .Str { value } => match rebased {
             .Str { value: av } => {
                 let wanted: str = built_digest(value, path)
                 if av != wanted { std.test.fail_msg("string mismatch at ${path}: actual ${av} expected ${wanted}") }
             },
-            _ => std.test.fail_msg("expected string at ${path}, got ${actual.encode()}"),
+            _ => std.test.fail_msg("expected string at ${path}, got ${rebased.encode()}"),
         },
-        .Number { .. } => match actual.as_f64() {
+        .Number { .. } => match rebased.as_f64() {
             .Some(av) => assert_num(av, expected.as_f64() ?? 0.0, path),
-            .None => std.test.fail_msg("expected number at ${path}, got ${actual.encode()}"),
+            .None => std.test.fail_msg("expected number at ${path}, got ${rebased.encode()}"),
         },
-        .List { items } => match actual {
+        .List { items } => match rebased {
             .List { items: actual_items } => {
                 if actual_items.len() != items.len() {
                     std.test.fail_msg("array length mismatch at ${path}: actual ${actual_items.len()} expected ${items.len()}")
@@ -254,12 +254,12 @@ priv fn compare_value(actual: std.json.Value, expected: std.json.Value, path: st
                     compare_value(actual_items.get(i).clone(), items.get(i).clone(), "${path}[${i}]")
                 }
             },
-            _ => std.test.fail_msg("expected array at ${path}, got ${actual.encode()}"),
+            _ => std.test.fail_msg("expected array at ${path}, got ${rebased.encode()}"),
         },
-        .Object { keys, values } => match actual {
+        .Object { keys, values } => match rebased {
             .Object { keys: akeys, values: avalues } => {
                 if akeys.len() != keys.len() {
-                    std.test.fail_msg("object key count mismatch at ${path}: actual ${akeys.len()} expected ${keys.len()} actual=${actual.encode()}")
+                    std.test.fail_msg("object key count mismatch at ${path}: actual ${akeys.len()} expected ${keys.len()} actual=${rebased.encode()}")
                 }
                 for i in 0..keys.len() {
                     let k: str = keys.get(i).clone()
@@ -274,14 +274,14 @@ priv fn compare_value(actual: std.json.Value, expected: std.json.Value, path: st
                     if !mut_found { std.test.fail_msg("missing key ${k} at ${path}") }
                 }
             },
-            _ => std.test.fail_msg("expected object at ${path}, got ${actual.encode()}"),
+            _ => std.test.fail_msg("expected object at ${path}, got ${rebased.encode()}"),
         },
     }
 }
 
 priv fn compare_no_field(actual: std.json.Value, expected: std.json.Value, key: str, path: str) needs { std.sys.Fs, std.sys.Env, std.test.Asserts } {
-    let actual: std.json.Value = rebase_fixtures(actual)
-    let a: std.json.Value = field(actual, key)
+    let rebased: std.json.Value = rebase_fixtures(actual)
+    let a: std.json.Value = field(rebased, key)
     let av: str = match a {
         .Str { value } => value.clone(),
         _ => {
@@ -292,7 +292,7 @@ priv fn compare_no_field(actual: std.json.Value, expected: std.json.Value, key: 
     if av.len() < 20u64 || !std.text.ends_with(av, "Z") {
         std.test.fail_msg("${path}.${key} is not an ISO timestamp: ${av}")
     }
-    compare_value(without_field(actual, key), without_field(expected, key), path)
+    compare_value(without_field(rebased, key), without_field(expected, key), path)
 }
 
 priv fn record(rel: str) -> std.json.Value needs { std.sys.Fs, std.test.Asserts } {

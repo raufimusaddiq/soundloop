@@ -15,6 +15,11 @@ priv struct Target {
     deterministic: bool,
 }
 
+priv struct DigestMismatch {
+    expected: str,
+    actual: str,
+}
+
 priv struct Instance {
     id: u64,
     device: str,
@@ -231,8 +236,8 @@ priv fn render_worker_failure(e: pluginio.PluginError, device: str, plugin: str)
     }
 }
 
-priv fn mismatch_error(device: str, plugin: str, expected: str, actual: str) -> str {
-    let body: str = "plugin binary mismatch: expected ${expected.clone()}, actual ${actual.clone()}"
+priv fn mismatch_error(device: str, plugin: str, mismatch: DigestMismatch) -> str {
+    let body: str = "plugin binary mismatch: expected ${mismatch.expected.clone()}, actual ${mismatch.actual.clone()}"
     fail_mapped("PLUGIN_MISMATCH", .Some(body), device, plugin)
 }
 
@@ -358,7 +363,7 @@ priv fn plugin_host_path(home: str, format: str) -> str needs { std.sys.Process,
     if format == "vst3" { scanhost.vst3_host_path(home) } else { scanhost.clap_host_path(home) }
 }
 
-priv fn resolve_target(home: str, device: str, plugin: str, binary_digest: str, check_status: bool) -> Result<Target, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn resolve_target(home: str, device: str, plugin: str, binary_digest: Option<view str>, check_status: bool) -> Result<Target, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let inv: Entry = load_inventory(home)?
     let entry: std.json.Value = match find_entry(copy_entry(inv), plugin) {
         .Some(e) => e,
@@ -368,8 +373,7 @@ priv fn resolve_target(home: str, device: str, plugin: str, binary_digest: str, 
     if check_status && status != "ok" {
         return .Err(fail_mapped("PLUGIN_MISSING", .None, device, plugin))
     }
-    let pinned: bool = binary_digest.len() > 0u64
-    if pinned {
+    if binary_digest is .Some(digest) {
         let actual_entry: str = match field(entry, "binaryDigest") {
             .Some(dv) => match dv.as_str() {
                 .Some(s) => s.clone(),
@@ -377,8 +381,8 @@ priv fn resolve_target(home: str, device: str, plugin: str, binary_digest: str, 
             },
             .None => "unknown",
         }
-        if !valid_sha256(binary_digest) || actual_entry != binary_digest.clone() {
-            return .Err(mismatch_error(device, plugin, binary_digest, actual_entry))
+        if !valid_sha256(digest) || actual_entry != digest {
+            return .Err(mismatch_error(device, plugin, DigestMismatch { expected: digest.to_owned(), actual: actual_entry }))
         }
     }
     let format: str = text_or(entry, "format", "clap")
@@ -423,11 +427,13 @@ priv fn resolve_target(home: str, device: str, plugin: str, binary_digest: str, 
             .None => text_of(entry, "binaryDigest"),
         }
         if !valid_sha256(expected) || expected != actual {
-            return .Err(mismatch_error(device, plugin, expected, actual))
+            return .Err(mismatch_error(device, plugin, DigestMismatch { expected, actual }))
         }
     }
-    if pinned && (!valid_sha256(binary_digest) || binary_digest.clone() != actual) {
-        return .Err(mismatch_error(device, plugin, binary_digest, actual))
+    if binary_digest is .Some(digest) {
+        if !valid_sha256(digest) || digest != actual {
+            return .Err(mismatch_error(device, plugin, DigestMismatch { expected: digest.to_owned(), actual }))
+        }
     }
     let program: str = plugin_host_path(home, format)
     let deterministic: bool = planner.determinism(entry) == "deterministic"
@@ -671,7 +677,8 @@ priv fn start_plugin_host(target: Target, device: str, plugin: str) -> Result<pl
 }
 
 priv fn open_live(mut st: LiveState, spec: OpenSpec) -> Result<u64, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    let target: Target = resolve_target(spec.home, spec.device, spec.plugin, spec.binary_digest, true)?
+    let pinned: Option<view str> = if spec.binary_digest.is_empty() { .None } else { .Some(spec.binary_digest) }
+    let target: Target = resolve_target(spec.home, spec.device, spec.plugin, pinned, true)?
     let key: str = open_key(spec, target)
     let found: Option<u64> = if target.deterministic { known_index(st, key) } else { .None }
     let inst: Instance = match found {
@@ -756,18 +763,11 @@ priv fn build_process_line(params: Vec<ParamSpec>, pending: Vec<ParamValue>, out
     }
     for i in 0..param_events.len() {
         let ev: Event = copy_event(param_events[i])
-        let found: bool = false
-        for j in 0..params.len() {
-            if params[j].id == ev.name { found = true; break }
-        }
-        if !found { continue }
+        let index = for j in 0..params.len() {
+            if params[j].id == ev.name { break j }
+        } else { continue }
         let id_num: f64 = try { std.num.parse_f64(ev.name)? } catch { std.Malformed { .. } => -1.0 }
-        let min_v: f64 = -1.0e300
-        let max_v: f64 = 1.0e300
-        for j in 0..params.len() {
-            if params[j].id == ev.name { min_v = params[j].min; max_v = params[j].max; break }
-        }
-        let value: f64 = std.num.clamp<f64>(ev.value, min_v, max_v)
+        let value = std.num.clamp(ev.value, params[index].min, params[index].max)
         let off: u64 = if ev.offset >= frames { frames - 1u64 } else { ev.offset }
         let o = std.json.object()
         o.push("offset", uv(off))
@@ -1059,7 +1059,8 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
         })
     }
     fn meta(home: str, device: str, plugin: str, binary_digest: str) -> Result<Meta, str> {
-        let target: Target = resolve_target(home, device, plugin, binary_digest, true)?
+        let pinned: Option<view str> = if binary_digest.is_empty() { .None } else { .Some(binary_digest) }
+        let target: Target = resolve_target(home, device, plugin, pinned, true)?
         let inv: Entry = load_inventory(home)?
         let entry: std.json.Value = match find_entry(copy_entry(inv), plugin) {
             .Some(e) => e,

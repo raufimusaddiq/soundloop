@@ -18,6 +18,16 @@ priv struct Resolved {
     format: str,
 }
 
+priv struct DigestMismatch {
+    expected: str,
+    actual: str,
+}
+
+priv struct StateTarget {
+    path: str,
+    bare_plugin: str,
+}
+
 priv struct ParamSpec {
     id: str,
     min: f64,
@@ -419,8 +429,8 @@ priv fn valid_trusted_roots(roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-priv fn mismatch_error(device: str, plugin: str, expected: str, actual: str) -> str {
-    let body: str = "plugin binary mismatch: expected ${expected.clone()}, actual ${actual.clone()}"
+priv fn mismatch_error(device: str, plugin: str, mismatch: DigestMismatch) -> str {
+    let body: str = "plugin binary mismatch: expected ${mismatch.expected.clone()}, actual ${mismatch.actual.clone()}"
     fail_mapped("PLUGIN_MISMATCH", .Some(body), device, plugin)
 }
 
@@ -464,13 +474,13 @@ priv fn resolve_entry(entry: std.json.Value, device_id: str, roots: Vec<str>, pi
     if has_key(entry, "binaryDigest") {
         let expected: str = value_text(field(entry, "binaryDigest"))
         if !valid_sha256(expected) || expected != actual {
-            return .Err(mismatch_error(device_id, id, expected, actual))
+            return .Err(mismatch_error(device_id, id, DigestMismatch { expected, actual }))
         }
     }
     match pinned {
         .Some(pin) => {
             if !valid_sha256(pin) || pin != actual {
-                return .Err(mismatch_error(device_id, id, pin, actual))
+                return .Err(mismatch_error(device_id, id, DigestMismatch { expected: pin.clone(), actual }))
             }
         },
         .None => (),
@@ -970,8 +980,7 @@ priv fn param_specs(opened: std.json.Value) -> Vec<ParamSpec> {
 
 priv fn run_state(
     mut host: pluginio.PluginHost,
-    path: str,
-    bare_plugin: str,
+    target: StateTarget,
     worker_device: str,
     worker_plugin: str,
     params: Vec<NamedParam>,
@@ -979,8 +988,8 @@ priv fn run_state(
 ) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let init_o: std.json.ObjectBuilder = std.json.object()
     init_o.push("op", sval("init"))
-    init_o.push("path", sval(path))
-    init_o.push("plugin", sval(bare_plugin))
+    init_o.push("path", sval(target.path))
+    init_o.push("plugin", sval(target.bare_plugin))
     let opened: std.json.Value = send(mut host, move init_o, worker_device, worker_plugin)?
     let act_o: std.json.ObjectBuilder = std.json.object()
     act_o.push("op", sval("activate"))
@@ -1096,7 +1105,7 @@ priv fn tool_state(home: str, args: std.json.Value, env_roots: Vec<str>) -> Resu
     let bare: str = bare_plugin_id(plugin_ref)
     let host_path: str = plugin_host_path(home, resolved.format)
     let host: pluginio.PluginHost = start_worker(host_path, roots, device_id, plugin_ref)?
-    let outcome: Result<str, str> = run_state(mut host, resolved.path, bare, device_id, plugin_ref, named, init_state)
+    let outcome: Result<str, str> = run_state(mut host, StateTarget { path: resolved.path, bare_plugin: bare }, device_id, plugin_ref, named, init_state)
     close_host(move host)
     let state_b64: str = match outcome {
         .Ok(s) => s,

@@ -11,13 +11,37 @@ priv fn empty_obj() -> std.json.Value {
     .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
 }
 
-priv fn checker_str(id: str, status: str, evidence: str, suggestion: str) -> std.json.Value {
-    let o: std.json.ObjectBuilder = std.json.object()
-    o.push("id", .Str { value: id.clone() })
-    o.push("status", .Str { value: status.clone() })
-    o.push("evidence", .Str { value: evidence.clone() })
-    o.push("suggestion", .Str { value: suggestion.clone() })
-    o.finish()
+@derive(Copy)
+priv enum CheckStatus {
+    Pass,
+    Warn,
+    Fail,
+    Unknown,
+}
+
+priv fn CheckStatus.as_str(status: CheckStatus) -> str {
+    match status {
+        .Pass => "pass",
+        .Warn => "warn",
+        .Fail => "fail",
+        .Unknown => "unknown",
+    }
+}
+
+priv struct CheckMessage {
+    id: str,
+    status: CheckStatus,
+    evidence: str,
+    suggestion: str,
+}
+
+priv fn push_check(mut checks: buf<std.json.Value>, move msg: CheckMessage) {
+    let o = std.json.object()
+    o.push("id", .Str { value: msg.id })
+    o.push("status", .Str { value: msg.status.as_str() })
+    o.push("evidence", .Str { value: msg.evidence })
+    o.push("suggestion", .Str { value: msg.suggestion })
+    checks.push(o.finish())
 }
 
 priv fn mod12(p: i64) -> i64 {
@@ -597,9 +621,9 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
         }
         let measured: u64 = flat.len() + varied.len()
         if measured == 0 {
-            push_check(mut checks, "velocityVariation", "warn", "no track has two or more notes", "Write a real part with at least a phrase of notes and shape it dynamically.")
+            push_check(mut checks, CheckMessage { id: "velocityVariation", status: .Warn, evidence: "no track has two or more notes", suggestion: "Write a real part with at least a phrase of notes and shape it dynamically." })
         } else if flat.len() == measured {
-            push_check(mut checks, "velocityVariation", "fail", "every track has a single velocity: ${join_strings(flat, ", ")}", "Accent downbeats, soften ghost notes and let offbeats sit back: vary velocities by 15–25% instead of a flat line.")
+            push_check(mut checks, CheckMessage { id: "velocityVariation", status: .Fail, evidence: "every track has a single velocity: ${join_strings(flat, ", ")}", suggestion: "Accent downbeats, soften ghost notes and let offbeats sit back: vary velocities by 15–25% instead of a flat line." })
         } else if flat.len() > 0 {
             let names: Vec<str> = Vec.new()
             for k in 0..flat.len() {
@@ -610,9 +634,9 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                 }
                 names.push(s[0..cut].clone())
             }
-            push_check(mut checks, "velocityVariation", "warn", "flat velocity on ${join_strings(flat, ", ")}; varied on ${join_strings(varied, ", ")}", "Give ${join_strings(names, ", ")} its own dynamics — push the main hits and pull back the in-between notes.")
+            push_check(mut checks, CheckMessage { id: "velocityVariation", status: .Warn, evidence: "flat velocity on ${join_strings(flat, ", ")}; varied on ${join_strings(varied, ", ")}", suggestion: "Give ${join_strings(names, ", ")} its own dynamics — push the main hits and pull back the in-between notes." })
         } else {
-            push_check(mut checks, "velocityVariation", "pass", "velocity varies on every track: ${join_strings(varied, ", ")}", "Keep shaping phrases dynamically; velocity is your cheapest humanizing tool.")
+            push_check(mut checks, CheckMessage { id: "velocityVariation", status: .Pass, evidence: "velocity varies on every track: ${join_strings(varied, ", ")}", suggestion: "Keep shaping phrases dynamically; velocity is your cheapest humanizing tool." })
         }
     }
     {
@@ -621,11 +645,11 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
             if !is_quantized(evs[i].at) { off_grid.push(evs[i].at) }
         }
         if evs.len() == 0 {
-            push_check(mut checks, "microTiming", "warn", "no notes to check for humanization", "Add a groove first, then nudge it off the grid so it breathes.")
+            push_check(mut checks, CheckMessage { id: "microTiming", status: .Warn, evidence: "no notes to check for humanization", suggestion: "Add a groove first, then nudge it off the grid so it breathes." })
         } else if off_grid.len() == 0 {
             let total: str = ""
             total.push_i64(evs.len().to_i64())
-            push_check(mut checks, "microTiming", "fail", "all ${total} note starts sit dead on a quantized grid", "Nudge hats and keys 5–15 ticks late (or swing the offbeats) so the groove sits behind the beat instead of sounding robotic.")
+            push_check(mut checks, CheckMessage { id: "microTiming", status: .Fail, evidence: "all ${total} note starts sit dead on a quantized grid", suggestion: "Nudge hats and keys 5–15 ticks late (or swing the offbeats) so the groove sits behind the beat instead of sounding robotic." })
         } else {
             let off_s: str = ""
             off_s.push_i64(off_grid.len().to_i64())
@@ -633,7 +657,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
             tot_s.push_i64(evs.len().to_i64())
             let tick_s: str = ""
             tick_s.push_i64(off_grid[0])
-            push_check(mut checks, "microTiming", "pass", "${off_s}/${tot_s} notes are off the strict grid (e.g. tick ${tick_s})", "Keep the micro-timing subtle and consistent per instrument; too much random jitter sounds sloppy.")
+            push_check(mut checks, CheckMessage { id: "microTiming", status: .Pass, evidence: "${off_s}/${tot_s} notes are off the strict grid (e.g. tick ${tick_s})", suggestion: "Keep the micro-timing subtle and consistent per instrument; too much random jitter sounds sloppy." })
         }
     }
     {
@@ -752,11 +776,11 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
             }
         }
         if chords == 0 {
-            push_check(mut checks, "chordVoicing", "pass", "no overlapping chord onsets within 45 ms in a single pattern", "If harmony is implied by arpeggios, still try an inversion or an added 7th/9th for colour.")
+            push_check(mut checks, CheckMessage { id: "chordVoicing", status: .Pass, evidence: "no overlapping chord onsets within 45 ms in a single pattern", suggestion: "If harmony is implied by arpeggios, still try an inversion or an added 7th/9th for colour." })
         } else if bad == chords {
             let cs: str = ""
             cs.push_i64(chords)
-            push_check(mut checks, "chordVoicing", "fail", "all ${cs} chord event(s) are root-position block triads", "Move the third or fifth into the bass, spread the chord over two octaves, or add 7ths/9ths so the harmony stops sounding like a textbook exercise.")
+            push_check(mut checks, CheckMessage { id: "chordVoicing", status: .Fail, evidence: "all ${cs} chord event(s) are root-position block triads", suggestion: "Move the third or fifth into the bass, spread the chord over two octaves, or add 7ths/9ths so the harmony stops sounding like a textbook exercise." })
         } else {
             let cs: str = ""
             cs.push_i64(chords)
@@ -768,7 +792,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
             es.push_i64(extensions)
             let ss: str = ""
             ss.push_i64(spread)
-            push_check(mut checks, "chordVoicing", "pass", "${cs} chords: ${bs} root-position block triad(s), ${inv_s} inversion(s)/open, ${es} extension(s), ${ss} spread voicing(s)", "Mix inversions and extensions deliberately; let the inner voices move by step between chords.")
+            push_check(mut checks, CheckMessage { id: "chordVoicing", status: .Pass, evidence: "${cs} chords: ${bs} root-position block triad(s), ${inv_s} inversion(s)/open, ${es} extension(s), ${ss} spread voicing(s)", suggestion: "Mix inversions and extensions deliberately; let the inner voices move by step between chords." })
         }
     }
     let total_bars: i64 = 0
@@ -809,7 +833,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
     }
     {
         if evs.len() == 0 {
-            push_check(mut checks, "arrangementContrast", "fail", "no notes to arrange", "Build at least two contrasting sections (for example a sparse intro, then a full drop).")
+            push_check(mut checks, CheckMessage { id: "arrangementContrast", status: .Fail, evidence: "no notes to arrange", suggestion: "Build at least two contrasting sections (for example a sparse intro, then a full drop)." })
         } else {
             let change_bars: Vec<i64> = Vec.new()
             for i in 1..runs_list.len() { change_bars.push(runs_list[i].start) }
@@ -822,7 +846,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                 let key: str = if runs_list.len() > 0 { runs_list[0].key.clone() } else { "none" }
                 let tb: str = ""
                 tb.push_i64(total_bars)
-                push_check(mut checks, "arrangementContrast", "fail", "the same track set (${key}) plays for all ${tb} bars", "Bring an instrument in or strip the drums out every 4–8 bars so each section has its own density and colour.")
+                push_check(mut checks, CheckMessage { id: "arrangementContrast", status: .Fail, evidence: "the same track set (${key}) plays for all ${tb} bars", suggestion: "Bring an instrument in or strip the drums out every 4–8 bars so each section has its own density and colour." })
             } else if mut_longest > 8 {
                 let rc: str = ""
                 rc.push_i64(runs_list.len().to_i64())
@@ -830,7 +854,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                 tb.push_i64(total_bars)
                 let ls: str = ""
                 ls.push_i64(mut_longest)
-                push_check(mut checks, "arrangementContrast", "warn", "${rc} arrangements over ${tb} bars, but one stretches ${ls} bars (changes at bars ${join_ints(change_bars, ", ")})", "Add a contrast move inside the ${ls}-bar block — drop the bass for 2 bars, double a hat, or open the filter.")
+                push_check(mut checks, CheckMessage { id: "arrangementContrast", status: .Warn, evidence: "${rc} arrangements over ${tb} bars, but one stretches ${ls} bars (changes at bars ${join_ints(change_bars, ", ")})", suggestion: "Add a contrast move inside the ${ls}-bar block — drop the bass for 2 bars, double a hat, or open the filter." })
             } else {
                 let rc: str = ""
                 rc.push_i64(runs_list.len().to_i64())
@@ -838,7 +862,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
                 tb.push_i64(total_bars)
                 let ls: str = ""
                 ls.push_i64(mut_longest)
-                push_check(mut checks, "arrangementContrast", "pass", "${rc} arrangements over ${tb} bars, changes at bars ${join_ints(change_bars, ", ")} (longest run ${ls} bars)", "Keep contrasting density between sections; make sure each change serves the story of the track.")
+                push_check(mut checks, CheckMessage { id: "arrangementContrast", status: .Pass, evidence: "${rc} arrangements over ${tb} bars, changes at bars ${join_ints(change_bars, ", ")} (longest run ${ls} bars)", suggestion: "Keep contrasting density between sections; make sure each change serves the story of the track." })
             }
         }
     }
@@ -862,9 +886,9 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
         let hs: str = ""
         hs.push_i64(high)
         if count == 3 {
-            push_check(mut checks, "registerSpread", "pass", "bass ${bs}, mid ${ms}, high ${hs} note events occupy all three register slots", "Keep the low end reserved for bass/kick and let the high slot carry air and sparkle.")
+            push_check(mut checks, CheckMessage { id: "registerSpread", status: .Pass, evidence: "bass ${bs}, mid ${ms}, high ${hs} note events occupy all three register slots", suggestion: "Keep the low end reserved for bass/kick and let the high slot carry air and sparkle." })
         } else {
-            let status: str = if count == 2 { "warn" } else { "fail" }
+            let status: CheckStatus = if count == 2 { .Warn } else { .Fail }
             let suggestion: str = if missing.len() == 1 && missing[0].starts_with("high") {
                 "Add an airy top layer — a high pluck, shaker or shimmer pad above C5 — so the mix has something to breathe up top."
             } else if missing.len() == 1 && missing[0].starts_with("bass") {
@@ -872,7 +896,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
             } else {
                 "Fill out the empty register slot with a part that stays out of the way of the existing voices."
             }
-            checks.push(checker_str("registerSpread", status, "bass ${bs}, mid ${ms}, high ${hs} note events; missing ${join_strings(missing, " and ")}", suggestion))
+            push_check(mut checks, CheckMessage { id: "registerSpread", status, evidence: "bass ${bs}, mid ${ms}, high ${hs} note events; missing ${join_strings(missing, " and ")}", suggestion })
         }
     }
 
@@ -1058,7 +1082,7 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
             }
         }
         let basis: str = if has_provided || authored.len() > 0 { "authored sections" } else { "estimated four-bar phrases" }
-        let status: str = if starts.len() == 0 { "unknown" } else if unmarked.len() > 0 { "warn" } else { "pass" }
+        let status: CheckStatus = if starts.len() == 0 { .Unknown } else if unmarked.len() > 0 { .Warn } else { .Pass }
         let ms: str = ""
         ms.push_i64(marked.len().to_i64())
         let ss: str = ""
@@ -1093,13 +1117,13 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
             mut_e.push("; quiet-role sections (intro/breakdown/outro/interlude/bridge, expectLift:false, or lower energyTarget) not penalized at bars ")
             mut_e.push(join_ints(mut_slice, ", "))
         }
-        checks.push(checker_str("transitions", status, mut_e, "Check these entrances with impact or audition. Onset gaps are not proof of silence. Supply sectionBars to follow the intended form."))
+        push_check(mut checks, CheckMessage { id: "transitions", status, evidence: mut_e, suggestion: "Check these entrances with impact or audition. Onset gaps are not proof of silence. Supply sectionBars to follow the intended form." })
     }
     {
         if evs.len() == 0 || total_bars < 8 {
             let tb: str = ""
             tb.push_i64(total_bars)
-            push_check(mut checks, "repetition", "pass", "only ${tb} bar(s); too short to repeat 4-bar blocks", "Reuse motifs, but vary them every few bars.")
+            push_check(mut checks, CheckMessage { id: "repetition", status: .Pass, evidence: "only ${tb} bar(s); too short to repeat 4-bar blocks", suggestion: "Reuse motifs, but vary them every few bars." })
         } else {
             let sigs: Vec<BarSig> = Vec.new()
             for i in 0..evs.len() {
@@ -1165,16 +1189,16 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
             let mr: str = ""
             mr.push_i64(max_repeats)
             if worst.len().to_i64() > max_repeats {
-                push_check(mut checks, "repetition", "fail", "the same 4-bar block appears ${wl} times (starting bars ${join_ints(worst, ", ")}; max ${mr})", "Vary the repeated block: open the filter on the last pass, drop the hats for a bar, change the chord voicing or add an ear-candy fill.")
+                push_check(mut checks, CheckMessage { id: "repetition", status: .Fail, evidence: "the same 4-bar block appears ${wl} times (starting bars ${join_ints(worst, ", ")}; max ${mr})", suggestion: "Vary the repeated block: open the filter on the last pass, drop the hats for a bar, change the chord voicing or add an ear-candy fill." })
             } else {
-                push_check(mut checks, "repetition", "pass", "max identical 4-bar block occurrence is ${wl} (limit ${mr})", "Repetition is fine as long as each return adds a small twist.")
+                push_check(mut checks, CheckMessage { id: "repetition", status: .Pass, evidence: "max identical 4-bar block occurrence is ${wl} (limit ${mr})", suggestion: "Repetition is fine as long as each return adds a small twist." })
             }
         }
     }
     {
         let devices: Vec<view std.json.Value> = json_rows(jv(score, "devices", NIL))
         if devices.len() == 0 {
-            push_check(mut checks, "signatureSound", "fail", "no devices defined", "Design at least one signature instrument or effect instead of relying on bare composition.")
+            push_check(mut checks, CheckMessage { id: "signatureSound", status: .Fail, evidence: "no devices defined", suggestion: "Design at least one signature instrument or effect instead of relying on bare composition." })
         } else {
             if kept.patches.is_empty() { kept.patches = list_patches() }
             let authored: Vec<str> = Vec.new()
@@ -1322,13 +1346,13 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
             let unknown_note: str = if unknown.len() > 0 { " | unknown: ${join_strings(unknown, "; ")}" } else { "" }
             let not_counted: str = if details.len() > 0 { " | not counted: ${join_strings(details, "; ")}" } else { "" }
             if authored.len() > 0 {
-                push_check(mut checks, "signatureSound", "pass", "audible authored sounds: ${join_strings(authored, "; ")}${not_counted}${unknown_note}", "Keep at least one from-scratch signature sound per track and reuse it as a motif across the project; make sure the device sits in an audible chain.")
+                push_check(mut checks, CheckMessage { id: "signatureSound", status: .Pass, evidence: "audible authored sounds: ${join_strings(authored, "; ")}${not_counted}${unknown_note}", suggestion: "Keep at least one from-scratch signature sound per track and reuse it as a motif across the project; make sure the device sits in an audible chain." })
             } else if unknown.len() > 0 {
-                push_check(mut checks, "signatureSound", "unknown", "cannot establish plugin defaults: ${join_strings(unknown, "; ")}${not_counted}", "Scan/describe the installed plugins so param defaults are known, or save plugin state / supply verified defaults before re-running critique.")
+                push_check(mut checks, CheckMessage { id: "signatureSound", status: .Unknown, evidence: "cannot establish plugin defaults: ${join_strings(unknown, "; ")}${not_counted}", suggestion: "Scan/describe the installed plugins so param defaults are known, or save plugin state / supply verified defaults before re-running critique." })
             } else if stock_tweaks.len() > 0 {
-                push_check(mut checks, "signatureSound", "warn", "no authored signature sound: stock device tweaks only, not counted as authored (${join_strings(stock_tweaks, "; ")})${not_counted}", "Preset tweaks alone are not a signature sound. Use project recordings (best for realistic acoustic instruments), write a custom dsl voice, adapt/retune a library patch, or give a plugin saved state or non-default params in an audible, routed chain.")
+                push_check(mut checks, CheckMessage { id: "signatureSound", status: .Warn, evidence: "no authored signature sound: stock device tweaks only, not counted as authored (${join_strings(stock_tweaks, "; ")})${not_counted}", suggestion: "Preset tweaks alone are not a signature sound. Use project recordings (best for realistic acoustic instruments), write a custom dsl voice, adapt/retune a library patch, or give a plugin saved state or non-default params in an audible, routed chain." })
             } else {
-                push_check(mut checks, "signatureSound", "fail", "no audible authored device (${join_strings(details, "; ")})", "Put an authored sound in a chain on an audible, routed track: use project recordings (best for realistic acoustic instruments), write custom dsl, adapt/retune a library patch, or give a plugin saved state/non-default params. Stock device presets at defaults or with tweaked params do not count.")
+                push_check(mut checks, CheckMessage { id: "signatureSound", status: .Fail, evidence: "no audible authored device (${join_strings(details, "; ")})", suggestion: "Put an authored sound in a chain on an audible, routed track: use project recordings (best for realistic acoustic instruments), write custom dsl, adapt/retune a library patch, or give a plugin saved state/non-default params. Stock device presets at defaults or with tweaked params do not count." })
             }
         }
     }

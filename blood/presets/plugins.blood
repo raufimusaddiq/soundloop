@@ -58,14 +58,21 @@ priv fn plugin_fields(home: str, objects: str, device: std.json.Value, mut out: 
     .Ok(())
 }
 
-priv fn pin_error(home: str, device: str, plugin: str, expected: str, actual: str) -> std.json.Value needs { std.sys.Fs } {
+priv struct PinMismatch {
+    device: str,
+    plugin: str,
+    expected: str,
+    actual: str,
+}
+
+priv fn pin_error(home: str, mismatch: PinMismatch) -> std.json.Value needs { std.sys.Fs } {
     let details = std.json.object()
-    details.push("device", sval(device))
-    details.push("plugin", sval(plugin))
-    details.push("expected", sval(expected))
-    let found: str = if actual.is_empty() { "unknown" } else { actual.clone() }
-    if !actual.is_empty() { details.push("actual", sval(actual)) }
-    errors.scrub(errors.public_error("PLUGIN_MISMATCH", "[device ${device}, plugin ${plugin}] plugin binary mismatch: expected ${expected}, actual ${found}", "", details.finish()), roots(home))
+    details.push("device", sval(mismatch.device))
+    details.push("plugin", sval(mismatch.plugin))
+    details.push("expected", sval(mismatch.expected))
+    let found: str = if mismatch.actual.is_empty() { "unknown" } else { mismatch.actual.clone() }
+    if !mismatch.actual.is_empty() { details.push("actual", sval(mismatch.actual)) }
+    errors.scrub(errors.public_error("PLUGIN_MISMATCH", "[device ${mismatch.device}, plugin ${mismatch.plugin}] plugin binary mismatch: expected ${mismatch.expected}, actual ${found}", "", details.finish()), roots(home))
 }
 
 priv fn effective_pin(home: str, existing: std.json.Value, payload: std.json.Value) -> Result<Option<str>, std.json.Value> needs { std.sys.Fs, std.sys.Env } {
@@ -77,13 +84,13 @@ priv fn effective_pin(home: str, existing: std.json.Value, payload: std.json.Val
     let pin: str = text_of(payload, "binaryDigest")
     let held: str = if text_of(existing, "type") == "plugin" { text_of(existing, "binaryDigest") } else { "" }
     if !held.is_empty() && !pin.is_empty() && held != pin {
-        return .Err(pin_error(home, id, plugin, pin, held))
+        return .Err(pin_error(home, PinMismatch { device: id, plugin, expected: pin, actual: held }))
     }
     let effective: str = if !pin.is_empty() {
         pin.clone()
     } else {
         if !held.is_empty() && has_member(payload, "plugin") && has_member(existing, "plugin") && wanted != current {
-            return .Err(pin_error(home, id, wanted, held, ""))
+            return .Err(pin_error(home, PinMismatch { device: id, plugin: wanted, expected: held, actual: "" }))
         }
         held.clone()
     }

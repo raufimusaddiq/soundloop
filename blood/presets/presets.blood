@@ -196,14 +196,20 @@ priv fn read_regular(home: str, path: str, max_bytes: u64, label: str) -> Result
     .Ok(.Some(text))
 }
 
-priv fn write_atomic(home: str, path: str, content: str, label: str) -> Result<(), std.json.Value> needs { std.sys.Fs } {
+priv struct AtomicWrite {
+    path: str,
+    content: str,
+    label: str,
+}
+
+priv fn write_atomic(home: str, write: AtomicWrite) -> Result<(), std.json.Value> needs { std.sys.Fs } {
     let staged: std.sys.AtomicFile = try {
-        std.sys.AtomicFile.create(path, 420u32)?
+        std.sys.AtomicFile.create(write.path, 420u32)?
     } catch {
-        std.sys.IoError { kind, .. } => return .Err(err_code(home, "IO_ERROR", "could not write ${label}: ${kind.message()}")),
+        std.sys.IoError { kind, .. } => return .Err(err_code(home, "IO_ERROR", "could not write ${write.label}: ${kind.message()}")),
     }
     let write_err: Option<std.sys.IoError> = try {
-        std.sys.AtomicFile.write_all(staged, content)?
+        std.sys.AtomicFile.write_all(staged, write.content)?
         .None
     } catch {
         e => .Some { value: e },
@@ -211,7 +217,7 @@ priv fn write_atomic(home: str, path: str, content: str, label: str) -> Result<(
     match write_err {
         .Some(e) => {
             std.sys.AtomicFile.abort(move staged)
-            return .Err(err_code(home, "IO_ERROR", "could not write ${label}: ${e.kind.message()}"))
+            return .Err(err_code(home, "IO_ERROR", "could not write ${write.label}: ${e.kind.message()}"))
         },
         .None => {},
     }
@@ -223,7 +229,7 @@ priv fn write_atomic(home: str, path: str, content: str, label: str) -> Result<(
     }
     match commit_err {
         .None => .Ok(()),
-        .Some(_) => .Err(err_code(home, "IO_ERROR", "could not write ${label}")),
+        .Some(_) => .Err(err_code(home, "IO_ERROR", "could not write ${write.label}")),
     }
 }
 
@@ -593,7 +599,7 @@ priv fn tool_save(home: str, args: std.json.Value) -> Result<std.json.Value, std
     record.push("digest", sval(digest))
     record.push("device", payload)
     let _dir: str = ensure_presets_dir(home)?
-    write_atomic(home, file, record_text(record.finish()), "preset ${name}")?
+    write_atomic(home, AtomicWrite { path: file, content: record_text(record.finish()), label: "preset ${name}" })?
     let out = std.json.object()
     out.push("name", sval(name))
     out.push("digest", sval(digest))
@@ -726,7 +732,7 @@ priv fn asset_ok(home: str, session: str, hash: str) -> Result<(), std.json.Valu
 
 priv fn table_hash(value: std.json.Value) -> Option<str> {
     let raw: str = match value {
-        .Str { value } => value.clone(),
+        .Str { value: text } => text.clone(),
         .Object { .. } => text_of(value, "ref"),
         _ => "",
     }
