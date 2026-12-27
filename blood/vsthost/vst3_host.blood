@@ -789,7 +789,6 @@ priv fn class_count(host: Host) -> i32 needs { VstCall, std.Unsafe } {
 priv fn get_class(host: Host, idx: i32) -> Result<ClassDesc, ()> needs { VstCall, VstSys, std.Unsafe } {
     if host.factory == 0u64 { return .Err(()) }
     let base: u64 = host.com + OFF_SCRATCH
-    let scratch: u64 = base + SCR_TMP
     let d: ClassDesc = ClassDesc.empty()
     let f2_out: u64 = base + SCR_F2PTR
     st_u64(f2_out, 0u64)
@@ -799,12 +798,11 @@ priv fn get_class(host: Host, idx: i32) -> Result<ClassDesc, ()> needs { VstCall
     let f2: u64 = ld_u64(f2_out)
     let found: bool = false
     if qr == K_RESULT_OK && f2 != 0u64 {
-        let _ = VstSys.memset(scratch, 0i32, std.mem.size_of<PClassInfo2>())
+        let info = PClassInfo2.default()
         let fp: u64 = slot(f2, 7u64)
-        let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.i32_3(fp, f2, idx.to_u64(), scratch) }
+        let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.class_info2(fp, f2, idx, mut info) }
         release_obj(f2)
         if r == K_RESULT_OK {
-            let info: PClassInfo2 = std.ffi.Ptr.from_raw<PClassInfo2>(scratch).read()
             if fixed_cstr(info.category, 32u64) != "Audio Module Class" { return .Err(()) }
             d.cid = info.cid
             d.name = fixed_cstr(info.name, 64u64).clone()
@@ -822,12 +820,11 @@ priv fn get_class(host: Host, idx: i32) -> Result<ClassDesc, ()> needs { VstCall
         let qr3: i32 = query_interface(host.factory, iid3, f3_out)
         let f3: u64 = ld_u64(f3_out)
         if qr3 == K_RESULT_OK && f3 != 0u64 {
-            let _ = VstSys.memset(scratch, 0i32, std.mem.size_of<PClassInfoW>())
+            let info = PClassInfoW.default()
             let fp: u64 = slot(f3, 8u64)
-            let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.i32_3(fp, f3, idx.to_u64(), scratch) }
+            let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.class_info_w(fp, f3, idx, mut info) }
             release_obj(f3)
             if r == K_RESULT_OK {
-                let info: PClassInfoW = std.ffi.Ptr.from_raw<PClassInfoW>(scratch).read()
                 if fixed_cstr(info.category, 32u64) != "Audio Module Class" { return .Err(()) }
                 d.cid = info.cid
                 d.name = utf16_to_utf8(info.name, 64u64)
@@ -839,22 +836,20 @@ priv fn get_class(host: Host, idx: i32) -> Result<ClassDesc, ()> needs { VstCall
         }
     }
     if !found {
-        let _ = VstSys.memset(scratch, 0i32, std.mem.size_of<PClassInfo>())
+        let info = PClassInfo.default()
         let fp: u64 = slot(host.factory, 5u64)
-        let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.i32_3(fp, host.factory, idx.to_u64(), scratch) }
+        let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.class_info(fp, host.factory, idx, mut info) }
         if r != K_RESULT_OK { return .Err(()) }
-        let info: PClassInfo = std.ffi.Ptr.from_raw<PClassInfo>(scratch).read()
         if fixed_cstr(info.category, 32u64) != "Audio Module Class" { return .Err(()) }
         d.cid = info.cid
         d.name = fixed_cstr(info.name, 64u64).clone()
         found = true
     }
     if d.vendor.len == 0u64 {
-        let _ = VstSys.memset(scratch, 0i32, std.mem.size_of<PFactoryInfo>())
+        let fi = PFactoryInfo.default()
         let fp: u64 = slot(host.factory, 3u64)
-        let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.i32_2(fp, host.factory, scratch) }
+        let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.factory_info(fp, host.factory, mut fi) }
         if r == K_RESULT_OK {
-            let fi: PFactoryInfo = std.ffi.Ptr.from_raw<PFactoryInfo>(scratch).read()
             d.vendor = fixed_cstr(fi.vendor, 64u64).clone()
         }
     }
@@ -933,14 +928,12 @@ priv fn print_params(host: Host) -> std.json.Value needs { VstCall, VstSys, std.
     }
     let n: i32 = VstCall.i32_1(count_fp, host.ctrl)
     let lim: i32 = if n > MAX_PARAMS { MAX_PARAMS } else { n }
-    let info_addr: u64 = host.com + OFF_PARAM_INFO
     let txt_addr: u64 = host.com + OFF_SCRATCH + SCR_UTF16
     for i in 0..lim {
-        std.ffi.MutPtr.from_raw<ParameterInfo>(info_addr).write(zero_parameter_info())
+        let info = zero_parameter_info()
         let info_fp: u64 = slot(host.ctrl, 9u64)
         if info_fp == 0u64 { continue }
-        if VstCall.i32_3(info_fp, host.ctrl, i.to_u64(), info_addr) != K_RESULT_OK { continue }
-        let info: ParameterInfo = std.ffi.Ptr.from_raw<ParameterInfo>(info_addr).read()
+        if VstCall.parameter_info(info_fp, host.ctrl, i, mut info) != K_RESULT_OK { continue }
         let cur_norm_fp: u64 = slot(host.ctrl, 14u64)
         let current_norm: f64 = if cur_norm_fp == 0u64 { 0.0f64 } else { VstCall.f64_2(cur_norm_fp, host.ctrl, info.id.to_u64()) }
         let o: std.json.ObjectBuilder = std.json.object()
@@ -999,12 +992,10 @@ priv fn u64_text(n: u64) -> str {
 priv fn print_bus_list(host: Host, dir: i32, main_idx: i32) -> std.json.Value needs { VstCall, std.Unsafe } {
     let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
     if main_idx >= 0i32 && host.comp != 0u64 {
-        let info_addr: u64 = host.com + OFF_BUS_INFO
-        std.ffi.MutPtr.from_raw<BusInfo>(info_addr).write(zero_bus_info())
+        let bi = zero_bus_info()
         let fp: u64 = slot(host.comp, 8u64)
-        let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.i32_5(fp, host.comp, K_AUDIO.to_u64(), dir.to_u64(), main_idx.to_u64(), info_addr) }
+        let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.bus_info(fp, host.comp, K_AUDIO, dir, main_idx, mut bi) }
         if r == K_RESULT_OK {
-            let bi: BusInfo = std.ffi.Ptr.from_raw<BusInfo>(info_addr).read()
             let o: std.json.ObjectBuilder = std.json.object()
             o.push("id", nv_i64(main_idx.to_i64()))
             o.push("name", nv_str(utf16_to_utf8(bi.name, 128u64)))
@@ -1021,13 +1012,11 @@ priv fn print_buses(host: Host, dir: i32) -> std.json.Value needs { VstCall, std
     let n_all: i32 = if dir == K_INPUT { host.n_in_buses } else { host.n_out_buses }
     let names: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let shown: i32 = if n_all > 32i32 { 32i32 } else if n_all < 0i32 { 0i32 } else { n_all }
-    let info_addr: u64 = host.com + OFF_BUS_INFO
     for i in 0..shown {
-        std.ffi.MutPtr.from_raw<BusInfo>(info_addr).write(zero_bus_info())
+        let bi = zero_bus_info()
         let fp: u64 = slot(host.comp, 8u64)
-        let r: i32 = if host.comp == 0u64 || fp == 0u64 { K_INVALID_ARGUMENT } else { VstCall.i32_5(fp, host.comp, K_AUDIO.to_u64(), dir.to_u64(), i.to_u64(), info_addr) }
+        let r: i32 = if host.comp == 0u64 || fp == 0u64 { K_INVALID_ARGUMENT } else { VstCall.bus_info(fp, host.comp, K_AUDIO, dir, i, mut bi) }
         if r == K_RESULT_OK {
-            let bi: BusInfo = std.ffi.Ptr.from_raw<BusInfo>(info_addr).read()
             names.push(nv_str(utf16_to_utf8(bi.name, 128u64)))
         } else {
             names.push(nv_str(""))
@@ -1037,16 +1026,12 @@ priv fn print_buses(host: Host, dir: i32) -> std.json.Value needs { VstCall, std
     o.push("count", nv_i64(n_all.to_i64()))
     o.push("names", .List { items: names })
     if dir == K_INPUT {
-        let has_sc: bool = false
-        for i in 0..n_all {
-            std.ffi.MutPtr.from_raw<BusInfo>(info_addr).write(zero_bus_info())
+        let has_sc = for i in 0..n_all {
+            let bi = zero_bus_info()
             let fp: u64 = slot(host.comp, 8u64)
-            let r: i32 = if host.comp == 0u64 || fp == 0u64 { K_INVALID_ARGUMENT } else { VstCall.i32_5(fp, host.comp, K_AUDIO.to_u64(), K_INPUT.to_u64(), i.to_u64(), info_addr) }
-            if r == K_RESULT_OK {
-                let bi: BusInfo = std.ffi.Ptr.from_raw<BusInfo>(info_addr).read()
-                if bi.bus_type == K_AUX { has_sc = true; break }
-            }
-        }
+            let r: i32 = if host.comp == 0u64 || fp == 0u64 { K_INVALID_ARGUMENT } else { VstCall.bus_info(fp, host.comp, K_AUDIO, K_INPUT, i, mut bi) }
+            if r == K_RESULT_OK && bi.bus_type == K_AUX { break true }
+        } else { false }
         o.push("hasSidechain", nv_bool(has_sc || n_all >= 2i32))
     }
     o.finish()
@@ -1083,14 +1068,12 @@ priv fn check_layout(host: Host) -> Option<HostErr> needs { VstCall, std.Unsafe 
         let n: i32 = if dir == K_INPUT { host.n_in_buses } else { host.n_out_buses }
         let mains_val: i32 = mains[dir_i]
         for i in 0..n {
-            let info_addr: u64 = host.com + OFF_BUS_INFO
-            std.ffi.MutPtr.from_raw<BusInfo>(info_addr).write(zero_bus_info())
+            let bi = zero_bus_info()
             let fp: u64 = slot(host.comp, 8u64)
-            let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.i32_5(fp, host.comp, K_AUDIO.to_u64(), dir.to_u64(), i.to_u64(), info_addr) }
+            let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.bus_info(fp, host.comp, K_AUDIO, dir, i, mut bi) }
             if r != K_RESULT_OK {
                 return .Some(HostErr.make(.Unsupported, "unsupported audio port layout: failed to read port info"))
             }
-            let bi: BusInfo = std.ffi.Ptr.from_raw<BusInfo>(info_addr).read()
             if bi.bus_type != K_MAIN { continue }
             mains_val += 1i32
             if bi.channel_count < 1i32 || bi.channel_count > 2i32 {
@@ -1114,12 +1097,10 @@ priv fn check_layout(host: Host) -> Option<HostErr> needs { VstCall, std.Unsafe 
 
 priv fn main_bus(host: Host, dir: i32, n: i32) -> i32 needs { VstCall, std.Unsafe } {
     for i in 0..n {
-        let info_addr: u64 = host.com + OFF_BUS_INFO
-        std.ffi.MutPtr.from_raw<BusInfo>(info_addr).write(zero_bus_info())
+        let bi = zero_bus_info()
         let fp: u64 = slot(host.comp, 8u64)
-        let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.i32_5(fp, host.comp, K_AUDIO.to_u64(), dir.to_u64(), i.to_u64(), info_addr) }
+        let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.bus_info(fp, host.comp, K_AUDIO, dir, i, mut bi) }
         if r == K_RESULT_OK {
-            let bi: BusInfo = std.ffi.Ptr.from_raw<BusInfo>(info_addr).read()
             if bi.bus_type == K_MAIN { return i }
         }
     }
@@ -1129,24 +1110,21 @@ priv fn main_bus(host: Host, dir: i32, n: i32) -> i32 needs { VstCall, std.Unsaf
 priv fn bus_channels(mut host: Host) needs { VstCall, std.Unsafe } {
     host.bus_ch_in = [2i32; 16]
     host.bus_ch_out = [2i32; 16]
-    let info_addr: u64 = host.com + OFF_BUS_INFO
     for i in 0..host.n_in_buses {
         if i < 0i32 || i >= 16i32 { continue }
-        std.ffi.MutPtr.from_raw<BusInfo>(info_addr).write(zero_bus_info())
+        let bi = zero_bus_info()
         let fp: u64 = slot(host.comp, 8u64)
-        let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.i32_5(fp, host.comp, K_AUDIO.to_u64(), K_INPUT.to_u64(), i.to_u64(), info_addr) }
+        let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.bus_info(fp, host.comp, K_AUDIO, K_INPUT, i, mut bi) }
         if r == K_RESULT_OK {
-            let bi: BusInfo = std.ffi.Ptr.from_raw<BusInfo>(info_addr).read()
             if bi.channel_count >= 1i32 && bi.channel_count <= 2i32 { host.bus_ch_in[i.to_u64()] = bi.channel_count }
         }
     }
     for i in 0..host.n_out_buses {
         if i < 0i32 || i >= 16i32 { continue }
-        std.ffi.MutPtr.from_raw<BusInfo>(info_addr).write(zero_bus_info())
+        let bi = zero_bus_info()
         let fp: u64 = slot(host.comp, 8u64)
-        let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.i32_5(fp, host.comp, K_AUDIO.to_u64(), K_OUTPUT.to_u64(), i.to_u64(), info_addr) }
+        let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.bus_info(fp, host.comp, K_AUDIO, K_OUTPUT, i, mut bi) }
         if r == K_RESULT_OK {
-            let bi: BusInfo = std.ffi.Ptr.from_raw<BusInfo>(info_addr).read()
             if bi.channel_count >= 1i32 && bi.channel_count <= 2i32 { host.bus_ch_out[i.to_u64()] = bi.channel_count }
         }
     }
@@ -1399,22 +1377,19 @@ pub fn op_init(mut host: Host, req: std.json.Value) -> str needs { VstCall, VstS
     bus_channels(mut host)
     host.in_channels = 0u32
     host.out_channels = 0u32
-    let info_addr: u64 = host.com + OFF_BUS_INFO
     if host.in_main >= 0i32 {
-        std.ffi.MutPtr.from_raw<BusInfo>(info_addr).write(zero_bus_info())
+        let bi = zero_bus_info()
         let fp: u64 = slot(host.comp, 8u64)
-        let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.i32_5(fp, host.comp, K_AUDIO.to_u64(), K_INPUT.to_u64(), host.in_main.to_u64(), info_addr) }
+        let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.bus_info(fp, host.comp, K_AUDIO, K_INPUT, host.in_main, mut bi) }
         if r == K_RESULT_OK {
-            let bi: BusInfo = std.ffi.Ptr.from_raw<BusInfo>(info_addr).read()
             if bi.channel_count >= 1i32 && bi.channel_count <= 2i32 { host.in_channels = bi.channel_count.to_u32() }
         }
     }
     if host.out_main >= 0i32 {
-        std.ffi.MutPtr.from_raw<BusInfo>(info_addr).write(zero_bus_info())
+        let bi = zero_bus_info()
         let fp: u64 = slot(host.comp, 8u64)
-        let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.i32_5(fp, host.comp, K_AUDIO.to_u64(), K_OUTPUT.to_u64(), host.out_main.to_u64(), info_addr) }
+        let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.bus_info(fp, host.comp, K_AUDIO, K_OUTPUT, host.out_main, mut bi) }
         if r == K_RESULT_OK {
-            let bi: BusInfo = std.ffi.Ptr.from_raw<BusInfo>(info_addr).read()
             if bi.channel_count >= 1i32 && bi.channel_count <= 2i32 { host.out_channels = bi.channel_count.to_u32() }
         }
     }
@@ -2400,7 +2375,7 @@ pub fn op_process(mut host: Host, req: std.json.Value, mut reader: Reader) -> bo
         frame_rate: FrameRate { frames_per_second: 0u32, flags: 0u32 },
         samples_to_next_clock: 0i32,
     }
-    std.ffi.MutPtr.from_raw<ProcessContext>(ctx_addr).write(ctx)
+    let _ = VstSys.write_context(ctx_addr, ctx, std.mem.size_of<ProcessContext>())
     let ib: u64 = com + OFF_IB
     let ob: u64 = com + OFF_OB
     let _ = VstSys.memset(ib, 0i32, 16u64 * std.mem.size_of<AudioBusBuffers>())
@@ -2451,7 +2426,6 @@ pub fn op_process(mut host: Host, req: std.json.Value, mut reader: Reader) -> bo
         }
         aux_idx += 1u64
     }
-    let pd_addr: u64 = com + OFF_PD
     let pd: ProcessData = ProcessData {
         process_mode: K_OFFLINE,
         symbolic_sample_size: K_SAMPLE32,
@@ -2466,9 +2440,8 @@ pub fn op_process(mut host: Host, req: std.json.Value, mut reader: Reader) -> bo
         output_events: out_evlist,
         process_context: ctx_addr,
     }
-    std.ffi.MutPtr.from_raw<ProcessData>(pd_addr).write(pd)
     let proc_fp: u64 = slot(host.proc, 9u64)
-    let st: i32 = if proc_fp == 0u64 { K_NO_INTERFACE } else { VstCall.i32_2(proc_fp, host.proc, pd_addr) }
+    let st: i32 = if proc_fp == 0u64 { K_NO_INTERFACE } else { VstCall.process(proc_fp, host.proc, mut pd) }
     host.clock += frames.to_i64()
     if st != K_RESULT_OK {
         emit(err_line("PROCESS_FAILED", "plugin process returned error"))
@@ -2510,7 +2483,7 @@ pub fn op_process_shm(mut host: Host, req: std.json.Value) -> bool needs { std.s
     true
 }
 
-pub fn op_shm_attach(mut host: Host, req: std.json.Value) -> str needs { std.sys.Stdio } {
+pub fn op_shm_attach(mut host: Host, req: std.json.Value) -> str {
     let _ = host
     let _ = req
     err_line("UNSUPPORTED", "shared-memory audio transport is not implemented")

@@ -393,10 +393,8 @@ pub fn host_process(mut host: Host, req: std.json.Value, mut reader: Reader) -> 
     if has_transport(req) { apply_transport(mut host, req) }
     let trf: u32 = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE | CLAP_TRANSPORT_HAS_TIME_SIGNATURE
     if host.tr_playing { trf |= CLAP_TRANSPORT_IS_PLAYING }
-    let trcur: ClapEventTransport = host.tr
-    trcur.flags = trf
-    host.tr = trcur
-    std.ffi.MutPtr.from_raw<ClapEventTransport>(ws + WS_TRANS).write(host.tr)
+    host.tr.flags = trf
+    let _ = ClapSys.write_transport(ws + WS_TRANS, host.tr, std.mem.size_of<ClapEventTransport>())
     let n_in: u32 = host.in_ports.to_u32()
     let n_out: u32 = host.out_ports.to_u32()
     let inbuf_addr: u64 = ws + WS_INBUF
@@ -414,7 +412,7 @@ pub fn host_process(mut host: Host, req: std.json.Value, mut reader: Reader) -> 
         out_events: ws + WS_OUTLIST,
     }
     std.ffi.MutPtr.from_raw<ClapProcess>(ws + WS_PROC).write(proc)
-    let p: ClapPlugin = std.ffi.Ptr.from_raw<ClapPlugin>(host.plugin).read()
+    let p: ClapPlugin = read_plugin(host.plugin)
     let status: i32 = if p.process == 0u64 { CLAP_PROCESS_ERROR } else { ClapCall.i32_2(p.process, host.plugin, ws + WS_PROC) }
     host.clock += frames.to_i64()
     if status == CLAP_PROCESS_ERROR {

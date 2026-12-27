@@ -38,13 +38,13 @@ priv fn state_path_for(host: Host, name: str) -> Option<str> {
     }
 }
 
-fn get_ext(host: Host, id: str) -> u64 needs { ClapCall, std.Unsafe } {
+fn get_ext(host: Host, id: str) -> u64 needs { ClapCall, ClapSys } {
     if host.plugin == 0u64 { return 0u64 }
-    let p: ClapPlugin = std.ffi.Ptr.from_raw<ClapPlugin>(host.plugin).read()
+    let p: ClapPlugin = read_plugin(host.plugin)
     call_plugin_extension(host.plugin, p.get_extension, id)
 }
 
-fn extensions_value(host: Host) -> std.json.Value needs { ClapCall, std.Unsafe } {
+fn extensions_value(host: Host) -> std.json.Value needs { ClapCall, ClapSys } {
     let o: std.json.ObjectBuilder = std.json.object()
     o.push("params", nv_bool(host.params != 0u64))
     o.push("state", nv_bool(host.state != 0u64))
@@ -117,14 +117,14 @@ pub fn host_init(mut host: Host, req: std.json.Value) -> str needs { ClapCall, C
         close_binary(mut host)
         return err_line("LOAD_FAILED", "create_plugin failed")
     }
-    let desc: ClapPluginDescriptor = std.ffi.Ptr.from_raw<ClapPluginDescriptor>(d).read()
+    let desc: ClapPluginDescriptor = read_descriptor(d)
     let pl: u64 = ClapCall.u64_3(f.create_plugin, host.factory, host.host_ptr, desc.id)
     if pl == 0u64 {
         close_binary(mut host)
         return err_line("LOAD_FAILED", "create_plugin failed")
     }
     host.plugin = pl
-    let p: ClapPlugin = std.ffi.Ptr.from_raw<ClapPlugin>(pl).read()
+    let p: ClapPlugin = read_plugin(pl)
     if p.init == 0u64 || ClapCall.u8_1(p.init, pl) == 0u8 {
         if p.destroy != 0u64 { ClapCall.v_1(p.destroy, pl) }
         host.plugin = 0u64
@@ -151,29 +151,23 @@ pub fn host_init(mut host: Host, req: std.json.Value) -> str needs { ClapCall, C
     if host.audio_ports != 0u64 {
         let ap: ClapPluginAudioPorts = std.ffi.Ptr.from_raw<ClapPluginAudioPorts>(host.audio_ports).read()
         if ap.get != 0u64 {
-            let pi_addr: u64 = ClapSys.malloc(std.mem.size_of<ClapAudioPortInfo>())
-            if pi_addr != 0u64 {
-                let lim_in: u64 = if host.in_ports > MAX_IN_BUSES { MAX_IN_BUSES } else { host.in_ports }
-                let lim_out: u64 = if host.out_ports > MAX_OUT_BUSES { MAX_OUT_BUSES } else { host.out_ports }
-                let idx: u64 = 0u64
-                while idx < lim_in {
-                    std.ffi.MutPtr.from_raw<ClapAudioPortInfo>(pi_addr).write(zero_audio_port_info())
-                    if ClapCall.u8_u32_u8_u64(ap.get, pl, idx.to_u32(), 1u8, pi_addr) != 0u8 {
-                        let pi: ClapAudioPortInfo = std.ffi.Ptr.from_raw<ClapAudioPortInfo>(pi_addr).read()
-                        if pi.channel_count >= 1u32 && pi.channel_count <= 2u32 { host.in_ch[idx] = pi.channel_count }
-                    }
-                    idx += 1u64
+            let lim_in: u64 = if host.in_ports > MAX_IN_BUSES { MAX_IN_BUSES } else { host.in_ports }
+            let lim_out: u64 = if host.out_ports > MAX_OUT_BUSES { MAX_OUT_BUSES } else { host.out_ports }
+            let idx: u64 = 0u64
+            while idx < lim_in {
+                let pi = zero_audio_port_info()
+                if ClapCall.get_audio_port(ap.get, pl, idx.to_u32(), 1u8, mut pi) != 0u8 {
+                    if pi.channel_count >= 1u32 && pi.channel_count <= 2u32 { host.in_ch[idx] = pi.channel_count }
                 }
-                idx = 0u64
-                while idx < lim_out {
-                    std.ffi.MutPtr.from_raw<ClapAudioPortInfo>(pi_addr).write(zero_audio_port_info())
-                    if ClapCall.u8_u32_u8_u64(ap.get, pl, idx.to_u32(), 0u8, pi_addr) != 0u8 {
-                        let pi: ClapAudioPortInfo = std.ffi.Ptr.from_raw<ClapAudioPortInfo>(pi_addr).read()
-                        if pi.channel_count >= 1u32 && pi.channel_count <= 2u32 { host.out_ch[idx] = pi.channel_count }
-                    }
-                    idx += 1u64
+                idx += 1u64
+            }
+            idx = 0u64
+            while idx < lim_out {
+                let pi = zero_audio_port_info()
+                if ClapCall.get_audio_port(ap.get, pl, idx.to_u32(), 0u8, mut pi) != 0u8 {
+                    if pi.channel_count >= 1u32 && pi.channel_count <= 2u32 { host.out_ch[idx] = pi.channel_count }
                 }
-                ClapSys.free(pi_addr)
+                idx += 1u64
             }
         }
     }
@@ -202,7 +196,7 @@ pub fn host_init(mut host: Host, req: std.json.Value) -> str needs { ClapCall, C
     o.finish().encode()
 }
 
-priv fn check_layout(host: Host) -> Option<HostErr> needs { ClapCall, ClapSys, std.Unsafe } {
+priv fn check_layout(host: Host) -> Option<HostErr> needs { ClapCall, std.Unsafe } {
     if host.in_ports > MAX_IN_BUSES {
         let msg: str = "unsupported audio port layout: ${host.in_ports} input ports (at most 2 supported)"
         return .Some(HostErr.make(.Unsupported, msg))
@@ -217,41 +211,32 @@ priv fn check_layout(host: Host) -> Option<HostErr> needs { ClapCall, ClapSys, s
     if host.audio_ports != 0u64 {
         let ap: ClapPluginAudioPorts = std.ffi.Ptr.from_raw<ClapPluginAudioPorts>(host.audio_ports).read()
         if ap.get != 0u64 {
-            let pi_addr: u64 = ClapSys.malloc(std.mem.size_of<ClapAudioPortInfo>())
-            if pi_addr == 0u64 { return .Some(HostErr.make(.Unsupported, "unsupported audio port layout: failed to read port info")) }
             let lim_in: u64 = host.in_ports
             let lim_out: u64 = host.out_ports
             let idx: u64 = 0u64
             while idx < lim_in {
-                std.ffi.MutPtr.from_raw<ClapAudioPortInfo>(pi_addr).write(zero_audio_port_info())
-                if ClapCall.u8_u32_u8_u64(ap.get, host.plugin, idx.to_u32(), 1u8, pi_addr) == 0u8 {
-                    ClapSys.free(pi_addr)
+                let pi = zero_audio_port_info()
+                if ClapCall.get_audio_port(ap.get, host.plugin, idx.to_u32(), 1u8, mut pi) == 0u8 {
                     return .Some(HostErr.make(.Unsupported, "unsupported audio port layout: failed to read port info"))
                 }
-                let pi: ClapAudioPortInfo = std.ffi.Ptr.from_raw<ClapAudioPortInfo>(pi_addr).read()
                 if pi.channel_count < 1u32 || pi.channel_count > 2u32 {
                     let msg: str = "unsupported audio port layout: input port has ${pi.channel_count} channels (only mono/stereo supported)"
-                    ClapSys.free(pi_addr)
                     return .Some(HostErr.make(.Unsupported, msg))
                 }
                 idx += 1u64
             }
             idx = 0u64
             while idx < lim_out {
-                std.ffi.MutPtr.from_raw<ClapAudioPortInfo>(pi_addr).write(zero_audio_port_info())
-                if ClapCall.u8_u32_u8_u64(ap.get, host.plugin, idx.to_u32(), 0u8, pi_addr) == 0u8 {
-                    ClapSys.free(pi_addr)
+                let pi = zero_audio_port_info()
+                if ClapCall.get_audio_port(ap.get, host.plugin, idx.to_u32(), 0u8, mut pi) == 0u8 {
                     return .Some(HostErr.make(.Unsupported, "unsupported audio port layout: failed to read port info"))
                 }
-                let pi: ClapAudioPortInfo = std.ffi.Ptr.from_raw<ClapAudioPortInfo>(pi_addr).read()
                 if pi.channel_count < 1u32 || pi.channel_count > 2u32 {
                     let msg: str = "unsupported audio port layout: output port has ${pi.channel_count} channels (only mono/stereo supported)"
-                    ClapSys.free(pi_addr)
                     return .Some(HostErr.make(.Unsupported, msg))
                 }
                 idx += 1u64
             }
-            ClapSys.free(pi_addr)
         }
     }
     .None
@@ -308,7 +293,7 @@ fn setup_buffers(mut host: Host, mf: u64) -> bool needs { ClapSys, std.Unsafe } 
     true
 }
 
-fn read_latency(host: Host, p: ClapPlugin) -> u64 needs { ClapCall, std.Unsafe } {
+fn read_latency(host: Host) -> u64 needs { ClapCall, std.Unsafe } {
     if host.latency == 0u64 { return 0u64 }
     let l: ClapPluginLatency = std.ffi.Ptr.from_raw<ClapPluginLatency>(host.latency).read()
     if l.get == 0u64 { return 0u64 }
@@ -325,7 +310,7 @@ pub fn host_activate(mut host: Host, req: std.json.Value) -> str needs { ClapCal
     if !(sr > 0.0f64) || sr > 768000.0f64 { return err_line("BAD_REQUEST", "invalid sample rate") }
     let mf_d: f64 = req_num(req, "maxFrames", 256.0f64)
     let mf: u64 = if mf_d < 1.0f64 { 1u64 } else if mf_d > MAX_FRAMES_CAP.to_f64() { MAX_FRAMES_CAP } else { mf_d.to_u64() }
-    let p: ClapPlugin = std.ffi.Ptr.from_raw<ClapPlugin>(host.plugin).read()
+    let p: ClapPlugin = read_plugin(host.plugin)
     if host.active {
         if host.processing && p.stop_processing != 0u64 { ClapCall.v_1(p.stop_processing, host.plugin) }
         if p.deactivate != 0u64 { ClapCall.v_1(p.deactivate, host.plugin) }
@@ -349,7 +334,7 @@ pub fn host_activate(mut host: Host, req: std.json.Value) -> str needs { ClapCal
         }
     }
     host.processing = true
-    host.latency_val = read_latency(host, p)
+    host.latency_val = read_latency(host)
     let o: std.json.ObjectBuilder = std.json.object()
     o.push("ok", nv_bool(true))
     o.push("latency", nv_u64(host.latency_val))
@@ -357,9 +342,9 @@ pub fn host_activate(mut host: Host, req: std.json.Value) -> str needs { ClapCal
     o.finish().encode()
 }
 
-pub fn host_deactivate(mut host: Host) -> str needs { ClapCall, std.Unsafe } {
+pub fn host_deactivate(mut host: Host) -> str needs { ClapCall, ClapSys } {
     if host.plugin != 0u64 && host.active {
-        let p: ClapPlugin = std.ffi.Ptr.from_raw<ClapPlugin>(host.plugin).read()
+        let p: ClapPlugin = read_plugin(host.plugin)
         if host.processing && p.stop_processing != 0u64 { ClapCall.v_1(p.stop_processing, host.plugin) }
         host.processing = false
         if p.deactivate != 0u64 { ClapCall.v_1(p.deactivate, host.plugin) }
@@ -368,9 +353,9 @@ pub fn host_deactivate(mut host: Host) -> str needs { ClapCall, std.Unsafe } {
     "{\"ok\":true}"
 }
 
-pub fn host_reset(mut host: Host) -> str needs { ClapCall, std.Unsafe } {
+pub fn host_reset(mut host: Host) -> str needs { ClapCall, ClapSys } {
     if host.plugin != 0u64 && host.active {
-        let p: ClapPlugin = std.ffi.Ptr.from_raw<ClapPlugin>(host.plugin).read()
+        let p: ClapPlugin = read_plugin(host.plugin)
         if p.reset != 0u64 { ClapCall.v_1(p.reset, host.plugin) }
     }
     host.offs.clear()
@@ -381,8 +366,7 @@ pub fn host_reset(mut host: Host) -> str needs { ClapCall, std.Unsafe } {
 pub fn host_params(host: Host) -> str needs { ClapCall, ClapSys, std.Unsafe } {
     if host.plugin == 0u64 { return err_line("NOT_LOADED", "no plugin loaded") }
     let lat: u64 = if host.latency != 0u64 && host.active {
-        let p: ClapPlugin = std.ffi.Ptr.from_raw<ClapPlugin>(host.plugin).read()
-        read_latency(host, p)
+        read_latency(host)
     } else {
         host.latency_val
     }
@@ -636,7 +620,7 @@ pub fn host_list_presets(host: Host, req: std.json.Value) -> str needs { ClapCal
         declare_soundpack: ClapSys.ix_declare_soundpack_fn().raw(),
         get_extension: ClapSys.ix_get_extension_fn().raw(),
     }
-    std.ffi.MutPtr.from_raw<ClapPresetDiscoveryIndexer>(ix).write(iface)
+    let _ = ClapSys.write_indexer(ix, iface, std.mem.size_of<ClapPresetDiscoveryIndexer>())
     let rec: ClapPresetDiscoveryMetadataReceiver = ClapPresetDiscoveryMetadataReceiver {
         receiver_data: state,
         on_error: ClapSys.rec_on_error_fn().raw(),
@@ -650,7 +634,7 @@ pub fn host_list_presets(host: Host, req: std.json.Value) -> str needs { ClapCal
         add_feature: ClapSys.rec_add_feature_fn().raw(),
         add_extra_info: ClapSys.rec_add_extra_info_fn().raw(),
     }
-    std.ffi.MutPtr.from_raw<ClapPresetDiscoveryMetadataReceiver>(rc).write(rec)
+    let _ = ClapSys.write_receiver(rc, rec, std.mem.size_of<ClapPresetDiscoveryMetadataReceiver>())
     for pi in 0..np {
         let get_desc: u64 = raw_ld_u64(f + 8u64)
         if get_desc == 0u64 { continue }
