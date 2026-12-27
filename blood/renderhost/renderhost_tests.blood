@@ -347,7 +347,7 @@ priv fn bounced(mut host: publication.Host, home: str, session: str, verify_cach
     }
 }
 
-priv fn warm_matches_fresh(home: str, edits: Vec<std.json.Value>, verify_at: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.test.Asserts, plugrun.Plugins, std.tasks.Tasks } {
+priv fn warm_matches_fresh(home: str, edits: Vec<std.json.Value>, verify_at: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts, plugrun.Plugins, std.tasks.Tasks } {
     if store.create(home, "warm", edits[0]) is .Err(why) { std.test.fail_msg(why) }
     let warm = publication.Host.new()
     let first = bounced(mut warm, home, "warm", false)
@@ -359,7 +359,8 @@ priv fn warm_matches_fresh(home: str, edits: Vec<std.json.Value>, verify_at: u64
             .Ok(v) => v,
             .Err(why) => { std.test.fail_msg(why); return },
         }
-        if store.commit(home, "warm", head, "edit$i", .Null, edits[i]) is .Err(why) { std.test.fail_msg(why) }
+        let request_id = "edit$i"
+        if store.commit(home, "warm", store.WriteRequest { base: head, request_id }, .Null, edits[i]) is .Err(why) { std.test.fail_msg(why) }
         let after = bounced(mut warm, home, "warm", i == verify_at)
         let fresh_host = publication.Host.new()
         assert after == bounced(mut fresh_host, home, "warm", false)

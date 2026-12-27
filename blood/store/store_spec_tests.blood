@@ -154,7 +154,7 @@ test "native-store-model-linearizable-create-commit-old-base-snapshot-restore-un
         calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, SsAct.Snapshot { slot: 0u8, ok: ok_s0 }))
         t += 2u64
         let p1: std.json.Value = ss_commit_payload(rev0, 1u8, 1u8)
-        let r1: Result<str, str> = store.commit(root, "s", rev0, "c1", p1, ss_score(1u8))
+        let r1: Result<str, str> = store.commit(root, "s", store.WriteRequest { base: rev0, request_id: "c1" }, p1, ss_score(1u8))
         let k1: u8 = match r1 {
             .Ok(v) => if v != rev0 { 1u8 } else { 2u8 },
             .Err(_) => 3u8,
@@ -163,25 +163,25 @@ test "native-store-model-linearizable-create-commit-old-base-snapshot-restore-un
         t += 2u64
         let rev1: str = ss_okstr(r1) ?? ""
         assert rev1.len == 64u64 && rev1 != rev0
-        let retry1: Result<str, str> = store.commit(root, "s", rev0, "c1", p1, ss_score(1u8))
+        let retry1: Result<str, str> = store.commit(root, "s", store.WriteRequest { base: rev0, request_id: "c1" }, p1, ss_score(1u8))
         let k_retry: u8 = match retry1 {
             .Ok(v) => if v == rev1 { 1u8 } else { 2u8 },
             .Err(_) => 3u8,
         }
         calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, SsAct.Retry { kind: k_retry }))
         t += 2u64
-        let conflict: Result<str, str> = store.commit(root, "s", rev1, "c1", ss_conflict_payload(rev1), ss_score(0u8))
+        let conflict: Result<str, str> = store.commit(root, "s", store.WriteRequest { base: rev1, request_id: "c1" }, ss_conflict_payload(rev1), ss_score(0u8))
         calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, SsAct.Conflict { kind: ss_kind_err(conflict, "CONFLICT:") }))
         t += 2u64
         let old_payload: std.json.Value = ss_commit_payload(rev0, 1u8, 0u8)
-        let old: Result<str, str> = store.commit(root, "s", rev0, "o1", old_payload, ss_score(0u8))
+        let old: Result<str, str> = store.commit(root, "s", store.WriteRequest { base: rev0, request_id: "o1" }, old_payload, ss_score(0u8))
         calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, SsAct.OldBase { kind: ss_kind_err(old, "STALE_REVISION:") }))
         t += 2u64
         let s1: Result<str, str> = store.snapshot(root, "s", "one")
         let ok_s1: bool = match s1 { .Ok(v) => v == rev1, .Err(_) => false }
         calls.push(verify.Call.completed(0u16, t, t + 1u64, 0u64, SsAct.Snapshot { slot: 1u8, ok: ok_s1 }))
         t += 2u64
-        let res1: Result<str, str> = store.restore(root, "s", rev1, "u1", "orig")
+        let res1: Result<str, str> = store.restore(root, "s", store.WriteRequest { base: rev1, request_id: "u1" }, "orig")
         let k_res1: u8 = match res1 {
             .Ok(v) => if v != rev1 { 1u8 } else { 2u8 },
             .Err(_) => 3u8,
@@ -190,7 +190,7 @@ test "native-store-model-linearizable-create-commit-old-base-snapshot-restore-un
         t += 2u64
         let rev_u1: str = ss_okstr(res1) ?? ""
         assert rev_u1.len == 64u64 && rev_u1 != rev1
-        let res2: Result<str, str> = store.restore(root, "s", rev_u1, "u2", "one")
+        let res2: Result<str, str> = store.restore(root, "s", store.WriteRequest { base: rev_u1, request_id: "u2" }, "one")
         let k_res2: u8 = match res2 {
             .Ok(v) => if v != rev_u1 { 1u8 } else { 2u8 },
             .Err(_) => 3u8,
@@ -199,7 +199,7 @@ test "native-store-model-linearizable-create-commit-old-base-snapshot-restore-un
         t += 2u64
         let rev_u2: str = ss_okstr(res2) ?? ""
         assert rev_u2.len == 64u64 && rev_u2 != rev_u1
-        let retry_u: Result<str, str> = store.restore(root, "s", rev_u1, "u2", "one")
+        let retry_u: Result<str, str> = store.restore(root, "s", store.WriteRequest { base: rev_u1, request_id: "u2" }, "one")
         let k_retry_u: u8 = match retry_u {
             .Ok(v) => if v == rev_u2 { 1u8 } else { 2u8 },
             .Err(_) => 3u8,
@@ -225,7 +225,7 @@ test "native-store-model-mutant-rejecting-commit-is-caught" {
         calls.push(verify.Call.completed(0u16, 0u64, 1u64, 0u64, SsAct.Create { v: 0u8, ok: r0.is_ok() }))
         let rev0: str = ss_okstr(r0) ?? ""
         let p1: std.json.Value = ss_commit_payload(rev0, 1u8, 1u8)
-        let r1: Result<str, str> = store.commit(root, "s", rev0, "c1", p1, ss_score(1u8))
+        let r1: Result<str, str> = store.commit(root, "s", store.WriteRequest { base: rev0, request_id: "c1" }, p1, ss_score(1u8))
         let k1: u8 = match r1 {
             .Ok(v) => if v != rev0 { 1u8 } else { 2u8 },
             .Err(_) => 3u8,
@@ -472,13 +472,13 @@ priv fn ct_run() -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     match store.head("/crash", "s") {
         .Ok(rev) => {
             let payload: std.json.Value = ss_commit_payload(rev, 1u8, 2u8)
-            store.commit("/crash", "s", rev, "crash-1", payload, ss_score(2u8)).is_ok()
+            store.commit("/crash", "s", store.WriteRequest { base: rev, request_id: "crash-1" }, payload, ss_score(2u8)).is_ok()
         },
         .Err(_) => false,
     }
 }
 
-priv fn ct_verify() -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn ct_verify() -> bool needs { std.sys.Fs } {
     let head: str = match store.head("/crash", "s") {
         .Ok(h) => h,
         .Err(_) => return false,
@@ -557,7 +557,7 @@ test "native-store-commit-under-verify-tape-fault-injection-always-reopens-consi
             std.sim.Disk.faults_from(mut t, 12u64, 20_000u64)
             let rev0: str = match store.head("/fault", "s") { .Ok(h) => h, .Err(_) => return false }
             let payload2: std.json.Value = ss_commit_payload(rev0, 1u8, 2u8)
-            let committed: bool = store.commit("/fault", "s", rev0, "fc", payload2, ss_score(2u8)).is_ok()
+            let committed: bool = store.commit("/fault", "s", store.WriteRequest { base: rev0, request_id: "fc" }, payload2, ss_score(2u8)).is_ok()
             std.sim.Disk.faults(clean)
             let head: str = match store.head("/fault", "s") { .Ok(h) => h, .Err(_) => return false }
             let v: Option<u8> = read_v("/fault", "s", head)

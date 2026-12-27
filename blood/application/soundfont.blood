@@ -15,7 +15,9 @@ priv const SF_MAX_DECODED_FRAMES: u64 = 8000000
 priv const SF_MAX_DECODED_BYTES: u64 = 268435456
 priv const SF_FFMPEG_MS: u64 = 10000
 
+@derive(Copy)
 priv struct Slice { off: u64, size: u64 }
+@derive(Copy)
 priv struct Bag { gen_ndx: u64, mod_ndx: u64 }
 @derive(Copy)
 priv struct GenRec { oper: u64, raw: u64, sval: i64 }
@@ -58,7 +60,6 @@ priv struct Hydra {
     sm24: Option<Slice>,
     has_mods: bool,
 }
-@derive(Copy)
 priv struct ZoneState {
     key_lo: i64,
     key_hi: i64,
@@ -143,7 +144,7 @@ priv fn check_adv(off: u64, size: u64, end: u64, what: str) -> Result<u64, str> 
     .Ok(next)
 }
 priv fn slice_found(found: bool, sl: Slice, name: str) -> Result<Slice, str> {
-    if found { .Ok(sl.clone()) } else { .Err(sf_fail("missing ${name} chunk")) }
+    if found { .Ok(sl) } else { .Err(sf_fail("missing ${name} chunk")) }
 }
 
 priv fn parse_riff(b: [u8]) -> Result<Chunks, str> {
@@ -547,11 +548,9 @@ priv fn gens_effective(global: Vec<GenRec>, local: Vec<GenRec>) -> Vec<GenRec> {
     let out: Vec<GenRec> = global.clone()
     for i in 0..local.len() {
         let g: GenRec = local[i]
-        let found: bool = false
         for j in 0..out.len() {
-            if out[j].oper == g.oper { out[j] = g; found = true; break }
-        }
-        if !found { out.push(g) }
+            if out[j].oper == g.oper { out[j] = g; break }
+        } else { out.push(g) }
     }
     out
 }
@@ -669,6 +668,7 @@ priv fn run_ffmpeg_ogg(ogg: [u8], timeout_ms: u64) -> Result<Vec<u8>, str> needs
 }
 priv struct FileRec { name: str, bytes: Vec<u8>, frames: u64, rate: u64, channels: u64 }
 priv struct SfInstrument { sfz: str, files: Vec<FileRec>, warnings: Vec<str> }
+@derive(Copy)
 priv struct SampleMeta { sample: u64, compressed: bool, pcm_frames: u64 }
 priv struct DecodedSample { sample: u64, sample_rate: u64, channels: u64, frames: u64, pcm: Vec<u8> }
 
@@ -1251,7 +1251,7 @@ pub fn soundfont_import(home: str, args: std.json.Value) -> Result<std.json.Valu
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    let revision: str = match store.commit_assets(home, session, head, request_id, payload_v, next, move contents) {
+    let revision: str = match store.commit_assets(home, session, store.WriteRequest { base: head, request_id }, payload_v, next, move contents) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }

@@ -334,25 +334,25 @@ priv fn req_set(
     mut keys: Vec<str>,
     mut hashes: Vec<str>,
     mut revs: Vec<str>,
-    key: str,
+    key: view str,
     hash: str,
-    rev: str,
+    rev: view str,
 ) {
     match record_index(keys, key) {
         .Some(i) => {
             let _ = try { hashes.set(i, hash.clone())?; true } catch { std.NotFound { .. } => false };
-            let _ = try { revs.set(i, rev.clone())?; true } catch { std.NotFound { .. } => false };
+            let _ = try { revs.set(i, rev.to_owned())?; true } catch { std.NotFound { .. } => false };
         },
         .None => {
             if is_array_index(key) {
                 let pos: u64 = record_insert_pos(keys, key)
-                let _ = try { keys.insert(pos, key.clone())?; true } catch { std.NotFound { .. } => false };
+                let _ = try { keys.insert(pos, key.to_owned())?; true } catch { std.NotFound { .. } => false };
                 let _ = try { hashes.insert(pos, hash.clone())?; true } catch { std.NotFound { .. } => false };
-                let _ = try { revs.insert(pos, rev.clone())?; true } catch { std.NotFound { .. } => false };
+                let _ = try { revs.insert(pos, rev.to_owned())?; true } catch { std.NotFound { .. } => false };
             } else {
-                keys.push(key.clone())
+                keys.push(key.to_owned())
                 hashes.push(hash.clone())
-                revs.push(rev.clone())
+                revs.push(rev.to_owned())
             }
         },
     }
@@ -671,8 +671,13 @@ priv fn publish_asset(dir: str, hash: str, data: [u8]) -> Result<bool, str> need
     };
     if sync_kind is .Some(kind) {
         remove_quiet(target)
-        let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(assets_dir));
-        return .Err(io_msg("IO_ERROR: could not sync asset directory", kind))
+        let reason = io_msg("IO_ERROR: could not sync asset directory", kind)
+        try {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(assets_dir))?
+        } catch {
+            std.sys.IoError { kind: retry, .. } => return .Err("${reason}; rollback sync failed: ${retry.message()}"),
+        }
+        return .Err(reason)
     }
     .Ok(true)
 }
@@ -1108,30 +1113,34 @@ priv enum Update {
     Restore { name: str }
 }
 
-pub fn restore(root: str, session: str, base: str, request_id: str, name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+@derive(Copy)
+pub struct WriteRequest {
+    pub base: view str,
+    pub request_id: view str,
+}
+
+pub fn restore(root: str, session: str, request: WriteRequest, name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if name.trim().is_empty() { return .Err("BAD_NAME: invalid snapshot name") }
     let payload = std.json.object()
-    payload.push("base", .Str { value: base.clone() })
+    payload.push("base", .Str { value: request.base.to_owned() })
     payload.push("snapshot", .Str { value: name.clone() })
-    commit_update(root, session, base, request_id, payload.finish(), .Restore { name: name.clone() }, [])
+    commit_update(root, session, request, payload.finish(), .Restore { name: name.clone() }, [])
 }
 
 pub fn commit(
     root: str,
     session: str,
-    base: str,
-    request_id: str,
+    request: WriteRequest,
     payload: std.json.Value,
     next: std.json.Value,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    commit_update(root, session, base, request_id, payload, .Edit { score: next.clone() }, [])
+    commit_update(root, session, request, payload, .Edit { score: next.clone() }, [])
 }
 
 pub fn commit_asset(
     root: str,
     session: str,
-    base: str,
-    request_id: str,
+    request: WriteRequest,
     payload: std.json.Value,
     next: std.json.Value,
     data: [u8],
@@ -1140,14 +1149,13 @@ pub fn commit_asset(
     owned.push_bytes(data)
     let files: Vec<Vec<u8>> = []
     files.push(owned)
-    commit_assets(root, session, base, request_id, payload, next, move files)
+    commit_assets(root, session, request, payload, next, move files)
 }
 
 pub fn commit_assets(
     root: str,
     session: str,
-    base: str,
-    request_id: str,
+    request: WriteRequest,
     payload: std.json.Value,
     next: std.json.Value,
     move files: Vec<Vec<u8>>,
@@ -1158,18 +1166,19 @@ pub fn commit_assets(
         let hash: str = identity.digest(data.view_of())
         assets.push(AssetPublish { hash, data })
     }
-    commit_update(root, session, base, request_id, payload, .Edit { score: next.clone() }, assets)
+    commit_update(root, session, request, payload, .Edit { score: next.clone() }, assets)
 }
 
 priv fn commit_update(
     root: str,
     session: str,
-    base: str,
-    request_id: str,
+    request: WriteRequest,
     payload: std.json.Value,
     move update: Update,
     assets: Vec<AssetPublish>,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let base = request.base
+    let request_id = request.request_id
     if request_id.trim().len == 0u64 { return .Err("BAD_REQUEST_ID: requestId must be non-empty") }
     let dir: str = existing_session_dir(root, session)?
     let fd: std.os.Fd = open_dir(dir)?
@@ -1222,7 +1231,7 @@ priv fn commit_update(
         req_set(mut m.req_keys, mut m.req_hashes, mut m.req_revs, request_id, hash, base)
         prune_requests(mut m)
         match save_manifest(dir, m) {
-            .Ok(()) => return .Ok(base.clone()),
+            .Ok(()) => return .Ok(base.to_owned()),
             .Err(e) => {
                 cleanup_new_assets(dir, created_assets)
                 return .Err(e)
@@ -1244,7 +1253,7 @@ priv fn commit_update(
         },
     }
     let object_hash: str = identity.digest(canonical_next)
-    let rev_text: str = revision_record(.Some(base.clone()), object_hash)
+    let rev_text: str = revision_record(.Some(base.to_owned()), object_hash)
     let revision: str = identity.digest(rev_text)
     let obj_path: str = std.path.join(objects_dir, object_hash)
     let rev_path: str = std.path.join(revisions_dir, "${revision}.json")
