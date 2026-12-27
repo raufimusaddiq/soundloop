@@ -333,6 +333,25 @@ test "native-dawproject-stem-names-replace-utf16-units" {
     assert entries[2].name == "audio/t_1_____.wav"
 }
 
+test "native-dawproject-sorted-stems-keep-their-payloads-after-name-collisions" {
+    let score = parse(r#"{"version":1,"bpm":120,"patterns":[],"tracks":[{"id":"z/1","name":"First","clips":[]},{"id":"z 1","name":"Second","clips":[]},{"id":"a","name":"Last","clips":[]}]}"#)
+    let stems: Vec<packaging.Stem> = []
+    for id in ["z/1", "z 1", "a"] {
+        let payload = tiny_wav()
+        payload.push_str(id)
+        stems.push(packaging.Stem { track_id: id.clone(), wav: payload, frames: 4800, sample_rate: 48000 })
+    }
+    let .Ok((archive, _)) = packaging.export_with_stems(score, parse("{}"), move stems) else { assert false; return }
+    let entries = entries_of(archive)
+    assert entries.len() == 5
+    assert entries[2].name == "audio/a.wav"
+    assert entries[3].name == "audio/z_1.wav"
+    assert entries[4].name == "audio/z_1_2.wav"
+    assert std.text.from_utf8_slice(entries[2].data.view_of()[44..])? == "a"
+    assert std.text.from_utf8_slice(entries[3].data.view_of()[44..])? == "z/1"
+    assert std.text.from_utf8_slice(entries[4].data.view_of()[44..])? == "z 1"
+}
+
 test "native-dawproject-stems-tracks-lanes-and-files" {
     let score = parse(r####"
 {"version":1,"bpm":120,

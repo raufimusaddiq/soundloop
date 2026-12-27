@@ -22,6 +22,7 @@ priv struct Meta {
 }
 
 priv const SIG_LOCAL: u32 = 0x0403_4b50u32
+priv const LOCAL_CRC_OFFSET: u64 = 14
 priv const SIG_CENTRAL: u32 = 0x0201_4b50u32
 priv const SIG_EOCD: u32 = 0x0605_4b50u32
 priv const FLAG_UTF8: u16 = 0x0800u16
@@ -87,7 +88,6 @@ pub fn encode(entries: Vec<Entry>) -> Result<Vec<u8>, str> {
     }
     let out: Vec<u8> = Vec.with_capacity<u8>(checked)
     let count: u64 = entries.len()
-    let local_offset: u64 = 0
     for i in 0..count {
         let name_len: u64 = entries[i].name.len()
         let data_len: u64 = entries[i].data.len()
@@ -105,14 +105,13 @@ pub fn encode(entries: Vec<Entry>) -> Result<Vec<u8>, str> {
         out.push_u16_le(0u16)
         out.push_str(entries[i].name)
         out.push_bytes(entries[i].data.view_of())
-        local_offset += 30u64 + name_len + data_len
     }
-    let cd_offset: u64 = local_offset
+    let cd_offset = out.len()
     let offset: u64 = 0
     for i in 0..count {
         let name_len: u64 = entries[i].name.len()
         let data_len: u64 = entries[i].data.len()
-        let crc: u32 = std.hash.crc32(entries[i].data.view_of())
+        let crc = std.bytes.load_u32_le(out.view_of(), offset + LOCAL_CRC_OFFSET)
         out.push_u32_le(SIG_CENTRAL)
         out.push_u16_le(VERSION)
         out.push_u16_le(VERSION)
@@ -250,7 +249,7 @@ pub fn decode(data: [u8]) -> Result<Vec<Entry>, str> {
         if lflags != flags { return .Err("ZIP_CORRUPT: local and central flags differ") }
         let lmethod: u16 = std.bytes.load_u16_le(data, local + 8u64)
         if lmethod != method { return .Err("ZIP_CORRUPT: local and central methods differ") }
-        let lcrc: u32 = std.bytes.load_u32_le(data, local + 14u64)
+        let lcrc = std.bytes.load_u32_le(data, local + LOCAL_CRC_OFFSET)
         if lcrc != crc { return .Err("ZIP_CORRUPT: local and central checksums differ") }
         let lcsize: u64 = std.bytes.load_u32_le(data, local + 18u64).to_u64()
         let lusize: u64 = std.bytes.load_u32_le(data, local + 22u64).to_u64()

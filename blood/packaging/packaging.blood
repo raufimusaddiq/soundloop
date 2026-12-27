@@ -1131,17 +1131,15 @@ priv fn dawproject_bytes(sc: std.json.Value, args: std.json.Value, move stems: V
             kept.push(s)
         }
     }
-    let stem_names: Vec<str> = Vec.new()
-    let used_stem_names: Vec<str> = Vec.new()
+    let stem_names: Vec<str> = Vec.with_capacity(kept.len())
     for i in 0..kept.len() {
         let base: str = "audio/${stem_file_id(kept[i].track_id)}"
         let name: str = "${base}.wav"
         let k: u64 = 2u64
-        while used_stem_names.contains(name.clone()) {
+        while stem_names.contains(name) {
             name = "${base}_${k}.wav"
             k += 1u64
         }
-        used_stem_names.push(name.clone())
         stem_names.push(name)
     }
     let mt = nid(mut c)
@@ -1416,19 +1414,16 @@ priv fn dawproject_bytes(sc: std.json.Value, args: std.json.Value, move stems: V
     meta_kids.push(text_el("Comment", attribution))
     let metadata = el("MetaData", "", meta_kids)
 
-    let entries: Vec<nativezip.Entry> = []
+    let entries: Vec<nativezip.Entry> = Vec.with_capacity(kept.len() + 2)
     entries.push(nativezip.Entry { name: "metadata.xml", data: std.text.into_bytes(xml_doc(metadata)).into_vec() })
     entries.push(nativezip.Entry { name: "project.xml", data: std.text.into_bytes(xml_doc(project)).into_vec() })
-    let stem_order: Vec<u64> = Vec.new()
-    for i in 0..kept.len() { stem_order.push(i) }
-    stem_order.sort_by(|a: u64, b: u64| -> std.Ordering {
-        let na: str = stem_names[a].clone()
-        let nb: str = stem_names[b].clone()
-        if na < nb { std.Ordering.Less } else if na > nb { std.Ordering.Greater } else { std.Ordering.Equal }
-    })
-    for k in 0..stem_order.len() {
-        let idx: u64 = stem_order[k]
-        entries.push(nativezip.Entry { name: stem_names[idx].clone(), data: kept[idx].wav.clone() })
+    let stem_order: Vec<u64> = [i for i in 0..kept.len()]
+    stem_order.sort_by { a, b => std.Ord.cmp(stem_names[a], stem_names[b]) }
+    for idx in stem_order {
+        entries.push(nativezip.Entry {
+            name: std.mem.take(mut stem_names[idx]),
+            data: std.mem.take(mut kept[idx].wav),
+        })
     }
     match nativezip.encode(entries) {
         .Ok(v) => v,

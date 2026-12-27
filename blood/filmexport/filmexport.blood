@@ -337,32 +337,23 @@ pub fn export_zip(
         .Err(e) => return .Err(e),
     }
 
-    let built_data: Vec<Vec<u8>> = Vec.new()
-    let built_names: Vec<str> = Vec.new()
-    let built_digests: Vec<str> = Vec.new()
+    let entries: Vec<nativezip.Entry> = Vec.with_capacity(ids.len() + 1)
     let used_stem_ids: Set<str> = Set.new()
     let manifest_stems: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let manifest_files: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for i in 0..ids.len() {
-        let tap: str = ids[i].clone()
-        let role: str = match role_map.lookup(tap.clone()) {
+        let tap = ids[i]
+        let role: str = match role_map.lookup(tap) {
             .Some(r) => r,
             .None => "music"
         }
         let stem_id: str = stem_id_for(tap, mut used_stem_ids)
-        let audio: wav.Audio = wav.Audio {
-            rate: SAMPLE_RATE,
-            channels: stems[i].channels.clone(),
-        }
-        let wav_bytes: Vec<u8> = match wav.encode(audio, "float32") {
+        let wav_bytes: Vec<u8> = match wav.encode(stems[i], "float32") {
             .Ok(v) => v,
             .Err(e) => return .Err(e),
         }
         let digest: str = identity.digest(wav_bytes.view_of())
         let name: str = "sl-${i}-${digest}.wav"
-        built_data.push(wav_bytes)
-        built_names.push(name.clone())
-        built_digests.push(digest.clone())
         let so: std.json.ObjectBuilder = std.json.object()
         so.push("id", str_val(stem_id))
         so.push("tap", str_val(tap))
@@ -377,6 +368,7 @@ pub fn export_zip(
         so.push("sha256", str_val(digest))
         manifest_stems.push(so.finish())
         manifest_files.push(str_val(name))
+        entries.push(nativezip.Entry { name, data: wav_bytes })
     }
 
     let timing_value: timing.Timing = match timing.parse(score) {
@@ -429,22 +421,13 @@ pub fn export_zip(
     ro.push("cues", .List { items: cues_json })
     ro.push("markers", .List { items: markers_json })
     ro.push("attributions", if credits.is_array() { credits.clone() } else { .List { items: std.buf.new<std.json.Value>() } })
-    let manifest: std.json.Value = ro.finish()
-
-    let compact: str = std.json.encode(manifest.clone())
+    let compact = ro.finish().encode()
     let pretty: str = try {
         std.json.format_pretty(compact)?
     } catch {
         std.json.Bad { .. } => return .Err("film: cues.json encoding failed")
     }
     pretty.push("\n")
-    let entries: Vec<nativezip.Entry> = Vec.new()
-    for i in 0..built_data.len() {
-        entries.push(nativezip.Entry {
-            name: built_names[i].clone(),
-            data: built_data[i].clone(),
-        })
-    }
     entries.push(nativezip.Entry {
         name: "cues.json",
         data: std.text.into_bytes(move pretty).into_vec(),
@@ -456,8 +439,8 @@ pub fn export_zip(
     let so2: std.json.ObjectBuilder = std.json.object()
     so2.push("revision", str_val(revision))
     so2.push("size", u_val(archive.len()))
-    so2.push("stems", .List { items: manifest_stems.clone() })
-    so2.push("files", .List { items: manifest_files.clone() })
+    so2.push("stems", .List { items: manifest_stems })
+    so2.push("files", .List { items: manifest_files })
     so2.push("frames", u_val(frames))
     so2.push("sampleRate", u_val(SAMPLE_RATE))
     so2.push("next", str_val("Extract the WAV stems and cues.json; place each stem and marker using the timeline metadata, filenames and sha256 digests."))
