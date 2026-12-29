@@ -303,7 +303,7 @@ priv fn collect_plugins(score_value: std.json.Value, home: str) -> Result<Vec<Pl
     .Ok(out)
 }
 
-priv fn dsl_instrument(d: std.json.Value, mut memo: dspcheck.Memo) -> bool {
+priv fn dsl_description(d: std.json.Value, mut memo: dspcheck.Memo) -> Option<std.json.Value> {
     let source = match str_field(d, "patch") {
         .Some(name) => catalog.patch_source(name) ?? "",
         .None => match dspcheck.resolve(str_field(d, "source") ?? "") {
@@ -311,10 +311,10 @@ priv fn dsl_instrument(d: std.json.Value, mut memo: dspcheck.Memo) -> bool {
             .Err(_) => "",
         },
     }
-    match dspcheck.describe_memo(mut memo, source) {
-        .Ok(description) => (str_field(description, "kind") ?? "") == "instrument",
-        .Err(_) => false,
-    }
+    if source.is_empty() { return .None }
+    let .Ok(desc) = dspcheck.describe_memo(mut memo, source) else { return .None }
+    if !bool_field(desc, "ok") { return .None }
+    .Some(desc)
 }
 
 priv struct DslWorkRow {
@@ -328,44 +328,35 @@ priv struct DslWorkRow {
 priv fn dsl_work_summary(score_value: std.json.Value, mut memo: dspcheck.Memo) -> Option<std.json.Value> {
     let chains = key(score_value, "chains", NIL)
     let devices = key(score_value, "devices", NIL)
-    let dev_map: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+    let dev_map: Map<str, u64> = Map.new()
     for di in 0..devices.len() {
         let dev = row(devices, di, NIL)
+        if str_field(dev, "type") != .Some("dsl") { continue }
         let id = str_field(dev, "id") ?? ""
-        if !id.is_empty() && !dev_map.contains(id) {
-            dev_map.insert(id, dev.to_owned())
-        }
+        if !id.is_empty() { dev_map.insert(id, di) }
     }
-    let seen: Set<str> = Set.new<str>()
+    if dev_map.is_empty() { return .None }
     let rows: Vec<DslWorkRow> = []
     let total: u64 = 0u64
+    let limit: Option<u64> = .None
     for ci in 0..chains.len() {
         let ch = row(chains, ci, NIL)
         let owner = str_field(ch, "owner") ?? ""
         let order = key(ch, "order", NIL)
         for oi in 0..order.len() {
             let did = row(order, oi, NIL).as_str() ?? ""
-            if did.is_empty() || !seen.insert(did.clone()) { continue }
-            let .Some(dev) = dev_map.get_view(did) else { continue }
-            if (str_field(dev, "type") ?? "") != "dsl" { continue }
-            let source = match str_field(dev, "patch") {
-                .Some(name) => catalog.patch_source(name) ?? "",
-                .None => match dspcheck.resolve(str_field(dev, "source") ?? "") {
-                    .Ok(text) => text,
-                    .Err(_) => "",
-                },
-            }
-            if source.is_empty() { continue }
-            let .Ok(desc) = dspcheck.describe_memo(mut memo, source) else { continue }
-            let work = desc.get("work") ?? .Null
-            let ops = (work.get("perFrameOps") ?? .Null).as_u64() ?? 0u64
-            let usage = (work.get("usage") ?? .Null).as_f64() ?? 0.0
-            let kind = str_field(desc, "kind") ?? ""
+            let .Some(di) = dev_map.remove(did) else { continue }
+            let .Some(desc) = dsl_description(row(devices, di, NIL), mut memo) else { return .None }
+            let work = key(desc, "work", NIL)
+            let .Some(ops) = key(work, "perFrameOps", NIL).as_u64() else { return .None }
+            let .Some(usage) = num_field(work, "usage") else { return .None }
+            let .Some(kind) = str_field(desc, "kind") else { return .None }
+            limit = key(work, "limit", NIL).as_u64()
             total += ops
             rows.push(DslWorkRow { id: did, owner: owner.clone(), kind, per_frame_ops: ops, usage })
         }
     }
-    if rows.is_empty() { return .None }
+    let .Some(budget) = limit else { return .None }
     rows.sort_by({ (a: DslWorkRow, b: DslWorkRow) -> std.Ordering =>
         if a.per_frame_ops > b.per_frame_ops { .Less }
         else if a.per_frame_ops < b.per_frame_ops { .Greater }
@@ -384,7 +375,7 @@ priv fn dsl_work_summary(score_value: std.json.Value, mut memo: dspcheck.Memo) -
     }
     let out = std.json.object()
     out.push("totalPerFrameOps", u_val(total))
-    out.push("budgetPerDevice", u_val(50000u64))
+    out.push("budgetPerDevice", u_val(budget))
     out.push("devices", .List { items: move items })
     .Some(out.finish())
 }
@@ -409,7 +400,10 @@ priv fn chain_instrument(score_value: std.json.Value, track_id: str, plugins: Ve
                 let d = row(devices, di, NIL)
                 if (str_field(d, "id") ?? "") == did {
                     let typ = str_field(d, "type") ?? ""
-                    if instrument_type(typ) || (typ == "dsl" && dsl_instrument(d, mut memo)) { return .Some(typ) }
+                    if instrument_type(typ) { return .Some(typ) }
+                    if typ == "dsl" && dsl_description(d, mut memo) is .Some(desc) {
+                        if str_field(desc, "kind") == .Some("instrument") { return .Some(typ) }
+                    }
                     if typ == "plugin" && plugin_kind_of(plugins, did) == "instrument" { return .Some("plugin") }
                 }
             }
