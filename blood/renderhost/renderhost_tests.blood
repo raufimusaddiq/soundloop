@@ -467,6 +467,11 @@ test "native-renderhost-phase-beat-measures-offbeat-cancellation" {
             .Err(e) => e,
         }
         assert high_err.starts_with("BAD_BEAT:")
+        let six_eight = std.json.Value.parse(score.encode().replace("\"version\":1", "\"version\":1,\"meterMap\":[{\"atTick\":0,\"numerator\":6,\"denominator\":8}]"))?
+        if store.create(home, "six", six_eight) is .Err(why) { std.test.fail_msg(why); return }
+        let args = std.json.Value.parse(r#"{"session":"six","a":"a","b":"b","bar":1,"beat":2}"#)?
+        let .Ok(second) = call(mut host, home, "phase", args, cache.BlockCache.default()) else { assert false; return }
+        assert second.get("onset")?.encode() == offbeat.get("onset")?.encode()
     }
     }
     }
