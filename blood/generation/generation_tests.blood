@@ -249,6 +249,10 @@ test "native-generation-float32-views-and-nonfinite-samples" {
         let (waited, _) = ok_gen("const n = await length(); return [n / 96000, await Promise.resolve(0.25)]", args)
         let (plain, _) = ok_gen("return [0.5, 0.25]", args)
         assert waited == plain
+        let (implicit, _) = ok_gen("const out = [0.5, 0.25]; out", args)
+        assert implicit == plain
+        let (table, _) = ok_gen("globalThis.Float32Array = Float64Array; return new Array(4096).fill(0)", r#"{"kind":"wavetable","frames":2}"#)
+        assert decode_ok(table).channels[0].len() == 4096
         let (bytes, _) = ok_gen("return new Float32Array([1, 0.125, -0.5, 1]).subarray(1, 3)", args)
         let audio = decode_ok(bytes)
         assert audio.channels.len() == 1 && audio.channels[0].len() == 2

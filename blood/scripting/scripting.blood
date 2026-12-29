@@ -678,7 +678,7 @@ priv layer ScriptHost(): ps.Host {
     fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
 }
 
-priv layer GenHost(length_value: u64, rate_value: u64): ps.Host {
+priv layer GenHost(length_value: u64, rate_value: u64, generator: str): ps.Host {
     fn call(name: str, _args: Vec<ps.Value>) -> ps.Return {
         if name == "length" {
             return ps.Return.Value { value: ps.Value.Number { value: length_value.to_f64() } }
@@ -693,7 +693,10 @@ priv layer GenHost(length_value: u64, rate_value: u64): ps.Host {
     fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
         ps.Resolved.Missing { failure: ps.failure("NotFound", "No host method registered.") }
     }
-    fn module(_name: str) -> ps.ModuleSource {
+    fn module(name: str) -> ps.ModuleSource {
+        if name == "generator" && !generator.is_empty() {
+            return ps.ModuleSource.Code { name: "<program>", code: generator.clone() }
+        }
         ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "Modules are not available.") }
     }
     fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
@@ -854,7 +857,7 @@ pub fn generate(source: str, length: u64, rate: u64) -> Result<std.json.Value, s
     spec.limits.max_source_bytes = .Some(MAX_SOURCE_BYTES)
     spec.limits.max_output_bytes = .Some(GEN_MAX_BYTES)
     spec.limits.max_result_bytes = .Some(GEN_MAX_BYTES)
-    let outcome: ps.Outcome = provide { GenHost(length, rate), ps.InternalSecrets } {
+    let outcome: ps.Outcome = provide { GenHost(length, rate, ""), ps.InternalSecrets } {
         ps.run_pure(spec, ps.Script { name: "", code: normalized })
     }
     match outcome.result {
@@ -906,18 +909,17 @@ priv fn generate_audio_suffix(kind: str, max_frames: u64, explicit_frames: Optio
         .Some(n) => n.to_i64(),
         .None => -1i64,
     }
-    let s: str = "})();\nreturn (function(__r, __kind, __maxF, __expF, __sr) {\n"
+    let s: str = "return (function(__r, __kind, __maxF, __expF, __sr) {\n"
     s.push("const __isArr = (v) => Array.isArray(v) || (ArrayBuffer.isView(v) && typeof v.length === \"number\");\n")
     s.push("const __pack = (arr, what) => {\n")
     s.push("  if (!__isArr(arr)) return { e: what + \" must be an array of numbers\" };\n")
     s.push("  const n = arr.length;\n")
-    s.push("  if (arr instanceof Float32Array) return { b: arr };\n")
-    s.push("  const out = new Float32Array(n);\n")
+    s.push("  if (arr instanceof __F32) return { b: arr };\n")
+    s.push("  const out = new __F32(n);\n")
     s.push("  for (let i = 0; i < n; i++) {\n")
     s.push("    const x = arr[i];\n")
     s.push("    if (typeof x !== \"number\" || !Number.isFinite(x)) return { e: what + \" element \" + i + \" is not a finite number\" };\n")
     s.push("    out[i] = x;\n")
-    s.push("    if (!Number.isFinite(out[i])) return { e: what + \" element \" + i + \" is not a finite number\" };\n")
     s.push("  }\n")
     s.push("  return { b: out };\n")
     s.push("};\n")
@@ -928,7 +930,7 @@ priv fn generate_audio_suffix(kind: str, max_frames: u64, explicit_frames: Optio
     s.push("    const nf = __r.length;\n")
     s.push("    if (__expF >= 0 && nf !== __expF) return \"generateAsset: script returned \" + nf + \" wavetable frames, expected \" + __expF;\n")
     s.push("    if (nf * 2048 > __maxF) return \"generateAsset: wavetable exceeds 10s at \" + __sr + \" Hz\";\n")
-    s.push("    const flat = new Float32Array(nf * 2048);\n")
+    s.push("    const flat = new __F32(nf * 2048);\n")
     s.push("    for (let f = 0; f < nf; f++) {\n")
     s.push("      const fv = __r[f];\n")
     s.push("      if (!__isArr(fv)) return \"wavetable frame \" + f + \" must be an array of numbers\";\n")
@@ -990,30 +992,36 @@ pub fn generate_audio(source: str, length: u64, rate: u64, kind: str, max_frames
         return .Err("VALIDATION:generateAsset: bad sampleRate ${rate}")
     }
     let normalized: str = normalize_newlines(source)
-    let original: ps.Script = ps.Script { name: "", code: normalized.clone() }
-    match ps.compile_script(original, false, .Some(MAX_SOURCE_BYTES)) {
-        .Err(error) => return .Err(error_json(error, 0)),
-        .Ok(_) => {}
+    let code = "const __F32 = Float32Array; "
+    let generator = ""
+    let shift: u64 = 0
+    if ps.compile_module("<program>", normalized, false, .Some(MAX_SOURCE_BYTES)) is .Ok(_) {
+        generator = normalized
+        code.push("const __res = await __ps_module(\"generator\");\n")
+    } else {
+        let original = ps.Script { name: "", code: normalized.clone() }
+        if ps.compile_script(original, false, .Some(MAX_SOURCE_BYTES)) is .Err(error) {
+            return .Err(error_json(error, 0))
+        }
+        shift = 1
+        code.push("const __res = await (async function() {\n")
+        code.push(normalized)
+        code.push("\n})();\n")
     }
-    let prefix: str = "const __res = await (async function() {\n"
-    let suffix: str = generate_audio_suffix(kind, max_frames, explicit_frames, rate)
-    let code: str = prefix.clone()
-    code.push(normalized)
-    code.push("\n")
-    code.push(suffix)
+    code.push(generate_audio_suffix(kind, max_frames, explicit_frames, rate))
     let spec: ps.RunSpec = ps.run_spec_default()
     spec.globals.push(ps.Global.HostFn { name: "length" })
     spec.globals.push(ps.Global.HostFn { name: "sampleRate" })
     spec.limits.timeout_ms = .Some(GEN_TIMEOUT_MS)
-    spec.limits.max_source_bytes = .Some(MAX_SOURCE_BYTES + prefix.len() + suffix.len() + 2u64)
+    spec.limits.max_source_bytes = .Some(std.num.max(MAX_SOURCE_BYTES, code.len()))
     spec.limits.max_output_bytes = .Some(GEN_MAX_BYTES)
     spec.limits.max_result_bytes = .None
-    let outcome: ps.Outcome = provide { GenHost(length, rate), ps.InternalSecrets } {
+    let outcome: ps.Outcome = provide { GenHost(length, rate, generator), ps.InternalSecrets } {
         ps.run_pure(spec, ps.Script { name: "", code: code })
     }
     let value: ps.Value = match move outcome.result {
         .Done { value } => value,
-        .Failed { error } => return .Err(error_json(error, 1)),
+        .Failed { error } => return .Err(error_json(error, shift)),
     }
     unpack_audio(move value, max_frames)
 }

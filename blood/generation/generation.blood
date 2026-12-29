@@ -226,6 +226,9 @@ pub fn generate(source: str, args: std.json.Value) -> Result<(Vec<u8>, std.json.
     if kind == "wavetable" && (channels.len() != 1 || frame_count % WAVETABLE_FRAME != 0) {
         return .Err("generateAsset: invalid wavetable buffer")
     }
+    if explicit_frames is .Some(want) && frame_count / WAVETABLE_FRAME != want {
+        return .Err("generateAsset: script returned ${frame_count / WAVETABLE_FRAME} wavetable frames, expected ${want}")
+    }
     let channel_count: u64 = channels.len()
     let audio: wav.Audio = wav.Audio { rate: sr, channels: channels }
     let wav_bytes: Vec<u8> = match wav.encode(audio, "float32") {
