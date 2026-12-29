@@ -392,3 +392,22 @@ test "native-verify-midi-tempo-and-meter-header-roundtrip" {
         }
     }
 }
+
+test "native-midi-strip-ramps-exports-notes-and-counts-ramps" {
+    let score = simple_score(120)
+    let both = one_track("T1", r#"[{"at":0,"duration":480,"pitch":60,"velocity":100,"bendCents":{"from":-100,"to":0,"ticks":120},"expression":{"from":1,"to":0.5,"ticks":120}}]"#, false)
+    let plain = one_track("T1", r#"[{"at":0,"duration":480,"pitch":60,"velocity":100}]"#, false)
+    let .Ok(stripped) = encode_with(score, both, true) else { assert false; return }
+    assert stripped.stripped_ramps == 2
+    assert stripped.bytes == must_encode(score, plain)
+    let ramped = one_track("T1", "[{\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100,\"bendCents\":{\"from\":-100,\"to\":0,\"ticks\":120}},{\"at\":480,\"duration\":480,\"pitch\":64,\"velocity\":90,\"expression\":{\"from\":1,\"to\":0.5,\"ticks\":120}}]", false)
+    assert err_text(score, ramped) == "MIDI 1 export cannot preserve independent note ramps; bounce WAV or export a score copy without bendCents/expression ramps"
+    match encode_with(score, ramped, true) {
+        .Ok(res) => {
+            assert res.stripped_ramps == 2u64
+            assert res.bytes.len() > 26u64
+            assert res.bytes[0] == 0x4du8 && res.bytes[1] == 0x54u8 && res.bytes[2] == 0x68u8 && res.bytes[3] == 0x64u8
+        },
+        .Err(e) => std.test.fail_msg(e),
+    }
+}

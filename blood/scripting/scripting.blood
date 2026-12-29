@@ -678,7 +678,7 @@ priv layer ScriptHost(): ps.Host {
     fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
 }
 
-priv layer GenHost(length_value: u64, rate_value: u64): ps.Host {
+priv layer GenHost(length_value: u64, rate_value: u64, generator: str): ps.Host {
     fn call(name: str, _args: Vec<ps.Value>) -> ps.Return {
         if name == "length" {
             return ps.Return.Value { value: ps.Value.Number { value: length_value.to_f64() } }
@@ -693,7 +693,10 @@ priv layer GenHost(length_value: u64, rate_value: u64): ps.Host {
     fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
         ps.Resolved.Missing { failure: ps.failure("NotFound", "No host method registered.") }
     }
-    fn module(_name: str) -> ps.ModuleSource {
+    fn module(name: str) -> ps.ModuleSource {
+        if name == "generator" && !generator.is_empty() {
+            return ps.ModuleSource.Code { name: "<program>", code: generator.clone() }
+        }
         ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "Modules are not available.") }
     }
     fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
@@ -854,11 +857,171 @@ pub fn generate(source: str, length: u64, rate: u64) -> Result<std.json.Value, s
     spec.limits.max_source_bytes = .Some(MAX_SOURCE_BYTES)
     spec.limits.max_output_bytes = .Some(GEN_MAX_BYTES)
     spec.limits.max_result_bytes = .Some(GEN_MAX_BYTES)
-    let outcome: ps.Outcome = provide { GenHost(length, rate), ps.InternalSecrets } {
+    let outcome: ps.Outcome = provide { GenHost(length, rate, ""), ps.InternalSecrets } {
         ps.run_pure(spec, ps.Script { name: "", code: normalized })
     }
     match outcome.result {
         .Done { value } => .Ok(result_value(value)),
         .Failed { error } => .Err(error_json(error, 0)),
     }
+}
+
+priv fn audio_value(move v: ps.Value) -> ps.Value {
+    match move v {
+        .Labeled { value, .. } => audio_value(move value),
+        other => other,
+    }
+}
+
+priv fn unpack_audio(move value: ps.Value, kind: str, max_frames: u64) -> Result<Vec<Vec<f32>>, str> {
+    let items = match move audio_value(move value) {
+        .Array { items } => items,
+        .Str { value: message, .. } => return .Err("VALIDATION:${message}"),
+        _ => return .Err("VALIDATION:generateAsset: invalid channel container"),
+    }
+    let count = items.len()
+    if count == 0 || count > 2 { return .Err("VALIDATION:generateAsset: invalid channel count") }
+    let channels: Vec<Vec<f32>> = Vec.with_capacity(count)
+    for item in move items {
+        let i = channels.len()
+        let .Bytes { data } = audio_value(move item) else { return .Err("VALIDATION:generateAsset: invalid channel buffer") }
+        if data.is_empty() || data.len() % 4 != 0 || data.len() / 4 > max_frames {
+            return .Err("VALIDATION:generateAsset: invalid channel length")
+        }
+        let n = data.len() / 4
+        if i > 0 && channels[0].len() != n { return .Err("VALIDATION:generateAsset: channel lengths differ") }
+        let channel: Vec<f32> = Vec.with_capacity(n)
+        for j in 0..n {
+            let sample = std.f32.from_bits(std.bytes.load_u32_le(data, j * 4))
+            if !std.f32.is_finite(sample) {
+                let what = if kind == "wavetable" { "wavetable samples" } else if count == 1 { "samples" } else { "channel ${i}" }
+                return .Err("VALIDATION:${what} element ${j} is not a finite number")
+            }
+            channel.push(sample)
+        }
+        channels.push(channel)
+    }
+    .Ok(channels)
+}
+
+priv fn generate_audio_suffix(kind: str, max_frames: u64, explicit_frames: Option<u64>, rate: u64) -> str {
+    let exp_val: i64 = match explicit_frames {
+        .Some(n) => n.to_i64(),
+        .None => -1i64,
+    }
+    let s: str = "return (function(__r, __kind, __maxF, __expF, __sr) {\n"
+    s.push("const __isArr = (v) => __isA(v) || (__isV(v) && typeof v.length === \"number\");\n")
+    s.push("const __pack = (arr, what) => {\n")
+    s.push("  if (!__isArr(arr)) return { e: what + \" must be an array of numbers\" };\n")
+    s.push("  const n = arr.length;\n")
+    s.push("  if (arr instanceof __F32) return { b: arr };\n")
+    s.push("  const out = new __F32(n);\n")
+    s.push("  for (let i = 0; i < n; i++) {\n")
+    s.push("    const x = arr[i];\n")
+    s.push("    if (typeof x !== \"number\" || !__fin(x)) return { e: what + \" element \" + i + \" is not a finite number\" };\n")
+    s.push("    out[i] = x;\n")
+    s.push("  }\n")
+    s.push("  return { b: out };\n")
+    s.push("};\n")
+    s.push("if (__kind === \"wavetable\") {\n")
+    s.push("  if (!__isArr(__r)) return \"wavetable samples must be an array of numbers\";\n")
+    s.push("  const first = __r.length > 0 ? __r[0] : null;\n")
+    s.push("  if (__isArr(first)) {\n")
+    s.push("    const nf = __r.length;\n")
+    s.push("    if (__expF >= 0 && nf !== __expF) return \"generateAsset: script returned \" + nf + \" wavetable frames, expected \" + __expF;\n")
+    s.push("    if (nf * 2048 > __maxF) return \"generateAsset: wavetable exceeds 10s at \" + __sr + \" Hz\";\n")
+    s.push("    const flat = new __F32(nf * 2048);\n")
+    s.push("    for (let f = 0; f < nf; f++) {\n")
+    s.push("      const fv = __r[f];\n")
+    s.push("      if (!__isArr(fv)) return \"wavetable frame \" + f + \" must be an array of numbers\";\n")
+    s.push("      if (fv.length !== 2048) return \"generateAsset: wavetable frame \" + f + \" has \" + fv.length + \" samples, expected 2048\";\n")
+    s.push("      const off = f * 2048;\n")
+    s.push("      for (let i = 0; i < 2048; i++) {\n")
+    s.push("        const x = fv[i];\n")
+    s.push("        if (typeof x !== \"number\" || !__fin(x)) return \"wavetable frame \" + f + \" element \" + i + \" is not a finite number\";\n")
+    s.push("        flat[off + i] = x;\n")
+    s.push("        if (!__fin(flat[off + i])) return \"wavetable frame \" + f + \" element \" + i + \" is not a finite number\";\n")
+    s.push("      }\n")
+    s.push("    }\n")
+    s.push("    return [flat];\n")
+    s.push("  }\n")
+    s.push("  if (__r.length === 0 || __r.length % 2048 !== 0) return \"generateAsset: wavetable length \" + __r.length + \" is not a multiple of 2048\";\n")
+    s.push("  const nf = __r.length / 2048;\n")
+    s.push("  if (__expF >= 0 && nf !== __expF) return \"generateAsset: script returned \" + nf + \" wavetable frames, expected \" + __expF;\n")
+    s.push("  if (__r.length > __maxF) return \"generateAsset: wavetable exceeds 10s at \" + __sr + \" Hz\";\n")
+    s.push("  const p = __pack(__r, \"wavetable samples\");\n")
+    s.push("  if (p.e) return p.e;\n")
+    s.push("  return [p.b];\n")
+    s.push("}\n")
+    s.push("if (!__isArr(__r) || __r.length === 0) return \"generateAsset: script must return an array of numbers or [left, right]\";\n")
+    s.push("const first = __r[0];\n")
+    s.push("if (__isArr(first)) {\n")
+    s.push("  const count = __r.length;\n")
+    s.push("  if (count > 2) return \"generateAsset: expected mono or stereo arrays, got \" + count + \" channels\";\n")
+    s.push("  const ch = [];\n")
+    s.push("  for (let i = 0; i < count; i++) {\n")
+    s.push("    const c = __r[i];\n")
+    s.push("    if (!__isArr(c)) return \"channel \" + i + \" must be an array of numbers\";\n")
+    s.push("    if (c.length > __maxF) return \"generateAsset: output \" + c.length + \" frames exceeds 10s at \" + __sr + \" Hz\";\n")
+    s.push("    const p = __pack(c, \"channel \" + i);\n")
+    s.push("    if (p.e) return p.e;\n")
+    s.push("    ch.push(p.b);\n")
+    s.push("  }\n")
+    s.push("  const frames = ch[0].length;\n")
+    s.push("  for (let i = 1; i < ch.length; i++) if (ch[i].length !== frames) return \"generateAsset: channel lengths differ\";\n")
+    s.push("  if (frames < 1) return \"generateAsset: script returned an empty buffer\";\n")
+    s.push("  return ch;\n")
+    s.push("}\n")
+    s.push("if (__r.length > __maxF) return \"generateAsset: output \" + __r.length + \" frames exceeds 10s at \" + __sr + \" Hz\";\n")
+    s.push("const p = __pack(__r, \"samples\");\n")
+    s.push("if (p.e) return p.e;\n")
+    s.push("if (p.b.length < 1) return \"generateAsset: script returned an empty buffer\";\n")
+    s.push("return [p.b];\n")
+    s.push("})(__res, \"${kind}\", ${max_frames}, ${exp_val}, ${rate});\n")
+    s
+}
+
+pub fn generate_audio(source: str, length: u64, rate: u64, kind: str, max_frames: u64, explicit_frames: Option<u64>) -> Result<Vec<Vec<f32>>, str> needs { std.sys.Clock } {
+    if source.len() == 0u64 {
+        return .Err("VALIDATION:generateAsset: source must be a non-empty string")
+    }
+    if source.len() > MAX_SOURCE_BYTES {
+        return .Err("VALIDATION:Expected up to 2 MiB of PsychoScript")
+    }
+    if rate < 1u64 || rate > 384000u64 {
+        return .Err("VALIDATION:generateAsset: bad sampleRate ${rate}")
+    }
+    let normalized: str = normalize_newlines(source)
+    let code = "const __F32 = Float32Array, __isA = Array.isArray, __isV = ArrayBuffer.isView, __fin = Number.isFinite; "
+    let generator = ""
+    let shift: u64 = 0
+    if ps.compile_module("<program>", normalized, false, .Some(MAX_SOURCE_BYTES)) is .Ok(_) {
+        generator = normalized
+        code.push("const __res = await __ps_module(\"generator\");\n")
+    } else {
+        let original = ps.Script { name: "", code: normalized.clone() }
+        if ps.compile_script(original, false, .Some(MAX_SOURCE_BYTES)) is .Err(error) {
+            return .Err(error_json(error, 0))
+        }
+        shift = 1
+        code.push("const __res = await (async function() {\n")
+        code.push(normalized)
+        code.push("\n})();\n")
+    }
+    code.push(generate_audio_suffix(kind, max_frames, explicit_frames, rate))
+    let spec: ps.RunSpec = ps.run_spec_default()
+    spec.globals.push(ps.Global.HostFn { name: "length" })
+    spec.globals.push(ps.Global.HostFn { name: "sampleRate" })
+    spec.limits.timeout_ms = .Some(GEN_TIMEOUT_MS)
+    spec.limits.max_source_bytes = .Some(std.num.max(MAX_SOURCE_BYTES, code.len()))
+    spec.limits.max_output_bytes = .Some(GEN_MAX_BYTES)
+    spec.limits.max_result_bytes = .None
+    let outcome: ps.Outcome = provide { GenHost(length, rate, generator), ps.InternalSecrets } {
+        ps.run_pure(spec, ps.Script { name: "", code: code })
+    }
+    let value: ps.Value = match move outcome.result {
+        .Done { value } => value,
+        .Failed { error } => return .Err(error_json(error, shift)),
+    }
+    unpack_audio(move value, kind, max_frames)
 }

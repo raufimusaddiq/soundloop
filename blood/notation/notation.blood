@@ -251,18 +251,25 @@ priv fn tool_graph(home: str, args: std.json.Value) -> Result<std.json.Value, st
 }
 
 priv fn tool_midi(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
-    let allowed: [str] = ["session", "revision"]
+    let allowed: [str] = ["session", "revision", "stripRamps"]
     check_keys(home, args, allowed)?
+    let strip_ramps: bool = match args.get_view("stripRamps") {
+        .None => false,
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => return .Err(err_code(home, "INVALID_ARGUMENT", "stripRamps must be a boolean")),
+        },
+    }
     let selected: Selected = select(home, args)?
     let expanded: std.json.Value = match score.expand(selected.score) {
         .Ok(v) => v,
         .Err(e) => return .Err(err_value(home, e)),
     }
-    let bytes: Vec<u8> = match midi.encode(selected.score, expanded) {
+    let encoded: midi.EncodeResult = match midi.encode_with(selected.score, expanded, strip_ramps) {
         .Ok(v) => v,
         .Err(e) => return .Err(err_value(home, e)),
     }
-    let published: std.json.Value = match libraries.publish(selected.dir, bytes.view_of(), "mid") {
+    let published: std.json.Value = match libraries.publish(selected.dir, encoded.bytes.view_of(), "mid") {
         .Ok(v) => v,
         .Err(e) => return .Err(err_value(home, e)),
     }
@@ -270,6 +277,14 @@ priv fn tool_midi(home: str, args: std.json.Value) -> Result<std.json.Value, std
     out.push("revision", sval(selected.revision))
     out.push("id", published.get("id") ?? .Null)
     out.push("name", published.get("name") ?? .Null)
+    if strip_ramps {
+        out.push("strippedRamps", std.json.Value.from_u64(encoded.stripped_ramps))
+        if encoded.stripped_ramps > 0u64 {
+            let ws: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            ws.push(sval("Stripped ${encoded.stripped_ramps} note ramp(s) (bendCents/expression) that MIDI 1 cannot preserve per note"))
+            out.push("warnings", .List { items: ws })
+        }
+    }
     .Ok(out.finish())
 }
 

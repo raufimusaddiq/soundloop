@@ -38,9 +38,8 @@ priv struct MagBiq {
     squared: bool
 }
 
+@derive(Copy)
 priv struct DynBand {
-    bi: u64
-    typ: u64
     hz: f64
     q: f64
     gain: f64
@@ -48,6 +47,8 @@ priv struct DynBand {
     range: f64
     atk: f64
     rel: f64
+    bi: u8
+    typ: u8
     use_sc: bool
 }
 
@@ -711,7 +712,7 @@ pub fn reset(mut d: Device) {
             d.st[o + 3] = 0.0
         }
         for i in 16..23u64 { d.st[i] = 0.0 }
-        for i in 23..1571u64 { d.st[i] = 0.0 }
+        for i in 23..3107u64 { d.st[i] = 0.0 }
         for i in 0..256u64 { d.fir[i] = 0.0 }
     } else if d.kind == 4 {
         for i in 0..d.dl.len() { d.dl[i] = 0.0; d.dr[i] = 0.0 }
@@ -763,6 +764,7 @@ priv fn i0_series(v: f64) -> f64 {
     mut_s
 }
 
+@inline(always)
 priv fn sat_curve(code: u64, x: f64) -> f64 {
     if code == 1u64 || code == 5u64 { clampf(x, -1.0, 1.0) }
     else if code == 2u64 { (2.0 / std.f64.PI) * std.f64.atan((std.f64.PI / 2.0) * x) }
@@ -773,70 +775,59 @@ priv fn sat_curve(code: u64, x: f64) -> f64 {
     } else { std.f64.tanh(x) }
 }
 
-const SAT_FILTER_STRIDE: u64 = 129
+const SAT_FILTER_STRIDE: u64 = 257
 const SAT_FILTER_BASE: u64 = 23
-const SAT_COEF_BASE: u64 = 1571
+const SAT_COEF_BASE: u64 = 3107
 
-priv fn hb_up(mut st: Vec<f64>, base: u64, x: f64) -> (f64, f64) {
+@inline(always)
+priv fn hb_up(mut st: Vec<f64>, base: u64, coef: [f64; 12], x: f64) -> (f64, f64) {
     let w = (st[base].to_u64() + 1) & 63
     st[base] = w.to_f64()
     let hb = base + 1
     st[hb + w] = x
-    let wm = w + 52u64
-    let mut_acc = 0.0
-    if w >= 23u64 && w <= 51u64 {
-        let p = hb + (w - 12u64)
-        let c0 = st[SAT_COEF_BASE] * (st[p] + st[p + 1u64])
-        let c1 = st[SAT_COEF_BASE + 1] * (st[p - 1u64] + st[p + 2u64])
-        let c2 = st[SAT_COEF_BASE + 2] * (st[p - 2u64] + st[p + 3u64])
-        let c3 = st[SAT_COEF_BASE + 3] * (st[p - 3u64] + st[p + 4u64])
-        let c4 = st[SAT_COEF_BASE + 4] * (st[p - 4u64] + st[p + 5u64])
-        let c5 = st[SAT_COEF_BASE + 5] * (st[p - 5u64] + st[p + 6u64])
-        let c6 = st[SAT_COEF_BASE + 6] * (st[p - 6u64] + st[p + 7u64])
-        let c7 = st[SAT_COEF_BASE + 7] * (st[p - 7u64] + st[p + 8u64])
-        let c8 = st[SAT_COEF_BASE + 8] * (st[p - 8u64] + st[p + 9u64])
-        let c9 = st[SAT_COEF_BASE + 9] * (st[p - 9u64] + st[p + 10u64])
-        let c10 = st[SAT_COEF_BASE + 10] * (st[p - 10u64] + st[p + 11u64])
-        let c11 = st[SAT_COEF_BASE + 11] * (st[p - 11u64] + st[p + 12u64])
-        mut_acc = c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11
-        return (st[p], 2.0 * mut_acc)
-    }
-    for j in 0..12u64 {
-        mut_acc += st[SAT_COEF_BASE + j] * (st[hb + ((wm - j) & 63)] + st[hb + ((wm + j + 1) & 63)])
-    }
-    (st[hb + (wm & 63)], 2.0 * mut_acc)
+    st[hb + w + 64u64] = x
+    let p = hb + w + 52u64
+    let c0 = coef[0] * (st[p] + st[p + 1u64])
+    let c1 = coef[1] * (st[p - 1u64] + st[p + 2u64])
+    let c2 = coef[2] * (st[p - 2u64] + st[p + 3u64])
+    let c3 = coef[3] * (st[p - 3u64] + st[p + 4u64])
+    let c4 = coef[4] * (st[p - 4u64] + st[p + 5u64])
+    let c5 = coef[5] * (st[p - 5u64] + st[p + 6u64])
+    let c6 = coef[6] * (st[p - 6u64] + st[p + 7u64])
+    let c7 = coef[7] * (st[p - 7u64] + st[p + 8u64])
+    let c8 = coef[8] * (st[p - 8u64] + st[p + 9u64])
+    let c9 = coef[9] * (st[p - 9u64] + st[p + 10u64])
+    let c10 = coef[10] * (st[p - 10u64] + st[p + 11u64])
+    let c11 = coef[11] * (st[p - 11u64] + st[p + 12u64])
+    let acc = c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11
+    (st[p], 2.0 * acc)
 }
 
-priv fn hb_down(mut st: Vec<f64>, base: u64, a: f64, b: f64) -> f64 {
+@inline(always)
+priv fn hb_down(mut st: Vec<f64>, base: u64, coef: [f64; 12], a: f64, b: f64) -> f64 {
     let hb = base + 1
     let w1 = (st[base].to_u64() + 1) & 127
     st[hb + w1] = a
+    st[hb + w1 + 128u64] = a
     let w = (w1 + 1) & 127
     st[base] = w.to_f64()
     st[hb + w] = b
-    let mut_acc = 0.0
-    if w >= 48u64 && w <= 105u64 {
-        let p = hb + w - 24u64
-        let c0 = st[SAT_COEF_BASE] * (st[p - 2u64] + st[p])
-        let c1 = st[SAT_COEF_BASE + 1] * (st[p - 4u64] + st[p + 2u64])
-        let c2 = st[SAT_COEF_BASE + 2] * (st[p - 6u64] + st[p + 4u64])
-        let c3 = st[SAT_COEF_BASE + 3] * (st[p - 8u64] + st[p + 6u64])
-        let c4 = st[SAT_COEF_BASE + 4] * (st[p - 10u64] + st[p + 8u64])
-        let c5 = st[SAT_COEF_BASE + 5] * (st[p - 12u64] + st[p + 10u64])
-        let c6 = st[SAT_COEF_BASE + 6] * (st[p - 14u64] + st[p + 12u64])
-        let c7 = st[SAT_COEF_BASE + 7] * (st[p - 16u64] + st[p + 14u64])
-        let c8 = st[SAT_COEF_BASE + 8] * (st[p - 18u64] + st[p + 16u64])
-        let c9 = st[SAT_COEF_BASE + 9] * (st[p - 20u64] + st[p + 18u64])
-        let c10 = st[SAT_COEF_BASE + 10] * (st[p - 22u64] + st[p + 20u64])
-        let c11 = st[SAT_COEF_BASE + 11] * (st[p - 24u64] + st[p + 22u64])
-        mut_acc = c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11
-        return 0.5 * st[p - 1u64] + mut_acc
-    }
-    let wm = w + 104u64
-    for j in 0..12u64 {
-        mut_acc += st[SAT_COEF_BASE + j] * (st[hb + ((wm - 2u64 - 2u64 * j) & 127)] + st[hb + ((wm + 2u64 * j) & 127)])
-    }
-    0.5 * st[hb + ((w + 103u64) & 127)] + mut_acc
+    st[hb + w + 128u64] = b
+    let p = hb + w + 104u64
+    let c0 = coef[0] * (st[p - 2u64] + st[p])
+    let c1 = coef[1] * (st[p - 4u64] + st[p + 2u64])
+    let c2 = coef[2] * (st[p - 6u64] + st[p + 4u64])
+    let c3 = coef[3] * (st[p - 8u64] + st[p + 6u64])
+    let c4 = coef[4] * (st[p - 10u64] + st[p + 8u64])
+    let c5 = coef[5] * (st[p - 12u64] + st[p + 10u64])
+    let c6 = coef[6] * (st[p - 14u64] + st[p + 12u64])
+    let c7 = coef[7] * (st[p - 16u64] + st[p + 14u64])
+    let c8 = coef[8] * (st[p - 18u64] + st[p + 16u64])
+    let c9 = coef[9] * (st[p - 20u64] + st[p + 18u64])
+    let c10 = coef[10] * (st[p - 22u64] + st[p + 20u64])
+    let c11 = coef[11] * (st[p - 24u64] + st[p + 22u64])
+    let acc = c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11
+    0.5 * st[p - 1u64] + acc
 }
 
 priv fn sat_open(params: std.json.Value, rate: u64) -> Device {
@@ -855,7 +846,7 @@ priv fn sat_open(params: std.json.Value, rate: u64) -> Device {
     p.push(output_db)
     p.push(mix)
     p.push(os)
-    let st = zeros(1603)
+    let st = zeros(3139)
     sm_snap(mut st, 0, drive_db)
     sm_snap(mut st, 4, output_db)
     sm_snap(mut st, 8, mix)
@@ -911,6 +902,135 @@ priv fn sat_process_range(mut d: Device, mut block: signal.Block, from: u64, to:
     let mode = d.p[0].to_u64()
     let dc_r = 1.0 - (2.0 * std.f64.PI * 20.0) / sr
     let mut_w = d.st[22].to_u64()
+    let coef: [f64; 12] = [0.0; 12]
+    for j in 0..12u64 { coef[j] = d.st[SAT_COEF_BASE + j] }
+    let dc_xl = d.st[16]
+    let dc_xr = d.st[17]
+    let dc_yl = d.st[18]
+    let dc_yr = d.st[19]
+    let tone_l = d.st[20]
+    let tone_r = d.st[21]
+    let no_smooth = d.st[3] <= 0.0 && d.st[7] <= 0.0 && d.st[11] <= 0.0 && d.st[15] <= 0.0
+    if no_smooth {
+        let drive = dbv(d.st[0])
+        let dl = std.f64.min(drive, 4.0)
+        let norm = std.f64.max(std.f64.abs(sat_curve(mode, dl)), std.f64.abs(sat_curve(mode, -dl)))
+        if norm == 0.0 || std.f64.is_nan(norm) { norm = 1.0 }
+        let out_g = dbv(d.st[4])
+        let mix = d.st[8]
+        let tk = 1.0 - std.f64.exp((-2.0 * std.f64.PI * std.f64.pow(2.0, d.st[12])) / sr)
+        if os == 1u64 {
+            for i in from..to {
+                mut_w = (mut_w + 1) & 63
+                let xl = block.left[i].to_f64()
+                d.fir[mut_w] = xl
+                let sl = sat_curve(mode, xl * drive) / norm
+                let yl = sl - dc_xl + dc_r * dc_yl
+                dc_xl = sl
+                dc_yl = yl
+                tone_l = tone_l + tk * (yl - tone_l)
+                d.fir[64u64 + mut_w] = yl + 0.4 * (yl - tone_l)
+                let wvl = d.fir[64u64 + ((mut_w + 64u64 - extra) & 63u64)]
+                let dvl = d.fir[(mut_w + 64u64 - build_lat) & 63u64]
+                block.left[i] = ((dvl + (wvl - dvl) * mix) * out_g).to_f32()
+                let xr = block.right[i].to_f64()
+                d.fir[128u64 + mut_w] = xr
+                let sr_v = sat_curve(mode, xr * drive) / norm
+                let yr = sr_v - dc_xr + dc_r * dc_yr
+                dc_xr = sr_v
+                dc_yr = yr
+                tone_r = tone_r + tk * (yr - tone_r)
+                d.fir[192u64 + mut_w] = yr + 0.4 * (yr - tone_r)
+                let wvr = d.fir[192u64 + ((mut_w + 64u64 - extra) & 63u64)]
+                let dvr = d.fir[128u64 + ((mut_w + 64u64 - build_lat) & 63u64)]
+                block.right[i] = ((dvr + (wvr - dvr) * mix) * out_g).to_f32()
+            }
+        } else if os == 2u64 {
+            let up0 = SAT_FILTER_BASE
+            let up1 = SAT_FILTER_BASE + SAT_FILTER_STRIDE
+            let dn0 = SAT_FILTER_BASE + 2u64 * SAT_FILTER_STRIDE
+            let dn1 = SAT_FILTER_BASE + 3u64 * SAT_FILTER_STRIDE
+            for i in from..to {
+                mut_w = (mut_w + 1) & 63
+                let xl = block.left[i].to_f64()
+                d.fir[mut_w] = xl
+                let (a0, a1) = hb_up(mut d.st, up0, coef, xl)
+                let sl = hb_down(mut d.st, dn0, coef, sat_curve(mode, a0 * drive) / norm, sat_curve(mode, a1 * drive) / norm)
+                let yl = sl - dc_xl + dc_r * dc_yl
+                dc_xl = sl
+                dc_yl = yl
+                tone_l = tone_l + tk * (yl - tone_l)
+                d.fir[64u64 + mut_w] = yl + 0.4 * (yl - tone_l)
+                let wvl = d.fir[64u64 + ((mut_w + 64u64 - extra) & 63u64)]
+                let dvl = d.fir[(mut_w + 64u64 - build_lat) & 63u64]
+                block.left[i] = ((dvl + (wvl - dvl) * mix) * out_g).to_f32()
+                let xr = block.right[i].to_f64()
+                d.fir[128u64 + mut_w] = xr
+                let (r0, r1) = hb_up(mut d.st, up1, coef, xr)
+                let sr_v = hb_down(mut d.st, dn1, coef, sat_curve(mode, r0 * drive) / norm, sat_curve(mode, r1 * drive) / norm)
+                let yr = sr_v - dc_xr + dc_r * dc_yr
+                dc_xr = sr_v
+                dc_yr = yr
+                tone_r = tone_r + tk * (yr - tone_r)
+                d.fir[192u64 + mut_w] = yr + 0.4 * (yr - tone_r)
+                let wvr = d.fir[192u64 + ((mut_w + 64u64 - extra) & 63u64)]
+                let dvr = d.fir[128u64 + ((mut_w + 64u64 - build_lat) & 63u64)]
+                block.right[i] = ((dvr + (wvr - dvr) * mix) * out_g).to_f32()
+            }
+        } else {
+            let upa0 = SAT_FILTER_BASE + 4u64 * SAT_FILTER_STRIDE
+            let upa1 = SAT_FILTER_BASE + 5u64 * SAT_FILTER_STRIDE
+            let upb0 = SAT_FILTER_BASE + 6u64 * SAT_FILTER_STRIDE
+            let upb1 = SAT_FILTER_BASE + 7u64 * SAT_FILTER_STRIDE
+            let dna0 = SAT_FILTER_BASE + 8u64 * SAT_FILTER_STRIDE
+            let dna1 = SAT_FILTER_BASE + 9u64 * SAT_FILTER_STRIDE
+            let dnb0 = SAT_FILTER_BASE + 10u64 * SAT_FILTER_STRIDE
+            let dnb1 = SAT_FILTER_BASE + 11u64 * SAT_FILTER_STRIDE
+            for i in from..to {
+                mut_w = (mut_w + 1) & 63
+                let xl = block.left[i].to_f64()
+                d.fir[mut_w] = xl
+                let (a0, a1) = hb_up(mut d.st, upa0, coef, xl)
+                let (b0, b1) = hb_up(mut d.st, upb0, coef, a0)
+                let z0 = hb_down(mut d.st, dnb0, coef, sat_curve(mode, b0 * drive) / norm, sat_curve(mode, b1 * drive) / norm)
+                let (c0, c1) = hb_up(mut d.st, upb0, coef, a1)
+                let z1 = hb_down(mut d.st, dnb0, coef, sat_curve(mode, c0 * drive) / norm, sat_curve(mode, c1 * drive) / norm)
+                let sl = hb_down(mut d.st, dna0, coef, z0, z1)
+                let yl = sl - dc_xl + dc_r * dc_yl
+                dc_xl = sl
+                dc_yl = yl
+                tone_l = tone_l + tk * (yl - tone_l)
+                d.fir[64u64 + mut_w] = yl + 0.4 * (yl - tone_l)
+                let wvl = d.fir[64u64 + ((mut_w + 64u64 - extra) & 63u64)]
+                let dvl = d.fir[(mut_w + 64u64 - build_lat) & 63u64]
+                block.left[i] = ((dvl + (wvl - dvl) * mix) * out_g).to_f32()
+                let xr = block.right[i].to_f64()
+                d.fir[128u64 + mut_w] = xr
+                let (ra0, ra1) = hb_up(mut d.st, upa1, coef, xr)
+                let (rb0, rb1) = hb_up(mut d.st, upb1, coef, ra0)
+                let rz0 = hb_down(mut d.st, dnb1, coef, sat_curve(mode, rb0 * drive) / norm, sat_curve(mode, rb1 * drive) / norm)
+                let (rc0, rc1) = hb_up(mut d.st, upb1, coef, ra1)
+                let rz1 = hb_down(mut d.st, dnb1, coef, sat_curve(mode, rc0 * drive) / norm, sat_curve(mode, rc1 * drive) / norm)
+                let sr_v = hb_down(mut d.st, dna1, coef, rz0, rz1)
+                let yr = sr_v - dc_xr + dc_r * dc_yr
+                dc_xr = sr_v
+                dc_yr = yr
+                tone_r = tone_r + tk * (yr - tone_r)
+                d.fir[192u64 + mut_w] = yr + 0.4 * (yr - tone_r)
+                let wvr = d.fir[192u64 + ((mut_w + 64u64 - extra) & 63u64)]
+                let dvr = d.fir[128u64 + ((mut_w + 64u64 - build_lat) & 63u64)]
+                block.right[i] = ((dvr + (wvr - dvr) * mix) * out_g).to_f32()
+            }
+        }
+        d.st[16] = dc_xl
+        d.st[17] = dc_xr
+        d.st[18] = dc_yl
+        d.st[19] = dc_yr
+        d.st[20] = tone_l
+        d.st[21] = tone_r
+        d.st[22] = mut_w.to_f64()
+        return
+    }
     let drive_in = std.f64.NAN
     let out_in = std.f64.NAN
     let tone_in = std.f64.NAN
@@ -951,19 +1071,19 @@ priv fn sat_process_range(mut d: Device, mut block: signal.Block, from: u64, to:
             } else if os == 2 {
                 let upb = fbase + c * SAT_FILTER_STRIDE
                 let dnb = fbase + (2 + c) * SAT_FILTER_STRIDE
-                let (a0, a1) = hb_up(mut d.st, upb, x)
-                mut_s = hb_down(mut d.st, dnb, sat_curve(mode, a0 * drive) / mut_norm, sat_curve(mode, a1 * drive) / mut_norm)
+                let (a0, a1) = hb_up(mut d.st, upb, coef, x)
+                mut_s = hb_down(mut d.st, dnb, coef, sat_curve(mode, a0 * drive) / mut_norm, sat_curve(mode, a1 * drive) / mut_norm)
             } else {
                 let upab = fbase + (4 + c) * SAT_FILTER_STRIDE
                 let upbb = fbase + (6 + c) * SAT_FILTER_STRIDE
                 let dnab = fbase + (8 + c) * SAT_FILTER_STRIDE
                 let dnbb = fbase + (10 + c) * SAT_FILTER_STRIDE
-                let (a0, a1) = hb_up(mut d.st, upab, x)
-                let (b0, b1) = hb_up(mut d.st, upbb, a0)
-                let z0 = hb_down(mut d.st, dnbb, sat_curve(mode, b0 * drive) / mut_norm, sat_curve(mode, b1 * drive) / mut_norm)
-                let (c0, c1) = hb_up(mut d.st, upbb, a1)
-                let z1 = hb_down(mut d.st, dnbb, sat_curve(mode, c0 * drive) / mut_norm, sat_curve(mode, c1 * drive) / mut_norm)
-                mut_s = hb_down(mut d.st, dnab, z0, z1)
+                let (a0, a1) = hb_up(mut d.st, upab, coef, x)
+                let (b0, b1) = hb_up(mut d.st, upbb, coef, a0)
+                let z0 = hb_down(mut d.st, dnbb, coef, sat_curve(mode, b0 * drive) / mut_norm, sat_curve(mode, b1 * drive) / mut_norm)
+                let (c0, c1) = hb_up(mut d.st, upbb, coef, a1)
+                let z1 = hb_down(mut d.st, dnbb, coef, sat_curve(mode, c0 * drive) / mut_norm, sat_curve(mode, c1 * drive) / mut_norm)
+                mut_s = hb_down(mut d.st, dnab, coef, z0, z1)
             }
             let s = mut_s
             let y = s - d.st[16 + c] + dc_r * d.st[18 + c]
@@ -1726,14 +1846,47 @@ priv fn eq_linear_process(mut d: Device, mut block: signal.Block, from: u64, to:
     d.st[1320] = mut_fill.to_f64()
 }
 
+priv fn eq_biq_smoothing(st: Vec<f64>, idx: u64) -> bool {
+    let b = eq_biq_base(idx)
+    st[b + 13] > 0.0 || st[b + 17] > 0.0 || st[b + 21] > 0.0
+}
+
+priv fn eq_biq_run_chunk(mut st: Vec<f64>, idx: u64, mut buf: [f64], len: u64) {
+    let b = eq_biq_base(idx)
+    let b0 = st[b]
+    let b1 = st[b + 1]
+    let b2 = st[b + 2]
+    let a1 = st[b + 3]
+    let a2 = st[b + 4]
+    let x1 = st[b + 5]
+    let x2 = st[b + 6]
+    let y1 = st[b + 7]
+    let y2 = st[b + 8]
+    for k in 0..len {
+        let x = buf[k]
+        let y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        x2 = x1
+        x1 = x
+        y2 = y1
+        y1 = y
+        buf[k] = y
+    }
+    st[b + 5] = x1
+    st[b + 6] = x2
+    st[b + 7] = y1
+    st[b + 8] = y2
+}
+
 priv fn eq_min_process(mut d: Device, mut block: signal.Block, ctx: signal.Context, from: u64, to: u64) {
     let sr = d.rate.to_f64()
     let hp24 = d.p[2] != 0.0
     let lp24 = d.p[4] != 0.0
     let mut_tick = d.st[1300].to_u64()
     let has_sc = ctx.sidechain is .Some(_)
-    let dyn_bands = Vec.with_capacity<DynBand>(8u64)
-    let filt_bands = Vec.with_capacity<FiltBand>(8u64)
+    let dyn_bands: [DynBand; 8] = [DynBand { hz: 0.0, q: 0.0, gain: 0.0, thresh: 0.0, range: 0.0, atk: 0.0, rel: 0.0, bi: 0u8, typ: 0u8, use_sc: false }; 8]
+    let filt_bands: [FiltBand; 8] = [FiltBand { bi: 0u64, ch: 0u64, cascade: false }; 8]
+    let ndyn = 0u64
+    let nfilt = 0u64
     for bi in 0..8u64 {
         let base = eq_band_p(bi)
         let typ = d.p[base].to_u64()
@@ -1741,7 +1894,8 @@ priv fn eq_min_process(mut d: Device, mut block: signal.Block, ctx: signal.Conte
         let ch = d.p[base + 5].to_u64()
         let s24 = d.p[base + 4] != 0.0
         let cascade = typ == 7u64 || ((typ == 1u64 || typ == 2u64) && s24)
-        filt_bands.push(FiltBand { bi, ch, cascade })
+        filt_bands[nfilt] = FiltBand { bi, ch, cascade }
+        nfilt += 1u64
         if typ == 1u64 || typ == 2u64 || typ == 6u64 { continue }
         let range = d.p[base + 7]
         if range <= 0.0 { continue }
@@ -1759,109 +1913,255 @@ priv fn eq_min_process(mut d: Device, mut block: signal.Block, ctx: signal.Conte
         let atk = if atk_ms <= 0.0 { 1.0 } else { 1.0 - std.f64.exp(-1000.0 / (atk_ms * sr)) }
         let rel = if rel_ms <= 0.0 { 1.0 } else { 1.0 - std.f64.exp(-1000.0 / (rel_ms * sr)) }
         let use_sc = d.p[base + 10] != 0.0 && has_sc
-        dyn_bands.push(DynBand { bi, typ, hz, q, gain: d.p[base + 2], thresh: d.p[base + 6], range, atk, rel, use_sc })
+        dyn_bands[ndyn] = DynBand { hz, q, gain: d.p[base + 2], thresh: d.p[base + 6], range, atk, rel, bi: bi.to_u8(), typ: typ.to_u8(), use_sc }
+        ndyn += 1u64
     }
-    let ndyn = dyn_bands.len()
-    let nfilt = filt_bands.len()
-    for i in from..to {
-        if ndyn > 0u64 {
-            let bl = block.left[i].to_f64()
-            let br = block.right[i].to_f64()
-            for di in 0..ndyn {
-                let db = dyn_bands[di]
-                let mut_kl = bl
-                let mut_kr = br
-                if db.use_sc {
-                    let .Some(sc) = ctx.sidechain else { assert false }
-                    mut_kl = sc.left[i].to_f64()
-                    mut_kr = sc.right[i].to_f64()
+    let smoothing = ndyn > 0u64
+        || eq_biq_smoothing(d.st, 32) || eq_biq_smoothing(d.st, 33)
+        || (hp24 && (eq_biq_smoothing(d.st, 34) || eq_biq_smoothing(d.st, 35)))
+        || eq_biq_smoothing(d.st, 40) || eq_biq_smoothing(d.st, 41)
+        || eq_biq_smoothing(d.st, 36) || eq_biq_smoothing(d.st, 37)
+        || (lp24 && (eq_biq_smoothing(d.st, 38) || eq_biq_smoothing(d.st, 39)))
+    if !smoothing {
+        for fi in 0..nfilt {
+            let fb = filt_bands[fi]
+            if fb.ch == 1u64 {
+                let idx0 = fb.bi * 4
+                if eq_biq_smoothing(d.st, idx0) || (fb.cascade && eq_biq_smoothing(d.st, idx0 + 2)) {
+                    smoothing = true
+                    break
                 }
-                let a = std.f64.max(
-                    std.f64.abs(eq_biq_run(mut d.st, 42 + db.bi * 2, mut_kl, sr)),
-                    std.f64.abs(eq_biq_run(mut d.st, 43 + db.bi * 2, mut_kr, sr)),
-                )
-                let env = d.st[1276 + db.bi]
-                let next_env = env + (a - env) * (if a > env { db.atk } else { db.rel })
-                d.st[1276 + db.bi] = next_env
-                let lvl = 20.0 * std.f64.log10(std.f64.max(next_env, 1e-6)) - db.thresh
-                d.st[1284 + db.bi] = clampf(lvl, 0.0, db.range)
+            } else if fb.ch == 2u64 {
+                let idx0 = fb.bi * 4 + 1
+                if eq_biq_smoothing(d.st, idx0) || (fb.cascade && eq_biq_smoothing(d.st, idx0 + 2)) {
+                    smoothing = true
+                    break
+                }
+            } else {
+                let idx0 = fb.bi * 4
+                let idx1 = idx0 + 1
+                if eq_biq_smoothing(d.st, idx0) || eq_biq_smoothing(d.st, idx1)
+                    || (fb.cascade && (eq_biq_smoothing(d.st, idx0 + 2) || eq_biq_smoothing(d.st, idx1 + 2))) {
+                    smoothing = true
+                    break
+                }
             }
-            if (mut_tick & 7u64) == 0u64 {
+        }
+    }
+    if !smoothing {
+        let buf_l: [f64; 256] = [0.0; 256]
+        let buf_r: [f64; 256] = [0.0; 256]
+        let buf_m: [f64; 256] = [0.0; 256]
+        let buf_s: [f64; 256] = [0.0; 256]
+        let pos = from
+        while pos < to {
+            let rem = to - pos
+            let chunk = if rem > 256u64 { 256u64 } else { rem }
+            for k in 0..chunk {
+                buf_l[k] = block.left[pos + k].to_f64()
+                buf_r[k] = block.right[pos + k].to_f64()
+            }
+            eq_biq_run_chunk(mut d.st, 32, mut buf_l[0..chunk], chunk)
+            eq_biq_run_chunk(mut d.st, 33, mut buf_r[0..chunk], chunk)
+            if hp24 {
+                eq_biq_run_chunk(mut d.st, 34, mut buf_l[0..chunk], chunk)
+                eq_biq_run_chunk(mut d.st, 35, mut buf_r[0..chunk], chunk)
+            }
+            eq_biq_run_chunk(mut d.st, 40, mut buf_l[0..chunk], chunk)
+            eq_biq_run_chunk(mut d.st, 41, mut buf_r[0..chunk], chunk)
+            eq_biq_run_chunk(mut d.st, 36, mut buf_l[0..chunk], chunk)
+            eq_biq_run_chunk(mut d.st, 37, mut buf_r[0..chunk], chunk)
+            if lp24 {
+                eq_biq_run_chunk(mut d.st, 38, mut buf_l[0..chunk], chunk)
+                eq_biq_run_chunk(mut d.st, 39, mut buf_r[0..chunk], chunk)
+            }
+            for fi in 0..nfilt {
+                let fb = filt_bands[fi]
+                if fb.ch == 1u64 {
+                    for k in 0..chunk {
+                        buf_m[k] = (buf_l[k] + buf_r[k]) / 2.0
+                        buf_s[k] = (buf_l[k] - buf_r[k]) / 2.0
+                    }
+                    let idx0 = fb.bi * 4
+                    eq_biq_run_chunk(mut d.st, idx0, mut buf_m[0..chunk], chunk)
+                    if fb.cascade { eq_biq_run_chunk(mut d.st, idx0 + 2, mut buf_m[0..chunk], chunk) }
+                    for k in 0..chunk {
+                        buf_l[k] = buf_m[k] + buf_s[k]
+                        buf_r[k] = buf_m[k] - buf_s[k]
+                    }
+                } else if fb.ch == 2u64 {
+                    for k in 0..chunk {
+                        buf_m[k] = (buf_l[k] + buf_r[k]) / 2.0
+                        buf_s[k] = (buf_l[k] - buf_r[k]) / 2.0
+                    }
+                    let idx0 = fb.bi * 4 + 1
+                    eq_biq_run_chunk(mut d.st, idx0, mut buf_s[0..chunk], chunk)
+                    if fb.cascade { eq_biq_run_chunk(mut d.st, idx0 + 2, mut buf_s[0..chunk], chunk) }
+                    for k in 0..chunk {
+                        buf_l[k] = buf_m[k] + buf_s[k]
+                        buf_r[k] = buf_m[k] - buf_s[k]
+                    }
+                } else {
+                    let idx0 = fb.bi * 4
+                    let idx1 = idx0 + 1
+                    eq_biq_run_chunk(mut d.st, idx0, mut buf_l[0..chunk], chunk)
+                    eq_biq_run_chunk(mut d.st, idx1, mut buf_r[0..chunk], chunk)
+                    if fb.cascade {
+                        eq_biq_run_chunk(mut d.st, idx0 + 2, mut buf_l[0..chunk], chunk)
+                        eq_biq_run_chunk(mut d.st, idx1 + 2, mut buf_r[0..chunk], chunk)
+                    }
+                }
+            }
+            for k in 0..chunk {
+                block.left[pos + k] = buf_l[k].to_f32()
+                block.right[pos + k] = buf_r[k].to_f32()
+            }
+            pos += chunk
+        }
+        mut_tick += to - from
+    } else {
+        for i in from..to {
+            if ndyn > 0u64 {
+                let bl = block.left[i].to_f64()
+                let br = block.right[i].to_f64()
                 for di in 0..ndyn {
                     let db = dyn_bands[di]
-                    let red = d.st[1284 + db.bi]
-                    if std.f64.abs(red - d.st[1292 + db.bi]) < 0.02 { continue }
-                    d.st[1292 + db.bi] = red
-                    let gain = db.gain - red
-                    for slot in 0..2u64 {
-                        let idx0 = db.bi * 4 + slot
-                        let idx1 = db.bi * 4 + 2 + slot
-                        if db.typ == 7u64 {
-                            eq_biq_set_smoothed(mut d.st, idx0, BIQ_LOWSHELF, db.hz, db.q, -gain / 2.0, sr, 16)
-                            eq_biq_set_smoothed(mut d.st, idx1, BIQ_HIGHSHELF, db.hz, db.q, gain / 2.0, sr, 16)
-                        } else {
-                            let bt: u8 = if db.typ == 3u64 { BIQ_LOWSHELF }
-                                else if db.typ == 4u64 { BIQ_HIGHSHELF }
-                                else if db.typ == 5u64 { BIQ_BELL }
-                                else { BIQ_NOTCH }
-                            eq_biq_set_smoothed(mut d.st, idx0, bt, db.hz, db.q, gain, sr, 16)
+                    let bi = db.bi.to_u64()
+                    let mut_kl = bl
+                    let mut_kr = br
+                    if db.use_sc {
+                        let .Some(sc) = ctx.sidechain else { assert false }
+                        mut_kl = sc.left[i].to_f64()
+                        mut_kr = sc.right[i].to_f64()
+                    }
+                    let a = std.f64.max(
+                        std.f64.abs(eq_biq_run(mut d.st, 42 + bi * 2, mut_kl, sr)),
+                        std.f64.abs(eq_biq_run(mut d.st, 43 + bi * 2, mut_kr, sr)),
+                    )
+                    let env = d.st[1276 + bi]
+                    let next_env = env + (a - env) * (if a > env { db.atk } else { db.rel })
+                    d.st[1276 + bi] = next_env
+                    let lvl = 20.0 * std.f64.log10(std.f64.max(next_env, 1e-6)) - db.thresh
+                    d.st[1284 + bi] = clampf(lvl, 0.0, db.range)
+                }
+                if (mut_tick & 7u64) == 0u64 {
+                    for di in 0..ndyn {
+                        let db = dyn_bands[di]
+                        let bi = db.bi.to_u64()
+                        let typ = db.typ.to_u64()
+                        let red = d.st[1284 + bi]
+                        if std.f64.abs(red - d.st[1292 + bi]) < 0.02 { continue }
+                        d.st[1292 + bi] = red
+                        let gain = db.gain - red
+                        for slot in 0..2u64 {
+                            let idx0 = bi * 4 + slot
+                            let idx1 = bi * 4 + 2 + slot
+                            if typ == 7u64 {
+                                eq_biq_set_smoothed(mut d.st, idx0, BIQ_LOWSHELF, db.hz, db.q, -gain / 2.0, sr, 16)
+                                eq_biq_set_smoothed(mut d.st, idx1, BIQ_HIGHSHELF, db.hz, db.q, gain / 2.0, sr, 16)
+                            } else {
+                                let bt: u8 = if typ == 3u64 { BIQ_LOWSHELF }
+                                    else if typ == 4u64 { BIQ_HIGHSHELF }
+                                    else if typ == 5u64 { BIQ_BELL }
+                                    else { BIQ_NOTCH }
+                                eq_biq_set_smoothed(mut d.st, idx0, bt, db.hz, db.q, gain, sr, 16)
+                            }
                         }
                     }
                 }
             }
-        }
-        mut_tick += 1u64
-        let dli = block.left[i].to_f64()
-        let dri = block.right[i].to_f64()
-        let mut_x = eq_biq_run(mut d.st, 32, dli, sr)
-        let mut_y = eq_biq_run(mut d.st, 33, dri, sr)
-        if hp24 {
-            mut_x = eq_biq_run(mut d.st, 34, mut_x, sr)
-            mut_y = eq_biq_run(mut d.st, 35, mut_y, sr)
-        }
-        mut_x = eq_biq_run(mut d.st, 40, mut_x, sr)
-        mut_y = eq_biq_run(mut d.st, 41, mut_y, sr)
-        mut_x = eq_biq_run(mut d.st, 36, mut_x, sr)
-        mut_y = eq_biq_run(mut d.st, 37, mut_y, sr)
-        if lp24 {
-            mut_x = eq_biq_run(mut d.st, 38, mut_x, sr)
-            mut_y = eq_biq_run(mut d.st, 39, mut_y, sr)
-        }
-        for fi in 0..nfilt {
-            let fb = filt_bands[fi]
-            if fb.ch == 1u64 {
-                let m = (mut_x + mut_y) / 2.0
-                let s = (mut_x - mut_y) / 2.0
-                let idx0 = fb.bi * 4
-                let mut_mo = eq_biq_run(mut d.st, idx0, m, sr)
-                if fb.cascade { mut_mo = eq_biq_run(mut d.st, idx0 + 2, mut_mo, sr) }
-                mut_x = mut_mo + s
-                mut_y = mut_mo - s
-            } else if fb.ch == 2u64 {
-                let m = (mut_x + mut_y) / 2.0
-                let s = (mut_x - mut_y) / 2.0
-                let idx0 = fb.bi * 4 + 1
-                let mut_so = eq_biq_run(mut d.st, idx0, s, sr)
-                if fb.cascade { mut_so = eq_biq_run(mut d.st, idx0 + 2, mut_so, sr) }
-                mut_x = m + mut_so
-                mut_y = m - mut_so
-            } else {
-                let idx0 = fb.bi * 4
-                let idx1 = fb.bi * 4 + 1
-                mut_x = eq_biq_run(mut d.st, idx0, mut_x, sr)
-                mut_y = eq_biq_run(mut d.st, idx1, mut_y, sr)
-                if fb.cascade {
-                    mut_x = eq_biq_run(mut d.st, idx0 + 2, mut_x, sr)
-                    mut_y = eq_biq_run(mut d.st, idx1 + 2, mut_y, sr)
+            mut_tick += 1u64
+            let dli = block.left[i].to_f64()
+            let dri = block.right[i].to_f64()
+            let mut_x = eq_biq_run(mut d.st, 32, dli, sr)
+            let mut_y = eq_biq_run(mut d.st, 33, dri, sr)
+            if hp24 {
+                mut_x = eq_biq_run(mut d.st, 34, mut_x, sr)
+                mut_y = eq_biq_run(mut d.st, 35, mut_y, sr)
+            }
+            mut_x = eq_biq_run(mut d.st, 40, mut_x, sr)
+            mut_y = eq_biq_run(mut d.st, 41, mut_y, sr)
+            mut_x = eq_biq_run(mut d.st, 36, mut_x, sr)
+            mut_y = eq_biq_run(mut d.st, 37, mut_y, sr)
+            if lp24 {
+                mut_x = eq_biq_run(mut d.st, 38, mut_x, sr)
+                mut_y = eq_biq_run(mut d.st, 39, mut_y, sr)
+            }
+            for fi in 0..nfilt {
+                let fb = filt_bands[fi]
+                if fb.ch == 1u64 {
+                    let m = (mut_x + mut_y) / 2.0
+                    let s = (mut_x - mut_y) / 2.0
+                    let idx0 = fb.bi * 4
+                    let mut_mo = eq_biq_run(mut d.st, idx0, m, sr)
+                    if fb.cascade { mut_mo = eq_biq_run(mut d.st, idx0 + 2, mut_mo, sr) }
+                    mut_x = mut_mo + s
+                    mut_y = mut_mo - s
+                } else if fb.ch == 2u64 {
+                    let m = (mut_x + mut_y) / 2.0
+                    let s = (mut_x - mut_y) / 2.0
+                    let idx0 = fb.bi * 4 + 1
+                    let mut_so = eq_biq_run(mut d.st, idx0, s, sr)
+                    if fb.cascade { mut_so = eq_biq_run(mut d.st, idx0 + 2, mut_so, sr) }
+                    mut_x = m + mut_so
+                    mut_y = m - mut_so
+                } else {
+                    let idx0 = fb.bi * 4
+                    let idx1 = fb.bi * 4 + 1
+                    mut_x = eq_biq_run(mut d.st, idx0, mut_x, sr)
+                    mut_y = eq_biq_run(mut d.st, idx1, mut_y, sr)
+                    if fb.cascade {
+                        mut_x = eq_biq_run(mut d.st, idx0 + 2, mut_x, sr)
+                        mut_y = eq_biq_run(mut d.st, idx1 + 2, mut_y, sr)
+                    }
                 }
             }
+            block.left[i] = mut_x.to_f32()
+            block.right[i] = mut_y.to_f32()
         }
-        block.left[i] = mut_x.to_f32()
-        block.right[i] = mut_y.to_f32()
     }
     d.st[1300] = mut_tick.to_f64()
-    for idx in 0..58u64 { eq_biq_flush(mut d.st, idx) }
-    for bi in 0..8u64 { d.st[1276 + bi] = flushv(d.st[1276 + bi]) }
+    eq_biq_flush(mut d.st, 32)
+    eq_biq_flush(mut d.st, 33)
+    if hp24 {
+        eq_biq_flush(mut d.st, 34)
+        eq_biq_flush(mut d.st, 35)
+    }
+    eq_biq_flush(mut d.st, 40)
+    eq_biq_flush(mut d.st, 41)
+    eq_biq_flush(mut d.st, 36)
+    eq_biq_flush(mut d.st, 37)
+    if lp24 {
+        eq_biq_flush(mut d.st, 38)
+        eq_biq_flush(mut d.st, 39)
+    }
+    for fi in 0..nfilt {
+        let fb = filt_bands[fi]
+        if fb.ch == 1u64 {
+            let idx0 = fb.bi * 4
+            eq_biq_flush(mut d.st, idx0)
+            if fb.cascade { eq_biq_flush(mut d.st, idx0 + 2) }
+        } else if fb.ch == 2u64 {
+            let idx0 = fb.bi * 4 + 1
+            eq_biq_flush(mut d.st, idx0)
+            if fb.cascade { eq_biq_flush(mut d.st, idx0 + 2) }
+        } else {
+            let idx0 = fb.bi * 4
+            let idx1 = idx0 + 1
+            eq_biq_flush(mut d.st, idx0)
+            eq_biq_flush(mut d.st, idx1)
+            if fb.cascade {
+                eq_biq_flush(mut d.st, idx0 + 2)
+                eq_biq_flush(mut d.st, idx1 + 2)
+            }
+        }
+    }
+    for di in 0..ndyn {
+        let bi = dyn_bands[di].bi.to_u64()
+        eq_biq_flush(mut d.st, 42 + bi * 2)
+        eq_biq_flush(mut d.st, 43 + bi * 2)
+        d.st[1276 + bi] = flushv(d.st[1276 + bi])
+    }
 }
 
 priv fn eq_process_range(mut d: Device, mut block: signal.Block, ctx: signal.Context, from: u64, to: u64) -> Result<(), str> {

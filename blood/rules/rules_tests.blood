@@ -92,10 +92,12 @@ test "native-rubric-judge-and-intents" {
 
     let .Ok(intent) = parse_intent(j("\" Breakdown \""), "x") else { assert false; return }
     assert intent == "reduction"
+    let .Ok(outro_intent) = parse_intent(j("\" Outro \""), "x") else { assert false; return }
+    assert outro_intent == "release"
     let .Err(bad_intent) = parse_intent(j("\"nope\""), "sectionIntents[3]") else { assert false; return }
     assert bad_intent.starts_with("BAD_INTENT: sectionIntents[3] must be one of")
-    let parsed: std.json.Value = ok(parse_section_intents(j("{\"21\":\"breakdown\",\"3\":\" Lift \",\"4\":\"CONTRAST\",\"5\":\"Reduction\",\"6\":\"sustain\",\"7\":\"RELEASE\"}")))
-    assert parsed.encode() == "{\"3\":\"lift\",\"4\":\"contrast\",\"5\":\"reduction\",\"6\":\"sustain\",\"7\":\"release\",\"21\":\"reduction\"}"
+    let parsed: std.json.Value = ok(parse_section_intents(j("{\"21\":\"breakdown\",\"3\":\" Lift \",\"4\":\"CONTRAST\",\"5\":\"Reduction\",\"6\":\"sustain\",\"7\":\"RELEASE\",\"8\":\"outro\"}")))
+    assert parsed.encode() == "{\"3\":\"lift\",\"4\":\"contrast\",\"5\":\"reduction\",\"6\":\"sustain\",\"7\":\"release\",\"8\":\"release\",\"21\":\"reduction\"}"
     let arr: std.json.Value = ok(parse_section_intents(j("[{\"bar\":5,\"intent\":\"sustain\"},{\"bar\":3,\"intent\":\"breakdown\"},{\"bar\":\"02\",\"intent\":\"lift\"},{\"bar\":2.0,\"intent\":\"contrast\"}]")))
     assert arr.encode() == "{\"2\":\"contrast\",\"3\":\"reduction\",\"5\":\"sustain\"}"
     assert err_text(parse_section_intents(j("{\"1\":\"lift\"}"))) == "BAD_INTENT: sectionIntents bar \"1\" must be an integer >= 2 (a transition into that bar)"

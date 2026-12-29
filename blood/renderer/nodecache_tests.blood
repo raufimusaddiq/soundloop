@@ -134,6 +134,16 @@ test "native-node-cache-damage-and-budget" {
         let disk = Disk { root: root.clone(), engine: "one", budget: NODE_CACHE_BYTES }
         let score = nc_score(60, 8, false)
         let _ = nc_same("store", score, 0, 100000, disk)
+        let first = std.sys.Fs.list(root)?
+        let file = std.path.join(std.path.join(root, first[0].name), "0.f32")
+        let original = std.sys.Fs.read(file)?
+        let damaged = original.clone()
+        damaged[chunks.HEADER_BYTES + 2] ^= 1
+        std.sys.Fs.write(file, damaged)?
+        let _ = nc_same("same size corruption falls back", score, 0, 100000, disk)
+        assert !std.sys.Fs.exists(file)?
+        let _ = nc_same("and the next render repairs it", score, 0, 100000, disk)
+        assert std.sys.Fs.read(file)? == original
         let entries = std.sys.Fs.list(root)?
         for i in 0..entries.len() {
             std.sys.write_text(std.path.join(std.path.join(root, entries[i].name), "0.f32"), "short")?
@@ -148,6 +158,37 @@ test "native-node-cache-damage-and-budget" {
         let none = Disk { root: std.path.join(temp.path(), "none"), engine: "one", budget: 0 }
         let _ = nc_same("budget zero", score, 0, 100000, none)
         assert nc_entries(none.root) == 0
+    }
+    }
+    }
+}
+
+test "native-node-cache-stolen-voices-survive-disk-and-memory-transitions" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let disk = Disk { root: std.path.join(temp.path(), "nodes"), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = parse(nc_score(60, 1, true).replace("t0", "lead 1").replace("i0", "osc %20"))
+        let plan = parse(nc_plan(0, 65536))
+        let inputs = renderinputs.empty()
+        let stems = cache.StemCache.default()
+        let cold: Vec<faults.Stolen> = []
+        let warm: Vec<faults.Stolen> = []
+        let memory: Vec<faults.Stolen> = []
+        let .Ok(a) = render_parallel_stored(score, plan, inputs, mut stems, disk, mut cold) else { assert false; return }
+        let .Ok(b) = render_parallel_stored(score, plan, inputs, mut stems, disk, mut warm) else { assert false; return }
+        let .Ok(c) = render_parallel_stored(score, plan, inputs, mut stems, Disk.off(), mut memory) else { assert false; return }
+        assert nc_bits(a, b) && nc_bits(a, c)
+        assert cold.len() == 3
+        assert warm.len() == cold.len()
+        assert memory.len() == cold.len()
+        for i in 0..cold.len() {
+            assert cold[i].track == warm[i].track && cold[i].device == warm[i].device
+            assert cold[i].voices.len() == warm[i].voices.len()
+            assert cold[i].voices.len() == memory[i].voices.len()
+        }
     }
     }
     }
@@ -200,7 +241,8 @@ test "native-node-cache-that-cannot-be-written-changes-nothing" {
         reel.temp = std.path.join(temp.path(), "missing")
         reel.capture = true
         let block = signal.silence(512)
-        Reel.keep(mut reel, block, true)
+        Reel.append_block(mut reel, block, 512)
+        if Reel.ready_to_flush(reel, true) { Reel.flush(mut reel, true) }
         assert !reel.capture
     }
     }
@@ -260,6 +302,152 @@ test "native-node-cache-non-master-tap-keeps-full-graph" {
         for i in 0..reels.len() {
             assert !reels[i].hit && !reels[i].capture
         }
+    }
+    }
+    }
+}
+
+test "native-node-cache-mix-captures-tracks-with-inserts" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "nodes")
+        let disk = Disk { root: root.clone(), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = nc_score(60, 8, true)
+        let a: Vec<faults.Stolen> = []
+        let b: Vec<faults.Stolen> = []
+        let first_audio: Vec<f32> = []
+        let second_audio: Vec<f32> = []
+        let one = stream_stored(parse(score), parse(nc_plan(0, 100000)), ["master", "t0"], [], renderinputs.empty(), true, disk, mut a, { _, l, _ => for i in 0..l.len() { first_audio.push(l[i]) } })
+        assert nc_entries(root) == 3u64
+        let two = stream_stored(parse(score), parse(nc_plan(0, 100000)), ["master", "t0"], [], renderinputs.empty(), true, disk, mut b, { _, l, _ => for i in 0..l.len() { second_audio.push(l[i]) } })
+        let .Ok(.Some(x)) = one else { assert false; return }
+        let .Ok(.Some(y)) = two else { assert false; return }
+        assert x.encode() == y.encode()
+        assert first_audio.len() == second_audio.len() && first_audio.len() == 200000
+        for i in 0..first_audio.len() { assert std.f32.to_bits(first_audio[i]) == std.f32.to_bits(second_audio[i]) }
+        let _ = nc_same("after mix capture", score, 0, 100000, disk)
+    }
+    }
+    }
+}
+
+test "native-node-cache-capture-stored-matches-serial-and-replays" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "nodes")
+        let disk = Disk { root: root.clone(), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = parse(rp_score(0, 4, 80))
+        let next = parse(rp_score(3, 4, 80))
+        let plan = parse(nc_plan(0, 65536))
+        let serial = match capture(score, plan, ["master"], "lim", renderinputs.empty()) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let cold = match capture_stored(score, plan, ["master"], "lim", renderinputs.empty(), disk) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let warm = match capture_stored(score, plan, ["master"], "lim", renderinputs.empty(), disk) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert nc_bits(serial.audio[0], cold.audio[0])
+        assert nc_bits(serial.audio[0], warm.audio[0])
+        assert serial.telemetry.encode() == cold.telemetry.encode()
+        assert serial.telemetry.encode() == warm.telemetry.encode()
+        let .Some(sc) = serial.capture else { assert false; return }
+        let .Some(wc) = warm.capture else { assert false; return }
+        let .Ok(.Some((sa, st))) = replay(mut sc, next, plan, renderinputs.empty()) else { assert false; return }
+        let .Ok(.Some((wa, wt))) = replay(mut wc, next, plan, renderinputs.empty()) else { assert false; return }
+        assert nc_bits(sa, wa)
+        assert st.encode() == wt.encode()
+    }
+    }
+    }
+}
+
+test "native-node-cache-capture-keeps-track-metering-unless-master-only" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let disk = Disk { root: std.path.join(temp.path(), "nodes"), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = parse(nc_score(60, 8, true))
+        let plan = parse(nc_plan(0, 65536))
+        let inputs = renderinputs.empty()
+        let .Ok(serial) = capture(score, plan, ["master"], "", inputs) else { assert false; return }
+        assert serial.telemetry.get_view("g0").is_some()
+        for _ in 0..2 {
+            let .Ok(got) = capture_stored(score, plan, ["master"], "", inputs, disk) else { assert false; return }
+            assert nc_bits(serial.audio[0], got.audio[0])
+            assert serial.telemetry.encode() == got.telemetry.encode()
+        }
+        let .Ok(master) = capture_stored(score, plan, ["master"], "", inputs, disk, .SkipTracks) else { assert false; return }
+        assert nc_bits(serial.audio[0], master.audio[0])
+    }
+    }
+    }
+}
+
+test "native-node-cache-multichunk-mono-silent-stereo" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "nodes")
+        let disk = Disk { root: root.clone(), engine: "one", budget: NODE_CACHE_BYTES }
+        let frames = CHUNK_FRAMES + 18928u64
+        let score = r#"{"version":1,"bpm":120,"patterns":[{"id":"p","length":15360,"notes":[{"id":"n","at":0,"duration":15360,"pitch":60,"velocity":100}]}],"tracks":[{"id":"mono","name":"Mono","gainDb":0,"pan":0,"clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]},{"id":"silent","name":"Silent","gainDb":0,"pan":0,"clips":[]},{"id":"stereo","name":"Stereo","gainDb":0,"pan":0.4,"clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}],"devices":[{"id":"dm","type":"dsl","params":{},"source":"const polyphony = 4\nfunction voice(v,p,s,d){ return 0.25 * Math.sin(v.age * v.freq * 6.2831853) * v.gate }"},{"id":"ds","type":"dsl","params":{},"source":"const polyphony = 4\nfunction voice(v,p,s,d){ return 0.0 }"},{"id":"dr","type":"dsl","params":{},"source":"const polyphony = 4\nfunction voice(v,p,s,d){ return 0.2 * Math.sin(v.age * v.freq * 6.2831853) * v.gate }"}],"chains":[{"id":"cm","owner":"mono","order":["dm"]},{"id":"cs","owner":"silent","order":["ds"]},{"id":"cr","owner":"stereo","order":["dr"]}],"buses":[],"returns":[],"sends":[],"automation":[]}"#
+        let _ = nc_same("multichunk mono silent stereo", score, 0, frames, disk)
+        assert nc_entries(root) == 3u64
+        let entries = std.sys.Fs.list(root)?
+        let found_chunk1 = false
+        for i in 0..entries.len() {
+            if std.sys.Fs.exists(std.path.join(std.path.join(root, entries[i].name), "1.f32"))? {
+                found_chunk1 = true
+            }
+        }
+        assert found_chunk1
+    }
+    }
+    }
+}
+
+test "native-node-cache-write-staged-round-trip-and-fallback" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "nodes")
+        let disk = Disk { root: root.clone(), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = nc_score(60, 1, false)
+        let cold = nc_same("staged cold", score, 0, 120000, disk)
+        assert cold > 0
+        assert nc_same("staged warm", score, 0, 120000, disk) == cold
+        let payload = std.bytes.of_str("hello")
+        let file = std.path.join(temp.path(), "staged.bin")
+        assert write_staged(file, payload.view_of())
+        assert std.sys.Fs.read(file)? == payload
+        assert !write_staged(std.path.join(std.path.join(temp.path(), "nope"), "x.bin"), payload.view_of())
+        let missing_dir = std.path.join(temp.path(), "gone")
+        std.sys.Fs.create_dir(missing_dir)?
+        let reel = Reel.none()
+        reel.temp = missing_dir.clone()
+        reel.capture = true
+        std.sys.Fs.remove_tree(missing_dir)?
+        Reel.append_block(mut reel, signal.silence(256), 256)
+        Reel.flush(mut reel, true)
+        assert !reel.capture
+        assert !std.sys.Fs.exists(missing_dir)?
     }
     }
     }

@@ -1168,9 +1168,9 @@ priv fn master_plan(score: std.json.Value, inputs: renderinputs.Inputs) -> Resul
     planner.plan(score, pa.finish(), inputs)
 }
 
-priv fn rendered_master(mut cached: Cached, score: std.json.Value, inputs: renderinputs.Inputs, plan: std.json.Value, lim_id: str) -> Result<(wav.Audio, std.json.Value), str> needs { plugrun.Plugins } {
+priv fn rendered_master(home: str, mut cached: Cached, score: std.json.Value, inputs: renderinputs.Inputs, plan: std.json.Value, lim_id: str) -> Result<(wav.Audio, std.json.Value), str> needs { std.sys.Fs, std.tasks.Tasks, plugrun.Plugins } {
     if cached.premaster.len() == 0 {
-        let first: renderer.Captured = renderer.capture(score, plan, ["master", "premaster"], lim_id, inputs)?
+        let first: renderer.Captured = renderer.capture_stored(score, plan, ["master", "premaster"], lim_id, inputs, renderer.Disk.open(home), .SkipTracks)?
         let audio: Vec<wav.Audio> = std.mem.take(mut first.audio)
         audio.reverse()
         let master_audio: wav.Audio = match (try audio.pop()).ok() {
@@ -1186,21 +1186,22 @@ priv fn rendered_master(mut cached: Cached, score: std.json.Value, inputs: rende
     if held is .Some(c) {
         let found: Option<(wav.Audio, std.json.Value)> = renderer.replay(mut c, score, plan, inputs)?
         cached.capture = .Some(c)
-        if found is .Some(pair) {
-            let telemetry: std.json.Value = merge_telemetry(cached.telemetry, pair.1)
-            return .Ok((pair.0.clone(), telemetry))
+        if found is .Some((audio, tel)) {
+            let telemetry: std.json.Value = merge_telemetry(cached.telemetry, tel)
+            return .Ok((move audio, telemetry))
         }
     }
-    renderer.render_with_telemetry(score, plan, inputs)
+    renderer.render_parallel_with_telemetry(score, plan, inputs)
 }
 
-priv fn measure(mut cached: Cached, known: Vec<M>, score: std.json.Value, inputs: renderinputs.Inputs, stage_devices: Vec<std.json.Value>, lim_id: str, base_params: std.json.Value, gain: f64, ceiling: f64, chain_id: str, order: Vec<str>) -> Result<M, str> needs { plugrun.Plugins } {
+priv fn measure(home: str, mut cached: Cached, known: Vec<M>, score: std.json.Value, inputs: renderinputs.Inputs, stage_devices: Vec<std.json.Value>, lim_id: str, base_params: std.json.Value, gain: f64, ceiling: f64, chain_id: str, order: Vec<str>) -> Result<M, str> needs { std.sys.Fs, std.tasks.Tasks, plugrun.Plugins } {
     for i in 0..known.len() {
         if known[i].gain == gain { return .Ok(known[i].clone()) }
     }
     let next_score: std.json.Value = master_score(score, stage_devices, lim_id, base_params, gain, ceiling, chain_id, order)
     let plan: std.json.Value = master_plan(next_score, inputs)?
-    let (audio, telemetry) = rendered_master(mut cached, next_score, inputs, plan, lim_id)?
+    cached.last.clear()
+    let (audio, telemetry) = rendered_master(home, mut cached, next_score, inputs, plan, lim_id)?
     let lufs: f64 = match lufs_of(audio) {
         .Some(x) => x,
         .None => return .Err("ERROR: master: cannot measure LUFS"),
@@ -1267,7 +1268,7 @@ priv fn next_gain(hist: Vec<M>, target: f64) -> Option<f64> {
     .Some(mut_next)
 }
 
-priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, plugrun.Plugins } {
+priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, plugrun.Plugins, std.tasks.Tasks } {
     let (session, revision_head, dir, score_head_unused) = session_context(home, args)?
     let _ = revision_head
     let _ = dir
@@ -1495,7 +1496,7 @@ priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> n
         let pred_done: bool = false
         for i in 0..max_iterations {
             if !pred_done {
-                let m: M = measure(mut cached, predicted, source_score, inputs, stage_devices, lim_id, base_params, mut_gain, ceiling, chain_id, order)?
+                let m: M = measure(home, mut cached, predicted, source_score, inputs, stage_devices, lim_id, base_params, mut_gain, ceiling, chain_id, order)?
                 predicted.push(m.clone())
                 if better(m, pred_best, target_lufs, ceiling) { pred_best = .Some(m.clone()) }
                 if compliant(m, target_lufs, ceiling) {
@@ -1519,7 +1520,7 @@ priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> n
     let done: bool = false
     for i in 0..max_iterations {
         if !done {
-            let m: M = measure(mut cached, predicted, source_score, inputs, stage_devices, lim_id, base_params, mut_gain, ceiling, chain_id, order)?
+            let m: M = measure(home, mut cached, predicted, source_score, inputs, stage_devices, lim_id, base_params, mut_gain, ceiling, chain_id, order)?
             history.push(m.clone())
             if better(m, best, target_lufs, ceiling) { best = .Some(m.clone()) }
             if compliant(m, target_lufs, ceiling) {
@@ -1539,17 +1540,22 @@ priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> n
     }
     let final_gain: f64 = round3(mut_final.gain)
     if final_gain != mut_final.gain {
-        mut_final = measure(mut cached, predicted, source_score, inputs, stage_devices, lim_id, base_params, final_gain, ceiling, chain_id, order)?
+        mut_final = measure(home, mut cached, predicted, source_score, inputs, stage_devices, lim_id, base_params, final_gain, ceiling, chain_id, order)?
     }
     let final_score: std.json.Value = master_score(source_score, stage_devices, lim_id, base_params, final_gain, ceiling, chain_id, order)
-    let held: Option<renderer.Capture> = std.mem.replace<Option<renderer.Capture>>(mut cached.capture, .None)
     let replayed: Option<wav.Audio> = .None
     if cached.last_gain == final_gain {
         replayed = (try cached.last.pop()).ok()
-    } else if held is .Some(c) {
-        let found: Option<(wav.Audio, std.json.Value)> = renderer.replay(mut c, final_score, master_plan(final_score, inputs)?, inputs)?
-        if found is .Some((audio, _)) { replayed = .Some(audio) }
+    } else {
+        cached.last.clear()
+        let held: Option<renderer.Capture> = std.mem.replace<Option<renderer.Capture>>(mut cached.capture, .None)
+        if held is .Some(c) {
+            let found: Option<(wav.Audio, std.json.Value)> = renderer.replay(mut c, final_score, master_plan(final_score, inputs)?, inputs)?
+            if found is .Some((audio, _)) { replayed = .Some(audio) }
+        }
     }
+    cached.capture = .None
+    cached.last.clear()
     let kept: Option<wav.Audio> = (try cached.premaster.pop()).ok()
     let (master_audio, premaster_audio) = match move replayed {
         .Some(audio) => match move kept {
@@ -1557,7 +1563,7 @@ priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> n
             .None => return .Err("ERROR: master: no render"),
         },
         .None => {
-            let both: Vec<wav.Audio> = render_taps(final_score, inputs, ["master", "premaster"])?
+            let both: Vec<wav.Audio> = render_taps(home, final_score, inputs, ["master", "premaster"])?
             both.reverse()
             let first: wav.Audio = match (try both.pop()).ok() {
                 .Some(a) => a,
@@ -1814,10 +1820,7 @@ priv fn find_index_str(items: Vec<str>, needle: str) -> Option<u64> {
 }
 
 priv fn centroid_hz(audio: wav.Audio) -> Option<f64> {
-    let report: std.json.Value = analysis.inspect(audio)
-    let centroid: std.json.Value = value(value(report, "tone"), "centroidHz")
-    if text(centroid, "kind") != "measured" { return .None }
-    value(centroid, "value").as_f64()
+    analysis.centroid_hz(audio)
 }
 
 priv fn centroid_value(pre: Option<f64>, post: Option<f64>, shift: Option<f64>, ratio: Option<f64>, warning: Option<str>) -> std.json.Value {
@@ -1861,12 +1864,12 @@ priv fn master_chain_list(score: std.json.Value) -> std.json.Value {
     .List { items: out }
 }
 
-priv fn render_taps(score: std.json.Value, inputs: renderinputs.Inputs, taps: [str]) -> Result<Vec<wav.Audio>, str> needs { plugrun.Plugins } {
+priv fn render_taps(home: str, score: std.json.Value, inputs: renderinputs.Inputs, taps: [str]) -> Result<Vec<wav.Audio>, str> needs { std.sys.Fs, std.tasks.Tasks, plugrun.Plugins } {
     let pa: std.json.ObjectBuilder = std.json.object()
     pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
     pa.push("tap", .Str { value: taps[0].clone() })
     let plan: std.json.Value = planner.plan(score, pa.finish(), inputs)?
-    renderer.collect(score, plan, taps, inputs)
+    renderer.collect_stored(score, plan, taps, inputs, renderer.Disk.open(home))
 }
 
 priv fn master_nodes(score: std.json.Value) -> std.json.Value {

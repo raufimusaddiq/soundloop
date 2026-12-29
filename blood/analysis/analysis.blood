@@ -111,14 +111,29 @@ priv fn make_track(audio: wav.Audio) -> Result<Track, str> {
         }
         m
     }
+    let zero = std.simd.f32x8.splat(0.0f32)
     for ci in 0..audio.channels.len() {
-        let c = audio.channels[ci]
-        for i in 0..c.len() {
+        let c: [f32] = audio.channels[ci].view_of()
+        let clen = c.len()
+        let i = 0u64
+        while i + 8u64 <= clen {
+            let v = std.simd.f32x8.load_slice(c, i)
+            if std.simd.boolx8.bitmask((v - v) == zero) != 255 {
+                for j in i..(i + 8u64) {
+                    if !std.f32.is_finite(c[j]) {
+                        return .Err("channels[${ci}][${j}] must be finite")
+                    }
+                }
+            }
+            i += 8u64
+        }
+        while i < clen {
             if !std.f32.is_finite(c[i]) {
                 return .Err("channels[${ci}][${i}] must be finite")
             }
+            i += 1u64
         }
-        chans.push(c.view_of())
+        chans.push(c)
     }
     .Ok(Track { chans, n, rate: audio.rate })
 }
@@ -138,6 +153,8 @@ priv struct FftPlan {
     rev: Vec<u32>
     cos: Vec<f64>
     sin: Vec<f64>
+    tw_re: Vec<f64>
+    tw_im: Vec<f64>
 }
 
 priv fn build_plan(n: u64) -> FftPlan {
@@ -163,7 +180,19 @@ priv fn build_plan(n: u64) -> FftPlan {
         cos.push(std.f64.cos(ang))
         sin.push(std.f64.sin(ang))
     }
-    FftPlan { n, rev, cos, sin }
+    let tw_re: Vec<f64> = Vec.with_capacity(if n > 1 { n - 1 } else { 0 })
+    let tw_im: Vec<f64> = Vec.with_capacity(if n > 1 { n - 1 } else { 0 })
+    let sz: u64 = 2
+    while sz <= n {
+        let h = sz >> 1
+        let stride = n / sz
+        for k in 0..h {
+            tw_re.push(cos[k * stride])
+            tw_im.push(sin[k * stride])
+        }
+        sz <<= 1
+    }
+    FftPlan { n, rev, cos, sin, tw_re, tw_im }
 }
 
 priv struct FftCtx {
@@ -191,6 +220,7 @@ priv fn make_ctx(win: u64) -> FftCtx {
 
 priv fn FftCtx.fft_m(mut ctx: FftCtx) {
     let n = ctx.m
+    if n <= 1 { return }
     for i in 0..n {
         let j = ctx.plan_m.rev[i].to_u64()
         if i < j {
@@ -202,28 +232,75 @@ priv fn FftCtx.fft_m(mut ctx: FftCtx) {
             ctx.im[j] = ti
         }
     }
-    let size: u64 = 2
+    let i0 = 0u64
+    while i0 < n {
+        let ur = ctx.re[i0]
+        let ui = ctx.im[i0]
+        let vr = ctx.re[i0 + 1u64]
+        let vi = ctx.im[i0 + 1u64]
+        let xr = vr * 1.0 - vi * 0.0
+        let xi = vr * 0.0 + vi * 1.0
+        ctx.re[i0] = ur + xr
+        ctx.im[i0] = ui + xi
+        ctx.re[i0 + 1u64] = ur - xr
+        ctx.im[i0 + 1u64] = ui - xi
+        i0 += 2u64
+    }
+    if n >= 4u64 {
+        let w4r0 = ctx.plan_m.tw_re[1]
+        let w4i0 = ctx.plan_m.tw_im[1]
+        let w4r1 = ctx.plan_m.tw_re[2]
+        let w4i1 = ctx.plan_m.tw_im[2]
+        let i4 = 0u64
+        while i4 < n {
+            let r0 = ctx.re[i4]
+            let j0 = ctx.im[i4]
+            let r2 = ctx.re[i4 + 2u64]
+            let j2 = ctx.im[i4 + 2u64]
+            let x0r = r2 * w4r0 - j2 * w4i0
+            let x0i = r2 * w4i0 + j2 * w4r0
+            ctx.re[i4] = r0 + x0r
+            ctx.im[i4] = j0 + x0i
+            ctx.re[i4 + 2u64] = r0 - x0r
+            ctx.im[i4 + 2u64] = j0 - x0i
+            let r1 = ctx.re[i4 + 1u64]
+            let j1 = ctx.im[i4 + 1u64]
+            let r3 = ctx.re[i4 + 3u64]
+            let j3 = ctx.im[i4 + 3u64]
+            let x1r = r3 * w4r1 - j3 * w4i1
+            let x1i = r3 * w4i1 + j3 * w4r1
+            ctx.re[i4 + 1u64] = r1 + x1r
+            ctx.im[i4 + 1u64] = j1 + x1i
+            ctx.re[i4 + 3u64] = r1 - x1r
+            ctx.im[i4 + 3u64] = j1 - x1i
+            i4 += 4u64
+        }
+    }
+    let tw_re: [f64] = ctx.plan_m.tw_re.view_of()
+    let tw_im: [f64] = ctx.plan_m.tw_im.view_of()
+    let size = 8u64
     while size <= n {
         let half = size >> 1
-        let step = n / size
-        let istart: u64 = 0
+        let tw_off = half - 1u64
+        let istart = 0u64
         while istart < n {
-            for k in 0..half {
-                let tw = k * step
-                let wr = ctx.plan_m.cos[tw]
-                let wi = ctx.plan_m.sin[tw]
+            let k = 0u64
+            while k + 4u64 <= half {
                 let a = istart + k
                 let b = a + half
-                let br = ctx.re[b]
-                let bi = ctx.im[b]
-                let xr = br * wr - bi * wi
-                let xi = br * wi + bi * wr
-                let ur = ctx.re[a]
-                let ui = ctx.im[a]
-                ctx.re[a] = ur + xr
-                ctx.im[a] = ui + xi
-                ctx.re[b] = ur - xr
-                ctx.im[b] = ui - xi
+                let wr = std.simd.f64x4.load_slice(tw_re, tw_off + k)
+                let wi = std.simd.f64x4.load_slice(tw_im, tw_off + k)
+                let br = std.simd.f64x4.load_slice(ctx.re.view_of(), b)
+                let bi = std.simd.f64x4.load_slice(ctx.im.view_of(), b)
+                let xr = std.simd.f64x4.sub(std.simd.f64x4.mul(br, wr), std.simd.f64x4.mul(bi, wi))
+                let xi = std.simd.f64x4.add(std.simd.f64x4.mul(br, wi), std.simd.f64x4.mul(bi, wr))
+                let ur = std.simd.f64x4.load_slice(ctx.re.view_of(), a)
+                let ui = std.simd.f64x4.load_slice(ctx.im.view_of(), a)
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(ur, xr), mut ctx.re, a)
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(ui, xi), mut ctx.im, a)
+                std.simd.f64x4.store_slice(std.simd.f64x4.sub(ur, xr), mut ctx.re, b)
+                std.simd.f64x4.store_slice(std.simd.f64x4.sub(ui, xi), mut ctx.im, b)
+                k += 4u64
             }
             istart += size
         }
@@ -234,23 +311,36 @@ priv fn FftCtx.fft_m(mut ctx: FftCtx) {
 priv fn power_spectrum(mut ctx: FftCtx, track: Track, start: u64, mut out: Vec<f64>) {
     for k in 0..out.len() { out[k] = 0.0 }
     let m = ctx.m
+    let win = ctx.win
+    let half_m = m >> 1
+    let hann: [f64] = ctx.hann.view_of()
+    let cos_n: [f64] = ctx.plan_n.cos.view_of()
+    let sin_n: [f64] = ctx.plan_n.sin.view_of()
     for ci in 0..track.chans.len() {
         let c: [f32] = track.chans[ci]
         let clen = c.len()
-        for j in 0..m {
-            let i = start + 2 * j
-            let v0 = if i < clen { c[i].to_f64() } else { 0.0 }
-            let i1 = i + 1
-            let v1 = if i1 < clen { c[i1].to_f64() } else { 0.0 }
-            ctx.re[j] = v0 * ctx.hann[2 * j]
-            ctx.im[j] = v1 * ctx.hann[2 * j + 1]
+        if start + win <= clen {
+            for j in 0..m {
+                let i = start + 2u64 * j
+                ctx.re[j] = c[i].to_f64() * hann[2u64 * j]
+                ctx.im[j] = c[i + 1u64].to_f64() * hann[2u64 * j + 1u64]
+            }
+        } else {
+            for j in 0..m {
+                let i = start + 2u64 * j
+                let v0 = if i < clen { c[i].to_f64() } else { 0.0 }
+                let i1 = i + 1u64
+                let v1 = if i1 < clen { c[i1].to_f64() } else { 0.0 }
+                ctx.re[j] = v0 * hann[2u64 * j]
+                ctx.im[j] = v1 * hann[2u64 * j + 1u64]
+            }
         }
         ctx.fft_m()
         let dc = ctx.re[0] + ctx.im[0]
         let nyq = ctx.re[0] - ctx.im[0]
         out[0] = out[0] + dc * dc
         out[m] = out[m] + nyq * nyq
-        for k in 1..m {
+        for k in 1..half_m {
             let k2 = m - k
             let ar = ctx.re[k]
             let ai = ctx.im[k]
@@ -260,8 +350,29 @@ priv fn power_spectrum(mut ctx: FftCtx, track: Track, start: u64, mut out: Vec<f
             let ei = 0.5 * (ai - bi)
             let orr = 0.5 * (ai + bi)
             let oi = -0.5 * (ar - br)
-            let wr = ctx.plan_n.cos[k]
-            let wi = ctx.plan_n.sin[k]
+            let wr = cos_n[k]
+            let wi = sin_n[k]
+            let xr = er + (orr * wr - oi * wi)
+            let xi = ei + (orr * wi + oi * wr)
+            out[k] = out[k] + xr * xr + xi * xi
+            let ei2 = -ei
+            let oi2 = -oi
+            let wr2 = cos_n[k2]
+            let wi2 = sin_n[k2]
+            let xr2 = er + (orr * wr2 - oi2 * wi2)
+            let xi2 = ei2 + (orr * wi2 + oi2 * wr2)
+            out[k2] = out[k2] + xr2 * xr2 + xi2 * xi2
+        }
+        if m >= 2u64 {
+            let k = half_m
+            let ar = ctx.re[k]
+            let ai = ctx.im[k]
+            let er = 0.5 * (ar + ar)
+            let ei = 0.5 * (ai - ai)
+            let orr = 0.5 * (ai + ai)
+            let oi = -0.5 * (ar - ar)
+            let wr = cos_n[k]
+            let wi = sin_n[k]
             let xr = er + (orr * wr - oi * wi)
             let xi = ei + (orr * wi + oi * wr)
             out[k] = out[k] + xr * xr + xi * xi
@@ -295,8 +406,6 @@ priv fn lufs_detail(track: Track, rate: u64) -> LufsDetail {
     }
     let left: [f32] = track.chans[0]
     let stereo = channels > 1
-    let pl = weighted_prefix(left, n, kw)
-    let pr = if stereo { weighted_prefix(track.chans[1], n, kw) } else { Vec.filled(0, 0.0) }
     let sr = rate.to_f64()
     let block_raw = std.f64.floor(0.4 * sr)
     let block = if block_raw < 1.0 { 1 } else { block_raw.to_u64() }
@@ -307,17 +416,36 @@ priv fn lufs_detail(track: Track, rate: u64) -> LufsDetail {
     let kept_count: u64 = 0
     let kept_sum: f64 = 0.0
     let powers: Vec<f64> = Vec.with_capacity((n / hop) + 1)
-    let s: u64 = 0
-    while s + block <= n {
-        let e = s + block
-        let p = (pl[e] - pl[s]) / block_f
-        let pp = if stereo { p + (pr[e] - pr[s]) / block_f } else { p }
-        powers.push(pp)
-        if pp >= z_abs {
-            kept_count += 1
-            kept_sum += pp
+    if block % hop == 0u64 {
+        let nhops = block / hop
+        let pl = weighted_prefix_hop(left, n, kw, hop)
+        let pr = if stereo { weighted_prefix_hop(track.chans[1], n, kw, hop) } else { Vec.filled(0, 0.0) }
+        let k = 0u64
+        while k + nhops < pl.len() {
+            let p = (pl[k + nhops] - pl[k]) / block_f
+            let pp = if stereo { p + (pr[k + nhops] - pr[k]) / block_f } else { p }
+            powers.push(pp)
+            if pp >= z_abs {
+                kept_count += 1
+                kept_sum += pp
+            }
+            k += 1
         }
-        s += hop
+    } else {
+        let pl = weighted_prefix(left, n, kw)
+        let pr = if stereo { weighted_prefix(track.chans[1], n, kw) } else { Vec.filled(0, 0.0) }
+        let s: u64 = 0
+        while s + block <= n {
+            let e = s + block
+            let p = (pl[e] - pl[s]) / block_f
+            let pp = if stereo { p + (pr[e] - pr[s]) / block_f } else { p }
+            powers.push(pp)
+            if pp >= z_abs {
+                kept_count += 1
+                kept_sum += pp
+            }
+            s += hop
+        }
     }
     if powers.len() == 0 { return LufsDetail { value: .None, reason: "too_short", evidence: 0 } }
     if kept_count == 0 { return LufsDetail { value: .None, reason: "below_gate", evidence: 0 } }
@@ -338,6 +466,43 @@ priv fn lufs_detail(track: Track, rate: u64) -> LufsDetail {
         return LufsDetail { value: .None, reason: "filter_unstable", evidence: 0 }
     }
     LufsDetail { value: .Some(r3(value)), reason: "", evidence: gated }
+}
+
+priv fn weighted_prefix_hop(x: [f32], n: u64, kw: levels.KWeightingCoefficients, hop: u64) -> Vec<f64> {
+    let prefix: Vec<f64> = Vec.with_capacity(n / hop + 1)
+    prefix.push(0.0)
+    let shelf = kw.shelf
+    let hp = kw.hp
+    let sx1: f64 = 0.0
+    let sx2: f64 = 0.0
+    let sy1: f64 = 0.0
+    let sy2: f64 = 0.0
+    let hx1: f64 = 0.0
+    let hx2: f64 = 0.0
+    let hy1: f64 = 0.0
+    let hy2: f64 = 0.0
+    let acc: f64 = 0.0
+    let step = 0u64
+    for i in 0..n {
+        let v = x[i].to_f64()
+        let s = shelf.b0 * v + shelf.b1 * sx1 + shelf.b2 * sx2 - shelf.a1 * sy1 - shelf.a2 * sy2
+        sx2 = sx1
+        sx1 = v
+        sy2 = sy1
+        sy1 = s
+        let h = hp.b0 * s + hp.b1 * hx1 + hp.b2 * hx2 - hp.a1 * hy1 - hp.a2 * hy2
+        hx2 = hx1
+        hx1 = s
+        hy2 = hy1
+        hy1 = h
+        acc += h * h
+        step += 1
+        if step == hop {
+            prefix.push(acc)
+            step = 0
+        }
+    }
+    prefix
 }
 
 priv fn weighted_prefix(x: [f32], n: u64, kw: levels.KWeightingCoefficients) -> Vec<f64> {
@@ -771,20 +936,44 @@ priv fn timing_data(track: Track, sr: u64, bpm_hint: Option<f64>) -> TimingData 
     let half = ON_WIN >> 1
     let ctx = make_ctx(ON_WIN)
     let cur_pow: Vec<f64> = Vec.filled(half + 1, 0.0)
-    let cur_mag: Vec<f64> = Vec.filled(half + 1, 0.0)
     let prev_mag: Vec<f64> = Vec.filled(half + 1, 0.0)
     for f in 0..frames {
         power_spectrum(mut ctx, track, f * ON_HOP, mut cur_pow)
-        for k in 0..=half { cur_mag[k] = std.f64.sqrt(cur_pow[k]) }
-        if f > 0 {
+        if f == 0 {
+            let k = 0u64
+            while k + 4u64 <= half {
+                let vm = std.simd.f64x4.sqrt(std.simd.f64x4.load_slice(cur_pow.view_of(), k))
+                std.simd.f64x4.store_slice(vm, mut prev_mag, k)
+                k += 4u64
+            }
+            while k <= half {
+                prev_mag[k] = std.f64.sqrt(cur_pow[k])
+                k += 1u64
+            }
+        } else {
             let s: f64 = 0.0
-            for k in 0..=half {
-                let d = cur_mag[k] - prev_mag[k]
+            let k = 0u64
+            while k + 4u64 <= half {
+                let vm = std.simd.f64x4.sqrt(std.simd.f64x4.load_slice(cur_pow.view_of(), k))
+                let vp = std.simd.f64x4.load_slice(prev_mag.view_of(), k)
+                let vd = std.simd.f64x4.sub(vm, vp)
+                std.simd.f64x4.store_slice(vm, mut prev_mag, k)
+                let a = std.simd.f64x4.to_array(vd)
+                if a[0] > 0.0 { s += a[0] }
+                if a[1] > 0.0 { s += a[1] }
+                if a[2] > 0.0 { s += a[2] }
+                if a[3] > 0.0 { s += a[3] }
+                k += 4u64
+            }
+            while k <= half {
+                let mv = std.f64.sqrt(cur_pow[k])
+                let d = mv - prev_mag[k]
+                prev_mag[k] = mv
                 if d > 0.0 { s += d }
+                k += 1u64
             }
             flux.push(s)
         }
-        for k in 0..=half { prev_mag[k] = cur_mag[k] }
     }
     if flux.len() < 2 {
         return TimingData { onsets, onset_count: 0, tempo: unk_measure("insufficient_onsets"), tempo_unc: 0.0 }
@@ -1245,6 +1434,11 @@ pub fn inspect(audio: wav.Audio) -> std.json.Value {
 pub fn inspect_with_bpm(audio: wav.Audio, bpm: f64) -> std.json.Value {
     let hint: Option<f64> = if std.f64.is_finite(bpm) && bpm > 0.0 { .Some(bpm) } else { .None }
     inspect_value(audio, hint)
+}
+
+pub fn centroid_hz(audio: wav.Audio) -> Option<f64> {
+    let .Ok(track) = make_track(audio) else { return .None }
+    spectral_measures(track, track.rate).centroid
 }
 
 pub fn inspect_probe(audio: wav.Audio) -> (std.json.Value, Option<f64>) {

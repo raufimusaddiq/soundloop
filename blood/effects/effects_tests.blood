@@ -988,3 +988,72 @@ test "native-gain-rounds-once-and-ignores-block-size" {
         assert wrong == 0
     }
 }
+
+test "native-eq-min-chunk-and-sat-mirrored-rings" {
+    let eq_p = "{\"hpHz\":80,\"hpSlope\":24,\"lpHz\":12000,\"lpSlope\":24,\"bellHz\":500,\"bellGainDb\":2,\"band1Type\":\"tilt\",\"band1Hz\":1000,\"band1GainDb\":3,\"band2Type\":\"hp\",\"band2Hz\":120,\"band2Slope\":\"24\",\"band2Channel\":\"mid\",\"band3Type\":\"bell\",\"band3Hz\":3000,\"band3GainDb\":-2,\"band3Channel\":\"side\"}"
+    let eq_whole = ok_device("stock.eq", eq_p, 48000)
+    let eq_split = ok_device("stock.eq", eq_p, 48000)
+    let n = 600u64
+    let bw = signal.silence(n)
+    let b1 = signal.silence(173)
+    let b2 = signal.silence(n - 173u64)
+    for i in 0..n {
+        let l = (0.4 * std.f64.sin(0.05 * i.to_f64()) + 0.1 * std.f64.cos(0.41 * i.to_f64())).to_f32()
+        let r = (0.3 * std.f64.cos(0.07 * i.to_f64()) - 0.1 * std.f64.sin(0.29 * i.to_f64())).to_f32()
+        bw.left[i] = l
+        bw.right[i] = r
+        if i < 173u64 {
+            b1.left[i] = l
+            b1.right[i] = r
+        } else {
+            b2.left[i - 173u64] = l
+            b2.right[i - 173u64] = r
+        }
+    }
+    must(process(mut eq_whole, mut bw, signal.Context {}))
+    must(process(mut eq_split, mut b1, signal.Context {}))
+    must(process(mut eq_split, mut b2, signal.Context {}))
+    for i in 0..n {
+        let gl = if i < 173u64 { b1.left[i] } else { b2.left[i - 173u64] }
+        let gr = if i < 173u64 { b1.right[i] } else { b2.right[i - 173u64] }
+        assert std.f32.to_bits(bw.left[i]) == std.f32.to_bits(gl)
+        assert std.f32.to_bits(bw.right[i]) == std.f32.to_bits(gr)
+    }
+    for os in [1u64, 2u64, 4u64] {
+        let sat_p = "{\"mode\":\"soft\",\"driveDb\":9,\"toneHz\":6000,\"outputDb\":-1,\"mix\":0.8,\"oversample\":${os}}"
+        let sw = ok_device("stock.saturation", sat_p, 48000)
+        let ss = ok_device("stock.saturation", sat_p, 48000)
+        let sn = 512u64
+        let aw = signal.silence(sn)
+        let a1 = signal.silence(137)
+        let a2 = signal.silence(sn - 137u64)
+        for i in 0..sn {
+            let l = (0.5 * std.f64.sin(0.06 * i.to_f64())).to_f32()
+            let r = (0.4 * std.f64.cos(0.09 * i.to_f64())).to_f32()
+            aw.left[i] = l
+            aw.right[i] = r
+            if i < 137u64 {
+                a1.left[i] = l
+                a1.right[i] = r
+            } else {
+                a2.left[i - 137u64] = l
+                a2.right[i - 137u64] = r
+            }
+        }
+        must(process(mut sw, mut aw, signal.Context {}))
+        must(process(mut ss, mut a1, signal.Context {}))
+        must(process(mut ss, mut a2, signal.Context {}))
+        for i in 0..sn {
+            let gl = if i < 137u64 { a1.left[i] } else { a2.left[i - 137u64] }
+            let gr = if i < 137u64 { a1.right[i] } else { a2.right[i - 137u64] }
+            assert std.f32.to_bits(aw.left[i]) == std.f32.to_bits(gl)
+            assert std.f32.to_bits(aw.right[i]) == std.f32.to_bits(gr)
+        }
+        reset(mut sw)
+        let sz = signal.silence(160)
+        must(process(mut sw, mut sz, signal.Context {}))
+        for i in 0..160u64 {
+            assert sz.left[i] == 0.0f32 && sz.right[i] == 0.0f32
+        }
+    }
+}

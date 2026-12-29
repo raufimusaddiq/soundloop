@@ -707,3 +707,36 @@ test "native-alignment-finds-a-quiet-window-after-a-loud-sample" {
     assert got.lag_frames == .Some(37)
     assert got.correlation == .Some(1.0)
 }
+
+test "native-alignment-windowed-multichannel-parity" {
+    let sr = 48000u64
+    let n = 12000u64
+    let a = sine(sr, n, 220.0, 0.25)
+    let b = sine(sr, n, 330.0, 0.15)
+    let c = sine(sr, n, 440.0, 0.2)
+    a[6000] = 0.9f32
+    b[6000] = 0.8f32
+    c[6000] = 0.7f32
+    let m_res = ok(alignment(mono_audio(sr, a), mono_audio(sr, shifted(a, 15))))
+    assert num(m_res, "lagFrames") == 15.0
+    assert flag(m_res, "aligned") == false
+    assert close(num(m_res, "correlation"), 1.0, 1e-4)
+    let st_pre = stereo_audio(sr, a, b)
+    let st_post = stereo_audio(sr, shifted(a, -12), shifted(b, -12))
+    let st_res = ok(alignment(st_pre, st_post))
+    assert num(st_res, "lagFrames") == -12.0
+    assert flag(st_res, "aligned") == false
+    assert close(num(st_res, "correlation"), 1.0, 1e-4)
+    let ch3_pre: Vec<Vec<f32>> = [a.clone(), b.clone(), c.clone()]
+    let ch3_post: Vec<Vec<f32>> = [shifted(a, 9), shifted(b, 9), shifted(c, 9)]
+    let ch3_res = ok(alignment(wav.Audio { rate: sr, channels: ch3_pre }, wav.Audio { rate: sr, channels: ch3_post }))
+    assert num(ch3_res, "lagFrames") == 9.0
+    assert flag(ch3_res, "aligned") == false
+    assert close(num(ch3_res, "correlation"), 1.0, 1e-4)
+    let sil_res = ok(alignment(mono_audio(sr, zeros(n)), mono_audio(sr, zeros(n))))
+    assert is_null(sil_res, "lagFrames")
+    assert is_null(sil_res, "aligned")
+    let bad_tail = sine(sr, 13, 440.0, 0.2)
+    bad_tail[12] = std.f32.NAN
+    assert err_text(alignment(mono_audio(sr, bad_tail), mono_audio(sr, sine(sr, 13, 440.0, 0.2)))).contains("finite")
+}

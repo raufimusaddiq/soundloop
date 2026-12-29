@@ -37,3 +37,149 @@ test "native-chunks-silence-takes-no-space" {
     let zero: Vec<f32> = Vec.filled<f32>(1u64 << 18, 0.0)
     assert std.bytes.Bytes.into_vec(squeeze(zero.view_of(), zero.view_of())).len() == HEADER_BYTES
 }
+
+priv fn scalar_squeeze(left: [f32], right: [f32]) -> Vec<u8> {
+    let mono = for i in 0..left.len() {
+        if std.f32.to_bits(left[i]) != std.f32.to_bits(right[i]) { break false }
+    } else { true }
+    let present = 0u64
+    let start = 0u64
+    let block = 0u64
+    while start < left.len() {
+        let end = std.num.min<u64>(start + SILENT_FRAMES, left.len())
+        let bits = 0u32
+        for i in start..end { bits |= std.f32.to_bits(left[i]) | std.f32.to_bits(right[i]) }
+        if bits != 0 { present |= 1u64 << block }
+        start = end
+        block += 1
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le((present & 0xffffffff).to_u32())
+    out.push_u32_le((present >> 32).to_u32())
+    out.push_u32_le(if mono { 1u32 } else { 2u32 })
+    out.push_u32_le(0u32)
+    start = 0
+    block = 0
+    while start < left.len() {
+        let end = std.num.min<u64>(start + SILENT_FRAMES, left.len())
+        if (present >> block) & 1 == 1 {
+            for i in start..end { out.push_u32_le(std.f32.to_bits(left[i])) }
+            if !mono {
+                for i in start..end { out.push_u32_le(std.f32.to_bits(right[i])) }
+            }
+        }
+        start = end
+        block += 1
+    }
+    out.into_vec()
+}
+
+priv fn scalar_expand(bytes: [u8], frames: u64) -> Option<(Layout, Vec<f32>, Vec<f32>)> {
+    if bytes.len() < HEADER_BYTES { return .None }
+    let present = 0u64
+    let channels = 0u64
+    for i in 0..8u64 {
+        present |= bytes[i].to_u64() << (i * 8)
+        channels |= bytes[8 + i].to_u64() << (i * 8)
+    }
+    if channels != 1 && channels != 2 { return .None }
+    let left: Vec<f32> = Vec.with_capacity(frames)
+    let right: Vec<f32> = Vec.with_capacity(frames)
+    let at = HEADER_BYTES
+    let start = 0u64
+    let block = 0u64
+    while start < frames {
+        let count = std.num.min<u64>(SILENT_FRAMES, frames - start)
+        if (present >> block) & 1 == 1 {
+            if at + count * 4 * channels > bytes.len() { return .None }
+            for i in 0..count {
+                let j = at + i * 4
+                let bits = bytes[j].to_u32() | (bytes[j + 1].to_u32() << 8) | (bytes[j + 2].to_u32() << 16) | (bytes[j + 3].to_u32() << 24)
+                left.push(std.f32.from_bits(bits))
+            }
+            let rbase = at + if channels == 2 { count * 4 } else { 0 }
+            for i in 0..count {
+                let j = rbase + i * 4
+                let bits = bytes[j].to_u32() | (bytes[j + 1].to_u32() << 8) | (bytes[j + 2].to_u32() << 16) | (bytes[j + 3].to_u32() << 24)
+                right.push(std.f32.from_bits(bits))
+            }
+            at += count * 4 * channels
+        } else {
+            for _ in 0..count {
+                left.push(0.0f32)
+                right.push(0.0f32)
+            }
+        }
+        start += count
+        block += 1
+    }
+    if at != bytes.len() { return .None }
+    let layout: Layout = if at == HEADER_BYTES { .Silent } else if channels == 1 { .Mono } else { .Stereo }
+    .Some((layout, left, right))
+}
+
+test "generated-chunks-simd-matches-scalar-reference" {
+    verify.compare(
+        .{ name: "chunks-simd-vs-scalar", seed: 19u64, trials: 60u64 },
+        |mut t: std.Tape| -> (u64, u64, u64) {
+            let mode = t.uint_span(0, 3)
+            let frames = if mode == 0 {
+                1 + t.uint_span(0, 23)
+            } else {
+                1 + t.draw<u64>() % (3 * SILENT_FRAMES + 37)
+            }
+            (t.draw<u64>(), frames, mode)
+        },
+        |inp: (u64, u64, u64)| -> (Vec<u8>, u8, Vec<u32>, Vec<u32>) {
+            let (seed, frames, mode) = inp
+            let (left, right) = if mode == 2 {
+                let z: Vec<f32> = Vec.filled(frames, 0.0f32)
+                (z.clone(), z)
+            } else {
+                sparse(seed, frames, mode == 1)
+            }
+            let bytes = squeeze(left.view_of(), right.view_of()).into_vec()
+            let a: Vec<f32> = Vec.filled(7, 9.0f32)
+            let b: Vec<f32> = Vec.filled(3, -9.0f32)
+            let .Some(layout) = expand_layout(bytes.view_of(), frames, mut a, mut b) else { return (bytes, 99u8, [], []) }
+            let tag = match layout { .Silent => 0u8, .Mono => 1u8, .Stereo => 2u8 }
+            let lout: Vec<u32> = []
+            let rout: Vec<u32> = []
+            let e_l: Vec<f32> = []
+            let e_r: Vec<f32> = []
+            assert expand(bytes.view_of(), frames, mut e_l, mut e_r)
+            for i in 0..frames {
+                lout.push(std.f32.to_bits(e_l[i]))
+                rout.push(std.f32.to_bits(e_r[i]))
+            }
+            if layout is .Mono {
+                for i in 0..frames { assert std.f32.to_bits(a[i]) == lout[i] }
+            } else if layout is .Stereo {
+                for i in 0..frames {
+                    assert std.f32.to_bits(a[i]) == lout[i]
+                    assert std.f32.to_bits(b[i]) == rout[i]
+                }
+            }
+            (bytes, tag, lout, rout)
+        },
+        |inp: (u64, u64, u64)| -> (Vec<u8>, u8, Vec<u32>, Vec<u32>) {
+            let (seed, frames, mode) = inp
+            let (left, right) = if mode == 2 {
+                let z: Vec<f32> = Vec.filled(frames, 0.0f32)
+                (z.clone(), z)
+            } else {
+                sparse(seed, frames, mode == 1)
+            }
+            let bytes = scalar_squeeze(left.view_of(), right.view_of())
+            let .Some((layout, e_l, e_r)) = scalar_expand(bytes.view_of(), frames) else { return (bytes, 99u8, [], []) }
+            let tag = match layout { .Silent => 0u8, .Mono => 1u8, .Stereo => 2u8 }
+            let lout: Vec<u32> = []
+            let rout: Vec<u32> = []
+            for i in 0..frames {
+                lout.push(std.f32.to_bits(e_l[i]))
+                rout.push(std.f32.to_bits(e_r[i]))
+            }
+            (bytes, tag, lout, rout)
+        },
+    )
+}
