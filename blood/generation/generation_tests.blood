@@ -242,3 +242,28 @@ test "native-generation-args-and-dsp-entry-errors" {
         assert syntax_err.starts_with("generateAsset psychoscript: ")
     }
 }
+
+test "native-generation-sparse-array-over-65536" {
+    provide { std.sys.Clock.Live } {
+        let ir_src = "const n = length(); const L = new Array(n); const R = new Array(n); for (let i = 0; i < n; i++) { L[i] = i / n; R[i] = -(i / n); } return [L, R];"
+        let (ir_bytes, ir_meta) = ok_gen(ir_src, "{\"kind\":\"ir\",\"seconds\":2.0,\"sampleRate\":48000}")
+        assert meta_u64(ir_meta, "frames") == 96000u64
+        assert meta_u64(ir_meta, "channels") == 2u64
+        let ir_dec: wav.Audio = decode_ok(ir_bytes)
+        assert ir_dec.channels[0].len() == 96000u64
+        assert ir_dec.channels[1].len() == 96000u64
+        assert ir_dec.channels[0][0] == 0.0f32
+        assert std.f64.abs(ir_dec.channels[0][65535].to_f64() - 65535.0 / 96000.0) < 1e-6
+        assert std.f64.abs(ir_dec.channels[0][65536].to_f64() - 65536.0 / 96000.0) < 1e-6
+        assert std.f64.abs(ir_dec.channels[0][70000].to_f64() - 70000.0 / 96000.0) < 1e-6
+        assert std.f64.abs(ir_dec.channels[1][95999].to_f64() + 95999.0 / 96000.0) < 1e-6
+        let f32_src = "const n = length(); const L = new Float32Array(n); const R = new Float32Array(n); L[0] = 0.25; L[n - 1] = 0.75; R[n - 1] = -0.5; return [L, R];"
+        let (f32_bytes, f32_meta) = ok_gen(f32_src, "{\"kind\":\"ir\",\"seconds\":5.0,\"sampleRate\":48000}")
+        assert meta_u64(f32_meta, "frames") == 240000u64
+        let f32_dec: wav.Audio = decode_ok(f32_bytes)
+        assert f32_dec.channels[0][0] == 0.25f32
+        assert f32_dec.channels[0][239999] == 0.75f32
+        assert f32_dec.channels[1][239999] == -0.5f32
+    }
+}
+

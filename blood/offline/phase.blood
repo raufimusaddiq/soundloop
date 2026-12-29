@@ -19,13 +19,34 @@ priv fn render_pair(score: std.json.Value, inputs: renderinputs.Inputs, a: str, 
 }
 
 pub fn phase(score: std.json.Value, revision: str, inputs: renderinputs.Inputs, a: str, b: str, bar: u64, home: str) -> Result<std.json.Value, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
+    phase_at(score, revision, inputs, a, b, bar, .None, home)
+}
+
+pub fn phase_at(score: std.json.Value, revision: str, inputs: renderinputs.Inputs, a: str, b: str, bar: u64, beat: Option<f64>, home: str) -> Result<std.json.Value, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     if a == b || !track_exists(score, a) || !track_exists(score, b) {
         return .Err("BAD_TRACKS: phase requires two distinct track IDs")
     }
     if bar < 1 || bar >= timing.MAX_TICK { return .Err("BAD_BAR_RANGE: Use 1-based bars with untilBar > fromBar (exclusive)") }
     let grid = timing.parse(score)?
     let location = timing.bar_frames(grid, bar, bar + 1, 48000)?
-    let at = location.from_frame
+    let at = match beat {
+        .None => location.from_frame,
+        .Some(bt) => {
+            if !std.f64.is_finite(bt) || bt < 1.0 {
+                return .Err("BAD_BEAT: beat must be >= 1 and lie within bar ${bar}")
+            }
+            let bar_tick = timing.bar_start(grid, bar)
+            let next_bar_tick = timing.bar_start(grid, bar + 1)
+            let meter = timing.meter_at_tick(grid, bar_tick)
+            let ticks_per_beat = (4.0 * timing.PPQ.to_f64()) / meter.denominator.to_f64()
+            let max_offset = (next_bar_tick - bar_tick).to_f64()
+            let offset_f = std.f64.floor((bt - 1.0) * ticks_per_beat + 0.5)
+            if !std.f64.is_finite(offset_f) || offset_f < 0.0 || offset_f >= max_offset {
+                return .Err("BAD_BEAT: beat must be >= 1 and lie within bar ${bar}")
+            }
+            timing.frame_at(grid, bar_tick + offset_f.to_u64(), 48000)
+        },
+    }
     let from = if at > 14400 { at - 14400 } else { 0u64 }
     let until = at + 4800
     let pair = render_pair(score, inputs, a, b, from, until, home)?
@@ -33,6 +54,10 @@ pub fn phase(score: std.json.Value, revision: str, inputs: renderinputs.Inputs, 
     let result = std.json.object()
     result.push("revision", .Str { value: revision.clone() })
     result.push("bar", std.json.Value.from_u64(bar))
+    match beat {
+        .Some(bt) => result.push("beat", std.json.Value.from_f64(bt)),
+        .None => {},
+    }
     result.push("a", .Str { value: a.clone() })
     result.push("b", .Str { value: b.clone() })
     if report is .Object { keys, values } {

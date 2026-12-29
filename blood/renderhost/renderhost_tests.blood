@@ -433,3 +433,42 @@ test "native-renderhost-warm-bounce-notices-a-damaged-or-missing-sample" {
     }
     }
 }
+
+test "native-renderhost-phase-beat-measures-offbeat-cancellation" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let score = std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":480,\"duration\":1920,\"pitch\":36,\"velocity\":100}]}],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"b\",\"name\":\"B\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"sa\",\"type\":\"dsl\",\"params\":{},\"source\":\"const polyphony = 2\\nfunction voice(v,p,s,d){ return 0.4 * Math.sin(v.age * v.freq * 6.2831853) * v.gate }\"},{\"id\":\"sb\",\"type\":\"dsl\",\"params\":{},\"source\":\"const polyphony = 2\\nfunction voice(v,p,s,d){ return -0.4 * Math.sin(v.age * v.freq * 6.2831853) * v.gate }\"}],\"chains\":[{\"id\":\"ca\",\"owner\":\"a\",\"order\":[\"sa\"]},{\"id\":\"cb\",\"owner\":\"b\",\"order\":[\"sb\"]}]}")?
+        if store.create(home, "ph", score) is .Err(why) { std.test.fail_msg(why); return }
+        let host = publication.Host.new()
+        let downbeat = match call(mut host, home, "phase", std.json.Value.parse("{\"session\":\"ph\",\"a\":\"a\",\"b\":\"b\",\"bar\":1}")?, cache.BlockCache.default()) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert downbeat.get_view("beat").is_none()
+        assert downbeat.get("onset")?.get("correlation")?.is_null() == true
+        let offbeat = match call(mut host, home, "phase", std.json.Value.parse("{\"session\":\"ph\",\"a\":\"a\",\"b\":\"b\",\"bar\":1,\"beat\":1.5}")?, cache.BlockCache.default()) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert offbeat.get("beat")?.as_f64() == .Some(1.5)
+        let corr = offbeat.get("onset")?.get("correlation")?.as_f64() ?? 0.0
+        assert corr < -0.9
+        let low_err = match call(mut host, home, "phase", std.json.Value.parse("{\"session\":\"ph\",\"a\":\"a\",\"b\":\"b\",\"bar\":1,\"beat\":0}")?, cache.BlockCache.default()) {
+            .Ok(_) => "",
+            .Err(e) => e,
+        }
+        assert low_err.starts_with("BAD_BEAT:")
+        let high_err = match call(mut host, home, "phase", std.json.Value.parse("{\"session\":\"ph\",\"a\":\"a\",\"b\":\"b\",\"bar\":1,\"beat\":5}")?, cache.BlockCache.default()) {
+            .Ok(_) => "",
+            .Err(e) => e,
+        }
+        assert high_err.starts_with("BAD_BEAT:")
+    }
+    }
+    }
+}
+

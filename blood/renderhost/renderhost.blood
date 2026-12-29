@@ -102,7 +102,14 @@ pub fn call(mut host: publication.Host, home: str, name: str, args: std.json.Val
     if name == "phase" {
         let inputs = renderinputs.collect(home, dir, score, 48000)?
         let bar = value(args, "bar").as_u64() ?? 0
-        let result = offline.phase(score, revision, inputs, text(args, "a"), text(args, "b"), bar, home)?
+        let beat: Option<f64> = match args.get_view("beat") {
+            .None => .None,
+            .Some(bv) => match bv.as_f64() {
+                .Some(x) => if std.f64.is_finite(x) { .Some(x) } else { return .Err("BAD_BEAT: beat must be a finite number >= 1") },
+                .None => return .Err("BAD_BEAT: beat must be a finite number >= 1"),
+            },
+        }
+        let result = offline.phase_at(score, revision, inputs, text(args, "a"), text(args, "b"), bar, beat, home)?
         progress.record(dir, revision, .None, "phase", .Bool { value: true })?
         return .Ok(result)
     }

@@ -265,3 +265,69 @@ test "native-node-cache-non-master-tap-keeps-full-graph" {
     }
 }
 
+test "native-node-cache-mix-captures-tracks-with-inserts" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "nodes")
+        let disk = Disk { root: root.clone(), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = nc_score(60, 8, true)
+        let a: Vec<faults.Stolen> = []
+        let b: Vec<faults.Stolen> = []
+        let first_audio: Vec<f32> = []
+        let second_audio: Vec<f32> = []
+        let one = stream_stored(parse(score), parse(nc_plan(0, 100000)), ["master", "t0"], [], renderinputs.empty(), true, disk, mut a, { _, l, _ => for i in 0..l.len() { first_audio.push(l[i]) } })
+        assert nc_entries(root) == 3u64
+        let two = stream_stored(parse(score), parse(nc_plan(0, 100000)), ["master", "t0"], [], renderinputs.empty(), true, disk, mut b, { _, l, _ => for i in 0..l.len() { second_audio.push(l[i]) } })
+        let .Ok(.Some(x)) = one else { assert false; return }
+        let .Ok(.Some(y)) = two else { assert false; return }
+        assert x.encode() == y.encode()
+        assert first_audio.len() == second_audio.len() && first_audio.len() == 200000
+        for i in 0..first_audio.len() { assert std.f32.to_bits(first_audio[i]) == std.f32.to_bits(second_audio[i]) }
+        let _ = nc_same("after mix capture", score, 0, 100000, disk)
+    }
+    }
+    }
+}
+
+test "native-node-cache-capture-stored-matches-serial-and-replays" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "nodes")
+        let disk = Disk { root: root.clone(), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = parse(rp_score(0, 4, 80))
+        let next = parse(rp_score(3, 4, 80))
+        let plan = parse(nc_plan(0, 65536))
+        let serial = match capture(score, plan, ["master"], "lim", renderinputs.empty()) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let cold = match capture_stored(score, plan, ["master"], "lim", renderinputs.empty(), disk) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let warm = match capture_stored(score, plan, ["master"], "lim", renderinputs.empty(), disk) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert nc_bits(serial.audio[0], cold.audio[0])
+        assert nc_bits(serial.audio[0], warm.audio[0])
+        assert (serial.telemetry.get("lim") ?? .Null).encode() == (cold.telemetry.get("lim") ?? .Null).encode()
+        assert (serial.telemetry.get("lim") ?? .Null).encode() == (warm.telemetry.get("lim") ?? .Null).encode()
+        let .Some(sc) = serial.capture else { assert false; return }
+        let .Some(wc) = warm.capture else { assert false; return }
+        let .Ok(.Some((sa, st))) = replay(mut sc, next, plan, renderinputs.empty()) else { assert false; return }
+        let .Ok(.Some((wa, wt))) = replay(mut wc, next, plan, renderinputs.empty()) else { assert false; return }
+        assert nc_bits(sa, wa)
+        assert st.encode() == wt.encode()
+    }
+    }
+    }
+}
+
+

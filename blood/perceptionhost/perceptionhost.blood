@@ -59,6 +59,7 @@ priv fn arg_kind(tool: str, key: str) -> str {
     } else if tool == "masking" {
         if key == "fromBar" || key == "untilBar" { return "integer" }
         if key == "tracks" { return "array" }
+        if key == "activeOnly" { return "boolean" }
     } else if tool == "impact" {
         if key == "audio" || key == "profile" || key == "intent" || key == "role" { return "string" }
         if key == "bar" || key == "baselineBars" || key == "audioStartBar" { return "integer" }
@@ -77,8 +78,10 @@ priv fn arg_kind(tool: str, key: str) -> str {
         if key == "summaryOnly" { return "boolean" }
     } else if tool == "timbre" {
         if key == "tracks" { return "array" }
+        if key == "fromBar" || key == "untilBar" { return "integer" }
     } else if tool == "palette" {
         if key == "compareSessions" || key == "intentionalPairs" { return "array" }
+        if key == "fromBar" || key == "untilBar" { return "integer" }
     }
     ""
 }
@@ -1112,6 +1115,10 @@ priv fn harmonic_hz_at(c: HarmonicCandidate, sr: u64, tm: timing.Timing, frame_s
 }
 
 pub fn harmonic_profile(score: std.json.Value, track_id: str, audio: wav.Audio, limit: u64) -> Result<std.json.Value, str> {
+    harmonic_profile_from(score, track_id, audio, limit, 0u64)
+}
+
+priv fn harmonic_profile_from(score: std.json.Value, track_id: str, audio: wav.Audio, limit: u64, origin_frame: u64) -> Result<std.json.Value, str> {
     let sr = audio.rate
     let tm = timing.parse(score)?
     let expanded = expand_score(score)?
@@ -1122,6 +1129,7 @@ pub fn harmonic_profile(score: std.json.Value, track_id: str, audio: wav.Audio, 
     }
     let notes: std.json.Value = if mut_part is .Object { mut_part.get("notes") ?? .Null } else { .Null }
     let n_frames: i64 = if audio.channels.len() > 0 { audio.channels[0].len().to_i64() } else { 0i64 }
+    let origin: i64 = origin_frame.to_i64()
     let candidates: Vec<HarmonicCandidate> = Vec.new()
     let held_until: i64 = 0
     let overlapping: u64 = 0
@@ -1137,8 +1145,11 @@ pub fn harmonic_profile(score: std.json.Value, track_id: str, audio: wav.Audio, 
         let chord = at < held_until || match next_at { .Some(nx) => nx < end_tick, .None => false }
         if end_tick > held_until { held_until = end_tick }
         if chord { overlapping += 1; continue }
-        let start = timing.frame_at(tm, at.to_u64(), sr).to_i64()
-        let end = std.num.min<i64>(n_frames, timing.frame_at(tm, end_tick.to_u64(), sr).to_i64())
+        let start_abs = timing.frame_at(tm, at.to_u64(), sr).to_i64()
+        let end_abs = timing.frame_at(tm, end_tick.to_u64(), sr).to_i64()
+        if end_abs <= origin || start_abs >= origin + n_frames { continue }
+        let start = std.num.max<i64>(0i64, start_abs - origin)
+        let end = std.num.min<i64>(n_frames, end_abs - origin)
         let hz = 440.0 * std.f64.pow(2.0, (pitch.to_f64() - 69.0) / 12.0)
         let bend = n.get("bendCents") ?? .Null
         let has_bend = bend.is_object()
@@ -1169,11 +1180,11 @@ pub fn harmonic_profile(score: std.json.Value, track_id: str, audio: wav.Audio, 
         let denom: i64 = std.num.max<i64>(1, count.to_i64() - 1)
         let ci = js_round(i.to_f64() * (eligible.to_f64() - 1.0) / denom.to_f64()).to_u64()
         let c = candidates[ci]
-        let early_hz = harmonic_hz_at(c, sr, tm, c.start, c.start)
+        let early_hz = harmonic_hz_at(c, sr, tm, c.start + origin, c.start + origin)
         let early = partials_json(block, sr, c.start.to_u64(), c.win, early_hz)?
         let late: std.json.Value = if c.end - c.start >= (2 * c.win).to_i64() {
             let lstart = c.end - c.win.to_i64()
-            let late_hz = harmonic_hz_at(c, sr, tm, c.start, lstart)
+            let late_hz = harmonic_hz_at(c, sr, tm, c.start + origin, lstart + origin)
             partials_json(block, sr, lstart.to_u64(), c.win, late_hz)?
         } else { .Null }
         let obs = std.json.object()
@@ -1236,9 +1247,26 @@ priv fn batch_of(ids: [str], at: u64, size: u64) -> Vec<str> {
     out
 }
 
-priv fn fingerprint_rows(mut rows: buf<std.json.Value>, home: str, dir: str, score: std.json.Value, ids: [str], prefix: str) -> Result<(), str> needs { std.sys.Fs, plugrun.Plugins, std.tasks.Tasks } {
+priv fn optional_bar_window(score: std.json.Value, args: std.json.Value) -> Result<Option<(i64, i64)>, str> {
+    let from_opt = int_opt(args, "fromBar")?
+    let until_opt = int_opt(args, "untilBar")?
+    match from_opt {
+        .Some(fb) => match until_opt {
+            .Some(ub) => .Ok(.Some(bar_range(score, SAMPLE_RATE, fb, ub, 0)?)),
+            .None => .Err("BAD_BAR_RANGE: Use 1-based bars with untilBar > fromBar (exclusive)"),
+        },
+        .None => match until_opt {
+            .Some(_) => .Err("BAD_BAR_RANGE: Use 1-based bars with untilBar > fromBar (exclusive)"),
+            .None => .Ok(.None),
+        },
+    }
+}
+
+priv fn fingerprint_rows(mut rows: buf<std.json.Value>, home: str, dir: str, score: std.json.Value, ids: [str], prefix: str, win: Option<(u64, u64)>) -> Result<(), str> needs { std.sys.Fs, plugrun.Plugins, std.tasks.Tasks } {
     if ids.len() == 0 { return .Ok(()) }
-    let window = open_window(home, dir, score, ids[0], .None, .None)?
+    let from_f: Option<u64> = match win { .Some(w) => .Some(w.0), .None => .None }
+    let until_f: Option<u64> = match win { .Some(w) => .Some(w.1), .None => .None }
+    let window = open_window(home, dir, score, ids[0], from_f, until_f)?
     let size = renderer.retention(window.plan, window.inputs)?
     let at = 0u64
     while at < ids.len() {
@@ -1259,6 +1287,10 @@ priv fn fingerprint_rows(mut rows: buf<std.json.Value>, home: str, dir: str, sco
 priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins, std.tasks.Tasks } {
     let (score, revision, dir) = open_session(home, args)?
     planner.assert_deterministic(home, score)?
+    let range_opt = optional_bar_window(score, args)?
+    let from_f: Option<u64> = match range_opt { .Some(r) => .Some(r.0.to_u64()), .None => .None }
+    let until_f: Option<u64> = match range_opt { .Some(r) => .Some(r.1.to_u64()), .None => .None }
+    let origin_frame: u64 = from_f ?? 0u64
     let all = track_ids(score)
     let ids: Vec<str> = Vec.new()
     match args.get_view("tracks") {
@@ -1284,7 +1316,7 @@ priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value,
     }
     let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
     if ids.len() > 0 {
-        let window = open_window(home, dir, score, ids[0], .None, .None)?
+        let window = open_window(home, dir, score, ids[0], from_f, until_f)?
         let size = renderer.retention(window.plan, window.inputs)?
         let at = 0u64
         while at < ids.len() {
@@ -1294,7 +1326,7 @@ priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value,
                 let id = batch[i]
                 let fp = timbre.fingerprint(audios[i], .Null)?
                 let cues = hearing.hearing(audios[i])?
-                let harmonics: std.json.Value = if track_frozen(score, id) { .Null } else { harmonic_profile(score, id, audios[i], 4)? }
+                let harmonics: std.json.Value = if track_frozen(score, id) { .Null } else { harmonic_profile_from(score, id, audios[i], 4, origin_frame)? }
                 let row = std.json.object()
                 row.push("id", sv(id))
                 row.push("fingerprint", fp)
@@ -1307,6 +1339,13 @@ priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value,
     }
     let o = std.json.object()
     o.push("revision", sv(revision))
+    match range_opt {
+        .Some(r) => {
+            o.push("fromFrame", iv(r.0))
+            o.push("untilFrame", iv(r.1))
+        },
+        .None => {},
+    }
     o.push("tracks", .List { items: rows })
     o.push("guide", sv(LAYERS_GUIDE))
     o.push("interpretation", sv(TIMBRE_INTERPRETATION))
@@ -1315,9 +1354,11 @@ priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value,
 
 priv fn palette_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { plugrun.Plugins, std.sys.Fs, std.tasks.Tasks } {
     let (score, revision, dir) = open_session(home, args)?
+    let main_range = optional_bar_window(score, args)?
+    let main_win: Option<(u64, u64)> = match main_range { .Some(r) => .Some((r.0.to_u64(), r.1.to_u64())), .None => .None }
     let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let all = track_ids(score)
-    fingerprint_rows(mut rows, home, dir, score, all.view_of(), "")?
+    fingerprint_rows(mut rows, home, dir, score, all.view_of(), "", main_win)?
     let compare = args.get("compareSessions") ?? .Null
     if compare.is_array() {
         for i in 0..compare.len() {
@@ -1327,9 +1368,11 @@ priv fn palette_result(home: str, args: std.json.Value) -> Result<std.json.Value
             }
             let other_head = store.head(home, sid)?
             let other_score = store.read(home, sid, other_head)?
+            let other_range = optional_bar_window(other_score, args)?
+            let other_win: Option<(u64, u64)> = match other_range { .Some(r) => .Some((r.0.to_u64(), r.1.to_u64())), .None => .None }
             let other_dir = session_dir(home, sid)?
             let other_ids = track_ids(other_score)
-            fingerprint_rows(mut rows, home, other_dir, other_score, other_ids.view_of(), "${sid}:")?
+            fingerprint_rows(mut rows, home, other_dir, other_score, other_ids.view_of(), "${sid}:", other_win)?
         }
     }
     let listed: std.json.Value = .List { items: rows }
@@ -1393,6 +1436,7 @@ priv fn masking_result(home: str, args: std.json.Value) -> Result<std.json.Value
     let (score, revision, dir) = open_session(home, args)?
     let from_bar = int_req(args, "fromBar")?
     let until_bar = int_req(args, "untilBar")?
+    let active_only = bool_arg(args, "activeOnly")
     let range = bar_range(score, 48000, from_bar, until_bar, 0)?
     let from_frame = range.0
     let until_frame = range.1
@@ -1401,6 +1445,7 @@ priv fn masking_result(home: str, args: std.json.Value) -> Result<std.json.Value
     }
     let all = track_ids(score)
     let ids: Vec<str> = Vec.new()
+    let inactive: Vec<str> = Vec.new()
     let source: str = "all"
     let considered: u64 = all.len()
     let explicit: bool = match args.get_view("tracks") {
@@ -1431,15 +1476,23 @@ priv fn masking_result(home: str, args: std.json.Value) -> Result<std.json.Value
             }
         }
     } else {
-        if all.len() <= 16 {
+        if all.len() <= 16 && !active_only {
             for i in 0..all.len() { ids.push(all[i].clone()) }
             source = "all"
         } else {
             let sounding = sounding_tracks_in_frames(score, layer_assets(dir, score)?, from_frame.to_u64(), until_frame.to_u64(), 48000)?
             if sounding.len() < 2 || sounding.len() > 16 {
+                if active_only && all.len() <= 16 {
+                    return .Err("TOO_FEW_ACTIVE_TRACKS: masking with activeOnly requires 2–16 active tracks; the score has ${all.len()} and ${sounding.len()} sound in this range")
+                }
                 return .Err("TOO_MANY_TRACKS: masking compares at most 16 tracks per call; the score has ${all.len()} and ${sounding.len()} sound in this range")
             }
             for i in 0..sounding.len() { ids.push(sounding[i].clone()) }
+            if active_only {
+                for i in 0..all.len() {
+                    if !contains_str(sounding.view_of(), all[i]) { inactive.push(all[i].clone()) }
+                }
+            }
             source = "sounding"
         }
     }
@@ -1460,6 +1513,11 @@ priv fn masking_result(home: str, args: std.json.Value) -> Result<std.json.Value
         for i in 0..ids.len() { tv.push(sv(ids[i])) }
         sel.push("tracks", .List { items: tv })
         sel.push("considered", uv(considered))
+        if active_only {
+            let ivs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..inactive.len() { ivs.push(sv(inactive[i])) }
+            sel.push("inactiveTracks", .List { items: ivs })
+        }
         o.push("selection", sel.finish())
     }
     o.push("kind", report.get("kind") ?? .Null)

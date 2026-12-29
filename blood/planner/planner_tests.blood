@@ -438,3 +438,29 @@ test "generated-plan-odd-scores-never-trap" (seed: u64, mut t: std.Tape) {
     let _ = bounce_plan(sc, .Null, renderinputs.empty())
     }
 }
+
+test "native-plan-reports-song-wide-dsp-work" {
+    provide { plugrun.Unavailable } {
+    let plain = ok_plan(parse(synth_score()), .Null)
+    assert plain.get_view("dspWork").is_none()
+    let dsl_score = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"pitch\":60,\"duration\":480,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t1\",\"name\":\"T1\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"t2\",\"name\":\"T2\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"small\",\"type\":\"dsl\",\"params\":{},\"source\":\"const polyphony = 2\\nfunction voice(v,p,s,d){ return 0.1 * Math.sin(v.age * v.freq * 6.28318) }\"},{\"id\":\"big\",\"type\":\"dsl\",\"params\":{},\"source\":\"const polyphony = 8\\nfunction voice(v,p,s,d){ return 0.1 * Math.sin(v.age * v.freq * 6.28318) + 0.1 * Math.cos(v.age * v.freq * 6.28318) }\"},{\"id\":\"fx\",\"type\":\"dsl\",\"params\":{},\"source\":\"function process(l,r,p,s,d,ctx){ return [l, r] }\"}],\"chains\":[{\"id\":\"c1\",\"owner\":\"t1\",\"order\":[\"small\",\"fx\"]},{\"id\":\"c2\",\"owner\":\"t2\",\"order\":[\"big\"]}]}")
+    let p = ok_plan(dsl_score, .Null)
+    let work = p.get("dspWork")?
+    assert work.get("budgetPerDevice")?.as_u64() == .Some(50000u64)
+    let devs = work.get("devices")?
+    assert devs.len() == 3u64
+    let sum: u64 = 0u64
+    let prev: u64 = std.u64.MAX
+    for i in 0..devs.len() {
+        let row = devs.at(i)?
+        let ops = row.get("perFrameOps")?.as_u64() ?? 0u64
+        assert ops > 0u64
+        assert ops <= prev
+        prev = ops
+        sum += ops
+    }
+    assert work.get("totalPerFrameOps")?.as_u64() == .Some(sum)
+    assert devs.at(0)?.get("id")?.as_str() == .Some("big")
+    }
+}
+

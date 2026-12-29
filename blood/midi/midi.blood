@@ -845,13 +845,27 @@ priv fn build_midi_track(track: ExpTrack, channel: u8, lanes: Vec<Lane>) -> Resu
     .Ok(chunk)
 }
 
+pub struct EncodeResult {
+    pub bytes: Vec<u8>,
+    pub stripped_ramps: u64,
+}
+
 pub fn encode(score: std.json.Value, expanded: std.json.Value) -> Result<Vec<u8>, str> {
+    let res = encode_with(score, expanded, false)?
+    .Ok(res.bytes)
+}
+
+pub fn encode_with(score: std.json.Value, expanded: std.json.Value, strip_ramps: bool) -> Result<EncodeResult, str> {
     let tracks = parse_tracks(expanded)?
+    let stripped_ramps: u64 = 0u64
     for i in 0..tracks.len() {
         let notes = tracks[i].notes
         for j in 0..notes.len() {
             if notes[j].has_bend_cents || notes[j].is_ramp {
-                return .Err("MIDI 1 export cannot preserve independent note ramps; bounce WAV or export a score copy without bendCents/expression ramps")
+                if !strip_ramps {
+                    return .Err("MIDI 1 export cannot preserve independent note ramps; bounce WAV or export a score copy without bendCents/expression ramps")
+                }
+                stripped_ramps += 1u64
             }
         }
     }
@@ -906,5 +920,5 @@ pub fn encode(score: std.json.Value, expanded: std.json.Value) -> Result<Vec<u8>
         let chunk = build_midi_track(tracks[i], ch, lanes)?
         for b in chunk { out.push(b) }
     }
-    .Ok(out)
+    .Ok(EncodeResult { bytes: out, stripped_ramps })
 }

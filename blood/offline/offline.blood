@@ -67,7 +67,7 @@ priv layer Engine(inputs: renderinputs.Inputs): publication.Render needs { plugr
     }
 }
 
-priv layer ParallelEngine(inputs: renderinputs.Inputs): publication.Render needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
+priv layer ParallelEngine(home: str, inputs: renderinputs.Inputs): publication.Render needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     fn run(score: std.json.Value, plan: std.json.Value, args: std.json.Value, pass: publication.Pass, mut stems: cache.StemCache) -> Result<publication.Rendered, str> {
         if (args.get("onNonFinite") ?? .Null).as_str() == .Some("contain") {
             let pair = renderer.render_contained(score, plan, inputs)?
@@ -77,7 +77,7 @@ priv layer ParallelEngine(inputs: renderinputs.Inputs): publication.Render needs
         let stolen: Vec<faults.Stolen> = []
         let audio = match pass {
             .Cached => if tap_of(shown) == "master" {
-                renderer.render_parallel_cached(score, shown, inputs, mut stems, mut stolen)?
+                renderer.render_parallel_stored(score, shown, inputs, mut stems, renderer.Disk.open(home), mut stolen)?
             } else {
                 let none = cache.StemCache.new(0)
                 renderer.render_parallel_cached(score, shown, inputs, mut none, mut stolen)?
@@ -107,7 +107,7 @@ pub fn bounce(mut jobs: publication.Host, project: str, revision: str, score: st
 
 pub fn bounce_parallel(mut jobs: publication.Host, home: str, project: str, revision: str, score: std.json.Value, plan: std.json.Value, args: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> needs { std.sys.Fs, std.tasks.Tasks, plugrun.Plugins } {
     admit(revision, plan, args)?
-    provide { ParallelEngine(inputs) } {
+    provide { ParallelEngine(home, inputs) } {
         jobs.bounce(project, revision, score, plan, args)
     }
 }

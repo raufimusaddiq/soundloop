@@ -124,3 +124,29 @@ priv fn window_audio(score: std.json.Value, plan: std.json.Value) -> str needs {
         .Err(reason) => reason,
     }
 }
+
+test "native-bounce-parallel-populates-and-reuses-nodecache" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let score = std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":1920,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t0\",\"name\":\"T0\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"i0\",\"type\":\"dsl\",\"params\":{},\"source\":\"const polyphony = 4\\nfunction voice(v,p,s,d){ return 0.2 * Math.sin(v.age * v.freq * 6.28318) * v.gate }\"}],\"chains\":[{\"id\":\"c0\",\"owner\":\"t0\",\"order\":[\"i0\"]}]}")?
+        let plan = std.json.Value.parse("{\"sampleRate\":48000,\"bpm\":120,\"fromFrame\":0,\"untilFrame\":48000,\"frames\":48000,\"blockFrames\":256,\"blockCount\":188,\"historyBlocks\":0,\"tap\":\"master\",\"tapEndTick\":1920,\"tapTailMs\":0,\"scoreEndFrame\":48000,\"tailFrames\":0,\"latencyFrames\":0,\"tracks\":[],\"edges\":[]}")?
+        let jobs = publication.Host.new()
+        let rev = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let first = match bounce_parallel(mut jobs, home, home, rev, score, plan, std.json.Value.parse("{\"tap\":\"master\"}")?, renderinputs.empty()) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let entries = try { std.sys.Fs.list(std.path.join(home, "nodecache"))? } catch { std.sys.IoError { .. } => [] }
+        assert entries.len() == 1u64
+        let checked = match bounce_parallel(mut jobs, home, home, rev, score, plan, std.json.Value.parse("{\"tap\":\"master\",\"verifyCache\":true}")?, renderinputs.empty()) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert first.get("id")?.as_str() == checked.get("id")?.as_str()
+    }
+    }
+}
+

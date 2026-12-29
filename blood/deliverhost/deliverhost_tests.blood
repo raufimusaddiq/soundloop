@@ -1004,3 +1004,27 @@ test "native-deliverhost-probe-test-range-reports-tuning-and-stillness" {
     }
     }
 }
+
+test "native-deliverhost-probe-test-chord-voices" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let _ = create_score(home.clone(), fx.get("score") ?? .Null)
+        let host: publication.Host = publication.Host.new()
+        let source = "const polyphony = 2\nconst state = {p:0}\nfunction voice(v,p,s,d){ s.p = (s.p + v.freq/v.sr) % 1; return Math.sin(2*Math.PI*s.p)*0.3*adsr(v,0.005,0.05,0.8,0.02) }"
+        let skip_args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"source\":${std.json.encode(source)},\"test\":{\"pitches\":[\"E1\",\"E2\"],\"velocities\":[100],\"seconds\":0.2,\"tail\":0.2,\"chordVoices\":0}}")?
+        let skipped: std.json.Value = ok_of(deliverhost.call(mut host, home, "probe", skip_args))
+        assert skipped.get("polyphony")?.len() == 2
+        let two_args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"source\":${std.json.encode(source)},\"test\":{\"pitches\":[\"E1\",\"E2\"],\"velocities\":[100],\"seconds\":0.2,\"tail\":0.2,\"chordVoices\":2}}")?
+        let two: std.json.Value = ok_of(deliverhost.call(mut host, home, "probe", two_args))
+        assert two.get("polyphony")?.len() == 3
+        assert two.get("polyphony")?.encode().contains("chord of 2: no voice stolen")
+    }
+    }
+    }
+}
+

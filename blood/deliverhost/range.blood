@@ -10,6 +10,7 @@ priv struct Plan {
     seconds: f64
     tail: f64
     articulation: str
+    chord_voices: u64
 }
 
 priv struct Sheet {
@@ -81,6 +82,8 @@ priv fn plan_of(spec: std.json.Value) -> Result<Plan, str> {
     let expression = numbers(spec, "expression", 0.0, 1.0, full)?
     let count = pitches.len() * velocities.len() * expression.len()
     if count > MOST_TEST_NOTES { return .Err("test has $count notes (pitches times velocities times expression); at most $MOST_TEST_NOTES: use a larger step or fewer levels") }
+    let chord_raw = single(spec, "chordVoices", 0.0, 6.0, 6.0)?
+    if chord_raw != std.f64.floor(chord_raw) { return .Err("test.chordVoices must be an integer 0..6") }
     .Ok(Plan {
         pitches,
         velocities,
@@ -88,6 +91,7 @@ priv fn plan_of(spec: std.json.Value) -> Result<Plan, str> {
         seconds: single(spec, "seconds", 0.03, 8.0, 1.5)?,
         tail: single(spec, "tail", 0.2, 8.0, 1.0)?,
         articulation: value(spec, "articulation").as_str() ?? "",
+        chord_voices: chord_raw.to_u64(),
     })
 }
 
@@ -153,16 +157,19 @@ priv fn sheet_of(plan: Plan, bpm: f64) -> Sheet {
     }
     add_point(mut sheet, sheet.at, 1.0)
     let strong = plan.velocities[plan.velocities.len() - 1]
-    let chord = spread(plan.pitches.view_of(), 6)
-    let begin = sheet.at + lead
-    let long = ticks(1.5, bpm)
-    for i in 0..chord.len() { add_note(mut sheet, begin, long, chord[i], strong, plan.articulation, false) }
-    sheet.at = begin + long + rest
-    sheet.sections.push(("chord of ${chord.len()}", begin, sheet.at))
+    let phrase_pitches = spread(plan.pitches.view_of(), 6)
+    if plan.chord_voices > 0u64 {
+        let chord = spread(plan.pitches.view_of(), plan.chord_voices)
+        let begin = sheet.at + lead
+        let long = ticks(1.5, bpm)
+        for i in 0..chord.len() { add_note(mut sheet, begin, long, chord[i], strong, plan.articulation, false) }
+        sheet.at = begin + long + rest
+        sheet.sections.push(("chord of ${chord.len()}", begin, sheet.at))
+    }
     let quick = ticks(0.12, bpm)
     let first = sheet.at
     for i in 0..24u64 {
-        add_note(mut sheet, first + i * quick, quick, chord[i % chord.len()], strong, plan.articulation, false)
+        add_note(mut sheet, first + i * quick, quick, phrase_pitches[i % phrase_pitches.len()], strong, plan.articulation, false)
     }
     sheet.at = first + quick * 24 + rest
     sheet.sections.push(("phrase of 24 fast notes", first, sheet.at))

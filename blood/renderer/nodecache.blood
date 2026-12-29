@@ -29,6 +29,7 @@ pub fn Disk.off() -> Disk { Disk { root: "", engine: "", budget: 0 } }
 pub fn Disk.enabled(disk: Disk) -> bool { disk.budget > 0 && !disk.root.is_empty() }
 
 pub fn Disk.open(home: str) -> Disk needs { std.sys.Fs } {
+    if home.is_empty() { return Disk.off() }
     let engine = try {
         let meta = std.sys.Fs.stat(std.sys.Fs.resolve("/proc/self/exe")?)?
         "${meta.len}:${meta.modified.ns}"
@@ -120,16 +121,20 @@ priv fn fresh_dir(path: str) -> str needs { std.sys.Fs } {
     ""
 }
 
-priv fn disk_eligible(ready: Prepared, node: u64) -> bool {
-    if ready.nodes[node].kind != "track" || ready.nodes[node].slots.len() == 0 { return false }
-    if !ready.base.want { return true }
+priv fn disk_can_capture(ready: Prepared, node: u64) -> bool {
+    ready.nodes[node].kind == "track" && ready.nodes[node].slots.len() > 0
+}
+
+priv fn disk_can_hit(ready: Prepared, node: u64, track_tel: bool) -> bool {
+    if !disk_can_capture(ready, node) { return false }
+    if !ready.base.want || !track_tel { return true }
     for si in 0..ready.nodes[node].slots.len() {
         if !ready.nodes[node].slots[si].is_source { return false }
     }
     true
 }
 
-priv fn plan_reels(score_value: std.json.Value, ready: Prepared, disk: Disk) -> Vec<Reel> needs { std.sys.Fs } {
+priv fn plan_reels(score_value: std.json.Value, ready: Prepared, disk: Disk, track_tel: bool = true) -> Vec<Reel> needs { std.sys.Fs } {
     let reels: Vec<Reel> = []
     for _ in 0..ready.nodes.len() { reels.push(Reel.none()) }
     if mixgraph.pruned(ready.mixer) { return reels }
@@ -138,15 +143,17 @@ priv fn plan_reels(score_value: std.json.Value, ready: Prepared, disk: Disk) -> 
     if !made { return reels }
     let keys = stem_keys(score_value, ready, 0)
     for i in 0..keys.len() {
-        if keys[i].is_empty() || !disk_eligible(ready, i) { continue }
+        if keys[i].is_empty() || !disk_can_capture(ready, i) { continue }
         let name = identity.hash(list([word(disk.engine), word(keys[i])]))
         let path = std.path.join(disk.root, name)
         let (held, bytes) = stored_frames(path)
         if held > 0 && covers(held, ready.end) && complete(path, bytes) {
-            reels[i].path = path.clone()
-            reels[i].hit = true
-            reels[i].frames = held
-            reels[i].stolen = read_stolen(reels[i].path)
+            if disk_can_hit(ready, i, track_tel) {
+                reels[i].path = path.clone()
+                reels[i].hit = true
+                reels[i].frames = held
+                reels[i].stolen = read_stolen(reels[i].path)
+            }
             continue
         }
         if ready.end * 8 > disk.budget { continue }

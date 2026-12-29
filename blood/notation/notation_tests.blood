@@ -425,3 +425,23 @@ test "native-notation-edge-score-read-graph-midi-never-trap" {
         let _ = call(home, "midi", args1("session", "edge"))
     }
 }
+
+test "native-notation-midi-strip-ramps" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = td.path()
+        let sc: std.json.Value = jparse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n1\",\"at\":0,\"pitch\":60,\"duration\":480,\"velocity\":100,\"bendCents\":{\"from\":-100,\"to\":0,\"ticks\":120}},{\"id\":\"n2\",\"at\":480,\"pitch\":64,\"duration\":480,\"velocity\":90,\"expression\":{\"from\":1,\"to\":0.5,\"ticks\":120}}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+        match store.create(home, "ramp", sc) {
+            .Ok(_) => {},
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let refused: std.json.Value = err(call(home, "midi", args1("session", "ramp")))
+        assert txt(refused, "message").contains("cannot preserve independent note ramps")
+        let exported: std.json.Value = ok(call(home, "midi", jparse("{\"session\":\"ramp\",\"stripRamps\":true}")))
+        assert field(exported, "strippedRamps").as_u64() == .Some(2u64)
+        assert field(exported, "warnings").len() == 1u64
+        assert txt(exported, "id").len() == 64u64
+    }
+}
+
