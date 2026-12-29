@@ -322,6 +322,8 @@ priv struct DslWorkRow {
     owner: str,
     kind: str,
     per_frame_ops: u64,
+    spawn_ops: u64,
+    warning: Option<str>,
     usage: f64,
 }
 
@@ -349,11 +351,12 @@ priv fn dsl_work_summary(score_value: std.json.Value, mut memo: dspcheck.Memo) -
             let .Some(desc) = dsl_description(row(devices, di, NIL), mut memo) else { return .None }
             let work = key(desc, "work", NIL)
             let .Some(ops) = key(work, "perFrameOps", NIL).as_u64() else { return .None }
+            let .Some(spawn_ops) = key(work, "spawnOps", NIL).as_u64() else { return .None }
             let .Some(usage) = num_field(work, "usage") else { return .None }
             let .Some(kind) = str_field(desc, "kind") else { return .None }
             limit = key(work, "limit", NIL).as_u64()
             total += ops
-            rows.push(DslWorkRow { id: did, owner: owner.clone(), kind, per_frame_ops: ops, usage })
+            rows.push(DslWorkRow { id: did, owner: owner.clone(), kind, per_frame_ops: ops, spawn_ops, warning: str_field(work, "warning"), usage })
         }
     }
     let .Some(budget) = limit else { return .None }
@@ -370,7 +373,9 @@ priv fn dsl_work_summary(score_value: std.json.Value, mut memo: dspcheck.Memo) -
         ro.push("owner", s_val(r.owner))
         ro.push("kind", s_val(r.kind))
         ro.push("perFrameOps", u_val(r.per_frame_ops))
+        ro.push("spawnOps", u_val(r.spawn_ops))
         ro.push("usage", f_val(r.usage))
+        if r.warning is .Some(message) { ro.push("warning", s_val(message)) }
         items.push(ro.finish())
     }
     let out = std.json.object()
