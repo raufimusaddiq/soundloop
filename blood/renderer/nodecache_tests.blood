@@ -153,6 +153,37 @@ test "native-node-cache-damage-and-budget" {
     }
 }
 
+test "native-node-cache-stolen-voices-survive-disk-and-memory-transitions" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let disk = Disk { root: std.path.join(temp.path(), "nodes"), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = parse(nc_score(60, 1, true).replace("t0", "lead 1").replace("i0", "osc %20"))
+        let plan = parse(nc_plan(0, 65536))
+        let inputs = renderinputs.empty()
+        let stems = cache.StemCache.default()
+        let cold: Vec<faults.Stolen> = []
+        let warm: Vec<faults.Stolen> = []
+        let memory: Vec<faults.Stolen> = []
+        let .Ok(a) = render_parallel_stored(score, plan, inputs, mut stems, disk, mut cold) else { assert false; return }
+        let .Ok(b) = render_parallel_stored(score, plan, inputs, mut stems, disk, mut warm) else { assert false; return }
+        let .Ok(c) = render_parallel_stored(score, plan, inputs, mut stems, Disk.off(), mut memory) else { assert false; return }
+        assert nc_bits(a, b) && nc_bits(a, c)
+        assert cold.len() == 3
+        assert warm.len() == cold.len()
+        assert memory.len() == cold.len()
+        for i in 0..cold.len() {
+            assert cold[i].track == warm[i].track && cold[i].device == warm[i].device
+            assert cold[i].voices.len() == warm[i].voices.len()
+            assert cold[i].voices.len() == memory[i].voices.len()
+        }
+    }
+    }
+    }
+}
+
 test "native-node-cache-keeps-stolen-voices-and-skips-nothing-metered" {
     provide { std.tasks.PoolTasks } {
     provide { plugrun.Unavailable } {

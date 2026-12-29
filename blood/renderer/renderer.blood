@@ -4234,7 +4234,7 @@ priv fn collect_lanes_threads(score_value: std.json.Value, plan: std.json.Value,
         close_handles(handles)
         return res
     }
-    let lanes = plan_lanes(score_value, ready, mut stems)
+    let lanes = plan_lanes(score_value, ready, mut stems, reels)
     let frames = ready.base.plan_frames
     let rate = ready.base.rate
     let limits = trims(ready.graph, ready.windows, rate)
@@ -4879,7 +4879,7 @@ priv fn stem_keys(score_value: std.json.Value, ready: Prepared, span: u64) -> Ve
     keys
 }
 
-priv fn plan_lanes(score_value: std.json.Value, ready: Prepared, mut stems: cache.StemCache) -> Vec<Lane> {
+priv fn plan_lanes(score_value: std.json.Value, ready: Prepared, mut stems: cache.StemCache, reels: [Reel] = []) -> Vec<Lane> {
     let lanes: Vec<Lane> = []
     if mixgraph.pruned(ready.mixer) { return lanes }
     if stems.budget() == 0 || ready.base.want { return lanes }
@@ -4892,7 +4892,8 @@ priv fn plan_lanes(score_value: std.json.Value, ready: Prepared, mut stems: cach
     let room = stems.room()
     let pending: u64 = 0
     for i in 0..keys.len() {
-        let capture = !keys[i].is_empty() && !hits[i] && pending + ready.end * 4 <= room
+        let has_steals = i < reels.len() && !reels[i].stolen.is_empty()
+        let capture = !has_steals && !keys[i].is_empty() && !hits[i] && pending + ready.end * 4 <= room
         if capture { pending += ready.end * 4 }
         lanes.push(Lane {
             key: keys[i].clone(),

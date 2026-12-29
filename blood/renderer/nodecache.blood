@@ -76,7 +76,11 @@ priv fn write_stolen(dir: str, stolen: Vec<faults.Stolen>) -> bool needs { std.s
     let text: str = ""
     for i in 0..stolen.len() {
         let item = stolen[i]
-        text.push("device ${item.polyphony} ${item.track} ${item.device}\n")
+        text.push("voice ${item.polyphony} ")
+        std.enc.push_percent(mut text, item.track, .Component)
+        text.push(" ")
+        std.enc.push_percent(mut text, item.device, .Component)
+        text.push("\n")
         for j in 0..item.voices.len() {
             let voice = item.voices[j]
             text.push("${voice.frame} ${std.f64.to_bits(voice.peak)} ${voice.until}\n")
@@ -85,22 +89,33 @@ priv fn write_stolen(dir: str, stolen: Vec<faults.Stolen>) -> bool needs { std.s
     try { std.sys.write_text(std.path.join(dir, "stolen"), text)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn read_stolen(dir: str) -> Vec<faults.Stolen> needs { std.sys.Fs } {
+priv fn read_stolen(dir: str) -> Option<Vec<faults.Stolen>> needs { std.sys.Fs } {
     let out: Vec<faults.Stolen> = []
-    let text = try { std.sys.Fs.read_text(std.path.join(dir, "stolen"))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return out }
-    let lines = text.lines()
-    for i in 0..lines.len() {
-        let parts = lines[i].split(" ")
-        if parts.len() == 4 && parts[0] == "device" {
-            out.push(faults.Stolen { polyphony: std.num.parse_u64(parts[1]) ?? 0, track: parts[2].clone(), device: parts[3].clone(), voices: [] })
-        } else if parts.len() == 3 && !out.is_empty() {
-            let frame = std.num.parse_u64(parts[0]) ?? 0
-            let peak = std.f64.from_bits(std.num.parse_u64(parts[1]) ?? 0)
-            let until = std.num.parse_u64(parts[2]) ?? 0
-            out[out.len() - 1].voices.push(dspvm.Steal { frame, peak, until })
+    let path = std.path.join(dir, "stolen")
+    try {
+        if !std.sys.Fs.exists(path)? { return .Some(out) }
+        let text = std.sys.Fs.read_text(path)?
+        for line in text.lines() {
+            let parts = line.split(" ")
+            if parts.len() == 4 && parts[0] == "voice" {
+                let track = ""
+                let device = ""
+                std.enc.push_percent_decode(mut track, parts[2])?
+                std.enc.push_percent_decode(mut device, parts[3])?
+                let polyphony = std.num.parse_u64(parts[1])?
+                out.push(faults.Stolen { polyphony, track, device, voices: [] })
+            } else if parts.len() == 3 && !out.is_empty() {
+                let frame = std.num.parse_u64(parts[0])?
+                let peak = std.f64.from_bits(std.num.parse_u64(parts[1])?)
+                let until = std.num.parse_u64(parts[2])?
+                if !std.f64.is_finite(peak) { return .None }
+                out[out.len() - 1].voices.push(dspvm.Steal { frame, peak, until })
+            } else { return .None }
         }
+        .Some(out)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.Overflow { .. } => .None,
     }
-    out
 }
 
 priv fn complete(dir: str, bytes: u64) -> bool needs { std.sys.Fs } {
@@ -148,13 +163,14 @@ priv fn plan_reels(score_value: std.json.Value, ready: Prepared, disk: Disk, tra
         let path = std.path.join(disk.root, name)
         let (held, bytes) = stored_frames(path)
         if held > 0 && covers(held, ready.end) && complete(path, bytes) {
-            if disk_can_hit(ready, i, track_tel) {
+            if !disk_can_hit(ready, i, track_tel) { continue }
+            if read_stolen(path) is .Some(stolen) {
                 reels[i].path = path.clone()
                 reels[i].hit = true
                 reels[i].frames = held
-                reels[i].stolen = read_stolen(reels[i].path)
+                reels[i].stolen = stolen
+                continue
             }
-            continue
         }
         if ready.end * 8 > disk.budget { continue }
         let temp = fresh_dir(path)
