@@ -243,6 +243,21 @@ test "native-generation-args-and-dsp-entry-errors" {
     }
 }
 
+test "native-generation-float32-views-and-nonfinite-samples" {
+    provide { std.sys.Clock.Live } {
+        let args = r#"{"kind":"ir","seconds":1}"#
+        let (waited, _) = ok_gen("const n = await length(); return [n / 96000, await Promise.resolve(0.25)]", args)
+        let (plain, _) = ok_gen("return [0.5, 0.25]", args)
+        assert waited == plain
+        let (bytes, _) = ok_gen("return new Float32Array([1, 0.125, -0.5, 1]).subarray(1, 3)", args)
+        let audio = decode_ok(bytes)
+        assert audio.channels.len() == 1 && audio.channels[0].len() == 2
+        assert audio.channels[0][0] == 0.125f32 && audio.channels[0][1] == -0.5f32
+        assert err_gen("return new Float32Array([0, 1e100])", args) == "samples element 1 is not a finite number"
+        assert err_gen("return [[0], new Float32Array([NaN])]", args) == "channel 1 element 0 is not a finite number"
+    }
+}
+
 test "native-generation-sparse-array-over-65536" {
     provide { std.sys.Clock.Live } {
         let ir_src = "const n = length(); const L = new Array(n); const R = new Array(n); for (let i = 0; i < n; i++) { L[i] = i / n; R[i] = -(i / n); } return [L, R];"

@@ -213,7 +213,7 @@ pub fn generate(source: str, args: std.json.Value) -> Result<(Vec<u8>, std.json.
         let rounded: f64 = std.f64.floor(seconds * sr.to_f64() + 0.5)
         expected_samples = if rounded < 1.0 { 1u64 } else { rounded.to_u64() }
     }
-    let generated: scripting.GeneratedAudio = match scripting.generate_audio(normalized, expected_samples, sr, kind, max_frames, explicit_frames) {
+    let channels = match scripting.generate_audio(normalized, expected_samples, sr, kind, max_frames, explicit_frames) {
         .Ok(v) => v,
         .Err(e) => {
             if e.starts_with("VALIDATION:") {
@@ -222,9 +222,10 @@ pub fn generate(source: str, args: std.json.Value) -> Result<(Vec<u8>, std.json.
             return .Err("generateAsset psychoscript: ${scripting_error_text(e)}")
         },
     }
-    let channels: Vec<Vec<f32>> = generated.channels
-    let wavetable_frames: u64 = generated.wavetable_frames
-    let frame_count: u64 = if channels.len() > 0u64 { channels[0].len() } else { 0u64 }
+    let frame_count = channels[0].len()
+    if kind == "wavetable" && (channels.len() != 1 || frame_count % WAVETABLE_FRAME != 0) {
+        return .Err("generateAsset: invalid wavetable buffer")
+    }
     let channel_count: u64 = channels.len()
     let audio: wav.Audio = wav.Audio { rate: sr, channels: channels }
     let wav_bytes: Vec<u8> = match wav.encode(audio, "float32") {
@@ -242,7 +243,7 @@ pub fn generate(source: str, args: std.json.Value) -> Result<(Vec<u8>, std.json.
     if kind == "wavetable" {
         let wt: std.json.ObjectBuilder = std.json.object()
         wt.push("frameSize", std.json.Value.from_u64(WAVETABLE_FRAME))
-        wt.push("frames", std.json.Value.from_u64(wavetable_frames))
+        wt.push("frames", std.json.Value.from_u64(frame_count / WAVETABLE_FRAME))
         meta.push("wavetable", wt.finish())
     }
     meta.push("role", std.json.Value.Str { value: kind.clone() })
