@@ -2,6 +2,7 @@ namespace renderer
 
 pub const NODE_CACHE_BYTES: u64 = 1073741824
 priv const CHUNK_FRAMES: u64 = 16 * WINDOW_FRAMES
+priv const CRC_BYTES: u64 = 4
 priv const UNUSED_NS: i64 = 604_800_000_000_000
 priv const ANSWERS: str = "answers"
 priv const ANSWERS_KEPT: u64 = 64
@@ -188,7 +189,11 @@ fn Reel.load(mut reel: Reel, start: u64, mut block: signal.Block) -> bool needs 
     if reel.loaded != index {
         let held = std.num.min<u64>(CHUNK_FRAMES, reel.frames - index * CHUNK_FRAMES)
         let bytes = try { std.sys.Fs.read(chunk_name(reel.path, index))? } catch { std.sys.IoError { .. } => return false }
-        if !chunks.expand(bytes.view_of(), held, mut reel.left, mut reel.right) { return false }
+        if bytes.len() < chunks.HEADER_BYTES + CRC_BYTES { return false }
+        let end = bytes.len() - CRC_BYTES
+        let payload = bytes.view_of()[0..end]
+        if std.hash.crc32(payload) != std.bytes.load_u32_le(bytes, end) { return false }
+        if !chunks.expand(payload, held, mut reel.left, mut reel.right) { return false }
         reel.loaded = index
     }
     let from = start - index * CHUNK_FRAMES
@@ -222,7 +227,9 @@ fn Reel.flush(mut reel: Reel) needs { std.sys.Fs } {
 
 @inline(never)
 priv fn write_chunk(path: str, left: [f32], right: [f32]) -> bool needs { std.sys.Fs } {
-    let out = std.bytes.Bytes.into_vec(chunks.squeeze(left, right))
+    let out = std.bytes.Bytes.into_vec(chunks.squeeze(left, right, CRC_BYTES))
+    let checksum = std.hash.crc32(out.view_of())
+    out.push_u32_le(checksum)
     try { std.sys.Fs.write(path, out)?; true } catch { std.sys.IoError { .. } => false }
 }
 

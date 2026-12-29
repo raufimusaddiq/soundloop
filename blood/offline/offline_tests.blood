@@ -141,11 +141,15 @@ test "native-bounce-parallel-populates-and-reuses-nodecache" {
         }
         let entries = try { std.sys.Fs.list(std.path.join(home, "nodecache"))? } catch { std.sys.IoError { .. } => [] }
         assert entries.len() == 1u64
-        let checked = match bounce_parallel(mut jobs, home, home, rev, score, plan, std.json.Value.parse("{\"tap\":\"master\",\"verifyCache\":true}")?, renderinputs.empty()) {
+        let mono_premaster_bytes = 48000u64 * 4
+        assert jobs.stems.resident_bytes() == mono_premaster_bytes
+        let fresh = publication.Host.new()
+        let checked = match bounce_parallel(mut fresh, home, home, rev, score, plan, std.json.Value.parse("{\"tap\":\"master\",\"verifyCache\":true}")?, renderinputs.empty()) {
             .Ok(v) => v,
             .Err(e) => { std.test.fail_msg(e); return },
         }
         assert first.get("id")?.as_str() == checked.get("id")?.as_str()
+        assert fresh.stems.resident_bytes() == mono_premaster_bytes
     }
     }
 }

@@ -57,7 +57,7 @@ priv fn silent(left: [f32], right: [f32]) -> bool {
     bits == 0
 }
 
-pub fn squeeze(left: [f32], right: [f32]) -> std.bytes.Bytes {
+pub fn squeeze(left: [f32], right: [f32], trailer_bytes: u64 = 0) -> std.bytes.Bytes {
     let mono = for i in 0..left.len() {
         if std.f32.to_bits(left[i]) != std.f32.to_bits(right[i]) { break false }
     } else { true }
@@ -70,7 +70,7 @@ pub fn squeeze(left: [f32], right: [f32]) -> std.bytes.Bytes {
         start = end
         block += 1
     }
-    let out = std.bytes.Bytes.with_capacity(HEADER_BYTES + left.len() * if mono { 4 } else { 8 })
+    let out = std.bytes.Bytes.with_capacity(HEADER_BYTES + trailer_bytes + left.len() * if mono { 4 } else { 8 })
     let channels = if mono { 1u64 } else { 2u64 }
     out.push_u32_le((present & 0xffffffff).to_u32())
     out.push_u32_le((present >> 32).to_u32())

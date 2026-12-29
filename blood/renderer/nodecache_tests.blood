@@ -134,6 +134,16 @@ test "native-node-cache-damage-and-budget" {
         let disk = Disk { root: root.clone(), engine: "one", budget: NODE_CACHE_BYTES }
         let score = nc_score(60, 8, false)
         let _ = nc_same("store", score, 0, 100000, disk)
+        let first = std.sys.Fs.list(root)?
+        let file = std.path.join(std.path.join(root, first[0].name), "0.f32")
+        let original = std.sys.Fs.read(file)?
+        let damaged = original.clone()
+        damaged[chunks.HEADER_BYTES + 2] ^= 1
+        std.sys.Fs.write(file, damaged)?
+        let _ = nc_same("same size corruption falls back", score, 0, 100000, disk)
+        assert !std.sys.Fs.exists(file)?
+        let _ = nc_same("and the next render repairs it", score, 0, 100000, disk)
+        assert std.sys.Fs.read(file)? == original
         let entries = std.sys.Fs.list(root)?
         for i in 0..entries.len() {
             std.sys.write_text(std.path.join(std.path.join(root, entries[i].name), "0.f32"), "short")?
@@ -348,14 +358,38 @@ test "native-node-cache-capture-stored-matches-serial-and-replays" {
         }
         assert nc_bits(serial.audio[0], cold.audio[0])
         assert nc_bits(serial.audio[0], warm.audio[0])
-        assert (serial.telemetry.get("lim") ?? .Null).encode() == (cold.telemetry.get("lim") ?? .Null).encode()
-        assert (serial.telemetry.get("lim") ?? .Null).encode() == (warm.telemetry.get("lim") ?? .Null).encode()
+        assert serial.telemetry.encode() == cold.telemetry.encode()
+        assert serial.telemetry.encode() == warm.telemetry.encode()
         let .Some(sc) = serial.capture else { assert false; return }
         let .Some(wc) = warm.capture else { assert false; return }
         let .Ok(.Some((sa, st))) = replay(mut sc, next, plan, renderinputs.empty()) else { assert false; return }
         let .Ok(.Some((wa, wt))) = replay(mut wc, next, plan, renderinputs.empty()) else { assert false; return }
         assert nc_bits(sa, wa)
         assert st.encode() == wt.encode()
+    }
+    }
+    }
+}
+
+test "native-node-cache-capture-keeps-track-metering-unless-master-only" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let disk = Disk { root: std.path.join(temp.path(), "nodes"), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = parse(nc_score(60, 8, true))
+        let plan = parse(nc_plan(0, 65536))
+        let inputs = renderinputs.empty()
+        let .Ok(serial) = capture(score, plan, ["master"], "", inputs) else { assert false; return }
+        assert serial.telemetry.get_view("g0").is_some()
+        for _ in 0..2 {
+            let .Ok(got) = capture_stored(score, plan, ["master"], "", inputs, disk) else { assert false; return }
+            assert nc_bits(serial.audio[0], got.audio[0])
+            assert serial.telemetry.encode() == got.telemetry.encode()
+        }
+        let .Ok(master) = capture_stored(score, plan, ["master"], "", inputs, disk, .SkipTracks) else { assert false; return }
+        assert nc_bits(serial.audio[0], master.audio[0])
     }
     }
     }

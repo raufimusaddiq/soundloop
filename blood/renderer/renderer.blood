@@ -3286,7 +3286,10 @@ priv fn mix_lanes_holding(
                 if groups[level][j].skip {
                     let at = group_nodes[level][j]
                     if at < reels.len() && reels[at].hit {
-                        if !reels[at].load(start, mut groups[level][j].block) { return .None }
+                        if !reels[at].load(start, mut groups[level][j].block) {
+                            let _ = discard(reels[at].path)
+                            return .None
+                        }
                     } else if !stems.read(lanes[at].key, start, mut groups[level][j].block) {
                         return .None
                     }
@@ -4352,7 +4355,10 @@ pub fn capture(score_value: std.json.Value, plan: std.json.Value, taps: [str], d
     .Ok(Captured { audio: audio, telemetry: telemetry, capture: kept })
 }
 
-pub fn capture_stored(score_value: std.json.Value, plan: std.json.Value, taps: [str], device: str, inputs: renderinputs.Inputs, disk: Disk) -> Result<Captured, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
+@derive(Copy)
+pub enum CaptureTelemetry { All, SkipTracks }
+
+pub fn capture_stored(score_value: std.json.Value, plan: std.json.Value, taps: [str], device: str, inputs: renderinputs.Inputs, disk: Disk, meters: CaptureTelemetry = .All) -> Result<Captured, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let handles: Vec<u64> = Vec.new<u64>()
     let ready = match prepare_retained(score_value, plan, taps, inputs, true, mut handles, false) {
         .Ok(r) => r,
@@ -4361,7 +4367,7 @@ pub fn capture_stored(score_value: std.json.Value, plan: std.json.Value, taps: [
     let levels = mixgraph.levels(ready.mixer)
     let width = std.num.min<u64>(std.tasks.Tasks.width(), MAX_THREADS)
     let count = thread_count(width, true, ready.nodes, levels, ready.end)
-    let reels: Vec<Reel> = if duplicate_slots(ready.nodes) { [] } else { plan_reels(score_value, ready, disk, false) }
+    let reels: Vec<Reel> = if duplicate_slots(ready.nodes) { [] } else { plan_reels(score_value, ready, disk, meters is .All) }
     if count < 2 && !stored(reels) {
         close_handles(handles)
         return capture(score_value, plan, taps, device, inputs)
@@ -4383,7 +4389,7 @@ pub fn capture_stored(score_value: std.json.Value, plan: std.json.Value, taps: [
     let stems = cache.StemCache.new(0)
     let held_master: Vec<NodeState> = []
     let nodes = std.mem.replace<Vec<NodeState>>(mut ready.nodes, [])
-    let mixed = mix_lanes_holding(mut ready.mixer, move nodes, levels, ready.events, ready.tm, ready.base, ready.windows, ready.end, std.num.max<u64>(count, 1), mut lanes, stems, mut reels, hold_node, mut held_master, true, { w, l, r =>
+    let mixed = mix_lanes_holding(mut ready.mixer, move nodes, levels, ready.events, ready.tm, ready.base, ready.windows, ready.end, std.num.max<u64>(count, 1), mut lanes, stems, mut reels, hold_node, mut held_master, meters is .SkipTracks, { w, l, r =>
         append(mut left[w], l)
         append(mut right[w], r)
     }, inputs.banks.view_of())
@@ -4892,8 +4898,8 @@ priv fn plan_lanes(score_value: std.json.Value, ready: Prepared, mut stems: cach
     let room = stems.room()
     let pending: u64 = 0
     for i in 0..keys.len() {
-        let has_steals = i < reels.len() && !reels[i].stolen.is_empty()
-        let capture = !has_steals && !keys[i].is_empty() && !hits[i] && pending + ready.end * 4 <= room
+        let on_disk = i < reels.len() && (reels[i].hit || reels[i].capture)
+        let capture = !on_disk && !keys[i].is_empty() && !hits[i] && pending + ready.end * 4 <= room
         if capture { pending += ready.end * 4 }
         lanes.push(Lane {
             key: keys[i].clone(),
