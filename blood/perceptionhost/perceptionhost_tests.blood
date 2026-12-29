@@ -234,6 +234,8 @@ test "native-perceptionhost-windowed-timbre-palette-and-active-masking" {
             .Err(e) => { std.test.fail_msg("palette windowed: ${e}"); return },
         }
         assert (p_res.get("pairs") ?? .Null).is_array()
+        assert p_res.get("fromFrame")?.as_u64() == .Some(96000)
+        assert p_res.get("untilFrame")?.as_u64() == .Some(192000)
         let m_args = std.json.Value.parse("{\"session\":\"win\",\"fromBar\":1,\"untilBar\":2,\"activeOnly\":true}")?
         check_error(home, "masking", m_args, "TOO_FEW_ACTIVE_TRACKS: masking with activeOnly requires 2–16 active tracks; the score has 3 and 1 sound in this range")
         let score2_json = r###"{"version":1,"bpm":120,"patterns":[{"id":"p1","length":3840,"notes":[{"id":"n1","at":0,"duration":3840,"pitch":60,"velocity":100}]},{"id":"p2","length":3840,"notes":[{"id":"n2","at":0,"duration":3840,"pitch":67,"velocity":100}]},{"id":"p3","length":3840,"notes":[{"id":"n3","at":0,"duration":3840,"pitch":52,"velocity":100}]}],"tracks":[{"id":"a","name":"A","gainDb":0,"pan":0,"clips":[{"pattern":"p1","at":0,"repeats":2,"transpose":0}]},{"id":"b","name":"B","gainDb":0,"pan":0,"clips":[{"pattern":"p2","at":0,"repeats":1,"transpose":0}]},{"id":"c","name":"C","gainDb":0,"pan":0,"clips":[{"pattern":"p3","at":3840,"repeats":1,"transpose":0}]}],"devices":[{"id":"da","type":"dsl","params":{},"source":"const polyphony = 4\nfunction voice(v,p,s,d){ return 0.3 * Math.sin(v.age * v.freq * 6.2831853) * v.gate }"},{"id":"db","type":"dsl","params":{},"source":"const polyphony = 4\nfunction voice(v,p,s,d){ const t = v.age * v.freq; return 0.3 * (2.0 * Math.abs(2.0 * (t - Math.floor(t + 0.5))) - 1.0) * v.gate }"},{"id":"dc","type":"dsl","params":{},"source":"const polyphony = 4\nfunction voice(v,p,s,d){ const t = v.age * v.freq; return 0.25 * (2.0 * (t - Math.floor(t + 0.5))) * v.gate }"}],"chains":[{"id":"ca","owner":"a","order":["da"]},{"id":"cb","owner":"b","order":["db"]},{"id":"cc","owner":"c","order":["dc"]}],"buses":[],"returns":[],"sends":[],"automation":[]}"###
@@ -255,8 +257,36 @@ test "native-perceptionhost-windowed-timbre-palette-and-active-masking" {
         let inactive = sel.get("inactiveTracks") ?? .Null
         assert inactive.len() == 1u64
         assert ((inactive.at(0) ?? .Null).as_str() ?? "") == "c"
+        let subset = std.json.Value.parse(r#"{"session":"win2","fromBar":1,"untilBar":2,"activeOnly":true,"tracks":["b","c","a"]}"#)?
+        let .Ok(filtered) = call(home, "masking", subset) else { assert false; return }
+        let selection = filtered.get("selection")?
+        assert selection.get("tracks")?.encode() == r#"["b","a"]"#
+        assert selection.get("inactiveTracks")?.encode() == r#"["c"]"#
+        assert filtered.get("pairs")?.len() == 1
+        let sparse = std.json.Value.parse(r#"{"session":"win2","fromBar":1,"untilBar":2,"activeOnly":true,"tracks":["b","c"]}"#)?
+        check_error(home, "masking", sparse, "TOO_FEW_ACTIVE_TRACKS: masking with activeOnly requires 2–16 active tracks; the selection has 2 and 1 sound in this range")
+        let tails = std.json.Value.parse(r#"{"session":"win2","fromBar":1,"untilBar":2,"tracks":["b","c"]}"#)?
+        let .Ok(unfiltered) = call(home, "masking", tails) else { assert false; return }
+        assert unfiltered.get("pairs")?.len() == 1
+        assert unfiltered.get_view("selection").is_none()
     }
     }
     }
+}
+
+test "native-windowed-harmonics-use-absolute-bend-time-and-ignore-outside-chords" {
+    let score = std.json.Value.parse(r#"{"version":1,"bpm":120,"patterns":[{"id":"p","length":7680,"notes":[
+        {"id":"a","at":0,"duration":480,"pitch":62,"velocity":100},
+        {"id":"b","at":0,"duration":480,"pitch":64,"velocity":100},
+        {"id":"c","at":960,"duration":6720,"pitch":69,"velocity":100,"bendCents":{"at":480,"from":0,"to":1200,"ticks":1920}}
+    ]}],"tracks":[{"id":"t","name":"Lead","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}]}"#)?
+    let samples: Vec<f32> = []
+    for i in 0..96000 { samples.push((0.2 * std.f64.sin(2.0 * std.f64.PI * 880.0 * i.to_f64() / 48000.0)).to_f32()) }
+    let audio = wav.Audio { rate: 48000, channels: [samples.clone(), samples] }
+    let .Ok(profile) = harmonic_profile_from(score, "t", audio, 4, 96000) else { assert false; return }
+    let obs = profile.get("observations")?.at(0)?
+    assert obs.get("early")?.get("expectedHz")?.as_f64() == .Some(880.0)
+    assert obs.get("late")?.get("expectedHz")?.as_f64() == .Some(880.0)
+    assert profile.get("overlapping")?.as_u64() == .Some(0)
 }
 

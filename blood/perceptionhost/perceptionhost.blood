@@ -259,9 +259,13 @@ priv fn read_audio_arg(dir: str, args: std.json.Value) -> Result<(wav.Audio, str
     .Ok((audio, id))
 }
 
-priv fn merge_revision(revision: str, result: std.json.Value) -> std.json.Value {
+priv fn merge_revision(revision: str, result: std.json.Value, window: Option<(i64, i64)> = .None) -> std.json.Value {
     let out = std.json.object()
     out.push("revision", sv(revision))
+    if window is .Some(bounds) {
+        out.push("fromFrame", iv(bounds.0))
+        out.push("untilFrame", iv(bounds.1))
+    }
     if result is .Object { keys, values } {
         for i in 0..keys.len() {
             if keys[i] != "revision" { out.push(keys[i], values[i]) }
@@ -1105,12 +1109,12 @@ priv struct HarmonicCandidate {
     note_at: i64,
 }
 
-priv fn harmonic_hz_at(c: HarmonicCandidate, sr: u64, tm: timing.Timing, frame_start: i64, frame: i64) -> f64 {
+priv fn harmonic_hz_at(c: HarmonicCandidate, sr: u64, tm: timing.Timing, frame: i64) -> f64 {
     if !c.has_bend { return c.hz }
-    let first = timing.frame_at(tm, (c.note_at + c.bend_at).to_u64(), sr).to_i64() - frame_start
-    let last = timing.frame_at(tm, (c.note_at + c.bend_at + c.bend_ticks).to_u64(), sr).to_i64() - frame_start
+    let first = timing.frame_at(tm, (c.note_at + c.bend_at).to_u64(), sr).to_i64()
+    let last = timing.frame_at(tm, (c.note_at + c.bend_at + c.bend_ticks).to_u64(), sr).to_i64()
     let denom = std.num.max<i64>(1, last - first).to_f64()
-    let t = clampf((frame - frame_start + (c.win.to_i64() / 2)).to_f64() / denom, 0.0, 1.0)
+    let t = clampf((frame + c.win.to_i64() / 2 - first).to_f64() / denom, 0.0, 1.0)
     c.hz * std.f64.pow(2.0, (c.bend_from + t * (c.bend_to - c.bend_from)) / 1200.0)
 }
 
@@ -1141,13 +1145,16 @@ priv fn harmonic_profile_from(score: std.json.Value, track_id: str, audio: wav.A
         let pitch = (n.get("pitch") ?? .Null).as_i64() ?? 0
         let velocity = (n.get("velocity") ?? .Null).as_i64() ?? 0
         let end_tick = at + duration
-        let next_at: Option<i64> = if i + 1 < notes.len() { ((notes.at(i + 1) ?? .Null).get("at") ?? .Null).as_i64() } else { .None }
-        let chord = at < held_until || match next_at { .Some(nx) => nx < end_tick, .None => false }
-        if end_tick > held_until { held_until = end_tick }
-        if chord { overlapping += 1; continue }
         let start_abs = timing.frame_at(tm, at.to_u64(), sr).to_i64()
         let end_abs = timing.frame_at(tm, end_tick.to_u64(), sr).to_i64()
         if end_abs <= origin || start_abs >= origin + n_frames { continue }
+        let next_at: Option<i64> = if i + 1 < notes.len() { ((notes.at(i + 1) ?? .Null).get("at") ?? .Null).as_i64() } else { .None }
+        let chord = at < held_until || match next_at {
+            .Some(nx) => nx < end_tick && timing.frame_at(tm, nx.to_u64(), sr).to_i64() < origin + n_frames,
+            .None => false,
+        }
+        if end_tick > held_until { held_until = end_tick }
+        if chord { overlapping += 1; continue }
         let start = std.num.max<i64>(0i64, start_abs - origin)
         let end = std.num.min<i64>(n_frames, end_abs - origin)
         let hz = 440.0 * std.f64.pow(2.0, (pitch.to_f64() - 69.0) / 12.0)
@@ -1180,11 +1187,11 @@ priv fn harmonic_profile_from(score: std.json.Value, track_id: str, audio: wav.A
         let denom: i64 = std.num.max<i64>(1, count.to_i64() - 1)
         let ci = js_round(i.to_f64() * (eligible.to_f64() - 1.0) / denom.to_f64()).to_u64()
         let c = candidates[ci]
-        let early_hz = harmonic_hz_at(c, sr, tm, c.start + origin, c.start + origin)
+        let early_hz = harmonic_hz_at(c, sr, tm, c.start + origin)
         let early = partials_json(block, sr, c.start.to_u64(), c.win, early_hz)?
         let late: std.json.Value = if c.end - c.start >= (2 * c.win).to_i64() {
             let lstart = c.end - c.win.to_i64()
-            let late_hz = harmonic_hz_at(c, sr, tm, c.start + origin, lstart + origin)
+            let late_hz = harmonic_hz_at(c, sr, tm, lstart + origin)
             partials_json(block, sr, lstart.to_u64(), c.win, late_hz)?
         } else { .Null }
         let obs = std.json.object()
@@ -1377,7 +1384,7 @@ priv fn palette_result(home: str, args: std.json.Value) -> Result<std.json.Value
     }
     let listed: std.json.Value = .List { items: rows }
     let report = timbre.palette(listed, args)?
-    .Ok(merge_revision(revision, report))
+    .Ok(merge_revision(revision, report, main_range))
 }
 
 
@@ -1476,25 +1483,24 @@ priv fn masking_result(home: str, args: std.json.Value) -> Result<std.json.Value
             }
         }
     } else {
-        if all.len() <= 16 && !active_only {
-            for i in 0..all.len() { ids.push(all[i].clone()) }
-            source = "all"
-        } else {
-            let sounding = sounding_tracks_in_frames(score, layer_assets(dir, score)?, from_frame.to_u64(), until_frame.to_u64(), 48000)?
-            if sounding.len() < 2 || sounding.len() > 16 {
-                if active_only && all.len() <= 16 {
-                    return .Err("TOO_FEW_ACTIVE_TRACKS: masking with activeOnly requires 2–16 active tracks; the score has ${all.len()} and ${sounding.len()} sound in this range")
-                }
-                return .Err("TOO_MANY_TRACKS: masking compares at most 16 tracks per call; the score has ${all.len()} and ${sounding.len()} sound in this range")
-            }
-            for i in 0..sounding.len() { ids.push(sounding[i].clone()) }
-            if active_only {
-                for i in 0..all.len() {
-                    if !contains_str(sounding.view_of(), all[i]) { inactive.push(all[i].clone()) }
-                }
-            }
-            source = "sounding"
+        ids = all
+    }
+    if active_only || ids.len() > 16 {
+        let sounding = sounding_tracks_in_frames(score, layer_assets(dir, score)?, from_frame.to_u64(), until_frame.to_u64(), 48000)?
+        let candidates = std.mem.take(mut ids)
+        considered = candidates.len()
+        for id in move candidates {
+            if contains_str(sounding.view_of(), id) { ids.push(id) }
+            else if active_only { inactive.push(id) }
         }
+        if active_only && ids.len() < 2 {
+            let scope = if explicit { "selection" } else { "score" }
+            return .Err("TOO_FEW_ACTIVE_TRACKS: masking with activeOnly requires 2–16 active tracks; the ${scope} has ${considered} and ${ids.len()} sound in this range")
+        }
+        if ids.len() < 2 || ids.len() > 16 {
+            return .Err("TOO_MANY_TRACKS: masking compares at most 16 tracks per call; the score has ${considered} and ${ids.len()} sound in this range")
+        }
+        source = "sounding"
     }
     if ids.len() < 2 || ids.len() > 16 {
         return .Err("BAD_TRACKS: masking requires 2–16 distinct track IDs")
