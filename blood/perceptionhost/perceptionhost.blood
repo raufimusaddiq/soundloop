@@ -1148,10 +1148,21 @@ priv fn harmonic_profile_from(score: std.json.Value, track_id: str, audio: wav.A
         let start_abs = timing.frame_at(tm, at.to_u64(), sr).to_i64()
         let end_abs = timing.frame_at(tm, end_tick.to_u64(), sr).to_i64()
         if end_abs <= origin || start_abs >= origin + n_frames { continue }
-        let next_at: Option<i64> = if i + 1 < notes.len() { ((notes.at(i + 1) ?? .Null).get("at") ?? .Null).as_i64() } else { .None }
-        let chord = at < held_until || match next_at {
-            .Some(nx) => nx < end_tick && timing.frame_at(tm, nx.to_u64(), sr).to_i64() < origin + n_frames,
-            .None => false,
+        let chord = at < held_until
+        if !chord {
+            for j in (i + 1)..notes.len() {
+                let nxt = notes.at(j) ?? .Null
+                let nx_at = (nxt.get("at") ?? .Null).as_i64() ?? 0
+                if nx_at >= end_tick { break }
+                let nx_dur = (nxt.get("duration") ?? .Null).as_i64() ?? 0
+                let nx_start = timing.frame_at(tm, nx_at.to_u64(), sr).to_i64()
+                if nx_start >= origin + n_frames { break }
+                let nx_end = timing.frame_at(tm, (nx_at + nx_dur).to_u64(), sr).to_i64()
+                if nx_end > origin {
+                    chord = true
+                    break
+                }
+            }
         }
         if end_tick > held_until { held_until = end_tick }
         if chord { overlapping += 1; continue }

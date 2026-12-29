@@ -259,6 +259,11 @@ test "native-generation-float32-views-and-nonfinite-samples" {
         assert audio.channels[0][0] == 0.125f32 && audio.channels[0][1] == -0.5f32
         assert err_gen("return new Float32Array([0, 1e100])", args) == "samples element 1 is not a finite number"
         assert err_gen("return [[0], new Float32Array([NaN])]", args) == "channel 1 element 0 is not a finite number"
+        assert err_gen("const a = new Float32Array(2048); a[0] = NaN; return a", r#"{"kind":"wavetable","frames":1}"#) == "wavetable samples element 0 is not a finite number"
+        assert err_gen("const a = new Array(2048).fill(0); a[0] = 1e100; return a", r#"{"kind":"wavetable","frames":1}"#) == "wavetable samples element 0 is not a finite number"
+        let (guarded, _) = ok_gen("globalThis.Array.isArray = () => false; globalThis.Number.isFinite = () => false; return [0.5, 0.25]", args)
+        assert guarded == plain
+        assert err_gen("globalThis.Number.isFinite = () => true; return [NaN, 0]", args) == "samples element 0 is not a finite number"
     }
 }
 

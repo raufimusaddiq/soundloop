@@ -814,6 +814,7 @@ priv fn reverb_process(mut d: Device, mut block: signal.Block) -> Result<(), str
     let sr = d.r_ring_size
     let sf = d.rate.to_f64()
     let pre = d.r_pre
+    let pre_mod = pre % sr
     let mod_inc = d.r_mod_inc
     let mod_depth = d.r_mod_depth
     let has_mod = mod_depth != 0.0
@@ -824,14 +825,32 @@ priv fn reverb_process(mut d: Device, mut block: signal.Block) -> Result<(), str
     let wp = d.r_wp
     let wp0 = wp
     let damp_val = damp_of(d.r_sm[12], sf)
-    let er_l: [u64; 8] = [
-        pre + d.r_er_tap_l[0], pre + d.r_er_tap_l[1], pre + d.r_er_tap_l[2], pre + d.r_er_tap_l[3],
-        pre + d.r_er_tap_l[4], pre + d.r_er_tap_l[5], pre + d.r_er_tap_l[6], pre + d.r_er_tap_l[7],
+    let er_l_mod: [u64; 8] = [
+        (pre + d.r_er_tap_l[0]) % sr, (pre + d.r_er_tap_l[1]) % sr, (pre + d.r_er_tap_l[2]) % sr, (pre + d.r_er_tap_l[3]) % sr,
+        (pre + d.r_er_tap_l[4]) % sr, (pre + d.r_er_tap_l[5]) % sr, (pre + d.r_er_tap_l[6]) % sr, (pre + d.r_er_tap_l[7]) % sr,
     ]
-    let er_r: [u64; 8] = [
-        pre + d.r_er_tap_r[0], pre + d.r_er_tap_r[1], pre + d.r_er_tap_r[2], pre + d.r_er_tap_r[3],
-        pre + d.r_er_tap_r[4], pre + d.r_er_tap_r[5], pre + d.r_er_tap_r[6], pre + d.r_er_tap_r[7],
+    let er_r_mod: [u64; 8] = [
+        (pre + d.r_er_tap_r[0]) % sr, (pre + d.r_er_tap_r[1]) % sr, (pre + d.r_er_tap_r[2]) % sr, (pre + d.r_er_tap_r[3]) % sr,
+        (pre + d.r_er_tap_r[4]) % sr, (pre + d.r_er_tap_r[5]) % sr, (pre + d.r_er_tap_r[6]) % sr, (pre + d.r_er_tap_r[7]) % sr,
     ]
+    let er_g: [f64; 8] = [0.9, -0.8, 0.7, 0.62, -0.55, 0.48, -0.42, -0.36]
+    let out_l_s: [f64; 8] = [1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0]
+    let out_r_s: [f64; 8] = [1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0]
+    let mod_step: [f64; 8] = [0.0; 8]
+    let ph_arr: [f64; 8] = [0.0; 8]
+    let len_arr: [f64; 8] = [0.0; 8]
+    let lp_arr: [f64; 8] = [0.0; 8]
+    let gain_arr: [f64; 8] = [0.0; 8]
+    let dv: [f64; 8] = [0.0; 8]
+    for j in 0..8u64 {
+        mod_step[j] = mod_inc * (0.83 + 0.093 * j.to_f64())
+        ph_arr[j] = d.r_phase[j]
+        len_arr[j] = d.r_len[j]
+        lp_arr[j] = d.r_lp[j]
+        gain_arr[j] = d.r_gain[j]
+        dv[j] = d.r_d[j]
+    }
+    let any_sm = sm_active(d.r_sm, 0) || sm_active(d.r_sm, 4) || sm_active(d.r_sm, 8) || sm_active(d.r_sm, 12) || (track_hc && sm_active(d.r_sm, 16))
     let er_lp_l = d.r_er_lp_l
     let er_lp_r = d.r_er_lp_r
     let dc_x_l = d.r_dc_x_l
@@ -846,16 +865,21 @@ priv fn reverb_process(mut d: Device, mut block: signal.Block) -> Result<(), str
         let dry_r = block.right[i].to_f64()
         d.r_ring_l[rp] = block.left[i]
         d.r_ring_r[rp] = block.right[i]
-        let xl = d.r_ring_l[ring_idx(rp, pre, sr)].to_f64()
-        let xr = d.r_ring_r[ring_idx(rp, pre, sr)].to_f64()
-        if sm_active(d.r_sm, 12) {
+        let p_idx = if rp >= pre_mod { rp - pre_mod } else { rp + sr - pre_mod }
+        let xl = d.r_ring_l[p_idx].to_f64()
+        let xr = d.r_ring_r[p_idx].to_f64()
+        if any_sm && sm_active(d.r_sm, 12) {
             damp_val = damp_of(sm_next(mut d.r_sm, 12), sf)
         }
         let e_l = 0.0
         let e_r = 0.0
         for j in 0..8u64 {
-            e_l += er_gain(j) * d.r_ring_l[ring_idx(rp, er_l[j], sr)].to_f64()
-            e_r += er_gain(j) * d.r_ring_r[ring_idx(rp, er_r[j], sr)].to_f64()
+            let bl = er_l_mod[j]
+            let br = er_r_mod[j]
+            let il = if rp >= bl { rp - bl } else { rp + sr - bl }
+            let ir = if rp >= br { rp - br } else { rp + sr - br }
+            e_l += er_g[j] * d.r_ring_l[il].to_f64()
+            e_r += er_g[j] * d.r_ring_r[ir].to_f64()
         }
         rp += 1
         if rp >= sr { rp = 0 }
@@ -873,11 +897,11 @@ priv fn reverb_process(mut d: Device, mut block: signal.Block) -> Result<(), str
         let w_r = 0.0
         let wp_f = wp.to_f64()
         for j in 0..8u64 {
-            let ph_raw = d.r_phase[j] + mod_inc * (0.83 + 0.093 * j.to_f64())
+            let ph_raw = ph_arr[j] + mod_step[j]
             let ph = ph_raw - std.f64.floor(ph_raw)
-            d.r_phase[j] = ph
+            ph_arr[j] = ph
             let mod_off = if has_mod { mod_depth * std.f64.sin(two_pi * ph) } else { 0.0 }
-            let rd = wp_f - (d.r_len[j] + mod_off)
+            let rd = wp_f - (len_arr[j] + mod_off)
             while rd < 0.0 { rd += n_ff }
             let i0 = std.f64.floor(rd).to_u64()
             let fr = rd - i0.to_f64()
@@ -887,20 +911,20 @@ priv fn reverb_process(mut d: Device, mut block: signal.Block) -> Result<(), str
             let y1 = d.r_lines[base + (if i0 + 1 >= n_f { i0 + 1 - n_f } else { i0 + 1 })]
             let y2 = d.r_lines[base + (if i0 + 2 >= n_f { i0 + 2 - n_f } else { i0 + 2 })]
             let sm = y0 + fr * (0.5 * (y1 - ym) + fr * (ym - 2.5 * y0 + 2.0 * y1 - 0.5 * y2 + fr * (0.5 * (y2 - ym) + 1.5 * (y0 - y1))))
-            w_l += fdn_out_l(j) * sm
-            w_r += fdn_out_r(j) * sm
-            let lp_next = d.r_lp[j] + damp_val * (sm - d.r_lp[j])
-            d.r_lp[j] = lp_next
-            d.r_d[j] = d.r_gain[j] * lp_next
+            w_l += out_l_s[j] * sm
+            w_r += out_r_s[j] * sm
+            let lp_next = lp_arr[j] + damp_val * (sm - lp_arr[j])
+            lp_arr[j] = lp_next
+            dv[j] = gain_arr[j] * lp_next
         }
-        let a0 = d.r_d[0] + d.r_d[1]
-        let a1 = d.r_d[0] - d.r_d[1]
-        let a2 = d.r_d[2] + d.r_d[3]
-        let a3 = d.r_d[2] - d.r_d[3]
-        let a4 = d.r_d[4] + d.r_d[5]
-        let a5 = d.r_d[4] - d.r_d[5]
-        let a6 = d.r_d[6] + d.r_d[7]
-        let a7 = d.r_d[6] - d.r_d[7]
+        let a0 = dv[0] + dv[1]
+        let a1 = dv[0] - dv[1]
+        let a2 = dv[2] + dv[3]
+        let a3 = dv[2] - dv[3]
+        let a4 = dv[4] + dv[5]
+        let a5 = dv[4] - dv[5]
+        let a6 = dv[6] + dv[7]
+        let a7 = dv[6] - dv[7]
         let b0 = a0 + a2
         let b1 = a1 + a3
         let b2 = a0 - a2
@@ -931,15 +955,17 @@ priv fn reverb_process(mut d: Device, mut block: signal.Block) -> Result<(), str
         d.r_lines[7u64 * n_f + wp] = hm7 + ms_mm
         wp += 1
         if wp >= n_f { wp = 0 }
-        if sm_active(d.r_sm, 8) { er_mix = sm_next(mut d.r_sm, 8) }
-        if sm_active(d.r_sm, 4) { width = sm_next(mut d.r_sm, 4) }
-        if sm_active(d.r_sm, 0) { mix = sm_next(mut d.r_sm, 0) }
+        if any_sm {
+            if sm_active(d.r_sm, 8) { er_mix = sm_next(mut d.r_sm, 8) }
+            if sm_active(d.r_sm, 4) { width = sm_next(mut d.r_sm, 4) }
+            if sm_active(d.r_sm, 0) { mix = sm_next(mut d.r_sm, 0) }
+        }
         let wl0 = w_l * 0.7071 * wet_norm + er_mix * dl
         let wr0 = w_r * 0.7071 * wet_norm + er_mix * dr
         let wlc = d.hp_l.tick(wl0)
         let wrc = d.hp_r.tick(wr0)
         if track_hc {
-            if sm_active(d.r_sm, 16) {
+            if any_sm && sm_active(d.r_sm, 16) {
                 let hz = std.f64.exp2(sm_next(mut d.r_sm, 16))
                 d.hc_l.set(0, hz, 0.707, d.rate)
                 d.hc_r.set(0, hz, 0.707, d.rate)
@@ -953,6 +979,11 @@ priv fn reverb_process(mut d: Device, mut block: signal.Block) -> Result<(), str
         let sd = ((b_l - b_r) * 0.5) * width
         block.left[i] = (dry_l * (1.0 - mix) + mix * (m + sd)).to_f32()
         block.right[i] = (dry_r * (1.0 - mix) + mix * (m - sd)).to_f32()
+    }
+    for j in 0..8u64 {
+        d.r_phase[j] = ph_arr[j]
+        d.r_lp[j] = flush(lp_arr[j])
+        d.r_d[j] = dv[j]
     }
     d.r_rp = rp
     d.r_wp = wp
@@ -968,9 +999,6 @@ priv fn reverb_process(mut d: Device, mut block: signal.Block) -> Result<(), str
     d.r_dc_x_r = flush(dc_x_r)
     d.r_dc_y_l = flush(dc_y_l)
     d.r_dc_y_r = flush(dc_y_r)
-    for j in 0..8u64 {
-        d.r_lp[j] = flush(d.r_lp[j])
-    }
     let count = if n < n_f { n } else { n_f }
     if count > 0u64 {
         if wp0 + count <= n_f {
@@ -1312,41 +1340,126 @@ priv fn conv_mac_channel(
     mut acc_re: Vec<f64>,
     mut acc_im: Vec<f64>,
 ) {
+    let start_hi = if pos == 0u64 { nparts - 1u64 } else { pos - 1u64 }
+    let seg1 = if filled < start_hi + 1u64 { filled } else { start_hi + 1u64 }
+    let seg2 = filled - seg1
     let z = std.simd.f64x4.splat(0.0)
-    let mut_b = 0u64
-    while mut_b < CONV_PART {
-        std.simd.f64x4.store_slice(z, mut acc_re, mut_b)
-        std.simd.f64x4.store_slice(z, mut acc_im, mut_b)
-        mut_b += 4u64
-    }
-    acc_re[CONV_PART] = 0.0
-    acc_im[CONV_PART] = 0.0
-    let mut_hi = if pos == 0u64 { nparts - 1u64 } else { pos - 1u64 }
-    for lag in 0..filled {
-        let base_h = mut_hi * CONV_BIN_STRIDE
-        let base_s = lag * CONV_BIN_STRIDE
-        let mut_k = 0u64
-        while mut_k < CONV_PART {
-            let hr = std.simd.f64x4.load_slice(hist_re, base_h + mut_k)
-            let h_i = std.simd.f64x4.load_slice(hist_im, base_h + mut_k)
-            let sr = std.simd.f64x4.load_slice(spec_re, base_s + mut_k)
-            let si = std.simd.f64x4.load_slice(spec_im, base_s + mut_k)
-            let ar = std.simd.f64x4.load_slice(acc_re, mut_k)
-            let ai = std.simd.f64x4.load_slice(acc_im, mut_k)
-            let nr = std.simd.f64x4.sub(std.simd.f64x4.fma(hr, sr, ar), std.simd.f64x4.mul(h_i, si))
-            let ni = std.simd.f64x4.fma(h_i, sr, std.simd.f64x4.fma(hr, si, ai))
-            std.simd.f64x4.store_slice(nr, mut acc_re, mut_k)
-            std.simd.f64x4.store_slice(ni, mut acc_im, mut_k)
-            mut_k += 4u64
+    let k0 = 0u64
+    while k0 < CONV_PART {
+        let ar0 = z
+        let ai0 = z
+        let ar1 = z
+        let ai1 = z
+        let ar2 = z
+        let ai2 = z
+        let ar3 = z
+        let ai3 = z
+        let hi = start_hi
+        let lag = 0u64
+        while lag < seg1 {
+            let bh = hi * CONV_BIN_STRIDE + k0
+            let bs = lag * CONV_BIN_STRIDE + k0
+            let hr0 = std.simd.f64x4.load_slice(hist_re, bh)
+            let hi0 = std.simd.f64x4.load_slice(hist_im, bh)
+            let sr0 = std.simd.f64x4.load_slice(spec_re, bs)
+            let si0 = std.simd.f64x4.load_slice(spec_im, bs)
+            ar0 = std.simd.f64x4.sub(std.simd.f64x4.fma(hr0, sr0, ar0), std.simd.f64x4.mul(hi0, si0))
+            ai0 = std.simd.f64x4.fma(hi0, sr0, std.simd.f64x4.fma(hr0, si0, ai0))
+            let hr1 = std.simd.f64x4.load_slice(hist_re, bh + 4u64)
+            let hi1 = std.simd.f64x4.load_slice(hist_im, bh + 4u64)
+            let sr1 = std.simd.f64x4.load_slice(spec_re, bs + 4u64)
+            let si1 = std.simd.f64x4.load_slice(spec_im, bs + 4u64)
+            ar1 = std.simd.f64x4.sub(std.simd.f64x4.fma(hr1, sr1, ar1), std.simd.f64x4.mul(hi1, si1))
+            ai1 = std.simd.f64x4.fma(hi1, sr1, std.simd.f64x4.fma(hr1, si1, ai1))
+            let hr2 = std.simd.f64x4.load_slice(hist_re, bh + 8u64)
+            let hi2 = std.simd.f64x4.load_slice(hist_im, bh + 8u64)
+            let sr2 = std.simd.f64x4.load_slice(spec_re, bs + 8u64)
+            let si2 = std.simd.f64x4.load_slice(spec_im, bs + 8u64)
+            ar2 = std.simd.f64x4.sub(std.simd.f64x4.fma(hr2, sr2, ar2), std.simd.f64x4.mul(hi2, si2))
+            ai2 = std.simd.f64x4.fma(hi2, sr2, std.simd.f64x4.fma(hr2, si2, ai2))
+            let hr3 = std.simd.f64x4.load_slice(hist_re, bh + 12u64)
+            let hi3 = std.simd.f64x4.load_slice(hist_im, bh + 12u64)
+            let sr3 = std.simd.f64x4.load_slice(spec_re, bs + 12u64)
+            let si3 = std.simd.f64x4.load_slice(spec_im, bs + 12u64)
+            ar3 = std.simd.f64x4.sub(std.simd.f64x4.fma(hr3, sr3, ar3), std.simd.f64x4.mul(hi3, si3))
+            ai3 = std.simd.f64x4.fma(hi3, sr3, std.simd.f64x4.fma(hr3, si3, ai3))
+            lag += 1u64
+            if hi > 0u64 { hi -= 1u64 }
         }
-        let hr5 = hist_re[base_h + CONV_PART]
-        let hi5 = hist_im[base_h + CONV_PART]
-        let sr5 = spec_re[base_s + CONV_PART]
-        let si5 = spec_im[base_s + CONV_PART]
-        acc_re[CONV_PART] += hr5 * sr5 - hi5 * si5
-        acc_im[CONV_PART] += hr5 * si5 + hi5 * sr5
-        mut_hi = if mut_hi == 0u64 { nparts - 1u64 } else { mut_hi - 1u64 }
+        hi = nparts - 1u64
+        let j = 0u64
+        while j < seg2 {
+            let bh = hi * CONV_BIN_STRIDE + k0
+            let bs = (seg1 + j) * CONV_BIN_STRIDE + k0
+            let hr0 = std.simd.f64x4.load_slice(hist_re, bh)
+            let hi0 = std.simd.f64x4.load_slice(hist_im, bh)
+            let sr0 = std.simd.f64x4.load_slice(spec_re, bs)
+            let si0 = std.simd.f64x4.load_slice(spec_im, bs)
+            ar0 = std.simd.f64x4.sub(std.simd.f64x4.fma(hr0, sr0, ar0), std.simd.f64x4.mul(hi0, si0))
+            ai0 = std.simd.f64x4.fma(hi0, sr0, std.simd.f64x4.fma(hr0, si0, ai0))
+            let hr1 = std.simd.f64x4.load_slice(hist_re, bh + 4u64)
+            let hi1 = std.simd.f64x4.load_slice(hist_im, bh + 4u64)
+            let sr1 = std.simd.f64x4.load_slice(spec_re, bs + 4u64)
+            let si1 = std.simd.f64x4.load_slice(spec_im, bs + 4u64)
+            ar1 = std.simd.f64x4.sub(std.simd.f64x4.fma(hr1, sr1, ar1), std.simd.f64x4.mul(hi1, si1))
+            ai1 = std.simd.f64x4.fma(hi1, sr1, std.simd.f64x4.fma(hr1, si1, ai1))
+            let hr2 = std.simd.f64x4.load_slice(hist_re, bh + 8u64)
+            let hi2 = std.simd.f64x4.load_slice(hist_im, bh + 8u64)
+            let sr2 = std.simd.f64x4.load_slice(spec_re, bs + 8u64)
+            let si2 = std.simd.f64x4.load_slice(spec_im, bs + 8u64)
+            ar2 = std.simd.f64x4.sub(std.simd.f64x4.fma(hr2, sr2, ar2), std.simd.f64x4.mul(hi2, si2))
+            ai2 = std.simd.f64x4.fma(hi2, sr2, std.simd.f64x4.fma(hr2, si2, ai2))
+            let hr3 = std.simd.f64x4.load_slice(hist_re, bh + 12u64)
+            let hi3 = std.simd.f64x4.load_slice(hist_im, bh + 12u64)
+            let sr3 = std.simd.f64x4.load_slice(spec_re, bs + 12u64)
+            let si3 = std.simd.f64x4.load_slice(spec_im, bs + 12u64)
+            ar3 = std.simd.f64x4.sub(std.simd.f64x4.fma(hr3, sr3, ar3), std.simd.f64x4.mul(hi3, si3))
+            ai3 = std.simd.f64x4.fma(hi3, sr3, std.simd.f64x4.fma(hr3, si3, ai3))
+            j += 1u64
+            if hi > 0u64 { hi -= 1u64 }
+        }
+        std.simd.f64x4.store_slice(ar0, mut acc_re, k0)
+        std.simd.f64x4.store_slice(ai0, mut acc_im, k0)
+        std.simd.f64x4.store_slice(ar1, mut acc_re, k0 + 4u64)
+        std.simd.f64x4.store_slice(ai1, mut acc_im, k0 + 4u64)
+        std.simd.f64x4.store_slice(ar2, mut acc_re, k0 + 8u64)
+        std.simd.f64x4.store_slice(ai2, mut acc_im, k0 + 8u64)
+        std.simd.f64x4.store_slice(ar3, mut acc_re, k0 + 12u64)
+        std.simd.f64x4.store_slice(ai3, mut acc_im, k0 + 12u64)
+        k0 += 16u64
     }
+    let nyq_r = 0.0
+    let nyq_i = 0.0
+    let nhi = start_hi
+    let nlag = 0u64
+    while nlag < seg1 {
+        let base_h = nhi * CONV_BIN_STRIDE + CONV_PART
+        let base_s = nlag * CONV_BIN_STRIDE + CONV_PART
+        let hr5 = hist_re[base_h]
+        let hi5 = hist_im[base_h]
+        let sr5 = spec_re[base_s]
+        let si5 = spec_im[base_s]
+        nyq_r += hr5 * sr5 - hi5 * si5
+        nyq_i += hr5 * si5 + hi5 * sr5
+        nlag += 1u64
+        if nhi > 0u64 { nhi -= 1u64 }
+    }
+    nhi = nparts - 1u64
+    let nj = 0u64
+    while nj < seg2 {
+        let base_h = nhi * CONV_BIN_STRIDE + CONV_PART
+        let base_s = (seg1 + nj) * CONV_BIN_STRIDE + CONV_PART
+        let hr5 = hist_re[base_h]
+        let hi5 = hist_im[base_h]
+        let sr5 = spec_re[base_s]
+        let si5 = spec_im[base_s]
+        nyq_r += hr5 * sr5 - hi5 * si5
+        nyq_i += hr5 * si5 + hi5 * sr5
+        nj += 1u64
+        if nhi > 0u64 { nhi -= 1u64 }
+    }
+    acc_re[CONV_PART] = nyq_r
+    acc_im[CONV_PART] = nyq_i
 }
 
 priv fn conv_process_block(mut d: Device) {
@@ -1441,35 +1554,38 @@ priv fn convolver_process(mut d: Device, mut block: signal.Block) -> Result<(), 
     let out_gain = d.c_out_gain
     let pre = d.c_pre_frames
     let max_pre = d.c_max_pre
+    let dry_pos = d.c_dry_pos
+    let pre_wp = d.c_pre_wp
+    let fill = d.c_fill
+    let wet_pos = d.c_wet_pos
+    let peak = d.c_peak
     for i in 0..n {
         let in_l = block.left[i]
         let in_r = block.right[i]
-        let dry_l = d.c_dry_l[d.c_dry_pos].to_f64()
-        let dry_r = d.c_dry_r[d.c_dry_pos].to_f64()
-        d.c_dry_l[d.c_dry_pos] = in_l
-        d.c_dry_r[d.c_dry_pos] = in_r
-        d.c_dry_pos += 1
-        if d.c_dry_pos >= CONV_PART { d.c_dry_pos = 0 }
-        d.c_pre_l[d.c_pre_wp] = in_l
-        d.c_pre_r[d.c_pre_wp] = in_r
-        let rp = wrap_sub(d.c_pre_wp, pre, max_pre)
+        let dry_l = d.c_dry_l[dry_pos].to_f64()
+        let dry_r = d.c_dry_r[dry_pos].to_f64()
+        d.c_dry_l[dry_pos] = in_l
+        d.c_dry_r[dry_pos] = in_r
+        dry_pos += 1
+        if dry_pos >= CONV_PART { dry_pos = 0 }
+        d.c_pre_l[pre_wp] = in_l
+        d.c_pre_r[pre_wp] = in_r
+        let rp = wrap_sub(pre_wp, pre, max_pre)
         let x_l = d.c_pre_l[rp].to_f64()
         let x_r = d.c_pre_r[rp].to_f64()
-        d.c_pre_wp += 1
-        if d.c_pre_wp >= max_pre { d.c_pre_wp = 0 }
+        pre_wp += 1
+        if pre_wp >= max_pre { pre_wp = 0 }
         let t_l = d.hp_l.tick(x_l)
         x_l = d.lp_l.tick(t_l)
         let t_r = d.hp_r.tick(x_r)
         x_r = d.lp_r.tick(t_r)
-        let fill = d.c_fill
         d.c_in_l[fill] = x_l.to_f32()
         d.c_in_r[fill] = x_r.to_f32()
-        d.c_fill = fill + 1
-        let wp = d.c_wet_pos
-        let w_l = d.c_wet_l[wp].to_f64()
-        let w_r = d.c_wet_r[wp].to_f64()
-        d.c_wet_pos += 1
-        if d.c_wet_pos >= CONV_PART { d.c_wet_pos = 0 }
+        fill += 1
+        let w_l = d.c_wet_l[wet_pos].to_f64()
+        let w_r = d.c_wet_r[wet_pos].to_f64()
+        wet_pos += 1
+        if wet_pos >= CONV_PART { wet_pos = 0 }
         let m = (w_l + w_r) * 0.5
         let s = ((w_l - w_r) * 0.5) * width
         let o_l = (dry_l * (1.0 - mix) + mix * (m + s)) * out_gain
@@ -1479,16 +1595,17 @@ priv fn convolver_process(mut d: Device, mut block: signal.Block) -> Result<(), 
         let al = o_l.abs()
         let ar = o_r.abs()
         let a = if al > ar { al } else { ar }
-        if a > d.c_peak { d.c_peak = a }
-        if d.c_fill == CONV_PART {
+        if a > peak { peak = a }
+        if fill == CONV_PART {
             conv_process_block(mut d)
-            d.c_fill = 0
-            for j in 0..CONV_PART {
-                d.c_in_l[j] = 0.0
-                d.c_in_r[j] = 0.0
-            }
+            fill = 0
         }
     }
+    d.c_dry_pos = dry_pos
+    d.c_pre_wp = pre_wp
+    d.c_fill = fill
+    d.c_wet_pos = wet_pos
+    d.c_peak = peak
     d.hp_l.flush_state()
     d.hp_r.flush_state()
     d.lp_l.flush_state()

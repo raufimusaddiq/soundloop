@@ -873,7 +873,7 @@ priv fn audio_value(move v: ps.Value) -> ps.Value {
     }
 }
 
-priv fn unpack_audio(move value: ps.Value, max_frames: u64) -> Result<Vec<Vec<f32>>, str> {
+priv fn unpack_audio(move value: ps.Value, kind: str, max_frames: u64) -> Result<Vec<Vec<f32>>, str> {
     let items = match move audio_value(move value) {
         .Array { items } => items,
         .Str { value: message, .. } => return .Err("VALIDATION:${message}"),
@@ -894,7 +894,7 @@ priv fn unpack_audio(move value: ps.Value, max_frames: u64) -> Result<Vec<Vec<f3
         for j in 0..n {
             let sample = std.f32.from_bits(std.bytes.load_u32_le(data, j * 4))
             if !std.f32.is_finite(sample) {
-                let what = if count == 1 { "samples" } else { "channel ${i}" }
+                let what = if kind == "wavetable" { "wavetable samples" } else if count == 1 { "samples" } else { "channel ${i}" }
                 return .Err("VALIDATION:${what} element ${j} is not a finite number")
             }
             channel.push(sample)
@@ -910,7 +910,7 @@ priv fn generate_audio_suffix(kind: str, max_frames: u64, explicit_frames: Optio
         .None => -1i64,
     }
     let s: str = "return (function(__r, __kind, __maxF, __expF, __sr) {\n"
-    s.push("const __isArr = (v) => Array.isArray(v) || (ArrayBuffer.isView(v) && typeof v.length === \"number\");\n")
+    s.push("const __isArr = (v) => __isA(v) || (__isV(v) && typeof v.length === \"number\");\n")
     s.push("const __pack = (arr, what) => {\n")
     s.push("  if (!__isArr(arr)) return { e: what + \" must be an array of numbers\" };\n")
     s.push("  const n = arr.length;\n")
@@ -918,7 +918,7 @@ priv fn generate_audio_suffix(kind: str, max_frames: u64, explicit_frames: Optio
     s.push("  const out = new __F32(n);\n")
     s.push("  for (let i = 0; i < n; i++) {\n")
     s.push("    const x = arr[i];\n")
-    s.push("    if (typeof x !== \"number\" || !Number.isFinite(x)) return { e: what + \" element \" + i + \" is not a finite number\" };\n")
+    s.push("    if (typeof x !== \"number\" || !__fin(x)) return { e: what + \" element \" + i + \" is not a finite number\" };\n")
     s.push("    out[i] = x;\n")
     s.push("  }\n")
     s.push("  return { b: out };\n")
@@ -938,9 +938,9 @@ priv fn generate_audio_suffix(kind: str, max_frames: u64, explicit_frames: Optio
     s.push("      const off = f * 2048;\n")
     s.push("      for (let i = 0; i < 2048; i++) {\n")
     s.push("        const x = fv[i];\n")
-    s.push("        if (typeof x !== \"number\" || !Number.isFinite(x)) return \"wavetable frame \" + f + \" element \" + i + \" is not a finite number\";\n")
+    s.push("        if (typeof x !== \"number\" || !__fin(x)) return \"wavetable frame \" + f + \" element \" + i + \" is not a finite number\";\n")
     s.push("        flat[off + i] = x;\n")
-    s.push("        if (!Number.isFinite(flat[off + i])) return \"wavetable frame \" + f + \" element \" + i + \" is not a finite number\";\n")
+    s.push("        if (!__fin(flat[off + i])) return \"wavetable frame \" + f + \" element \" + i + \" is not a finite number\";\n")
     s.push("      }\n")
     s.push("    }\n")
     s.push("    return [flat];\n")
@@ -992,7 +992,7 @@ pub fn generate_audio(source: str, length: u64, rate: u64, kind: str, max_frames
         return .Err("VALIDATION:generateAsset: bad sampleRate ${rate}")
     }
     let normalized: str = normalize_newlines(source)
-    let code = "const __F32 = Float32Array; "
+    let code = "const __F32 = Float32Array, __isA = Array.isArray, __isV = ArrayBuffer.isView, __fin = Number.isFinite; "
     let generator = ""
     let shift: u64 = 0
     if ps.compile_module("<program>", normalized, false, .Some(MAX_SOURCE_BYTES)) is .Ok(_) {
@@ -1023,5 +1023,5 @@ pub fn generate_audio(source: str, length: u64, rate: u64, kind: str, max_frames
         .Done { value } => value,
         .Failed { error } => return .Err(error_json(error, shift)),
     }
-    unpack_audio(move value, max_frames)
+    unpack_audio(move value, kind, max_frames)
 }

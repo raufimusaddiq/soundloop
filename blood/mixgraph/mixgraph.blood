@@ -891,11 +891,11 @@ pub fn input(mut m: Mixer, node: str, frames: u64) -> Result<signal.Block, str> 
         let fixed = if automated { 0.0 } else { edge_gain(m, ei, 0) }
         if m.edges[ei].delay.frames == 0 {
             if !automated {
+                let sl = if post_insert { m.nodes[src_idx].buf_l.view_of() } else { m.nodes[src_idx].post_l.view_of() }
+                let sr = if post_insert { m.nodes[src_idx].buf_r.view_of() } else { m.nodes[src_idx].post_r.view_of() }
                 let vg = std.simd.f64x4.splat(fixed)
                 let i: u64 = 0
                 while i + 4 <= frames {
-                    let sl = if post_insert { m.nodes[src_idx].buf_l.view_of() } else { m.nodes[src_idx].post_l.view_of() }
-                    let sr = if post_insert { m.nodes[src_idx].buf_r.view_of() } else { m.nodes[src_idx].post_r.view_of() }
                     let vl = std.simd.f64x4.from_array([left[i].to_f64(), left[i + 1].to_f64(), left[i + 2].to_f64(), left[i + 3].to_f64()])
                     let vr = std.simd.f64x4.from_array([right[i].to_f64(), right[i + 1].to_f64(), right[i + 2].to_f64(), right[i + 3].to_f64()])
                     let vsx = std.simd.f64x4.from_array([sl[i].to_f64(), sl[i + 1].to_f64(), sl[i + 2].to_f64(), sl[i + 3].to_f64()])

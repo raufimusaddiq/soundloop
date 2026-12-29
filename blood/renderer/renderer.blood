@@ -3316,9 +3316,7 @@ priv fn mix_lanes_holding(
             if runnable_plain == 1u64 {
                 if !run_job_plain(mut groups[level][only_plain], tm, base, start, count, banks, skip_track_tel) { groups[level][only_plain].failed = true }
             } else if runnable_plain > 1u64 {
-                let jobs = groups[level].len()
-                let chunk = if threads >= jobs { 1u64 } else { (jobs + threads - 1) / threads }
-                std.tasks.par_for_chunks_mut(mut groups[level], chunk, { _, part =>
+                std.tasks.par_for_chunks_mut(mut groups[level], 1u64, { _, part =>
                     for job in mut part {
                         if !job.skip && !job_has_plugin(job.node) {
                             if !run_job_plain(mut job, tm, base, start, count, banks, skip_track_tel) { job.failed = true }
@@ -3326,11 +3324,16 @@ priv fn mix_lanes_holding(
                     }
                 })
             }
+            let is_last = start + count >= end
+            let ready_flush: Vec<u64> = []
             for j in 0..groups[level].len() {
                 if groups[level][j].failed { return .None }
                 let at = group_nodes[level][j]
                 if at < lanes.len() && lanes[at].capture { lanes[at].keep(groups[level][j].block, end) }
-                if at < reels.len() && reels[at].capture { reels[at].keep(groups[level][j].block, start + count >= end) }
+                if at < reels.len() && reels[at].capture {
+                    reels[at].append_block(groups[level][j].block, end)
+                    if reels[at].ready_to_flush(is_last) { ready_flush.push(at) }
+                }
                 let id = groups[level][j].node.id.clone()
                 if groups[level][j].node.det_src {
                     if mixgraph.detector(mut mixer, id, groups[level][j].det).is_err() { return .None }
@@ -3345,6 +3348,7 @@ priv fn mix_lanes_holding(
                     }
                 }
             }
+            if !ready_flush.is_empty() { flush_reels(mut reels, ready_flush.view_of(), is_last, threads) }
         }
         start += count
     }
@@ -3999,7 +4003,8 @@ priv fn held(limits: Vec<Option<f64>>, frames: u64) -> Vec<Vec<f32>> {
 }
 
 priv fn append(mut out: Vec<f32>, data: [f32]) {
-    for i in 0..data.len() { out.push(data[i]) }
+    out.reserve(data.len())
+    for x in data { out.push(x) }
 }
 
 priv fn telemetry_json(mut accs: Vec<TelAcc>) -> std.json.Value {

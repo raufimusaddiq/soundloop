@@ -241,7 +241,8 @@ test "native-node-cache-that-cannot-be-written-changes-nothing" {
         reel.temp = std.path.join(temp.path(), "missing")
         reel.capture = true
         let block = signal.silence(512)
-        Reel.keep(mut reel, block, true)
+        Reel.append_block(mut reel, block, 512)
+        if Reel.ready_to_flush(reel, true) { Reel.flush(mut reel, true) }
         assert !reel.capture
     }
     }
@@ -394,3 +395,61 @@ test "native-node-cache-capture-keeps-track-metering-unless-master-only" {
     }
     }
 }
+
+test "native-node-cache-multichunk-mono-silent-stereo" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "nodes")
+        let disk = Disk { root: root.clone(), engine: "one", budget: NODE_CACHE_BYTES }
+        let frames = CHUNK_FRAMES + 18928u64
+        let score = r#"{"version":1,"bpm":120,"patterns":[{"id":"p","length":15360,"notes":[{"id":"n","at":0,"duration":15360,"pitch":60,"velocity":100}]}],"tracks":[{"id":"mono","name":"Mono","gainDb":0,"pan":0,"clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]},{"id":"silent","name":"Silent","gainDb":0,"pan":0,"clips":[]},{"id":"stereo","name":"Stereo","gainDb":0,"pan":0.4,"clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}],"devices":[{"id":"dm","type":"dsl","params":{},"source":"const polyphony = 4\nfunction voice(v,p,s,d){ return 0.25 * Math.sin(v.age * v.freq * 6.2831853) * v.gate }"},{"id":"ds","type":"dsl","params":{},"source":"const polyphony = 4\nfunction voice(v,p,s,d){ return 0.0 }"},{"id":"dr","type":"dsl","params":{},"source":"const polyphony = 4\nfunction voice(v,p,s,d){ return 0.2 * Math.sin(v.age * v.freq * 6.2831853) * v.gate }"}],"chains":[{"id":"cm","owner":"mono","order":["dm"]},{"id":"cs","owner":"silent","order":["ds"]},{"id":"cr","owner":"stereo","order":["dr"]}],"buses":[],"returns":[],"sends":[],"automation":[]}"#
+        let _ = nc_same("multichunk mono silent stereo", score, 0, frames, disk)
+        assert nc_entries(root) == 3u64
+        let entries = std.sys.Fs.list(root)?
+        let found_chunk1 = false
+        for i in 0..entries.len() {
+            if std.sys.Fs.exists(std.path.join(std.path.join(root, entries[i].name), "1.f32"))? {
+                found_chunk1 = true
+            }
+        }
+        assert found_chunk1
+    }
+    }
+    }
+}
+
+test "native-node-cache-write-staged-round-trip-and-fallback" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "nodes")
+        let disk = Disk { root: root.clone(), engine: "one", budget: NODE_CACHE_BYTES }
+        let score = nc_score(60, 1, false)
+        let cold = nc_same("staged cold", score, 0, 120000, disk)
+        assert cold > 0
+        assert nc_same("staged warm", score, 0, 120000, disk) == cold
+        let payload = std.bytes.of_str("hello")
+        let file = std.path.join(temp.path(), "staged.bin")
+        assert write_staged(file, payload.view_of())
+        assert std.sys.Fs.read(file)? == payload
+        assert !write_staged(std.path.join(std.path.join(temp.path(), "nope"), "x.bin"), payload.view_of())
+        let missing_dir = std.path.join(temp.path(), "gone")
+        std.sys.Fs.create_dir(missing_dir)?
+        let reel = Reel.none()
+        reel.temp = missing_dir.clone()
+        reel.capture = true
+        std.sys.Fs.remove_tree(missing_dir)?
+        Reel.append_block(mut reel, signal.silence(256), 256)
+        Reel.flush(mut reel, true)
+        assert !reel.capture
+        assert !std.sys.Fs.exists(missing_dir)?
+    }
+    }
+    }
+}
+

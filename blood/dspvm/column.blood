@@ -4,6 +4,7 @@ priv struct Columns {
     regs: Vec<f64>,
     uni: Vec<bool>,
     frame: Vec<f64>,
+    frame_uni: [bool; 8],
     mix_l: Vec<f64>,
     mix_r: Vec<f64>,
     in_l: Vec<f64>,
@@ -14,7 +15,7 @@ priv struct Columns {
 }
 
 priv fn columns_empty() -> Columns {
-    Columns { regs: [], uni: [], frame: [], mix_l: [], mix_r: [], in_l: [], in_r: [], sc_l: [], sc_r: [], auto_buf: [] }
+    Columns { regs: [], uni: [], frame: [], frame_uni: [false; 8], mix_l: [], mix_r: [], in_l: [], in_r: [], sc_l: [], sc_r: [], auto_buf: [] }
 }
 
 priv fn columns_for(plan: Plan) -> Columns {
@@ -29,6 +30,7 @@ priv fn columns_for(plan: Plan) -> Columns {
         regs: regs,
         uni: uni,
         frame: Vec.filled<f64>(F_COUNT * BLOCK, 0.0),
+        frame_uni: [false; 8],
         mix_l: Vec.filled<f64>(BLOCK, 0.0),
         mix_r: Vec.filled<f64>(BLOCK, 0.0),
         in_l: Vec.filled<f64>(BLOCK, 0.0),
@@ -48,6 +50,7 @@ priv struct Sources {
 }
 
 @overflow(wrap)
+@inline(always)
 priv fn col_fill(mut regs: Vec<f64>, d: u64, from: u64, to: u64, x: f64) {
     let wide = std.simd.f64x4.splat(x)
     let f = from
@@ -104,6 +107,7 @@ priv fn col_power(mut regs: Vec<f64>, d: u64, a: u64, b: u64, from: u64, to: u64
 }
 
 @overflow(wrap)
+@inline(always)
 priv fn col_add(mut regs: Vec<f64>, d: u64, a: u64, b: u64, from: u64, to: u64) {
     let f = from
     while f + 4 <= to {
@@ -115,6 +119,7 @@ priv fn col_add(mut regs: Vec<f64>, d: u64, a: u64, b: u64, from: u64, to: u64) 
 }
 
 @overflow(wrap)
+@inline(always)
 priv fn col_add_sv(mut regs: Vec<f64>, d: u64, sa: f64, b: u64, from: u64, to: u64) {
     let va = std.simd.f64x4.splat(sa)
     let f = from
@@ -126,6 +131,7 @@ priv fn col_add_sv(mut regs: Vec<f64>, d: u64, sa: f64, b: u64, from: u64, to: u
 }
 
 @overflow(wrap)
+@inline(always)
 priv fn col_sub(mut regs: Vec<f64>, d: u64, a: u64, b: u64, from: u64, to: u64) {
     let f = from
     while f + 4 <= to {
@@ -137,6 +143,7 @@ priv fn col_sub(mut regs: Vec<f64>, d: u64, a: u64, b: u64, from: u64, to: u64) 
 }
 
 @overflow(wrap)
+@inline(always)
 priv fn col_sub_sv(mut regs: Vec<f64>, d: u64, sa: f64, b: u64, from: u64, to: u64) {
     let va = std.simd.f64x4.splat(sa)
     let f = from
@@ -148,6 +155,7 @@ priv fn col_sub_sv(mut regs: Vec<f64>, d: u64, sa: f64, b: u64, from: u64, to: u
 }
 
 @overflow(wrap)
+@inline(always)
 priv fn col_sub_vs(mut regs: Vec<f64>, d: u64, a: u64, sb: f64, from: u64, to: u64) {
     let vb = std.simd.f64x4.splat(sb)
     let f = from
@@ -159,6 +167,7 @@ priv fn col_sub_vs(mut regs: Vec<f64>, d: u64, a: u64, sb: f64, from: u64, to: u
 }
 
 @overflow(wrap)
+@inline(always)
 priv fn col_mul(mut regs: Vec<f64>, d: u64, a: u64, b: u64, from: u64, to: u64) {
     let f = from
     while f + 4 <= to {
@@ -170,6 +179,7 @@ priv fn col_mul(mut regs: Vec<f64>, d: u64, a: u64, b: u64, from: u64, to: u64) 
 }
 
 @overflow(wrap)
+@inline(always)
 priv fn col_mul_sv(mut regs: Vec<f64>, d: u64, sa: f64, b: u64, from: u64, to: u64) {
     let va = std.simd.f64x4.splat(sa)
     let f = from
@@ -181,6 +191,7 @@ priv fn col_mul_sv(mut regs: Vec<f64>, d: u64, sa: f64, b: u64, from: u64, to: u
 }
 
 @overflow(wrap)
+@inline(always)
 priv fn col_div(mut regs: Vec<f64>, d: u64, a: u64, b: u64, from: u64, to: u64) {
     let f = from
     while f + 4 <= to {
@@ -192,6 +203,7 @@ priv fn col_div(mut regs: Vec<f64>, d: u64, a: u64, b: u64, from: u64, to: u64) 
 }
 
 @overflow(wrap)
+@inline(always)
 priv fn col_div_sv(mut regs: Vec<f64>, d: u64, sa: f64, b: u64, from: u64, to: u64) {
     let va = std.simd.f64x4.splat(sa)
     let f = from
@@ -203,6 +215,7 @@ priv fn col_div_sv(mut regs: Vec<f64>, d: u64, sa: f64, b: u64, from: u64, to: u
 }
 
 @overflow(wrap)
+@inline(always)
 priv fn col_div_vs(mut regs: Vec<f64>, d: u64, a: u64, sb: f64, from: u64, to: u64) {
     let vb = std.simd.f64x4.splat(sb)
     let f = from
@@ -232,7 +245,14 @@ priv fn col_binary(mut regs: Vec<f64>, ins: Inst, from: u64, to: u64) {
         .Ge => for f in from..to { regs[d + f] = if regs[a + f] >= regs[b + f] { 1.0 } else { 0.0 } },
         .Eq => for f in from..to { regs[d + f] = if regs[a + f] == regs[b + f] { 1.0 } else { 0.0 } },
         .Ne => for f in from..to { regs[d + f] = if regs[a + f] != regs[b + f] { 1.0 } else { 0.0 } },
-        .Neg => for f in from..to { regs[d + f] = -regs[a + f] },
+        .Neg => {
+            let f = from
+            while f + 4 <= to {
+                std.simd.f64x4.store_slice(std.simd.f64x4.neg(std.simd.f64x4.load_slice(regs, a + f)), mut regs, d + f)
+                f += 4
+            }
+            for g in f..to { regs[d + g] = -regs[a + g] }
+        },
         .Not => for f in from..to { regs[d + f] = if regs[a + f] == 0.0 { 1.0 } else { 0.0 } },
         .Select => for f in from..to { regs[d + f] = if regs[a + f] != 0.0 { regs[b + f] } else { regs[c + f] } },
         .Fract => for f in from..to {
@@ -291,12 +311,197 @@ priv fn col_math(mut regs: Vec<f64>, id: u64, d: u64, a: u64, b: u64, from: u64,
     for f in from..to { regs[d + f] = math_apply(id, regs[a + f], regs[b + f]) }
 }
 
+@inline(always)
 priv fn arity(op: Cop, aux: u64) -> u64 {
     match op {
         .Math => if aux == MATH_POW || aux == MATH_MIN || aux == MATH_MAX { 2 } else { 1 },
         .Neg | .Not | .Fract | .Index | .Pick | .Tap | .Put => 1,
         .Select | .Clamp => 3,
         .Const | .Param | .Voice | .Ctx | .InL | .InR | .Prev | .Add | .Sub | .Mul | .Div | .Mod | .Pow | .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .Saw | .Square | .Tri | .Table | .Table2 | .Noise | .White | .Pink | .Adsr | .ExpAdsr | .Read | .Write | .Model => 2,
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn table_eval_at(data: [f64], base: u64, i0: u64, i1: u64, i2: u64, i3: u64, frac: f64) -> f64 {
+    let y0 = data[base + i0]
+    let y1 = data[base + i1]
+    let y2 = data[base + i2]
+    let y3 = data[base + i3]
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2)
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
+    let c1 = 0.5 * (y2 - y0)
+    ((c3 * frac + c2) * frac + c1) * frac + y1
+}
+
+@overflow(wrap)
+priv fn col_table_run(tbl: TableSpec, two: bool, uni_morph: bool, d: u64, a_off: u64, b_off: u64, from: u64, to: u64, mut regs: Vec<f64>) {
+    let data: [f64] = tbl.data.view_of()
+    let frames = tbl.frames
+    let len = data.len() / frames
+    let len_f = len.to_f64()
+    let max_fi = (len - 1).to_f64()
+    let pow2 = (len & (len - 1u64)) == 0u64
+    let mask = len - 1u64
+    if two && frames > 1 {
+        let frames_m1 = (frames - 1).to_f64()
+        if uni_morph {
+            let m = regs[a_off]
+            if !(m >= 0.0) { m = 0.0 }
+            if m > 1.0 { m = 1.0 }
+            let mp = m * frames_m1
+            let fa = std.f64.minimum(std.f64.floor(mp), frames_m1)
+            let fb = std.f64.minimum(fa + 1.0, frames_m1)
+            let base_a = fa.to_u64() * len
+            let base_b = fb.to_u64() * len
+            let t = mp - fa
+            if pow2 {
+                if base_a == base_b {
+                    for f in from..to {
+                        let phase = regs[b_off + f]
+                        let x = phase - std.f64.floor(phase)
+                        if !(x >= 0.0 && x < 1.0) { x = 0.0 }
+                        let pos = x * len_f
+                        let fi = std.f64.minimum(std.f64.floor(pos), max_fi)
+                        let frac = pos - fi
+                        let idx = fi.to_u64()
+                        let a = table_eval_at(data, base_a, (idx + len - 1u64) & mask, idx, (idx + 1u64) & mask, (idx + 2u64) & mask, frac)
+                        regs[d + f] = a + (a - a) * t
+                    }
+                } else {
+                    for f in from..to {
+                        let phase = regs[b_off + f]
+                        let x = phase - std.f64.floor(phase)
+                        if !(x >= 0.0 && x < 1.0) { x = 0.0 }
+                        let pos = x * len_f
+                        let fi = std.f64.minimum(std.f64.floor(pos), max_fi)
+                        let frac = pos - fi
+                        let idx = fi.to_u64()
+                        let i0 = (idx + len - 1u64) & mask
+                        let i2 = (idx + 1u64) & mask
+                        let i3 = (idx + 2u64) & mask
+                        let a = table_eval_at(data, base_a, i0, idx, i2, i3, frac)
+                        let b = table_eval_at(data, base_b, i0, idx, i2, i3, frac)
+                        regs[d + f] = a + (b - a) * t
+                    }
+                }
+            } else {
+                if base_a == base_b {
+                    for f in from..to {
+                        let phase = regs[b_off + f]
+                        let x = phase - std.f64.floor(phase)
+                        if !(x >= 0.0 && x < 1.0) { x = 0.0 }
+                        let pos = x * len_f
+                        let fi = std.f64.minimum(std.f64.floor(pos), max_fi)
+                        let frac = pos - fi
+                        let idx = fi.to_u64()
+                        let a = table_eval_at(data, base_a, (idx + len - 1u64) % len, idx, (idx + 1u64) % len, (idx + 2u64) % len, frac)
+                        regs[d + f] = a + (a - a) * t
+                    }
+                } else {
+                    for f in from..to {
+                        let phase = regs[b_off + f]
+                        let x = phase - std.f64.floor(phase)
+                        if !(x >= 0.0 && x < 1.0) { x = 0.0 }
+                        let pos = x * len_f
+                        let fi = std.f64.minimum(std.f64.floor(pos), max_fi)
+                        let frac = pos - fi
+                        let idx = fi.to_u64()
+                        let i0 = (idx + len - 1u64) % len
+                        let i2 = (idx + 1u64) % len
+                        let i3 = (idx + 2u64) % len
+                        let a = table_eval_at(data, base_a, i0, idx, i2, i3, frac)
+                        let b = table_eval_at(data, base_b, i0, idx, i2, i3, frac)
+                        regs[d + f] = a + (b - a) * t
+                    }
+                }
+            }
+        } else if pow2 {
+            for f in from..to {
+                let m = regs[a_off + f]
+                if !(m >= 0.0) { m = 0.0 }
+                if m > 1.0 { m = 1.0 }
+                let mp = m * frames_m1
+                let fa = std.f64.minimum(std.f64.floor(mp), frames_m1)
+                let fb = std.f64.minimum(fa + 1.0, frames_m1)
+                let base_a = fa.to_u64() * len
+                let base_b = fb.to_u64() * len
+                let t = mp - fa
+                let phase = regs[b_off + f]
+                let x = phase - std.f64.floor(phase)
+                if !(x >= 0.0 && x < 1.0) { x = 0.0 }
+                let pos = x * len_f
+                let fi = std.f64.minimum(std.f64.floor(pos), max_fi)
+                let frac = pos - fi
+                let idx = fi.to_u64()
+                let i0 = (idx + len - 1u64) & mask
+                let i2 = (idx + 1u64) & mask
+                let i3 = (idx + 2u64) & mask
+                if base_a == base_b {
+                    let a = table_eval_at(data, base_a, i0, idx, i2, i3, frac)
+                    regs[d + f] = a + (a - a) * t
+                } else {
+                    let a = table_eval_at(data, base_a, i0, idx, i2, i3, frac)
+                    let b = table_eval_at(data, base_b, i0, idx, i2, i3, frac)
+                    regs[d + f] = a + (b - a) * t
+                }
+            }
+        } else {
+            for f in from..to {
+                let m = regs[a_off + f]
+                if !(m >= 0.0) { m = 0.0 }
+                if m > 1.0 { m = 1.0 }
+                let mp = m * frames_m1
+                let fa = std.f64.minimum(std.f64.floor(mp), frames_m1)
+                let fb = std.f64.minimum(fa + 1.0, frames_m1)
+                let base_a = fa.to_u64() * len
+                let base_b = fb.to_u64() * len
+                let t = mp - fa
+                let phase = regs[b_off + f]
+                let x = phase - std.f64.floor(phase)
+                if !(x >= 0.0 && x < 1.0) { x = 0.0 }
+                let pos = x * len_f
+                let fi = std.f64.minimum(std.f64.floor(pos), max_fi)
+                let frac = pos - fi
+                let idx = fi.to_u64()
+                let i0 = (idx + len - 1u64) % len
+                let i2 = (idx + 1u64) % len
+                let i3 = (idx + 2u64) % len
+                if base_a == base_b {
+                    let a = table_eval_at(data, base_a, i0, idx, i2, i3, frac)
+                    regs[d + f] = a + (a - a) * t
+                } else {
+                    let a = table_eval_at(data, base_a, i0, idx, i2, i3, frac)
+                    let b = table_eval_at(data, base_b, i0, idx, i2, i3, frac)
+                    regs[d + f] = a + (b - a) * t
+                }
+            }
+        }
+        return
+    }
+    let p_off = if two { b_off } else { a_off }
+    if pow2 {
+        for f in from..to {
+            let phase = regs[p_off + f]
+            let x = phase - std.f64.floor(phase)
+            if !(x >= 0.0 && x < 1.0) { x = 0.0 }
+            let pos = x * len_f
+            let fi = std.f64.minimum(std.f64.floor(pos), max_fi)
+            let frac = pos - fi
+            let idx = fi.to_u64()
+            regs[d + f] = table_eval_at(data, 0u64, (idx + len - 1u64) & mask, idx, (idx + 1u64) & mask, (idx + 2u64) & mask, frac)
+        }
+    } else {
+        for f in from..to {
+            let phase = regs[p_off + f]
+            let x = phase - std.f64.floor(phase)
+            if !(x >= 0.0 && x < 1.0) { x = 0.0 }
+            let pos = x * len_f
+            let fi = std.f64.minimum(std.f64.floor(pos), max_fi)
+            let frac = pos - fi
+            let idx = fi.to_u64()
+            regs[d + f] = table_eval_at(data, 0u64, (idx + len - 1u64) % len, idx, (idx + 1u64) % len, (idx + 2u64) % len, frac)
+        }
     }
 }
 
@@ -333,6 +538,9 @@ priv fn col_pure(program: Program, ins: Inst, from: u64, to: u64, section: bool,
             if at == NONE {
                 col_fill(mut cols.regs, d, from, to, voice_field(voice, ins.aux, src.sr, src.bpm, src.controls))
                 cols.uni[slot] = true
+            } else if !section && cols.frame_uni[at] {
+                col_fill(mut cols.regs, d, from, to, cols.frame[at * BLOCK + from])
+                cols.uni[slot] = true
             } else {
                 cols.uni[slot] = col_copy(mut cols.regs, d, cols.frame, at * BLOCK, from, to)
             }
@@ -363,11 +571,73 @@ priv fn col_pure(program: Program, ins: Inst, from: u64, to: u64, section: bool,
                 let age0 = dd[F_AGE * BLOCK + from]
                 let age_last = dd[F_AGE * BLOCK + to - 1]
                 let dur0 = dd[F_DUR * BLOCK + from]
+                let dur_last = dd[F_DUR * BLOCK + to - 1]
                 if a >= 0.0 && dv >= 0.0 && age0 >= a + dv && age_last < dur0 {
                     let out = if exponential && sus < 1e-6 { 0.0 } else { sus }
                     col_fill(mut cols.regs, d, from, to, out)
                     cols.uni[slot] = true
                     return
+                }
+                if cols.uni[rel / BLOCK] && dur0.to_bits() == dur_last.to_bits() {
+                    let r = cols.regs[rel]
+                    if age0 >= dur0 && r == r && (r <= 0.0 || age0 >= dur0 + r) {
+                        col_fill(mut cols.regs, d, from, to, 0.0)
+                        cols.uni[slot] = true
+                        return
+                    }
+                    if age0 >= dur0 && r > 0.0 {
+                        let held: f64 = 0.0
+                        if dur0 < a {
+                            if a > 0.0 { held = if exponential { rise_curve(dur0 / a) } else { dur0 / a } } else { held = 1.0 }
+                        } else if dur0 < a + dv {
+                            if dv > 0.0 { held = if exponential { fall_curve((dur0 - a) / dv) * (1.0 - sus) + sus } else { 1.0 - (1.0 - sus) * (dur0 - a) / dv } } else { held = sus }
+                        } else {
+                            held = sus
+                        }
+                        cols.uni[slot] = false
+                        let end_r = dur0 + r
+                        if exponential {
+                            for f in from..to {
+                                let age = dd[F_AGE * BLOCK + f]
+                                let val: f64 = if age < end_r { fall_curve((age - dur0) / r) * held } else { 0.0 }
+                                cols.regs[d + f] = if val < 1e-6 { 0.0 } else { val }
+                            }
+                        } else {
+                            for f in from..to {
+                                let age = dd[F_AGE * BLOCK + f]
+                                cols.regs[d + f] = if age < end_r { held * (1.0 - (age - dur0) / r) } else { 0.0 }
+                            }
+                        }
+                        return
+                    }
+                    if age_last < dur0 && age_last < a && a > 0.0 {
+                        cols.uni[slot] = false
+                        if exponential {
+                            for f in from..to {
+                                let val = rise_curve(dd[F_AGE * BLOCK + f] / a)
+                                cols.regs[d + f] = if val < 1e-6 { 0.0 } else { val }
+                            }
+                        } else {
+                            for f in from..to {
+                                cols.regs[d + f] = dd[F_AGE * BLOCK + f] / a
+                            }
+                        }
+                        return
+                    }
+                    if age_last < dur0 && age0 >= a && age_last < a + dv && dv > 0.0 {
+                        cols.uni[slot] = false
+                        if exponential {
+                            for f in from..to {
+                                let val = fall_curve((dd[F_AGE * BLOCK + f] - a) / dv) * (1.0 - sus) + sus
+                                cols.regs[d + f] = if val < 1e-6 { 0.0 } else { val }
+                            }
+                        } else {
+                            for f in from..to {
+                                cols.regs[d + f] = 1.0 - (1.0 - sus) * (dd[F_AGE * BLOCK + f] - a) / dv
+                            }
+                        }
+                        return
+                    }
                 }
             }
             cols.uni[slot] = false
@@ -383,24 +653,90 @@ priv fn col_pure(program: Program, ins: Inst, from: u64, to: u64, section: bool,
         },
         .Table | .Table2 => {
             let two = ins.op == Cop.Table2
-            if !section && cols.uni[ins.a / BLOCK] && cols.uni[ins.b / BLOCK] {
+            let ua = cols.uni[ins.a / BLOCK]
+            if !section && (if two { ua && cols.uni[ins.b / BLOCK] } else { ua }) {
                 let x = if two { read_table(program.tables[ins.aux], cols.regs[ins.a], cols.regs[ins.b]) } else { read_table(program.tables[ins.aux], -1.0, cols.regs[ins.a]) }
                 col_fill(mut cols.regs, d, from, to, x)
                 cols.uni[slot] = true
                 return
             }
             cols.uni[slot] = false
-            if two {
-                for f in from..to { cols.regs[d + f] = read_table(program.tables[ins.aux], cols.regs[ins.a + f], cols.regs[ins.b + f]) }
-            } else {
-                for f in from..to { cols.regs[d + f] = read_table(program.tables[ins.aux], -1.0, cols.regs[ins.a + f]) }
-            }
+            col_table_run(program.tables[ins.aux], two, !section && ua, d, ins.a, ins.b, from, to, mut cols.regs)
         },
         .Pick => {
             cols.uni[slot] = false
             for f in from..to { col_pick(program.plan.args, ins, f, mut cols.regs) }
         },
-        .Add | .Sub | .Mul | .Div | .Mod | .Pow | .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .Neg | .Not | .Select | .Math | .Fract | .Clamp | .Saw | .Square | .Tri => {
+        .Add => {
+            let ua = cols.uni[ins.a / BLOCK]
+            let ub = cols.uni[ins.b / BLOCK]
+            if !section && ua && ub {
+                col_fill(mut cols.regs, d, from, to, cols.regs[ins.a] + cols.regs[ins.b])
+                cols.uni[slot] = true
+                return
+            }
+            cols.uni[slot] = false
+            if !section && ua { col_add_sv(mut cols.regs, d, cols.regs[ins.a], ins.b, from, to) }
+            else if !section && ub { col_add_sv(mut cols.regs, d, cols.regs[ins.b], ins.a, from, to) }
+            else { col_add(mut cols.regs, d, ins.a, ins.b, from, to) }
+        },
+        .Sub => {
+            let ua = cols.uni[ins.a / BLOCK]
+            let ub = cols.uni[ins.b / BLOCK]
+            if !section && ua && ub {
+                col_fill(mut cols.regs, d, from, to, cols.regs[ins.a] - cols.regs[ins.b])
+                cols.uni[slot] = true
+                return
+            }
+            cols.uni[slot] = false
+            if !section && ua { col_sub_sv(mut cols.regs, d, cols.regs[ins.a], ins.b, from, to) }
+            else if !section && ub { col_sub_vs(mut cols.regs, d, ins.a, cols.regs[ins.b], from, to) }
+            else { col_sub(mut cols.regs, d, ins.a, ins.b, from, to) }
+        },
+        .Mul => {
+            let ua = cols.uni[ins.a / BLOCK]
+            let ub = cols.uni[ins.b / BLOCK]
+            if !section && ua && ub {
+                col_fill(mut cols.regs, d, from, to, cols.regs[ins.a] * cols.regs[ins.b])
+                cols.uni[slot] = true
+                return
+            }
+            cols.uni[slot] = false
+            if !section && ua { col_mul_sv(mut cols.regs, d, cols.regs[ins.a], ins.b, from, to) }
+            else if !section && ub { col_mul_sv(mut cols.regs, d, cols.regs[ins.b], ins.a, from, to) }
+            else { col_mul(mut cols.regs, d, ins.a, ins.b, from, to) }
+        },
+        .Div => {
+            let ua = cols.uni[ins.a / BLOCK]
+            let ub = cols.uni[ins.b / BLOCK]
+            if !section && ua && ub {
+                col_fill(mut cols.regs, d, from, to, cols.regs[ins.a] / cols.regs[ins.b])
+                cols.uni[slot] = true
+                return
+            }
+            cols.uni[slot] = false
+            if !section && ua { col_div_sv(mut cols.regs, d, cols.regs[ins.a], ins.b, from, to) }
+            else if !section && ub { col_div_vs(mut cols.regs, d, ins.a, cols.regs[ins.b], from, to) }
+            else { col_div(mut cols.regs, d, ins.a, ins.b, from, to) }
+        },
+        .Saw | .Square | .Tri => {
+            let ua = cols.uni[ins.a / BLOCK]
+            let ub = cols.uni[ins.b / BLOCK]
+            if !section && ua && ub {
+                col_fill(mut cols.regs, d, from, to, pure_value(ins.op, ins.aux, cols.regs[ins.a], cols.regs[ins.b], cols.regs[ins.c]))
+                cols.uni[slot] = true
+                return
+            }
+            cols.uni[slot] = false
+            let id = if ins.op == Cop.Saw { BUILTIN_SAW } else if ins.op == Cop.Square { BUILTIN_SQUARE } else { BUILTIN_TRI }
+            if !section && ub {
+                let dt = cols.regs[ins.b]
+                for f in from..to { cols.regs[d + f] = osc_apply(id, cols.regs[ins.a + f], dt) }
+            } else {
+                for f in from..to { cols.regs[d + f] = osc_apply(id, cols.regs[ins.a + f], cols.regs[ins.b + f]) }
+            }
+        },
+        .Mod | .Pow | .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .Neg | .Not | .Select | .Math | .Fract | .Clamp => {
             let n = arity(ins.op, ins.aux)
             let ua = cols.uni[ins.a / BLOCK]
             let ub = n < 2 || cols.uni[ins.b / BLOCK]
@@ -411,34 +747,14 @@ priv fn col_pure(program: Program, ins: Inst, from: u64, to: u64, section: bool,
                 return
             }
             cols.uni[slot] = false
-            if !section && ua != ub {
-                if ins.op == Cop.Add {
-                    if ua { col_add_sv(mut cols.regs, d, cols.regs[ins.a], ins.b, from, to) }
-                    else { col_add_sv(mut cols.regs, d, cols.regs[ins.b], ins.a, from, to) }
-                    return
-                }
-                if ins.op == Cop.Mul {
-                    if ua { col_mul_sv(mut cols.regs, d, cols.regs[ins.a], ins.b, from, to) }
-                    else { col_mul_sv(mut cols.regs, d, cols.regs[ins.b], ins.a, from, to) }
-                    return
-                }
-                if ins.op == Cop.Sub {
-                    if ua { col_sub_sv(mut cols.regs, d, cols.regs[ins.a], ins.b, from, to) }
-                    else { col_sub_vs(mut cols.regs, d, ins.a, cols.regs[ins.b], from, to) }
-                    return
-                }
-                if ins.op == Cop.Div {
-                    if ua { col_div_sv(mut cols.regs, d, cols.regs[ins.a], ins.b, from, to) }
-                    else { col_div_vs(mut cols.regs, d, ins.a, cols.regs[ins.b], from, to) }
-                    return
-                }
-            }
             col_binary(mut cols.regs, ins, from, to)
         },
         .Const | .Noise | .White | .Pink | .Read | .Write | .Model | .Index | .Tap | .Put => {},
     }
 }
 
+@overflow(wrap)
+@inline(always)
 priv fn src_arg(program: Program, ins: Inst, i: u64) -> u64 {
     program.plan.args[ins.first + i]
 }
@@ -530,13 +846,41 @@ priv fn col_recurrence(plan_insts: Vec<Inst>, step: Step, from: u64, to: u64, mu
         let k0 = (kp & 1u64) != 0u64
         let k1 = (kp & 2u64) != 0u64
         let k2 = (kp & 4u64) != 0u64
-        for f in from..to {
-            let sum = held + regs[x + f]
-            let next = sum - std.f64.floor(sum)
-            if k0 { regs[p.d + f] = held }
-            if k1 { regs[q.d + f] = sum }
-            if k2 { regs[out + f] = next }
-            held = next
+        if uni[x / BLOCK] {
+            let inc = regs[x + from]
+            if kp == 1u64 {
+                for f in from..to {
+                    let sum = held + inc
+                    let next = sum - std.f64.floor(sum)
+                    regs[p.d + f] = held
+                    held = next
+                }
+            } else if kp == 4u64 {
+                for f in from..to {
+                    let sum = held + inc
+                    let next = sum - std.f64.floor(sum)
+                    regs[out + f] = next
+                    held = next
+                }
+            } else {
+                for f in from..to {
+                    let sum = held + inc
+                    let next = sum - std.f64.floor(sum)
+                    if k0 { regs[p.d + f] = held }
+                    if k1 { regs[q.d + f] = sum }
+                    if k2 { regs[out + f] = next }
+                    held = next
+                }
+            }
+        } else {
+            for f in from..to {
+                let sum = held + regs[x + f]
+                let next = sum - std.f64.floor(sum)
+                if k0 { regs[p.d + f] = held }
+                if k1 { regs[q.d + f] = sum }
+                if k2 { regs[out + f] = next }
+                held = next
+            }
         }
         regs[p.a + to - 1] = held
         return
@@ -571,6 +915,40 @@ priv fn col_recurrence(plan_insts: Vec<Inst>, step: Step, from: u64, to: u64, mu
     }
     let stages = (step.count - 1) / 3
     let kp0 = (kp & 1u64) != 0u64
+    if stages == 1u64 {
+        let at = step.first + 1u64
+        let sub = plan_insts[at]
+        let mul = plan_insts[at + 1u64]
+        let out_d = plan_insts[at + 2u64].d
+        let gain = if mul.a == sub.d { mul.b } else { mul.a }
+        let k1 = (kp & 2u64) != 0u64
+        let k2 = (kp & 4u64) != 0u64
+        let k3 = (kp & 8u64) != 0u64
+        if uni[gain / BLOCK] {
+            let g = regs[gain + from]
+            for f in from..to {
+                if kp0 { regs[p.d + f] = held }
+                let diff = regs[sub.a + f] - held
+                let step_by = g * diff
+                held += step_by
+                if k1 { regs[sub.d + f] = diff }
+                if k2 { regs[mul.d + f] = step_by }
+                if k3 { regs[out_d + f] = held }
+            }
+        } else {
+            for f in from..to {
+                if kp0 { regs[p.d + f] = held }
+                let diff = regs[sub.a + f] - held
+                let step_by = regs[gain + f] * diff
+                held += step_by
+                if k1 { regs[sub.d + f] = diff }
+                if k2 { regs[mul.d + f] = step_by }
+                if k3 { regs[out_d + f] = held }
+            }
+        }
+        regs[p.a + to - 1] = held
+        return
+    }
     for f in from..to {
         if kp0 { regs[p.d + f] = held }
         for i in 0..stages {
@@ -722,36 +1100,22 @@ priv fn run_steps(program: Program, first: u64, end: u64, from: u64, to: u64, se
     for s in first..end {
         let step = program.plan.steps[s]
         let head = program.plan.insts[step.first]
-        if step.kind == STEP_PURE {
-            col_pure(program, head, from, to, section, mut cols, src, params, voice, left, right, side_left, side_right)
-        } else if step.kind == STEP_CLUSTER {
-            col_cluster(program, step, from, to, mut cols, src, mut voice)?
-        } else if step.kind == STEP_BODY {
-            col_body(head, program.plan.args, from, to, mut cols.regs, mut cols.uni, mut voice, src.sr)
-        } else if step.kind == STEP_LADDER {
-            col_ladder(head, program.plan.args, from, to, mut cols.regs, mut cols.uni, mut voice, src.sr)
-        } else if step.kind == STEP_MODEL_SVF {
-            col_model_svf(head, program.plan.args, from, to, mut cols.regs, mut cols.uni, mut voice, src.sr)
-        } else if step.kind == STEP_RESONATE {
-            col_resonate(head, program.plan.args, from, to, mut cols.regs, mut cols.uni, mut voice, src.sr)
-        } else if step.kind == STEP_WAVEGUIDE {
-            col_waveguide(head, program.plan.args, from, to, mut cols.regs, mut cols.uni, mut voice, src.sr)?
-        } else if step.kind == STEP_NOISE {
-            col_noise(head, from, to, mut cols.regs, mut cols.uni, mut voice)
-        } else if step.kind == STEP_PINK {
-            col_pink(head, from, to, mut cols.regs, mut cols.uni, mut voice)
-        } else if step.kind == STEP_SHIFT {
-            col_shift(head, from, to, mut cols.regs, mut cols.uni, voice)
-        } else if step.kind == STEP_SVF {
-            col_svf(program.plan.svfs[step.x], from, to, mut cols.regs, mut cols.uni, voice)
-        } else if step.kind == STEP_TAP {
-            col_tap(head, from, to, mut cols.regs, mut cols.uni, voice)?
-        } else if step.kind == STEP_PUT {
-            col_put(head, from, to, cols.regs, mut voice)
-        } else if step.kind == STEP_INDEX {
-            for f in from..to { col_check(head, f, cols.regs)? }
-        } else {
-            col_recurrence(program.plan.insts, step, from, to, mut cols.regs, mut cols.uni, voice)
+        match step.kind {
+            STEP_PURE => col_pure(program, head, from, to, section, mut cols, src, params, voice, left, right, side_left, side_right),
+            STEP_CLUSTER => col_cluster(program, step, from, to, mut cols, src, mut voice)?,
+            STEP_BODY => col_body(head, program.plan.args, from, to, mut cols.regs, mut cols.uni, mut voice, src.sr),
+            STEP_LADDER => col_ladder(head, program.plan.args, from, to, mut cols.regs, mut cols.uni, mut voice, src.sr),
+            STEP_MODEL_SVF => col_model_svf(head, program.plan.args, from, to, mut cols.regs, mut cols.uni, mut voice, src.sr),
+            STEP_RESONATE => col_resonate(head, program.plan.args, from, to, mut cols.regs, mut cols.uni, mut voice, src.sr),
+            STEP_WAVEGUIDE => col_waveguide(head, program.plan.args, from, to, mut cols.regs, mut cols.uni, mut voice, src.sr)?,
+            STEP_NOISE => col_noise(head, from, to, mut cols.regs, mut cols.uni, mut voice),
+            STEP_PINK => col_pink(head, from, to, mut cols.regs, mut cols.uni, mut voice),
+            STEP_SHIFT => col_shift(head, from, to, mut cols.regs, mut cols.uni, voice),
+            STEP_SVF => col_svf(program.plan.svfs[step.x], from, to, mut cols.regs, mut cols.uni, voice),
+            STEP_TAP => col_tap(head, from, to, mut cols.regs, mut cols.uni, voice)?,
+            STEP_PUT => col_put(head, from, to, cols.regs, mut voice),
+            STEP_INDEX => for f in from..to { col_check(head, f, cols.regs)? },
+            _ => col_recurrence(program.plan.insts, step, from, to, mut cols.regs, mut cols.uni, voice),
         }
     }
 }
@@ -794,30 +1158,97 @@ priv fn column_voice(program: Program, mut voice: VoiceState, mut cols: Columns,
     let need_freq = (fmask & (1u64 << F_FREQ)) != 0u64
     let need_gate = (fmask & (1u64 << F_GATE)) != 0u64
     let need_bend = (fmask & (1u64 << F_BEND)) != 0u64
+    let need_gain = (fmask & (1u64 << F_GAIN)) != 0u64
     let need_rel = (fmask & (1u64 << F_RELEASE_AGE)) != 0u64
     let sustain_on = src.controls.sustain >= 0.5
     let unit_gain = flat_gain && fixed_gain == 1.0
-    for f in 0..len {
-        cols.frame[F_DUR_BEFORE * BLOCK + f] = dur
-        if sustain_on && age + inv_sr >= dur && age <= dur + inv_sr {
-            dur = age + 2.0 * inv_sr
-        }
-        let cents = if flat_bend { fixed_cents } else { ramp_value(voice.bend_ramp, age * sr) }
-        let gain = if flat_gain { fixed_gain } else { ramp_value(voice.expr_ramp, age * sr) }
+    if !sustain_on && flat_bend && flat_gain {
+        col_fill(mut cols.frame, F_DUR_BEFORE * BLOCK, 0, len, dur)
+        cols.frame_uni[F_DUR_BEFORE] = true
+        col_fill(mut cols.frame, F_DUR * BLOCK, 0, len, dur)
+        cols.frame_uni[F_DUR] = true
         if need_freq {
-            let hz = if flat_bend { fixed_hz } else if cents != 0.0 { std.f64.pow(2.0, cents / 1200.0) } else { 1.0 }
-            cols.frame[F_FREQ * BLOCK + f] = voice.unbent_hz * hz
+            col_fill(mut cols.frame, F_FREQ * BLOCK, 0, len, voice.unbent_hz * fixed_hz)
+            cols.frame_uni[F_FREQ] = true
+        } else {
+            cols.frame_uni[F_FREQ] = false
         }
-        cols.frame[F_AGE * BLOCK + f] = age
-        if need_gate { cols.frame[F_GATE * BLOCK + f] = if age < dur { 1.0 } else { 0.0 } }
-        if need_bend { cols.frame[F_BEND * BLOCK + f] = cents }
-        cols.frame[F_GAIN * BLOCK + f] = gain
-        cols.frame[F_DUR * BLOCK + f] = dur
-        if need_rel {
-            let past = age - dur
-            cols.frame[F_RELEASE_AGE * BLOCK + f] = if past > 0.0 { past } else { 0.0 }
+        if need_bend {
+            col_fill(mut cols.frame, F_BEND * BLOCK, 0, len, fixed_cents)
+            cols.frame_uni[F_BEND] = true
+        } else {
+            cols.frame_uni[F_BEND] = false
         }
-        age += inv_sr
+        if need_gain {
+            col_fill(mut cols.frame, F_GAIN * BLOCK, 0, len, fixed_gain)
+            cols.frame_uni[F_GAIN] = true
+        } else {
+            cols.frame_uni[F_GAIN] = false
+        }
+        let a = age
+        for f in 0..len {
+            cols.frame[F_AGE * BLOCK + f] = a
+            a += inv_sr
+        }
+        cols.frame_uni[F_AGE] = len <= 1
+        if len == 0 {
+            cols.frame_uni[F_GATE] = true
+            cols.frame_uni[F_RELEASE_AGE] = true
+        } else {
+            let age_last = cols.frame[F_AGE * BLOCK + len - 1]
+            if need_gate {
+                if age_last < dur {
+                    col_fill(mut cols.frame, F_GATE * BLOCK, 0, len, 1.0)
+                    cols.frame_uni[F_GATE] = true
+                } else if age >= dur {
+                    col_fill(mut cols.frame, F_GATE * BLOCK, 0, len, 0.0)
+                    cols.frame_uni[F_GATE] = true
+                } else {
+                    for f in 0..len { cols.frame[F_GATE * BLOCK + f] = if cols.frame[F_AGE * BLOCK + f] < dur { 1.0 } else { 0.0 } }
+                    cols.frame_uni[F_GATE] = false
+                }
+            } else {
+                cols.frame_uni[F_GATE] = false
+            }
+            if need_rel {
+                if age_last <= dur {
+                    col_fill(mut cols.frame, F_RELEASE_AGE * BLOCK, 0, len, 0.0)
+                    cols.frame_uni[F_RELEASE_AGE] = true
+                } else {
+                    for f in 0..len {
+                        let past = cols.frame[F_AGE * BLOCK + f] - dur
+                        cols.frame[F_RELEASE_AGE * BLOCK + f] = if past > 0.0 { past } else { 0.0 }
+                    }
+                    cols.frame_uni[F_RELEASE_AGE] = false
+                }
+            } else {
+                cols.frame_uni[F_RELEASE_AGE] = false
+            }
+        }
+    } else {
+        cols.frame_uni = [false; 8]
+        for f in 0..len {
+            cols.frame[F_DUR_BEFORE * BLOCK + f] = dur
+            if sustain_on && age + inv_sr >= dur && age <= dur + inv_sr {
+                dur = age + 2.0 * inv_sr
+            }
+            let cents = if flat_bend { fixed_cents } else { ramp_value(voice.bend_ramp, age * sr) }
+            let gain = if flat_gain { fixed_gain } else { ramp_value(voice.expr_ramp, age * sr) }
+            if need_freq {
+                let hz = if flat_bend { fixed_hz } else if cents != 0.0 { std.f64.pow(2.0, cents / 1200.0) } else { 1.0 }
+                cols.frame[F_FREQ * BLOCK + f] = voice.unbent_hz * hz
+            }
+            cols.frame[F_AGE * BLOCK + f] = age
+            if need_gate { cols.frame[F_GATE * BLOCK + f] = if age < dur { 1.0 } else { 0.0 } }
+            if need_bend { cols.frame[F_BEND * BLOCK + f] = cents }
+            cols.frame[F_GAIN * BLOCK + f] = gain
+            cols.frame[F_DUR * BLOCK + f] = dur
+            if need_rel {
+                let past = age - dur
+                cols.frame[F_RELEASE_AGE * BLOCK + f] = if past > 0.0 { past } else { 0.0 }
+            }
+            age += inv_sr
+        }
     }
     let none: Vec<f64> = []
     run_steps(program, 0, program.plan.prelude, 0, len, false, mut cols, src, params, mut voice, left, right, none, none)?
@@ -846,7 +1277,7 @@ priv fn column_voice(program: Program, mut voice: VoiceState, mut cols: Columns,
         voice.freq = voice.unbent_hz * last_hz
     }
     voice.bend_cents = if need_bend { cols.frame[F_BEND * BLOCK + last] } else if flat_bend { fixed_cents } else { ramp_value(voice.bend_ramp, last_age * sr) }
-    voice.gain = cols.frame[F_GAIN * BLOCK + last]
+    voice.gain = if need_gain || !flat_gain { cols.frame[F_GAIN * BLOCK + last] } else { fixed_gain }
     store_state(program.plan, count, cols.regs, mut voice)
     let l = program.plan.left
     let r = program.plan.right
@@ -1022,16 +1453,14 @@ priv fn column_block_f32_into(mut inst: Instance, mut left: [f32], mut right: [f
             }
         }
         let len = next - pos
-        for f in 0..len {
-            inst.columns.in_l[f] = left[pos + f].to_f64()
-            inst.columns.in_r[f] = right[pos + f].to_f64()
-        }
         if effect {
+            for f in 0..len {
+                inst.columns.in_l[f] = left[pos + f].to_f64()
+                inst.columns.in_r[f] = right[pos + f].to_f64()
+            }
             for f in 0..len { inst.columns.sc_l[f] = if has_sc_l { side_left[pos + f].to_f64() } else { 0.0 } }
             for f in 0..len { inst.columns.sc_r[f] = if has_sc_r { side_right[pos + f].to_f64() } else { 0.0 } }
-        }
-        let src = Sources { sr: sr, bpm: bpm, controls: inst.controls, start: 0 }
-        if effect {
+            let src = Sources { sr: sr, bpm: bpm, controls: inst.controls, start: 0 }
             run_rest(inst.program, len, mut inst.columns, src, inst.params, mut inst.main, inst.columns.in_l, inst.columns.in_r, inst.columns.sc_l, inst.columns.sc_r)?
             store_state(inst.program.plan, len, inst.columns.regs, mut inst.main)
             let l = inst.program.plan.left
@@ -1041,16 +1470,39 @@ priv fn column_block_f32_into(mut inst: Instance, mut left: [f32], mut right: [f
                 right[pos + f] = inst.columns.regs[r + f].to_f32()
             }
         } else {
-            col_fill(mut inst.columns.mix_l, 0, 0, len, 0.0)
-            col_fill(mut inst.columns.mix_r, 0, 0, len, 0.0)
-            for vi in 0..inst.voices.len() {
-                if inst.voices[vi].active {
-                    column_voice(inst.program, mut inst.voices[vi], mut inst.columns, src, inst.params, len, inst.columns.in_l, inst.columns.in_r)?
-                }
+            let any_active = for vi in 0..inst.voices.len() {
+                if inst.voices[vi].active { break true }
+            } else {
+                false
             }
-            for f in 0..len {
-                left[pos + f] = (inst.columns.in_l[f] + inst.columns.mix_l[f]).to_f32()
-                right[pos + f] = (inst.columns.in_r[f] + inst.columns.mix_r[f]).to_f32()
+            if !any_active {
+                let z = std.simd.f32x8.splat(0.0f32)
+                let f = 0u64
+                while f + 8u64 <= len {
+                    let vl = std.simd.f32x8.load_slice(left, pos + f) + z
+                    let vr = std.simd.f32x8.load_slice(right, pos + f) + z
+                    std.simd.f32x8.store_slice(vl, mut left, pos + f)
+                    std.simd.f32x8.store_slice(vr, mut right, pos + f)
+                    f += 8u64
+                }
+                while f < len {
+                    left[pos + f] = left[pos + f] + 0.0f32
+                    right[pos + f] = right[pos + f] + 0.0f32
+                    f += 1u64
+                }
+            } else {
+                let src = Sources { sr: sr, bpm: bpm, controls: inst.controls, start: 0 }
+                col_fill(mut inst.columns.mix_l, 0, 0, len, 0.0)
+                col_fill(mut inst.columns.mix_r, 0, 0, len, 0.0)
+                for vi in 0..inst.voices.len() {
+                    if inst.voices[vi].active {
+                        column_voice(inst.program, mut inst.voices[vi], mut inst.columns, src, inst.params, len, inst.columns.in_l, inst.columns.in_r)?
+                    }
+                }
+                for f in 0..len {
+                    left[pos + f] = (left[pos + f].to_f64() + inst.columns.mix_l[f]).to_f32()
+                    right[pos + f] = (right[pos + f].to_f64() + inst.columns.mix_r[f]).to_f32()
+                }
             }
         }
         pos = next
@@ -1292,12 +1744,14 @@ priv fn col_model_svf(ins: Inst, args: Vec<u64>, from: u64, to: u64, mut regs: V
     let mode = args[ins.first + 3]
     let uni_hz = uni[hz / BLOCK]
     let uni_res = uni[res / BLOCK]
+    let uni_mode = uni[mode / BLOCK]
     let size = voice.delay_bufs[idx].len()
     let ptr = voice.delay_ptrs[idx]
     if ptr >= size { ptr = 0 }
     let seen_hz = regs[hz + from].to_bits()
     let seen_res = regs[res + from].to_bits()
     let fc = clampf(regs[hz + from], 10.0, sr * 0.49)
+    let seen_fc = fc.to_bits()
     let g = std.f64.tan(PI * fc / sr)
     let k = 2.0 * (1.0 - clampf(regs[res + from], 0.0, 1.0))
     let a1 = 1.0 / (1.0 + g * (g + k))
@@ -1308,42 +1762,107 @@ priv fn col_model_svf(ins: Inst, args: Vec<u64>, from: u64, to: u64, mut regs: V
     let l_bp = bp_prev
     let l_lp = lp_prev
     let l_hp = hp_prev
-    for f in from..to {
-        let changed = false
-        if !uni_hz {
-            let now_hz = regs[hz + f]
-            if now_hz.to_bits() != seen_hz {
-                seen_hz = now_hz.to_bits()
-                let fc2 = clampf(now_hz, 10.0, sr * 0.49)
-                g = std.f64.tan(PI * fc2 / sr)
-                g2 = 1.0 - g * g
-                changed = true
+    if uni_hz && uni_res && uni_mode {
+        let md = regs[mode + from]
+        if md < 0.5 {
+            for f in from..to {
+                let inp = regs[input + f]
+                let bp = a1 * (g2 * bp_prev + g * (inp - lp_prev + hp_prev))
+                let lp = lp_prev + g * (bp + bp_prev)
+                let hp = inp - k * bp - lp
+                l_bp = bp
+                l_lp = lp
+                l_hp = hp
+                bp_prev = bp + 0.0
+                lp_prev = lp + 0.0
+                hp_prev = hp + 0.0
+                regs[ins.d + f] = lp
+            }
+        } else if md < 1.5 {
+            for f in from..to {
+                let inp = regs[input + f]
+                let bp = a1 * (g2 * bp_prev + g * (inp - lp_prev + hp_prev))
+                let lp = lp_prev + g * (bp + bp_prev)
+                let hp = inp - k * bp - lp
+                l_bp = bp
+                l_lp = lp
+                l_hp = hp
+                bp_prev = bp + 0.0
+                lp_prev = lp + 0.0
+                hp_prev = hp + 0.0
+                regs[ins.d + f] = hp
+            }
+        } else if md < 2.5 {
+            for f in from..to {
+                let inp = regs[input + f]
+                let bp = a1 * (g2 * bp_prev + g * (inp - lp_prev + hp_prev))
+                let lp = lp_prev + g * (bp + bp_prev)
+                let hp = inp - k * bp - lp
+                l_bp = bp
+                l_lp = lp
+                l_hp = hp
+                bp_prev = bp + 0.0
+                lp_prev = lp + 0.0
+                hp_prev = hp + 0.0
+                regs[ins.d + f] = bp
+            }
+        } else {
+            for f in from..to {
+                let inp = regs[input + f]
+                let bp = a1 * (g2 * bp_prev + g * (inp - lp_prev + hp_prev))
+                let lp = lp_prev + g * (bp + bp_prev)
+                let hp = inp - k * bp - lp
+                let notch = inp - k * bp
+                l_bp = bp
+                l_lp = lp
+                l_hp = hp
+                bp_prev = bp + 0.0
+                lp_prev = lp + 0.0
+                hp_prev = hp + 0.0
+                regs[ins.d + f] = notch
             }
         }
-        if !uni_res {
-            let now_res = regs[res + f]
-            if now_res.to_bits() != seen_res {
-                seen_res = now_res.to_bits()
-                k = 2.0 * (1.0 - clampf(now_res, 0.0, 1.0))
-                changed = true
+    } else {
+        for f in from..to {
+            let changed = false
+            if !uni_hz {
+                let now_hz = regs[hz + f]
+                if now_hz.to_bits() != seen_hz {
+                    seen_hz = now_hz.to_bits()
+                    let fc2 = clampf(now_hz, 10.0, sr * 0.49)
+                    if fc2.to_bits() != seen_fc {
+                        seen_fc = fc2.to_bits()
+                        g = std.f64.tan(PI * fc2 / sr)
+                        g2 = 1.0 - g * g
+                        changed = true
+                    }
+                }
             }
+            if !uni_res {
+                let now_res = regs[res + f]
+                if now_res.to_bits() != seen_res {
+                    seen_res = now_res.to_bits()
+                    k = 2.0 * (1.0 - clampf(now_res, 0.0, 1.0))
+                    changed = true
+                }
+            }
+            if changed {
+                a1 = 1.0 / (1.0 + g * (g + k))
+            }
+            let inp = regs[input + f]
+            let bp = a1 * (g2 * bp_prev + g * (inp - lp_prev + hp_prev))
+            let lp = lp_prev + g * (bp + bp_prev)
+            let hp = inp - k * bp - lp
+            let notch = inp - k * bp
+            let md = regs[mode + f]
+            l_bp = bp
+            l_lp = lp
+            l_hp = hp
+            bp_prev = bp + 0.0
+            lp_prev = lp + 0.0
+            hp_prev = hp + 0.0
+            regs[ins.d + f] = if md < 0.5 { lp } else if md < 1.5 { hp } else if md < 2.5 { bp } else { notch }
         }
-        if changed {
-            a1 = 1.0 / (1.0 + g * (g + k))
-        }
-        let inp = regs[input + f]
-        let bp = a1 * (g2 * bp_prev + g * (inp - lp_prev + hp_prev))
-        let lp = lp_prev + g * (bp + bp_prev)
-        let hp = inp - k * bp - lp
-        let notch = inp - k * bp
-        let md = regs[mode + f]
-        l_bp = bp
-        l_lp = lp
-        l_hp = hp
-        bp_prev = bp + 0.0
-        lp_prev = lp + 0.0
-        hp_prev = hp + 0.0
-        regs[ins.d + f] = if md < 0.5 { lp } else if md < 1.5 { hp } else if md < 2.5 { bp } else { notch }
     }
     let steps = to - from
     ptr = (ptr + (steps - 1u64) * 3u64) % size
@@ -1406,6 +1925,62 @@ priv fn col_resonate(ins: Inst, args: Vec<u64>, from: u64, to: u64, mut regs: Ve
 }
 
 @overflow(wrap)
+@inline(always)
+priv fn tap_buf_clamped(buf: [f64], max: u64, max_f: f64, ptr: u64, samples: f64) -> f64 {
+    let pos = ptr.to_f64() - samples
+    if pos < 0.0 { pos = pos + max_f }
+    if pos >= max_f || !(pos >= 0.0) { pos = 0.0 }
+    let i0 = pos.to_u64()
+    let frac = pos - std.f64.floor(pos)
+    let i1 = if i0 + 1 >= max { 0 } else { i0 + 1 }
+    buf[i0] * (1.0 - frac) + buf[i1] * frac
+}
+
+@overflow(wrap)
+priv fn wg_run(mut buf: [f64], max: u64, maxs: f64, ptr_in: u64, d: u64, input: u64, hz: u64, feedback: u64, damping: u64, uni_hz: bool, uni_fb: bool, uni_damp: bool, from: u64, to: u64, mut regs: Vec<f64>, sr: f64) -> u64 {
+    let ptr = ptr_in
+    if uni_hz && uni_fb && uni_damp {
+        let period = clampf(sr / std.f64.maximum(regs[hz + from], 0.001), 2.0, maxs - 2.0)
+        let pm1 = period - 1.0
+        let pp1 = period + 1.0
+        let damp = clampf(regs[damping + from], 0.0, 1.0)
+        let fb = clampf(regs[feedback + from], -0.99999, 0.99999)
+        for f in from..to {
+            let center = tap_buf_clamped(buf, max, maxs, ptr, period)
+            let side_a = tap_buf_clamped(buf, max, maxs, ptr, pm1)
+            let side_b = tap_buf_clamped(buf, max, maxs, ptr, pp1)
+            let side = (side_a + side_b) * 0.5
+            let filtered = center + (side - center) * damp * 0.5
+            let next = filtered * fb + regs[input + f]
+            buf[ptr] = next
+            ptr += 1u64
+            if ptr >= max { ptr = 0u64 }
+            regs[d + f] = next
+        }
+        return ptr
+    }
+    let period_u = if uni_hz { clampf(sr / std.f64.maximum(regs[hz + from], 0.001), 2.0, maxs - 2.0) } else { 0.0 }
+    let damp_u = if uni_damp { clampf(regs[damping + from], 0.0, 1.0) } else { 0.0 }
+    let fb_u = if uni_fb { clampf(regs[feedback + from], -0.99999, 0.99999) } else { 0.0 }
+    for f in from..to {
+        let period = if uni_hz { period_u } else { clampf(sr / std.f64.maximum(regs[hz + f], 0.001), 2.0, maxs - 2.0) }
+        let center = tap_buf_clamped(buf, max, maxs, ptr, period)
+        let side_a = tap_buf_clamped(buf, max, maxs, ptr, period - 1.0)
+        let side_b = tap_buf_clamped(buf, max, maxs, ptr, period + 1.0)
+        let side = (side_a + side_b) * 0.5
+        let damp = if uni_damp { damp_u } else { clampf(regs[damping + f], 0.0, 1.0) }
+        let filtered = center + (side - center) * damp * 0.5
+        let fb = if uni_fb { fb_u } else { clampf(regs[feedback + f], -0.99999, 0.99999) }
+        let next = filtered * fb + regs[input + f]
+        buf[ptr] = next
+        ptr += 1u64
+        if ptr >= max { ptr = 0u64 }
+        regs[d + f] = next
+    }
+    ptr
+}
+
+@overflow(wrap)
 priv fn col_waveguide(ins: Inst, args: Vec<u64>, from: u64, to: u64, mut regs: Vec<f64>, mut uni: Vec<bool>, mut voice: VoiceState, sr: f64) fails { Error } {
     if from >= to { return }
     uni[ins.d / BLOCK] = false
@@ -1419,20 +1994,11 @@ priv fn col_waveguide(ins: Inst, args: Vec<u64>, from: u64, to: u64, mut regs: V
     let maxs = max.to_f64()
     let ptr = voice.delay_ptrs[idx]
     if ptr >= max { ptr = 0 }
-    for f in from..to {
-        let period = clampf(sr / std.f64.maximum(regs[hz + f], 0.001), 2.0, maxs - 2.0)
-        let center = tap_at(voice, idx, ptr, period)?
-        let side_a = tap_at(voice, idx, ptr, period - 1.0)?
-        let side_b = tap_at(voice, idx, ptr, period + 1.0)?
-        let side = (side_a + side_b) * 0.5
-        let filtered = center + (side - center) * clampf(regs[damping + f], 0.0, 1.0) * 0.5
-        let next = filtered * clampf(regs[feedback + f], -0.99999, 0.99999) + regs[input + f]
-        voice.delay_bufs[idx][ptr] = next
-        ptr += 1u64
-        if ptr >= max { ptr = 0u64 }
-        regs[ins.d + f] = next
-    }
-    voice.delay_ptrs[idx] = ptr
+    let uni_hz = uni[hz / BLOCK]
+    let uni_fb = uni[feedback / BLOCK]
+    let uni_damp = uni[damping / BLOCK]
+    let buf: [f64] = voice.delay_bufs[idx].items.slice_mut(0u64, max)
+    voice.delay_ptrs[idx] = wg_run(mut buf, max, maxs, ptr, ins.d, input, hz, feedback, damping, uni_hz, uni_fb, uni_damp, from, to, mut regs, sr)
 }
 
 @overflow(wrap)

@@ -289,3 +289,17 @@ test "native-windowed-harmonics-use-absolute-bend-time-and-ignore-outside-chords
     assert obs.get("late")?.get("expectedHz")?.as_f64() == .Some(880.0)
     assert profile.get("overlapping")?.as_u64() == .Some(0)
 }
+
+test "native-windowed-harmonics-ignore-earlier-finished-note" {
+    let score = std.json.Value.parse(r#"{"version":1,"bpm":120,"patterns":[{"id":"p","length":7680,"notes":[
+        {"id":"long","at":0,"duration":7680,"pitch":69,"velocity":100},
+        {"id":"early","at":480,"duration":480,"pitch":64,"velocity":100}
+    ]}],"tracks":[{"id":"t","name":"Lead","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}]}"#)?
+    let samples: Vec<f32> = []
+    for i in 0..96000 { samples.push((0.2 * std.f64.sin(2.0 * std.f64.PI * 440.0 * i.to_f64() / 48000.0)).to_f32()) }
+    let audio = wav.Audio { rate: 48000, channels: [samples.clone(), samples] }
+    let .Ok(profile) = harmonic_profile_from(score, "t", audio, 4, 96000) else { assert false; return }
+    assert profile.get("overlapping")?.as_u64() == .Some(0)
+    assert profile.get("observations")?.len() == 1
+    assert profile.get("observations")?.at(0)?.get("early")?.get("expectedHz")?.as_f64() == .Some(440.0)
+}

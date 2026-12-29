@@ -544,3 +544,219 @@ test "native-analysis-probe-inspect-equals-full-inspect" {
         assert peak == .Some(levels.true_peak(audio.channels[0].view_of(), audio.channels[1].view_of()))
     }
 }
+
+test "generated-analysis-centroid-matches-inspect" {
+    verify.compare(
+        .{ name: "analysis-centroid-vs-inspect", seed: 23u64, trials: 40u64 },
+        |mut t: std.Tape| -> (u64, u64, bool) {
+            let rates: [u64; 4] = [8000, 16000, 44100, 48000]
+            let rate = rates[t.uint_span(0, 3)]
+            let n = t.uint_span(0, 16000)
+            (rate, n, t.draw<u64>() % 3 == 0)
+        },
+        |inp: (u64, u64, bool)| -> Option<u64> {
+            let (rate, n, silent) = inp
+            let l: Vec<f32> = Vec.with_capacity(n)
+            let r: Vec<f32> = Vec.with_capacity(n)
+            for i in 0..n {
+                let v = if silent { 0.0f32 } else { (0.6 * std.f64.sin(i.to_f64() * 0.11)).to_f32() }
+                l.push(v)
+                r.push(if silent { 0.0f32 } else { v * 0.5f32 })
+            }
+            let audio = wav.Audio { rate, channels: [l, r] }
+            match centroid_hz(audio) {
+                .Some(v) => .Some(std.f64.to_bits(v)),
+                .None => .None,
+            }
+        },
+        |inp: (u64, u64, bool)| -> Option<u64> {
+            let (rate, n, silent) = inp
+            let l: Vec<f32> = Vec.with_capacity(n)
+            let r: Vec<f32> = Vec.with_capacity(n)
+            for i in 0..n {
+                let v = if silent { 0.0f32 } else { (0.6 * std.f64.sin(i.to_f64() * 0.11)).to_f32() }
+                l.push(v)
+                r.push(if silent { 0.0f32 } else { v * 0.5f32 })
+            }
+            let audio = wav.Audio { rate, channels: [l, r] }
+            let c = field(field(inspect(audio), "tone"), "centroidHz")
+            if text(c, "kind") != "measured" { return .None }
+            match field(c, "value").as_f64() {
+                .Some(v) => .Some(std.f64.to_bits(v)),
+                .None => .None,
+            }
+        },
+    )
+}
+
+test "generated-analysis-weighted-prefix-hop-matches-full" {
+    verify.compare(
+        .{ name: "weighted-prefix-hop-vs-full", seed: 29u64, trials: 40u64 },
+        |mut t: std.Tape| -> (u64, u64) {
+            let rates: [u64; 3] = [8000, 44100, 48000]
+            let rate = rates[t.uint_span(0, 2)]
+            let n = t.uint_span(1, 20000)
+            (rate, n)
+        },
+        |inp: (u64, u64)| -> Vec<u64> {
+            let (rate, n) = inp
+            let .Some(kw) = levels.k_weighting_coefficients(rate) else { return [] }
+            let block = std.f64.floor(0.4 * rate.to_f64()).to_u64()
+            let hop = std.num.max<u64>(1, block / 4)
+            let x: Vec<f32> = Vec.with_capacity(n)
+            for i in 0..n { x.push((0.5 * std.f64.sin(i.to_f64() * 0.07)).to_f32()) }
+            let p = weighted_prefix_hop(x.view_of(), n, kw, hop)
+            let out: Vec<u64> = Vec.with_capacity(p.len())
+            for v in p { out.push(std.f64.to_bits(v)) }
+            out
+        },
+        |inp: (u64, u64)| -> Vec<u64> {
+            let (rate, n) = inp
+            let .Some(kw) = levels.k_weighting_coefficients(rate) else { return [] }
+            let block = std.f64.floor(0.4 * rate.to_f64()).to_u64()
+            let hop = std.num.max<u64>(1, block / 4)
+            let x: Vec<f32> = Vec.with_capacity(n)
+            for i in 0..n { x.push((0.5 * std.f64.sin(i.to_f64() * 0.07)).to_f32()) }
+            let full = weighted_prefix(x.view_of(), n, kw)
+            let out: Vec<u64> = []
+            let idx = 0u64
+            while idx < full.len() {
+                out.push(std.f64.to_bits(full[idx]))
+                idx += hop
+            }
+            out
+        },
+    )
+}
+
+priv fn scalar_fft_m(mut re: Vec<f64>, mut im: Vec<f64>, plan: FftPlan) {
+    let n = plan.n
+    for i in 0..n {
+        let j = plan.rev[i].to_u64()
+        if i < j {
+            let tr = re[i]
+            let ti = im[i]
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = tr
+            im[j] = ti
+        }
+    }
+    let size = 2u64
+    while size <= n {
+        let half = size >> 1
+        let step = n / size
+        let istart = 0u64
+        while istart < n {
+            for k in 0..half {
+                let tw = k * step
+                let wr = plan.cos[tw]
+                let wi = plan.sin[tw]
+                let a = istart + k
+                let b = a + half
+                let br = re[b]
+                let bi = im[b]
+                let xr = br * wr - bi * wi
+                let xi = br * wi + bi * wr
+                let ur = re[a]
+                let ui = im[a]
+                re[a] = ur + xr
+                im[a] = ui + xi
+                re[b] = ur - xr
+                im[b] = ui - xi
+            }
+            istart += size
+        }
+        size <<= 1
+    }
+}
+
+priv fn scalar_power_spectrum(mut ctx: FftCtx, track: Track, start: u64, mut out: Vec<f64>) {
+    for k in 0..out.len() { out[k] = 0.0 }
+    let m = ctx.m
+    for ci in 0..track.chans.len() {
+        let c: [f32] = track.chans[ci]
+        let clen = c.len()
+        for j in 0..m {
+            let i = start + 2u64 * j
+            let v0 = if i < clen { c[i].to_f64() } else { 0.0 }
+            let i1 = i + 1u64
+            let v1 = if i1 < clen { c[i1].to_f64() } else { 0.0 }
+            ctx.re[j] = v0 * ctx.hann[2u64 * j]
+            ctx.im[j] = v1 * ctx.hann[2u64 * j + 1u64]
+        }
+        scalar_fft_m(mut ctx.re, mut ctx.im, ctx.plan_m)
+        let dc = ctx.re[0] + ctx.im[0]
+        let nyq = ctx.re[0] - ctx.im[0]
+        out[0] = out[0] + dc * dc
+        out[m] = out[m] + nyq * nyq
+        for k in 1..m {
+            let k2 = m - k
+            let ar = ctx.re[k]
+            let ai = ctx.im[k]
+            let br = ctx.re[k2]
+            let bi = ctx.im[k2]
+            let er = 0.5 * (ar + br)
+            let ei = 0.5 * (ai - bi)
+            let orr = 0.5 * (ai + bi)
+            let oi = -0.5 * (ar - br)
+            let wr = ctx.plan_n.cos[k]
+            let wi = ctx.plan_n.sin[k]
+            let xr = er + (orr * wr - oi * wi)
+            let xi = ei + (orr * wi + oi * wr)
+            out[k] = out[k] + xr * xr + xi * xi
+        }
+    }
+}
+
+test "generated-analysis-simd-fft-matches-scalar-reference" {
+    verify.compare(
+        .{ name: "analysis-simd-fft-vs-scalar", seed: 37u64, trials: 20u64 },
+        |mut t: std.Tape| -> (u64, u64, u64) {
+            let wins: [u64; 3] = [16, 1024, 4096]
+            let win = wins[t.uint_span(0, 2)]
+            let short = if t.draw<u64>() % 3 == 0 { t.uint_span(1, win - 1) } else { win + 64 }
+            let seed = t.uint_span(1, 1000000)
+            (win, short, seed)
+        },
+        |inp: (u64, u64, u64)| -> Vec<u64> {
+            let (win, n, seed) = inp
+            let l: Vec<f32> = Vec.with_capacity(n)
+            let r: Vec<f32> = Vec.with_capacity(n)
+            let s = seed
+            for _ in 0..n {
+                s = (s * 1664525 + 1013904223) % 4294967296
+                l.push((((s >> 8) % 2001).to_f64() - 1000.0).to_f32() * 0.001f32)
+                s = (s * 1664525 + 1013904223) % 4294967296
+                r.push((((s >> 8) % 2001).to_f64() - 1000.0).to_f32() * 0.001f32)
+            }
+            let ctx = make_ctx(win)
+            let out: Vec<f64> = Vec.filled(ctx.m + 1, 0.0)
+            let tr = Track { chans: [l.view_of(), r.view_of()], n, rate: 48000 }
+            power_spectrum(mut ctx, tr, 0, mut out)
+            let bits: Vec<u64> = Vec.with_capacity(out.len())
+            for v in out { bits.push(std.f64.to_bits(v)) }
+            bits
+        },
+        |inp: (u64, u64, u64)| -> Vec<u64> {
+            let (win, n, seed) = inp
+            let l: Vec<f32> = Vec.with_capacity(n)
+            let r: Vec<f32> = Vec.with_capacity(n)
+            let s = seed
+            for _ in 0..n {
+                s = (s * 1664525 + 1013904223) % 4294967296
+                l.push((((s >> 8) % 2001).to_f64() - 1000.0).to_f32() * 0.001f32)
+                s = (s * 1664525 + 1013904223) % 4294967296
+                r.push((((s >> 8) % 2001).to_f64() - 1000.0).to_f32() * 0.001f32)
+            }
+            let ctx = make_ctx(win)
+            let out: Vec<f64> = Vec.filled(ctx.m + 1, 0.0)
+            let tr = Track { chans: [l.view_of(), r.view_of()], n, rate: 48000 }
+            scalar_power_spectrum(mut ctx, tr, 0, mut out)
+            let bits: Vec<u64> = Vec.with_capacity(out.len())
+            for v in out { bits.push(std.f64.to_bits(v)) }
+            bits
+        },
+    )
+}
+

@@ -448,3 +448,74 @@ test "native-reverb-lfo-runs-while-modulation-depth-is-zero" {
     assert heard > 0.1
     assert wrong == 0
 }
+
+test "native-conv-mac-matches-scalar-and-multiblock-spacefx" {
+    let nparts = 5u64
+    let plane = nparts * CONV_BIN_STRIDE
+    let hr: Vec<f64> = Vec.with_capacity(plane)
+    let hi: Vec<f64> = Vec.with_capacity(plane)
+    let sr: Vec<f64> = Vec.with_capacity(plane)
+    let si: Vec<f64> = Vec.with_capacity(plane)
+    let seed = 42u64
+    for i in 0..plane {
+        seed = (seed * 1664525 + 1013904223) % 4294967296
+        hr.push(((seed >> 8) % 2001).to_f64() * 0.001 - 1.0)
+        seed = (seed * 1664525 + 1013904223) % 4294967296
+        hi.push(((seed >> 8) % 2001).to_f64() * 0.001 - 1.0)
+        seed = (seed * 1664525 + 1013904223) % 4294967296
+        sr.push(((seed >> 8) % 2001).to_f64() * 0.001 - 1.0)
+        seed = (seed * 1664525 + 1013904223) % 4294967296
+        si.push(((seed >> 8) % 2001).to_f64() * 0.001 - 1.0)
+    }
+    let acc_r: Vec<f64> = Vec.filled(CONV_BIN_STRIDE, 0.0)
+    let acc_i: Vec<f64> = Vec.filled(CONV_BIN_STRIDE, 0.0)
+    for pos in 0..nparts {
+        for filled in [1u64, 2u64, 4u64, 5u64] {
+            conv_mac_channel(hr.view_of(), hi.view_of(), sr.view_of(), si.view_of(), nparts, pos, filled, mut acc_r, mut acc_i)
+            let ref_r: Vec<f64> = Vec.filled(CONV_PART + 1u64, 0.0)
+            let ref_i: Vec<f64> = Vec.filled(CONV_PART + 1u64, 0.0)
+            let cur_hi = if pos == 0u64 { nparts - 1u64 } else { pos - 1u64 }
+            for lag in 0..filled {
+                let bh = cur_hi * CONV_BIN_STRIDE
+                let bs = lag * CONV_BIN_STRIDE
+                for k in 0..=CONV_PART {
+                    let hrv = hr[bh + k]
+                    let hiv = hi[bh + k]
+                    let srv = sr[bs + k]
+                    let siv = si[bs + k]
+                    let nr = if k < CONV_PART {
+                        std.f64.fma(hrv, srv, ref_r[k]) - hiv * siv
+                    } else {
+                        ref_r[k] + (hrv * srv - hiv * siv)
+                    }
+                    let ni = if k < CONV_PART {
+                        std.f64.fma(hiv, srv, std.f64.fma(hrv, siv, ref_i[k]))
+                    } else {
+                        ref_i[k] + (hrv * siv + hiv * srv)
+                    }
+                    ref_r[k] = nr
+                    ref_i[k] = ni
+                }
+                cur_hi = if cur_hi == 0u64 { nparts - 1u64 } else { cur_hi - 1u64 }
+            }
+            for k in 0..=CONV_PART {
+                assert std.f64.to_bits(acc_r[k]) == std.f64.to_bits(ref_r[k])
+                assert std.f64.to_bits(acc_i[k]) == std.f64.to_bits(ref_i[k])
+            }
+        }
+    }
+    let conv = open_ok("stock.convolver", json("{\"preset\":\"studio_room\",\"mix\":0.7,\"preDelayMs\":5}"), 8000)?
+    let rev = open_ok("stock.reverb", json("{\"mix\":0.6,\"decayS\":1.2,\"modDepthMs\":0.5,\"highCutHz\":9000}"), 8000)?
+    for blk in 0..6u64 {
+        let b = signal.silence(256)
+        for i in 0..256u64 {
+            let v = (0.3 * std.f64.sin(0.08 * (blk * 256u64 + i).to_f64())).to_f32()
+            b.left[i] = v
+            b.right[i] = -v
+        }
+        assert run_ok(mut conv, mut b, signal.Context {})
+        assert run_ok(mut rev, mut b, signal.Context {})
+        assert signal.first_invalid(b) == .None
+    }
+}
+

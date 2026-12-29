@@ -104,11 +104,22 @@ priv fn validate_audio(audio: wav.Audio) -> Result<u64, str> {
             return .Err("audio channels must have equal length")
         }
     }
+    let zero = std.simd.f32x8.splat(0.0f32)
     for c in 0..nc {
-        for i in 0..n {
-            if !std.f32.is_finite(audio.channels[c][i]) {
+        let ch: [f32] = audio.channels[c].view_of()
+        let i = 0u64
+        while i + 8u64 <= n {
+            let v = std.simd.f32x8.load_slice(ch, i)
+            if std.simd.boolx8.bitmask((v - v) == zero) != 255 {
                 return .Err("audio samples must be finite")
             }
+            i += 8u64
+        }
+        while i < n {
+            if !std.f32.is_finite(ch[i]) {
+                return .Err("audio samples must be finite")
+            }
+            i += 1u64
         }
     }
     .Ok(n)
@@ -157,13 +168,13 @@ priv fn alignment_inner_checked(pre: wav.Audio, post: wav.Audio, n: u64) -> Alig
     let half = js_round(0.05 * sr_f).to_i64()
     let nc = pre.channels.len()
     let inv_nc = 1.0 / nc.to_f64()
-    let pre_mono: Vec<f64> = Vec.with_capacity(n)
     let peak_at: i64 = -1
     let peak: f64 = 0.0
     if nc == 2u64 {
+        let p0: [f32] = pre.channels[0].view_of()
+        let p1: [f32] = pre.channels[1].view_of()
         for i in 0..n {
-            let m = (pre.channels[0][i].to_f64() + pre.channels[1][i].to_f64()) * 0.5
-            pre_mono.push(m)
+            let m = (p0[i].to_f64() + p1[i].to_f64()) * 0.5
             let v = abs_f64(m)
             if v > peak {
                 peak = v
@@ -171,9 +182,9 @@ priv fn alignment_inner_checked(pre: wav.Audio, post: wav.Audio, n: u64) -> Alig
             }
         }
     } else if nc == 1u64 {
+        let p0: [f32] = pre.channels[0].view_of()
         for i in 0..n {
-            let m = pre.channels[0][i].to_f64()
-            pre_mono.push(m)
+            let m = p0[i].to_f64()
             let v = abs_f64(m)
             if v > peak {
                 peak = v
@@ -185,7 +196,6 @@ priv fn alignment_inner_checked(pre: wav.Audio, post: wav.Audio, n: u64) -> Alig
             let s: f64 = 0.0
             for c in 0..nc { s += pre.channels[c][i].to_f64() }
             let m = s * inv_nc
-            pre_mono.push(m)
             let v = abs_f64(m)
             if v > peak {
                 peak = v
@@ -217,38 +227,57 @@ priv fn alignment_inner_checked(pre: wav.Audio, post: wav.Audio, n: u64) -> Alig
     let lo_u = lo.to_u64()
     let hi_u = hi.to_u64()
     let win_len = hi_u - lo_u
+    let pre_win: Vec<f64> = Vec.with_capacity(win_len)
+    if nc == 2u64 {
+        let p0: [f32] = pre.channels[0].view_of()
+        let p1: [f32] = pre.channels[1].view_of()
+        for i in lo_u..hi_u {
+            pre_win.push((p0[i].to_f64() + p1[i].to_f64()) * 0.5)
+        }
+    } else if nc == 1u64 {
+        let p0: [f32] = pre.channels[0].view_of()
+        for i in lo_u..hi_u {
+            pre_win.push(p0[i].to_f64())
+        }
+    } else {
+        for i in lo_u..hi_u {
+            let s: f64 = 0.0
+            for c in 0..nc { s += pre.channels[c][i].to_f64() }
+            pre_win.push(s * inv_nc)
+        }
+    }
     let p_lo = (lo - max_lag).to_u64()
     let p_hi = (hi + max_lag).to_u64()
     let p_len = p_hi - p_lo
     let post_mono: Vec<f64> = Vec.with_capacity(p_len)
     if nc == 2u64 {
+        let q0: [f32] = post.channels[0].view_of()
+        let q1: [f32] = post.channels[1].view_of()
         for i in p_lo..p_hi {
-            let m = (post.channels[0][i].to_f64() + post.channels[1][i].to_f64()) * 0.5
-            post_mono.push(m)
+            post_mono.push((q0[i].to_f64() + q1[i].to_f64()) * 0.5)
         }
     } else if nc == 1u64 {
+        let q0: [f32] = post.channels[0].view_of()
         for i in p_lo..p_hi {
-            let m = post.channels[0][i].to_f64()
-            post_mono.push(m)
+            post_mono.push(q0[i].to_f64())
         }
     } else {
         for i in p_lo..p_hi {
             let s: f64 = 0.0
             for c in 0..nc { s += post.channels[c][i].to_f64() }
-            let m = s * inv_nc
-            post_mono.push(m)
+            post_mono.push(s * inv_nc)
         }
     }
     let xx_v = std.simd.f64x4.splat(0.0)
-    let xi = lo_u
-    while xi + 4u64 <= hi_u {
-        let vx = std.simd.f64x4.load_slice(pre_mono, xi)
+    let xi = 0u64
+    while xi + 4u64 <= win_len {
+        let vx = std.simd.f64x4.load_slice(pre_win, xi)
         xx_v = std.simd.f64x4.fma(vx, vx, xx_v)
         xi += 4u64
     }
     let xx = std.simd.f64x4.reduce_add(xx_v)
-    while xi < hi_u {
-        let vx = pre_mono[xi]
+    while xi < win_len {
+        let vx = pre_win[xi]
         xx += vx * vx
         xi += 1u64
     }
@@ -264,7 +293,7 @@ priv fn alignment_inner_checked(pre: wav.Audio, post: wav.Audio, n: u64) -> Alig
             let yy_v = std.simd.f64x4.splat(0.0)
             let k: u64 = 0
             while k + 4u64 <= win_len {
-                let vx = std.simd.f64x4.load_slice(pre_mono, lo_u + k)
+                let vx = std.simd.f64x4.load_slice(pre_win, k)
                 let vy = std.simd.f64x4.load_slice(post_mono, po + k)
                 xy_v = std.simd.f64x4.fma(vx, vy, xy_v)
                 yy_v = std.simd.f64x4.fma(vy, vy, yy_v)
@@ -273,7 +302,7 @@ priv fn alignment_inner_checked(pre: wav.Audio, post: wav.Audio, n: u64) -> Alig
             let xy = std.simd.f64x4.reduce_add(xy_v)
             let yy = std.simd.f64x4.reduce_add(yy_v)
             while k < win_len {
-                xy += pre_mono[lo_u + k] * post_mono[po + k]
+                xy += pre_win[k] * post_mono[po + k]
                 yy += post_mono[po + k] * post_mono[po + k]
                 k += 1u64
             }

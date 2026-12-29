@@ -1186,9 +1186,9 @@ priv fn rendered_master(home: str, mut cached: Cached, score: std.json.Value, in
     if held is .Some(c) {
         let found: Option<(wav.Audio, std.json.Value)> = renderer.replay(mut c, score, plan, inputs)?
         cached.capture = .Some(c)
-        if found is .Some(pair) {
-            let telemetry: std.json.Value = merge_telemetry(cached.telemetry, pair.1)
-            return .Ok((pair.0.clone(), telemetry))
+        if found is .Some((audio, tel)) {
+            let telemetry: std.json.Value = merge_telemetry(cached.telemetry, tel)
+            return .Ok((move audio, telemetry))
         }
     }
     renderer.render_parallel_with_telemetry(score, plan, inputs)
@@ -1200,6 +1200,7 @@ priv fn measure(home: str, mut cached: Cached, known: Vec<M>, score: std.json.Va
     }
     let next_score: std.json.Value = master_score(score, stage_devices, lim_id, base_params, gain, ceiling, chain_id, order)
     let plan: std.json.Value = master_plan(next_score, inputs)?
+    cached.last.clear()
     let (audio, telemetry) = rendered_master(home, mut cached, next_score, inputs, plan, lim_id)?
     let lufs: f64 = match lufs_of(audio) {
         .Some(x) => x,
@@ -1542,14 +1543,19 @@ priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> n
         mut_final = measure(home, mut cached, predicted, source_score, inputs, stage_devices, lim_id, base_params, final_gain, ceiling, chain_id, order)?
     }
     let final_score: std.json.Value = master_score(source_score, stage_devices, lim_id, base_params, final_gain, ceiling, chain_id, order)
-    let held: Option<renderer.Capture> = std.mem.replace<Option<renderer.Capture>>(mut cached.capture, .None)
     let replayed: Option<wav.Audio> = .None
     if cached.last_gain == final_gain {
         replayed = (try cached.last.pop()).ok()
-    } else if held is .Some(c) {
-        let found: Option<(wav.Audio, std.json.Value)> = renderer.replay(mut c, final_score, master_plan(final_score, inputs)?, inputs)?
-        if found is .Some((audio, _)) { replayed = .Some(audio) }
+    } else {
+        cached.last.clear()
+        let held: Option<renderer.Capture> = std.mem.replace<Option<renderer.Capture>>(mut cached.capture, .None)
+        if held is .Some(c) {
+            let found: Option<(wav.Audio, std.json.Value)> = renderer.replay(mut c, final_score, master_plan(final_score, inputs)?, inputs)?
+            if found is .Some((audio, _)) { replayed = .Some(audio) }
+        }
     }
+    cached.capture = .None
+    cached.last.clear()
     let kept: Option<wav.Audio> = (try cached.premaster.pop()).ok()
     let (master_audio, premaster_audio) = match move replayed {
         .Some(audio) => match move kept {
@@ -1814,10 +1820,7 @@ priv fn find_index_str(items: Vec<str>, needle: str) -> Option<u64> {
 }
 
 priv fn centroid_hz(audio: wav.Audio) -> Option<f64> {
-    let report: std.json.Value = analysis.inspect(audio)
-    let centroid: std.json.Value = value(value(report, "tone"), "centroidHz")
-    if text(centroid, "kind") != "measured" { return .None }
-    value(centroid, "value").as_f64()
+    analysis.centroid_hz(audio)
 }
 
 priv fn centroid_value(pre: Option<f64>, post: Option<f64>, shift: Option<f64>, ratio: Option<f64>, warning: Option<str>) -> std.json.Value {
