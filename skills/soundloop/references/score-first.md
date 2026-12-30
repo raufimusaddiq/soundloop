@@ -37,6 +37,33 @@ both weight and punch. Do not impose a kit or numeric grade on every brief.
 `repeated` compares written notes, not automation or effects; `varied` may
 reflect only a velocity change. Frozen audio is `unknown`.
 
+## Written rhythm and groove
+
+Check two bars of the anchored pulse (usually drums and bass) before worrying
+about ornaments. Count fills and varied layers that compete with the pulse;
+check bass attacks against the beat and samples whose internal attacks already
+fall off-grid. When parallel writers split parts, give them one shared groove
+map so hits stay together.
+
+Pass the same optional `groove` to `preflight`, `critique` or `review`:
+
+```json
+{"session":"ID","groove":{"grid":"1/16","swing":0,"anchorTracks":["kick","sub","snare","clap"],"lockedPairs":[["kick","sub"],["snare","clap"]],"maxTimingDeviationMs":5}}
+```
+
+`grid` accepts `"1/16"`, `"1/8"`, `"1/32"`, `"1/8t"` or `"1/16t"`;
+`swing` matches `music.swing` (0..0.5, delaying offbeat eighths);
+`lockedPairs` names tracks that should attack together. Read `microTiming`
+in the checks. Its `context` gives the worst offset, bar and short gap
+count per anchor, plus unmatched counts and the first discrepancy per
+pair. Reduce the tolerance if `wideTolerance` is true. Thaw frozen tracks
+before checking their notes. The check covers written note starts
+across the whole score, makes no edits and does not block delivery unless
+your custom `source` asks it to. Intentional swing or triplets are not timing
+errors, and perfect quantization is not a fault. Never add humanization to
+silence a timing warning. Listen to the full percussion in the rendered mix
+before deciding whether a groove is stiff or off-beat.
+
 Resolve unintended issues with `edit`/`script` against the checked revision
 and recheck it. Do not substitute extra notes for a deliberate texture change.
 

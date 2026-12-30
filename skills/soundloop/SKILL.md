@@ -99,7 +99,14 @@ addressed before `deliver`:
 3. **Score first.** Before the first bounce, run `preflight` with a read-only
    PsychoScript check for the brief. Compare intentional returns with
    `arrangement`. Fix missing attacks, unintended repeats or competing roles
-   in the score first. See [score and listening checks](references/score-first.md).
+   in the score first. For rhythm, inspect two bars of anchor tracks, count
+   competing fills, align bass with the beat and account for samples' internal
+   attacks; parallel writers share one `groove` map. Pass optional `groove`
+   to `preflight`/`critique` for written-timing evidence only: no automatic
+   edits and no blocking unless custom `source` requests it. Do not humanize
+   notes to pass a check; keep intentional swing, triplets or exact grid, and
+   assess percussion in the rendered mix by ear. See
+   [score and listening checks](references/score-first.md).
 4. After each authorized preview, inspect `sheet` (included in `review`).
    Open the PNG or use the numeric peak/RMS bins. Look for level plateaus,
    gaps, missing attacks and unexpected tails; check the spectrogram against

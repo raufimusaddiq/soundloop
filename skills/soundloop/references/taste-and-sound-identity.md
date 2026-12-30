@@ -67,14 +67,22 @@ before arranging the rest of the track.
 - **Melody:** a short motif with a clear contour and rests; state it, answer it (alter one
   note or the rhythm), fragment it later. Keep one element simple.
 
-## 5. Groove and humanization
+## 5. Groove, articulation and phrasing
 
-- Use `music.humanize(notes, seed)` with an explicit per-part seed and
-  `music.swing(notes, ratio)` for swing; rendering stays deterministic. Accent by
-  role: strong beats louder, ghosts quiet, fills rising.
-- Keep the low end tight (kick, sub, bass small or no timing offsets); let hats, keys and
-  pads breathe more. Apply swing only to parts that should swing, leaving margin so notes
-  never run past the pattern end or overlap the same pitch.
+- Start from two bars with a clear pulse. Use one
+  shared groove map (grid, swing, anchor tracks, locked pairs) when parallel writers
+  split the arrangement. Keep low-end pairs (kick/sub, bass/beat) aligned, count
+  competing fills, and account for samples whose internal attacks are already late or
+  early. Perfect quantization, deliberate swing and triplets are all valid.
+- Do not humanize notes to pass a timing check. If a part still sounds robotic, change
+  articulation and phrasing: accents, ghost notes, note lengths, rests, velocity
+  layers, vibrato, attack/release envelopes, legato overlap and filter or saturation
+  movement. Let those choices shape the phrase.
+- If the brief calls for natural looseness, use `music.humanize(notes, seed)` with an
+  explicit per-part seed and `music.swing(notes, ratio)` for swing; rendering stays
+  deterministic. Keep the low end tight, leave margin so notes never run past the
+  pattern end or overlap the same pitch. Check rendered percussion by ear when
+  possible. Timing measurements alone cannot establish feel.
 
 ## 6. Arrangement contrast
 

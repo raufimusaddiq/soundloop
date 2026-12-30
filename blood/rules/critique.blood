@@ -20,6 +20,7 @@ priv struct Ev {
 
 priv struct TrackRow {
     id: str,
+    frozen: bool,
     mute: bool,
     solo: bool,
     output: str,
@@ -172,6 +173,7 @@ priv fn build_tracks(score: std.json.Value) -> Vec<TrackRow> {
         }
         out.push(TrackRow {
             id: jtext(jv(t, "id", NIL)),
+            frozen: jhas(t, "frozen"),
             mute: jbool(jv(t, "mute", NIL)),
             solo: jbool(jv(t, "solo", NIL)),
             output: output,
@@ -397,7 +399,7 @@ priv fn analyse_audibility(score: std.json.Value) -> Audibility {
     Audibility { tracks: audible_tracks, devices: devices, reasons: reasons }
 }
 
-priv fn expand_events(score: std.json.Value, audible: Vec<str>, patterns: Vec<PatternRow>) -> Vec<Ev> {
+priv fn expand_events(score: std.json.Value, audible: Vec<str>, patterns: Vec<PatternRow>, limit: u64) -> Vec<Ev> {
     let evs: Vec<Ev> = Vec.new()
     for t in json_rows(jv(score, "tracks", NIL)) {
         let tid: str = jtext(jv(t, "id", NIL))
@@ -413,7 +415,7 @@ priv fn expand_events(score: std.json.Value, audible: Vec<str>, patterns: Vec<Pa
             let transpose: i64 = jint(jv(clip, "transpose", NIL))
             let clip_at: i64 = jint(jv(clip, "at", NIL))
             let mut_r: i64 = 0
-            while mut_r < repeats && evs.len() < MAX_EVENTS {
+            while mut_r < repeats && evs.len() < limit {
                 let base: i64 = clip_at + mut_r * pat.length
                 let notes: Vec<view std.json.Value> = json_rows(pattern_notes(score, pat.at))
                 for ni in 0..notes.len() {
@@ -426,7 +428,7 @@ priv fn expand_events(score: std.json.Value, audible: Vec<str>, patterns: Vec<Pa
                         velocity: jint(jv(n, "velocity", NIL)),
                         duration: jint(jv(n, "duration", NIL)),
                     })
-                    if evs.len() >= MAX_EVENTS { break }
+                    if evs.len() >= limit { break }
                 }
                 mut_r += 1
             }

@@ -1,0 +1,196 @@
+namespace rules
+
+@derive(Copy)
+priv struct Attack {
+    tick: i64,
+    velocity: i64,
+    ms: f64,
+}
+
+priv fn attacks(events: [Ev], track: str, tempo: Vec<TempoPoint>) -> Vec<Attack> {
+    let hits: Vec<Attack> = []
+    for e in events {
+        if e.track == track {
+            hits.push(Attack { tick: e.at, velocity: e.velocity, ms: clamped_seconds(e.at, tempo) * 1000.0 })
+        }
+    }
+    hits.sort_by { a, b => std.Ord.cmp(a.tick, b.tick) }
+    let n: u64 = 0
+    for i in 0..hits.len() {
+        let hit = hits[i]
+        if n > 0 && hits[n - 1].tick == hit.tick {
+            if hits[n - 1].velocity < hit.velocity { hits[n - 1] = hit }
+        } else {
+            hits[n] = hit
+            n += 1
+        }
+    }
+    hits.truncate(n)
+    hits
+}
+
+priv fn nearest_grid(hit: Attack, start: i64, end: i64, config: GrooveConfig, tempo: Vec<TempoPoint>) -> (i64, f64) {
+    let step = config.step
+    let shift = js_round(config.swing * 480.0).to_i64()
+    let slot = (hit.tick - start) / step
+    let best = end
+    let delta = hit.ms - clamped_seconds(end, tempo) * 1000.0
+    let j = std.num.max<i64>(0, slot - 2)
+    while j <= slot + 1 {
+        let raw = start + step * j
+        let tick = if (raw - start) % PPQ == PPQ / 2 { raw + shift } else { raw }
+        if tick <= end {
+            let diff = hit.ms - clamped_seconds(tick, tempo) * 1000.0
+            if abs_f64(diff) < abs_f64(delta) {
+                delta = diff
+                best = tick
+            }
+        }
+        j += 1
+    }
+    (best, delta)
+}
+
+priv fn anchor_report(id: str, hits: [Attack], config: GrooveConfig, tempo: Vec<TempoPoint>, meters: Vec<MeterRun>) -> (std.json.Value, bool) {
+    let row = std.json.object()
+    row.push("track", json_str(id))
+    row.push("onsets", std.json.Value.from_u64(hits.len()))
+    let outside: u64 = 0
+    let peak: f64 = 0.0
+    let where: i64 = 0
+    let target: i64 = 0
+    let fast: u64 = 0
+    let beats: i64 = 0
+    let offbeats: i64 = 0
+    let beat_vel: i64 = 0
+    let off_vel: i64 = 0
+    for i in 0..hits.len() {
+        let hit = hits[i]
+        let bar = bar_at_tick(hit.tick, meters)
+        let start = bar_start_tick(bar, meters)
+        let (grid, delta) = nearest_grid(hit, start, bar_start_tick(bar + 1, meters), config, tempo)
+        if abs_f64(delta) > config.tolerance + 0.000001 { outside += 1 }
+        if i == 0 || abs_f64(delta) > abs_f64(peak) {
+            where = hit.tick
+            target = grid
+            peak = delta
+        }
+        if i > 0 && (hit.tick - hits[i-1].tick) * 4 < config.step * 3 { fast += 1 }
+        if (grid - start) % PPQ == 0 {
+            beats += 1
+            beat_vel += hit.velocity
+        } else {
+            offbeats += 1
+            off_vel += hit.velocity
+        }
+    }
+    row.push("outside", std.json.Value.from_u64(outside))
+    row.push("shortGaps", std.json.Value.from_u64(fast))
+    if !hits.is_empty() {
+        row.push("worstBar", std.json.Value.from_i64(bar_at_tick(where, meters)))
+        row.push("tick", std.json.Value.from_i64(where))
+        row.push("gridTick", std.json.Value.from_i64(target))
+        row.push("offsetMs", num_value(peak))
+    }
+    if beats > 0 { row.push("quarterVelocity", num_value(beat_vel.to_f64() / beats.to_f64())) }
+    if offbeats > 0 { row.push("otherVelocity", num_value(off_vel.to_f64() / offbeats.to_f64())) }
+    (row.finish(), outside > 0)
+}
+
+priv fn pair_report(pair: (str, str), a: [Attack], b: [Attack], tolerance: f64, meters: Vec<MeterRun>) -> (std.json.Value, bool) {
+    let i: u64 = 0
+    let j: u64 = 0
+    let matched: u64 = 0
+    let first: Option<i64> = .None
+    let lag: Option<f64> = .None
+    while i < a.len() && j < b.len() {
+        let delta = b[j].ms - a[i].ms
+        if abs_f64(delta) <= tolerance + 0.000001 {
+            matched += 1
+            i += 1
+            j += 1
+        } else {
+            if first.is_none() {
+                first = .Some(std.num.min(a[i].tick, b[j].tick))
+                lag = .Some(delta)
+            }
+            if delta > 0.0 { i += 1 } else { j += 1 }
+        }
+    }
+    if first.is_none() {
+        if i < a.len() { first = .Some(a[i].tick) }
+        else if j < b.len() { first = .Some(b[j].tick) }
+    }
+    let row = std.json.object()
+    row.push("a", json_str(pair.0))
+    row.push("b", json_str(pair.1))
+    row.push("matched", std.json.Value.from_u64(matched))
+    row.push("unmatchedA", std.json.Value.from_u64(a.len() - matched))
+    row.push("unmatchedB", std.json.Value.from_u64(b.len() - matched))
+    if first is .Some(tick) {
+        row.push("firstBar", std.json.Value.from_i64(bar_at_tick(tick, meters)))
+        row.push("firstTick", std.json.Value.from_i64(tick))
+    }
+    if lag is .Some(d) { row.push("firstGapMs", num_value(d)) }
+    (row.finish(), first.is_some())
+}
+
+priv fn groove_check(events: [Ev], config: GrooveConfig, tempo: Vec<TempoPoint>, meters: Vec<MeterRun>) -> std.json.Value {
+    let ids = config.anchors.clone()
+    for pair in config.pairs {
+        add_unique(mut ids, pair.0)
+        add_unique(mut ids, pair.1)
+    }
+    let lines: Vec<Vec<Attack>> = []
+    let missing: Vec<str> = []
+    for id in ids {
+        let hits = attacks(events, id, tempo)
+        if hits.is_empty() { missing.push(id.clone()) }
+        lines.push(hits)
+    }
+    let anchors: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let pairs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let issues: u64 = 0
+    for i in 0..config.anchors.len() {
+        let (row, bad) = anchor_report(ids[i], lines[i], config, tempo, meters)
+        if bad { issues += 1 }
+        anchors.push(row)
+    }
+    for pair in config.pairs {
+        let .Some(ai) = index_of(ids, pair.0) else { continue }
+        let .Some(bi) = index_of(ids, pair.1) else { continue }
+        let (row, bad) = pair_report(pair, lines[ai], lines[bi], config.tolerance, meters)
+        if bad && !lines[ai].is_empty() && !lines[bi].is_empty() { issues += 1 }
+        pairs.push(row)
+    }
+    let context = std.json.object()
+    context.push("gridTicks", std.json.Value.from_i64(config.step))
+    context.push("swing", std.json.Value.from_f64(config.swing))
+    context.push("maxTimingDeviationMs", std.json.Value.from_f64(config.tolerance))
+    context.push("tracks", .List { items: anchors })
+    context.push("pairs", .List { items: pairs })
+    context.push("noOnsets", json_str_list(missing))
+    let fastest = 0.0
+    for point in tempo { fastest = std.num.max(fastest, point.bpm) }
+    let wide = !config.anchors.is_empty() && config.tolerance * 2.0 * fastest * PPQ.to_f64() >= 60000.0 * config.step.to_f64()
+    context.push("wideTolerance", .Bool { value: wide })
+    let status = if issues > 0 || wide { "warn" } else if !missing.is_empty() { "unknown" } else { "pass" }
+    let o = std.json.object()
+    o.push("id", json_str("microTiming"))
+    o.push("status", json_str(status))
+    let evidence = "Written attacks: ${issues} checks outside tolerance across ${config.anchors.len()} anchors and ${config.pairs.len()} pairs; ${missing.len()} tracks without onsets."
+    if wide { evidence.push(" Tolerance reaches half a straight grid step at the fastest tempo.") }
+    o.push("evidence", json_str(evidence))
+    let advice = if wide {
+        "Reduce maxTimingDeviationMs or choose a coarser grid to distinguish adjacent positions."
+    } else if issues > 0 {
+        "Check the reported bars. Align intended unisons and move fills off anchor tracks, or revise the target for deliberate syncopation."
+    } else if !missing.is_empty() {
+        "Use audible note tracks for timing checks. Inspect audio-only tracks in the render."
+    } else {
+        "Inspect rendered attacks too: sample lead-ins and effects can shift the audible pulse."
+    }
+    o.push("suggestion", json_str(advice))
+    o.push("context", context.finish())
+    o.finish()
+}

@@ -228,6 +228,38 @@ without playback calibration.
   absolute hearing threshold is assumed; confirm with `contribution` or
   listening.
 
+## Check the written rhythm
+
+`preflight`, `critique` and `review` accept an optional `groove` object.
+It applies to the whole score for that call. Without a target, `microTiming`
+is `unknown`: a straight grid and a loose performance are both valid choices.
+
+```sh
+soundloop preflight '{"session":"ID","groove":{"grid":"1/16","anchorTracks":["kick","snare"],"lockedPairs":[["kick","bass"]],"maxTimingDeviationMs":5}}'
+```
+
+Name at least one anchor track or pair, using track IDs. Choose `1/8`,
+`1/16` (default), `1/32`, `1/8t` or `1/16t`. Grid positions start at each
+bar. The limit is 200,000 expanded notes. `swing` defaults to zero
+and follows `music.swing` within each bar: a ratio of 1/3
+delays offbeat eighths by 160 ticks. The default tolerance is 5 ms.
+`wideTolerance` warns when it reaches half a straight grid step at the
+fastest tempo. Thaw frozen tracks before testing their note timing.
+
+`microTiming.context.tracks` gives onset counts, attacks outside tolerance
+and the worst signed offset in milliseconds (positive means late).
+`shortGaps` counts consecutive onsets less than ¾ of a grid step apart.
+`quarterVelocity` and `otherVelocity` compare mean accents. These last
+three figures describe the part; rolls or offbeat accents alone do not
+trigger warnings.
+
+Pairs match distinct attacks one to one in time order, independently of
+the grid. `firstGapMs` is B minus A at the first mismatch, when both
+times exist. Chord tones starting together count once, using their highest
+velocity. Tracks without audible written notes appear in `noOnsets`.
+Sample lead-ins, internal hits and effect tails need separate audio checks.
+The check never moves notes and never blocks delivery by itself.
+
 ## From draft to checked master
 
 `workflow` lists production stages; `status` reports completed and missing

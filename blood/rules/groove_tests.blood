@@ -1,0 +1,114 @@
+namespace rules
+
+priv fn groove_score(offset: i64) -> std.json.Value {
+    j("{\"version\":1,\"bpm\":125,\"patterns\":[{\"id\":\"k\",\"length\":3840,\"notes\":[{\"at\":0,\"pitch\":40,\"velocity\":100,\"duration\":60},{\"at\":0,\"pitch\":44,\"velocity\":82,\"duration\":60},{\"at\":960,\"pitch\":41,\"velocity\":88,\"duration\":60}]},{\"id\":\"b\",\"length\":3840,\"notes\":[{\"at\":${offset},\"pitch\":40,\"velocity\":120,\"duration\":60},{\"at\":960,\"pitch\":41,\"velocity\":97,\"duration\":60}]}],\"tracks\":[{\"id\":\"kick\",\"name\":\"K\",\"clips\":[{\"pattern\":\"k\",\"at\":0,\"repeats\":2}]},{\"id\":\"bass\",\"name\":\"B\",\"clips\":[{\"pattern\":\"b\",\"at\":0,\"repeats\":2}]},{\"id\":\"air\",\"name\":\"Air\",\"clips\":[]}]}")
+}
+
+priv fn timing_row(score: std.json.Value, options: std.json.Value) -> std.json.Value needs { std.test.Asserts } {
+    let checks = ok(critique(score, options))
+    let row = list_at(checks, 1)
+    assert jtext(fld(row, "id")) == "microTiming"
+    row
+}
+
+test "native-groove-no-offset-incentive" {
+    let straight = timing_row(groove_score(0), .Null)
+    assert straight == timing_row(groove_score(1), .Null)
+    assert straight.get("status")?.as_str() == .Some("unknown")
+    assert !straight.encode().contains("Nudge")
+    let cfg = j(r#"{"groove":{"anchorTracks":["kick","bass"],"lockedPairs":[["kick","bass"]],"maxTimingDeviationMs":5}}"#)
+    for i in [0i64, 1, 10] {
+        let within = timing_row(groove_score(i), cfg)
+        assert within.get("status")?.as_str() == .Some("pass")
+        assert within.get("context")?.get("pairs")?.at(0)?.get("matched")?.as_u64() == .Some(4)
+    }
+    let late = timing_row(groove_score(11), cfg)
+    assert late.get("status")?.as_str() == .Some("warn")
+    let ctx = late.get("context")?
+    let track = ctx.get("tracks")?.at(1)?
+    assert track.get("outside")?.as_u64() == .Some(2)
+    assert track.get("offsetMs")?.as_f64() == .Some(5.5)
+    assert track.get("gridTick")?.as_u64() == .Some(0)
+    let pair = ctx.get("pairs")?.at(0)?
+    assert pair.get("matched")?.as_u64() == .Some(2)
+    assert pair.get("unmatchedB")?.as_u64() == .Some(2)
+    assert pair.get("firstGapMs")?.as_f64() == .Some(5.5)
+    let silent = timing_row(groove_score(0), j(r#"{"groove":{"lockedPairs":[["kick","air"]]}}"#))
+    assert silent.get("status")?.as_str() == .Some("unknown")
+    assert silent.get("context")?.get("noOnsets")?.at(0)?.as_str() == .Some("air")
+}
+
+test "native-groove-grid-triplets-swing-tempo-and-meter" {
+    let triplet = timing_row(groove_score(320), j(r#"{"groove":{"anchorTracks":["bass"],"grid":"1/8t","maxTimingDeviationMs":0}}"#))
+    assert triplet.get("status")?.as_str() == .Some("pass")
+    let swung = timing_row(groove_score(640), j(r#"{"groove":{"anchorTracks":["bass"],"grid":"1/8","swing":0.333333333}}"#))
+    assert swung.get("status")?.as_str() == .Some("pass")
+    let straight = timing_row(groove_score(640), j(r#"{"groove":{"anchorTracks":["bass"],"grid":"1/8"}}"#))
+    assert straight.get("status")?.as_str() == .Some("warn")
+    let mapped = j(groove_score(10).encode().replace("\"bpm\":125", "\"bpm\":125,\"meterMap\":[{\"atTick\":0,\"numerator\":2,\"denominator\":4}],\"tempoMap\":[{\"atTick\":0,\"bpm\":125},{\"atTick\":3840,\"bpm\":60}]"))
+    let row = timing_row(mapped, j(r#"{"groove":{"anchorTracks":["bass"],"maxTimingDeviationMs":6}}"#))
+    let track = row.get("context")?.get("tracks")?.at(0)?
+    assert track.get("worstBar")?.as_u64() == .Some(3)
+    assert track.get("outside")?.as_u64() == .Some(1)
+    assert track.get("offsetMs")?.as_f64() == .Some(10.417)
+}
+
+test "native-groove-mute-and-missing-attacks" {
+    let target = j(r#"{"groove":{"lockedPairs":[["kick","bass"]]}}"#)
+    let source = groove_score(0).encode()
+    let muted = j(source.replace("\"name\":\"B\"", "\"name\":\"B\",\"mute\":true"))
+    let row = timing_row(muted, target)
+    assert row.get("status")?.as_str() == .Some("unknown")
+    assert row.get("context")?.get("noOnsets")?.at(0)?.as_str() == .Some("bass")
+    let fewer = j(source.replace("\"pattern\":\"b\",\"at\":0,\"repeats\":2", "\"pattern\":\"b\",\"at\":0,\"repeats\":1"))
+    let short = timing_row(fewer, target)
+    assert short.get("status")?.as_str() == .Some("warn")
+    let pair = short.get("context")?.get("pairs")?.at(0)?
+    assert pair.get("matched")?.as_u64() == .Some(2)
+    assert pair.get("unmatchedA")?.as_u64() == .Some(2)
+    assert pair.get("unmatchedB")?.as_u64() == .Some(0)
+    assert pair.get("firstTick")?.as_u64() == .Some(3840)
+    assert pair.get_view("firstGapMs").is_none()
+    let close = timing_row(groove_score(959), target)
+    assert close.get("context")?.get("pairs")?.at(0)?.get("matched")?.as_u64() == .Some(2)
+}
+
+test "native-groove-frozen-audio-wide-and-tempo-ramp" {
+    let target = j(r#"{"groove":{"anchorTracks":["bass"]}}"#)
+    let source = groove_score(12).encode()
+    let frozen = j(source.replace("\"name\":\"B\"", "\"name\":\"B\",\"frozen\":{}"))
+    assert err_text(critique(frozen, target)).contains("frozen track")
+    let audio = j(source.replace("\"name\":\"Air\"", "\"name\":\"Air\",\"audioClips\":[{\"asset\":\"a\",\"at\":0}]"))
+    let row = timing_row(audio, j(r#"{"groove":{"anchorTracks":["air"]}}"#))
+    assert row.get("status")?.as_str() == .Some("unknown")
+    let wide = timing_row(groove_score(0), j(r#"{"groove":{"anchorTracks":["kick"],"grid":"1/32","maxTimingDeviationMs":30}}"#))
+    assert wide.get("status")?.as_str() == .Some("warn")
+    assert wide.get("context")?.get("wideTolerance")?.as_bool() == .Some(true)
+    let mapped = j(source.replace("\"bpm\":125", "\"bpm\":125,\"tempoMap\":[{\"atTick\":0,\"bpm\":125,\"curve\":\"linear\"},{\"atTick\":3840,\"bpm\":250}]"))
+    let track = timing_row(mapped, target).get("context")?.get("tracks")?.at(0)?
+    assert track.get("outside")?.as_u64() == .Some(1)
+    assert track.get("offsetMs")?.as_f64() == .Some(5.991)
+    let triplet = timing_row(groove_score(576), j(r#"{"groove":{"anchorTracks":["bass"],"grid":"1/16t","swing":0.2,"maxTimingDeviationMs":0}}"#))
+    assert triplet.get("status")?.as_str() == .Some("pass")
+}
+
+test "native-groove-invalid-targets" {
+    let score = groove_score(0)
+    for bad in ["{}", "[]", "null", r#"{"anchorTracks":["absent"]}"#, r#"{"anchorTracks":["kick","kick"]}"#, r#"{"lockedPairs":[["kick","kick"]]}"#, r#"{"lockedPairs":[["kick","bass"],["bass","kick"]]}"#, r#"{"anchorTracks":["kick"],"swing":1}"#, r#"{"anchorTracks":["kick"],"grid":"swing"}"#, r#"{"anchorTracks":["kick"],"maxTimingDeviationMs":-1}"#, r#"{"anchorTracks":["kick"],"extra":true}"#] {
+        let .Err(why) = critique(score, j("{\"groove\":$bad}")) else { assert false; return }
+        assert why.starts_with("INVALID_ARGUMENT:")
+    }
+}
+
+test "generated-groove-exact-grid-stays-aligned" (seed: u64) {
+    verify.property(seed: seed + 42, trials: 64) { mut tape =>
+        let step = [120i64, 160, 240, 320, 480][tape.pick(5)]
+        let tick = (tape.pick((3840 / step).to_u64())).to_i64() * step
+        let cfg = GrooveConfig { step, swing: 0.0, tolerance: 0.0, anchors: [], pairs: [] }
+        let bpm = 30 + tape.pick(271)
+        let tempo: Vec<TempoPoint> = [TempoPoint { at_tick: 0, bpm: bpm.to_f64(), linear: false }]
+        let hit = Attack { tick, velocity: 90, ms: seconds_at(tick, tempo) * 1000.0 }
+        let (at, delta) = nearest_grid(hit, 0, 3840, cfg, tempo)
+        at == tick && delta == 0.0
+    }
+}
