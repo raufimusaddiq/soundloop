@@ -301,7 +301,7 @@ priv fn read_file_text(path: str) -> Result<str, std.json.Value> needs { std.sys
     } catch {
         std.sys.IoError { .. } => return .Err(error_value("IO_ERROR", "could not read input file", .Null)),
     }
-    match paths.local_input_text(bytes.view_of(), MAX_INPUT_BYTES) {
+    match paths.local_input_bytes(std.bytes.Bytes.from_vec(move bytes), MAX_INPUT_BYTES) {
         .Ok(text) => .Ok(text),
         .Err(reason) => .Err(errors.project(reason, "")),
     }
@@ -318,7 +318,10 @@ priv fn read_stdin_text() -> Result<str, std.json.Value> needs { std.sys.Stdio }
             return .Err(error_value("IO_ERROR", "could not read standard input", .Null))
         },
     }
-    .Ok(std.bytes.Bytes.into_str_lossy(move bytes))
+    match paths.local_input_bytes(move bytes, MAX_INPUT_BYTES) {
+        .Ok(text) => .Ok(text),
+        .Err(reason) => .Err(errors.project(reason, "")),
+    }
 }
 
 @derive(Copy)
@@ -815,12 +818,21 @@ priv fn run_tool(command: str, arg: Option<str>, path: Option<str>, end: Option<
         emit_error(unknown_command_error(command, tools))
         return 1u8
     }
-    let script: str = match arg {
-        .Some(a) => if command == "probe" && a.ends_with(".js") && !a.starts_with("@") && !a.starts_with("{") && is_file(a) { a.clone() } else { "" },
-        .None => "",
+    let accepts_file = command == "probe" || command == "script" || command == "generate"
+    let script = match arg {
+        .Some(a) if accepts_file && a.ends_with(".js") && !a.starts_with("@") && !a.trim().starts_with("{") => a.clone(),
+        _ => "",
+    }
+    if !script.is_empty() && !is_file(script) {
+        emit_error(file_not_found(script))
+        return 1
     }
     let request: Option<str> = if script.is_empty() { arg.clone() } else { path.clone() }
     if !script.is_empty() && request.is_none() {
+        if command != "probe" {
+            emit_error(local_usage_error(command))
+            return 1
+        }
         emit_error(usage_error("Usage: soundloop probe <voice.js> '{\"session\":\"...\",\"notes\":[...]}' [--stdout]"))
         return 1u8
     }
@@ -832,6 +844,10 @@ priv fn run_tool(command: str, arg: Option<str>, path: Option<str>, end: Option<
         },
     }
     if !script.is_empty() {
+        if command != "probe" && has_member(parsed, "source") {
+            emit_error(usage_error("Remove source from the ${command} request when passing a .js file"))
+            return 1
+        }
         let text = match read_file_text(script) {
             .Ok(x) => x,
             .Err(e) => {
@@ -842,6 +858,7 @@ priv fn run_tool(command: str, arg: Option<str>, path: Option<str>, end: Option<
         parsed = with_source(parsed, text)
     }
     let mode: Option<str> = match arg {
+        .Some(_) if !script.is_empty() && request == .Some("--file") => .None,
         .Some(a) => if a == "--file" || !script.is_empty() { end.clone() } else { path.clone() },
         .None => .None,
     }
@@ -1208,5 +1225,9 @@ pub fn run() -> u8 needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.St
     }
 
     let tools: std.json.Value = filtered_tools()
+    if (command == "script" || command == "generate") && argv.len() > 4 {
+        emit_error(local_usage_error(command))
+        return 1
+    }
     run_tool(command, arg, path, end, tools)
 }

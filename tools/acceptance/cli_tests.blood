@@ -577,6 +577,41 @@ test "native-mcp-script-retry-conflict-and-cli-reattach" {
     }
 }
 
+test "native-cli-psychoscript-files-preserve-unicode-and-retry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let initial = run(home, ["create"])?
+        let session = initial.get("session")?.encode()
+        let base = initial.get("revision")?.encode()
+        let request = "{\"session\":$session,\"base\":$base,\"requestId\":\"rename\"}"
+        let script = r#"const label = new TextDecoder("utf-16le", {fatal:true}).decode(new Uint8Array([0x26,0x5f]))
+return {replace:[{kind:"track", ...score.tracks[0], name:label+" 🎻"}]}"#
+        let bytes: Vec<u8> = []
+        bytes.push_u16_le(0xfeff)
+        for unit in std.utf16.utf8_to_utf16(script) { bytes.push_u16_le(unit) }
+        std.sys.Fs.write("$home/rename.js", bytes)?
+        std.sys.write_text("$home/request.json", request)?
+        let edited = run(home, ["script", "rename.js", "--file", "request.json"])?
+        assert run(home, ["script", "rename.js", request])? == edited
+        let read = run(home, ["read", "{\"session\":$session}"])?
+        assert read.get("score")?.get("tracks")?.at(0)?.get("name")?.as_str() == .Some("弦 🎻")
+        let next = edited.get("revision")?.encode()
+        let conflict = "{\"session\":$session,\"base\":$next,\"requestId\":\"conflict\",\"source\":\"return {bpm:80}\"}"
+        let denied = command(home, ["script", "rename.js", conflict], "")?
+        assert denied.status == std.sys.Exit.Code { code: 1 } && denied.stderr.contains("source")
+        let source = "const a = new Float32Array(length()); a[0] = 0.5; return a"
+        std.sys.write_text("$home/ir.js", source)?
+        let gen = "{\"session\":$session,\"base\":$next,\"requestId\":\"ir\",\"kind\":\"ir\",\"seconds\":2}"
+        let generated = command(home, ["generate", "ir.js", "-"], gen)?
+        assert generated.status == std.sys.Exit.Code { code: 0 }
+        let meta = std.json.Value.parse(generated.stdout)?.get("meta")?
+        assert meta.get("frames")?.as_u64() == .Some(96000)
+        assert meta.get("sourceDigest")?.as_str() == .Some(std.enc.hex_32(std.crypto.sha256(source)))
+    }
+}
+
 test "native-generated-sample-sheet-and-dawproject" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
