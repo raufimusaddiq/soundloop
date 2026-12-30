@@ -1,0 +1,101 @@
+namespace rules
+
+priv fn space_score() -> std.json.Value {
+    j(r#"{"version":1,"bpm":120,"patterns":[{"id":"riff","length":7680,"notes":[{"at":0,"pitch":60,"velocity":95,"duration":180},{"at":240,"pitch":67,"velocity":88,"duration":60}]},{"id":"reply","length":7680,"notes":[{"at":3840,"pitch":55,"velocity":68,"duration":120}]}],"tracks":[{"id":"a","name":"A","clips":[{"pattern":"riff","at":0,"repeats":2}]},{"id":"b","name":"B","clips":[{"pattern":"reply","at":0,"repeats":2}]},{"id":"c","name":"C","clips":[]}]}"#)
+}
+
+test "native-phrasing-union-rest-and-return" {
+    let score = space_score()
+    let options = j(r#"{"phrasing":{"foreground":["a"],"answers":["b"],"atmosphere":["c"],"maxConsecutiveBars":2,"untilBar":7}}"#)
+    let row = ok(critique(score, options)).at(8)?
+    assert row.get("id")?.as_str() == .Some("phrasing")
+    assert row.get("status")?.as_str() == .Some("warn")
+    let ctx = row.get("context")?
+    assert ctx.get("barMap")?.as_str() == .Some("CACA--")
+    assert ctx.get("longestRun")?.as_u64() == .Some(4)
+    assert ctx.get("longestRest")?.as_u64() == .Some(2)
+    assert ctx.get("restStartBar")?.as_u64() == .Some(5)
+    assert ctx.get("answeredRuns")?.as_u64() == .Some(2)
+    assert ctx.get("roles")?.get("atmosphere")?.get("activeBars")?.as_u64() == .Some(0)
+    assert ctx.get("simultaneous")?.get("overlapTicks")?.as_u64() == .Some(0)
+    let sparse = j(r#"{"phrasing":{"foreground":["a"],"accompaniment":["b"],"maxConsecutiveBars":1,"untilBar":5}}"#)
+    let space = ok(critique(score, sparse)).at(8)?
+    assert space.get("status")?.as_str() == .Some("pass")
+    assert space.get("context")?.get("barMap")?.as_str() == .Some("C-C-")
+    let descriptive = ok(critique(score, j(r#"{"phrasing":{"foreground":["a"]}}"#))).at(8)?
+    assert descriptive.get("status")?.as_str() == .Some("unknown")
+    assert ok(critique(score, .Null)).len() == 8
+}
+
+test "native-phrasing-held-notes-meter-overlap-and-mute" {
+    let text = space_score().encode()
+    let opts = j(r#"{"phrasing":{"foreground":["a"],"answers":["b"],"fromBar":2,"untilBar":5,"maxConsecutiveBars":1}}"#)
+    let held = j(text.replace("\"duration\":180", "\"duration\":3900"))
+    let ctx = ok(critique(held, opts)).at(8)?.get("context")?
+    assert ctx.get("barMap")?.as_str() == .Some("+C+")
+    assert ctx.get("simultaneous")?.get("overlapTicks")?.as_u64() == .Some(120)
+    assert ctx.get("simultaneous")?.get("firstBar")?.as_u64() == .Some(2)
+    let stop = j(text.replace("\"duration\":180", "\"duration\":3840"))
+    let plain = ok(critique(stop, opts)).at(8)?.get("context")?
+    assert plain.get("barMap")?.as_str() == .Some("ACA")
+    assert plain.get("simultaneous")?.get("overlapTicks")?.as_u64() == .Some(0)
+    let muted = j(text.replace("\"name\":\"B\"", "\"name\":\"B\",\"mute\":true"))
+    let quiet = ok(critique(muted, opts)).at(8)?.get("context")?
+    assert quiet.get("barMap")?.as_str() == .Some("-C-")
+    assert quiet.get("unansweredEndBars")?.at(0)?.as_u64() == .Some(3)
+    let mapped = j(text.replace("\"bpm\":120", "\"bpm\":120,\"meterMap\":[{\"atTick\":3840,\"numerator\":2,\"denominator\":4}]"))
+    assert ok(critique(mapped, opts)).at(8)?.get("context")?.get("barMap")?.as_str() == .Some("A-C")
+}
+
+test "native-phrasing-invalid-roles" {
+    for bad in ["null", "{}", r#"{"foreground":[]}"#, r#"{"foreground":["missing"]}"#, r#"{"foreground":["a","a"]}"#, r#"{"foreground":["a"],"answers":["a"]}"#, r#"{"foreground":["a"],"fromBar":0}"#, r#"{"foreground":["a"],"untilBar":1026}"#, r#"{"foreground":["a"],"fromBar":4,"untilBar":3}"#, r#"{"foreground":["a"],"maxConsecutiveBars":1.5}"#, r#"{"foreground":["a"],"oops":1}"#] {
+        let result = critique(space_score(), j("{\"phrasing\":$bad}"))
+        assert err_text(result).starts_with("INVALID_ARGUMENT:")
+    }
+    let frozen = j(space_score().encode().replace("\"name\":\"A\"", "\"name\":\"A\",\"frozen\":{}"))
+    assert err_text(critique(frozen, j(r#"{"phrasing":{"foreground":["a"]}}"#))).contains("frozen")
+}
+
+test "generated-phrasing-bar-boundary" (seed: u64) {
+    verify.property(seed: seed, trials: 36) { mut t =>
+        let end = t.pick(7679).to_i64() + 1
+        let events: Vec<Ev> = [Ev { track: "lead", pattern: "x", at: 0, duration: end, pitch: 64, velocity: 97 },
+            Ev { track: "a", pattern: "y", at: 3840, duration: 3840, pitch: 57, velocity: 102 }]
+        let roles: Vec<Vec<str>> = [["lead"], ["a"]]
+        let info = simultaneous_lines(events, roles, 1, 3, meter_runs(.Null))
+        jint(jget(info, "overlapTicks")) == std.num.max<i64>(0, end - 3840) && jint(jget(info, "occupiedTicks")) == std.num.min<i64>(3840, end) + 3840
+    }
+}
+
+test "native-motifs-compare-written-intervals-and-ignore-carry" {
+    let score = j(r#"{"patterns":[{"id":"one","length":7680,"notes":[{"at":0,"pitch":60,"duration":4800,"velocity":99},{"at":960,"pitch":67,"duration":4400,"velocity":91}]},{"id":"two","length":3840,"notes":[{"at":960,"pitch":69,"duration":160,"velocity":80},{"at":0,"pitch":62,"duration":210,"velocity":66}]}],"tracks":[{"id":"f","clips":[{"pattern":"one","at":0,"repeats":1},{"pattern":"two","at":7680,"repeats":1}]}]}"#)
+    let opts = j(r#"{"phrasing":{"foreground":["f"],"untilBar":5}}"#)
+    let ctx = ok(critique(score, opts)).at(8)?.get("context")?
+    assert ctx.get("barMap")?.as_str() == .Some("CCC-")
+    let motifs = ctx.get("motifs")?
+    assert motifs.get("eligibleBars")?.as_u64() == .Some(2)
+    assert motifs.get("repeatedBars")?.as_u64() == .Some(1)
+    let pair = motifs.get("examples")?.at(0)?
+    assert pair.get("firstBar")?.as_u64() == .Some(1)
+    assert pair.get("returnBar")?.as_u64() == .Some(3)
+    assert pair.get("transpose")?.as_u64() == .Some(2)
+    let changed = j(score.encode().replace("\"pitch\":69", "\"pitch\":70"))
+    let other = ok(critique(changed, opts)).at(8)?.get("context")?
+    assert other.get("motifs")?.get("repeatedBars")?.as_u64() == .Some(0)
+}
+
+test "native-phrasing-warnings-direct-subtractive-review" {
+    let material = space_score()
+    let checks = ok(critique(material, j(r#"{"phrasing":{"foreground":["a"],"answers":["b"],"maxConsecutiveBars":1}}"#)))
+    let findings = ok(score_findings(checks))
+    let last = findings.at(findings.len() - 1)?
+    assert last.get("id")?.as_str() == .Some("score-phrasing")
+    assert last.get("nextTools")?.at(0)?.as_str() == .Some("audition")
+    assert !checks.encode().contains("Fill out the empty")
+    let longer = j(material.encode().replace("\"repeats\":2", "\"repeats\":4"))
+    let long_checks = ok(critique(longer, .Null))
+    assert check_status(long_checks, "arrangementContrast") == "warn"
+    let with_overlap = j(material.encode().replace("\"at\":3840", "\"at\":0"))
+    let both = ok(critique(with_overlap, j(r#"{"phrasing":{"foreground":["a","b"]}}"#)))
+    assert both.at(8)?.get("context")?.get("simultaneous")?.get("overlapTicks")?.as_u64() == .Some(240)
+}

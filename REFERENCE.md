@@ -228,6 +228,101 @@ without playback calibration.
   absolute hearing threshold is assumed; confirm with `contribution` or
   listening.
 
+## Check the space between phrases
+
+`preflight`, `critique` and `review` accept `phrasing`. Name the foreground
+tracks and any answers. Include the other roles when you want their activity
+in the same report. Repeat the roles on every request; the delivery receipt
+does not store them. Use one role per track
+and up to 16 written-note tracks per role. Thaw frozen tracks; use `audition`
+to check recorded audio.
+
+```sh
+soundloop preflight '{"session":"ID","phrasing":{"foreground":["lead"],"answers":["reply"],"accompaniment":["keys"],"atmosphere":["air"],"anchors":["kick","bass"],"fromBar":1,"untilBar":9,"maxConsecutiveBars":2}}'
+```
+
+Choose the limit for the brief. Without it, the `phrasing` check leaves the
+verdict `unknown` and returns the measurements. With a limit, it warns when
+the combined foreground and answers occupy too many consecutive bars. A
+completely inactive group stays `unknown`. Only a custom assessment can
+block delivery. A continuous solo or a repeating vamp can be intentional.
+
+- `fromBar` starts at 1 by default. `untilBar` is exclusive and defaults
+  to the bar after the last audible written note, counting its duration.
+  Set it explicitly to count a silent ending. Check at most 1,024 bars
+  and 200,000 expanded events per request.
+- In `checks`, find `id: "phrasing"`. Its `context.barMap` uses one
+  character per bar: `C` foreground, `A` answer, `+` both, `-` neither.
+  A sustained note occupies each bar it touches. A note ending exactly
+  at a bar line leaves the next bar clear. A rest can still have drums,
+  bass, other parts, delay and reverb.
+- `roles` counts active bars per group and track. `activeBars`, `restBars`,
+  `longestRun` and `longestRest` cover the union of foreground and answers.
+  Check for muted, soloed-out and empty tracks before treating zero counts
+  as deliberate rests. The separate `arrangementContrast` advisory considers
+  every track, so alternating hats can change the lineup in a lead-free bar.
+  `simultaneous` counts ticks covered by any of those lines and ticks
+  where two distinct tracks overlap, and locates the first overlap. Two
+  voices in the same chord on one track count once. A shared bar alone
+  does not establish overlap or masking.
+- Each run of foreground bars is one call. An answer-only bar immediately
+  after it or after one clear bar counts as a response. The report lists
+  up to eight `unansweredEndBars` within the selected range. An unanswered
+  phrase is a choice. Try leaving it that way before adding another part.
+- `motifs` groups foreground bars of equal length with at least two
+  distinct onset ticks. It compares relative pitch intervals and exact
+  onset positions, ignoring clip and pattern IDs, velocities and lengths.
+  `repeatedBars` counts returns after the first occurrence, with up to
+  eight examples and their transposition in semitones. This detects written
+  patterns; a listener may recognize variations the exact comparison misses.
+
+`review.phraseAudio` measures the actual master WAV. It compares full-mix
+RMS across complete bars with and without written foreground activity.
+`restMinusOccupiedDb` appears when both groups have signal. `partial`
+means only complete bars inside the render were used. Mismatched revisions,
+unidentified renders and isolated taps cannot establish the comparison.
+The result locates the loudest rest and, for a render from frame zero,
+can include a ready `audition` request for up to 12 seconds.
+
+Send that request to an audio-capable client. Compare the same passage with
+the foreground and answers muted together. Ask what carries the hook, where
+the reply enters and whether a tail obscures the next attack. Record the WAV
+IDs, bars, audible difference and uncertainty. A client that receives only
+JSON must leave listening `unknown`. See the
+[subtractive review](skills/soundloop/references/subtractive-review.md).
+
+## Check the written rhythm
+
+`preflight`, `critique` and `review` accept an optional `groove` object.
+It applies to the whole score for that call. Without a target, `microTiming`
+is `unknown`: a straight grid and a loose performance are both valid choices.
+
+```sh
+soundloop preflight '{"session":"ID","groove":{"grid":"1/16","anchorTracks":["kick","snare"],"lockedPairs":[["kick","bass"]],"maxTimingDeviationMs":5}}'
+```
+
+Name at least one anchor track or pair, using track IDs. Choose `1/8`,
+`1/16` (default), `1/32`, `1/8t` or `1/16t`. Grid positions start at each
+bar. The limit is 200,000 expanded notes. `swing` defaults to zero
+and follows `music.swing` within each bar: a ratio of 1/3
+delays offbeat eighths by 160 ticks. The default tolerance is 5 ms.
+`wideTolerance` warns when it reaches half a straight grid step at the
+fastest tempo. Thaw frozen tracks before testing their note timing.
+
+`microTiming.context.tracks` gives onset counts, attacks outside tolerance
+and the worst signed offset in milliseconds (positive means late).
+`shortGaps` counts consecutive onsets less than ¾ of a grid step apart.
+`quarterVelocity` and `otherVelocity` compare mean accents. These last
+three figures describe the part; rolls or offbeat accents alone do not
+trigger warnings.
+
+Pairs match distinct attacks one to one in time order, independently of
+the grid. `firstGapMs` is B minus A at the first mismatch, when both
+times exist. Chord tones starting together count once, using their highest
+velocity. Tracks without audible written notes appear in `noOnsets`.
+Sample lead-ins, internal hits and effect tails need separate audio checks.
+The check never moves notes and never blocks delivery by itself.
+
 ## From draft to checked master
 
 `workflow` lists production stages; `status` reports completed and missing

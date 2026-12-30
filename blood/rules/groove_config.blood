@@ -1,0 +1,106 @@
+namespace rules
+
+priv struct GrooveConfig {
+    step: i64,
+    swing: f64,
+    tolerance: f64,
+    anchors: Vec<str>,
+    pairs: Vec<(str, str)>,
+}
+
+priv fn groove_grid_step(v: std.json.Value) -> Result<i64, str> {
+    match v {
+        .Str { value } => {
+            if value == "1/8" { return .Ok(480) }
+            if value == "1/16" { return .Ok(240) }
+            if value == "1/32" { return .Ok(120) }
+            if value == "1/8t" { return .Ok(320) }
+            if value == "1/16t" { return .Ok(160) }
+            .Err("INVALID_ARGUMENT: groove.grid must be one of \"1/8\", \"1/16\", \"1/32\", \"1/8t\", \"1/16t\"; got ${json_quote(value)}")
+        },
+        _ => .Err("INVALID_ARGUMENT: groove.grid must be one of \"1/8\", \"1/16\", \"1/32\", \"1/8t\", \"1/16t\"; got ${v.encode()}"),
+    }
+}
+
+priv fn written_track(v: std.json.Value, path: str, tracks: Vec<TrackRow>) -> Result<str, str> {
+    let .Some(id) = v.as_str() else {
+        return .Err("INVALID_ARGUMENT: $path must be a track ID string")
+    }
+    let .Some(track) = track_find(tracks, id) else {
+        return .Err("INVALID_ARGUMENT: $path unknown track ID ${json_quote(id)}; use a track ID from the score")
+    }
+    if track.frozen {
+        return .Err("INVALID_ARGUMENT: $path selects frozen track ${json_quote(id)}; thaw it to inspect the written notes")
+    }
+    .Ok(id.clone())
+}
+
+priv fn parse_groove(v: std.json.Value, tracks: Vec<TrackRow>) -> Result<GrooveConfig, str> {
+    let .Object { keys, .. } = v else {
+        return .Err("INVALID_ARGUMENT: groove must be an object with anchorTracks or lockedPairs")
+    }
+    for i in 0..keys.len() {
+        let k = keys.get(i).clone()
+        if k != "grid" && k != "swing" && k != "anchorTracks" && k != "lockedPairs" && k != "maxTimingDeviationMs" {
+            return .Err("INVALID_ARGUMENT: groove has unknown key ${json_quote(k)}; valid keys: grid, swing, anchorTracks, lockedPairs, maxTimingDeviationMs")
+        }
+    }
+    let step = match v.get_view("grid") {
+        .Some(grid) => groove_grid_step(grid)?,
+        .None => 240i64,
+    }
+    let swing: f64 = 0.0
+    let tolerance: f64 = 5.0
+    if v.get_view("swing") is .Some(value) {
+        swing = value.as_f64() ?? -1.0
+        if !std.f64.is_finite(swing) || swing < 0.0 || swing > 0.5 {
+            return .Err("INVALID_ARGUMENT: groove.swing must be a finite number in 0..0.5")
+        }
+    }
+    if v.get_view("maxTimingDeviationMs") is .Some(value) {
+        tolerance = value.as_f64() ?? -1.0
+        if !std.f64.is_finite(tolerance) || tolerance < 0.0 || tolerance > 100.0 {
+            return .Err("INVALID_ARGUMENT: groove.maxTimingDeviationMs must be a finite number in 0..100")
+        }
+    }
+    let anchors: Vec<str> = []
+    let pairs: Vec<(str, str)> = []
+    if v.get_view("anchorTracks") is .Some(list) {
+        if !list.is_array() || list.len() > 16 {
+            return .Err("INVALID_ARGUMENT: groove.anchorTracks must be an array of at most 16 track IDs")
+        }
+        for i in 0..list.len() {
+            let id = written_track(list.at(i) ?? .Null, "groove.anchorTracks[$i]", tracks)?
+            if has_str(anchors, id) {
+                return .Err("INVALID_ARGUMENT: groove.anchorTracks has duplicate track ID ${json_quote(id)}; list each track once")
+            }
+            anchors.push(id)
+        }
+    }
+    if v.get_view("lockedPairs") is .Some(list) {
+        if !list.is_array() || list.len() > 8 {
+            return .Err("INVALID_ARGUMENT: groove.lockedPairs must be an array of at most 8 track pairs")
+        }
+        for i in 0..list.len() {
+            let pair = list.at(i) ?? .Null
+            if !pair.is_array() || pair.len() != 2 {
+                return .Err("INVALID_ARGUMENT: groove.lockedPairs[$i] must be a two-track array like [\"kick\",\"sub\"]")
+            }
+            let a = written_track(pair.at(0) ?? .Null, "groove.lockedPairs[$i][0]", tracks)?
+            let b = written_track(pair.at(1) ?? .Null, "groove.lockedPairs[$i][1]", tracks)?
+            if a == b {
+                return .Err("INVALID_ARGUMENT: groove.lockedPairs[$i] pairs ${json_quote(a)} with itself; list two different tracks")
+            }
+            for prev in pairs {
+                if (prev.0 == a && prev.1 == b) || (prev.0 == b && prev.1 == a) {
+                    return .Err("INVALID_ARGUMENT: groove.lockedPairs[$i] duplicates a pair; order does not matter")
+                }
+            }
+            pairs.push((a, b))
+        }
+    }
+    if anchors.is_empty() && pairs.is_empty() {
+        return .Err("INVALID_ARGUMENT: groove must include at least one anchorTracks entry or lockedPairs pair")
+    }
+    .Ok(GrooveConfig { step, swing, tolerance, anchors, pairs })
+}

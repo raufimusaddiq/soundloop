@@ -7,6 +7,27 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-30
+
+### Added
+
+- `critique` can compare paired attacks against an explicit groove target
+  across tempo changes. Without a target it reports timing neutrally.
+- Assign musical roles to measure foreground entries, rests, overlap,
+  answers and repeated motifs by bar. Inspect rendered phrase evidence
+  and compare a passage with selected parts removed.
+
+### Changed
+
+- Upgrade Blood, regex and verify to 0.0.28. Simplify the CLAP and VST3
+  hosts and use standard UTF-16 conversion and stable sorting.
+- Reuse track and pattern data during audibility checks.
+
+### Fixed
+
+- Redact both relative and resolved Windows paths on the same drive in
+  error reports.
+
 ## [0.2.6] - 2026-12-30
 
 ### Added
@@ -184,6 +205,7 @@ First release of the Soundloop agent-native audio workstation.
   enforcing a studio-quality bar across sound design, effects, mixing,
   mastering and spatial/stereo spacing.
 
+[0.2.7]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.7
 [0.2.6]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.6
 [0.2.5]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.5
 [0.2.4]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.4

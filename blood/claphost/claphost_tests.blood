@@ -96,10 +96,7 @@ test "native-event-list-callbacks-read-header" {
 }
 
 test "native-protocol-nonexistent-plugin-and-ping" {
-    provide { std.Unsafe } {
-        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Fs.Empty } {
-            provide { ClapSys } {
-                provide { ClapCall } {
+    provide { std.Unsafe, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Fs.Empty, ClapSys, ClapCall } {
         std.sys.Stdio.Capture.feed_text("{\"op\":\"ping\"}\n{\"op\":\"list\",\"path\":\"/nonexistent/missing-clap.so\"}\n{\"op\":\"shm_attach\",\"path\":\"x\"}\n{\"op\":\"get_param\",\"id\":1}\n{\"op\":\"quit\"}\n")
         assert serve() == 0u8
         let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
@@ -108,45 +105,30 @@ test "native-protocol-nonexistent-plugin-and-ping" {
         assert out.contains("\"code\":\"UNSUPPORTED\"")
         assert out.contains("no params extension")
         assert !out.contains("/nonexistent")
-                }
-            }
-        }
     }
 }
 
 test "native-protocol-bad-lines-and-unknown-op" {
-    provide { std.Unsafe } {
-        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Fs.Empty } {
-            provide { ClapSys } {
-                provide { ClapCall } {
+    provide { std.Unsafe, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Fs.Empty, ClapSys, ClapCall } {
         std.sys.Stdio.Capture.feed_text("{\"op\":\"x\"}\nnot json\n{\"op\":\"no_such_op\"}\n{\"op\":\"list\"}\n{\"op\":\"quit\"}\n")
         assert serve() == 0u8
         let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
         assert out.contains("\"code\":\"UNKNOWN_OP\"")
-                    assert out.contains("\"code\":\"BAD_REQUEST\"")
-                }
-            }
-        }
+        assert out.contains("\"code\":\"BAD_REQUEST\"")
     }
 }
 
 test "native-protocol-process-inactive-keeps-stream-sync" {
-    provide { std.Unsafe } {
-        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Fs.Empty } {
-            provide { ClapSys } {
-                provide { ClapCall } {
-                    let input: std.bytes.Bytes = std.bytes.Bytes.new()
-                    input.push_str("{\"op\":\"process\",\"frames\":4}\n")
-                    input.push_u32_le(0u32)
-                    input.push_str("{\"op\":\"ping\"}\n{\"op\":\"quit\"}\n")
-                    std.sys.Stdio.Capture.feed(input.view_of())
-                    assert serve() == 0u8
-                    let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
-                    assert out.contains("NOT_ACTIVE")
-                    assert out.contains("\"pong\":true")
-                }
-            }
-        }
+    provide { std.Unsafe, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Fs.Empty, ClapSys, ClapCall } {
+        let input: std.bytes.Bytes = std.bytes.Bytes.new()
+        input.push_str("{\"op\":\"process\",\"frames\":4}\n")
+        input.push_u32_le(0u32)
+        input.push_str("{\"op\":\"ping\"}\n{\"op\":\"quit\"}\n")
+        std.sys.Stdio.Capture.feed(input.view_of())
+        assert serve() == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("NOT_ACTIVE")
+        assert out.contains("\"pong\":true")
     }
 }
 

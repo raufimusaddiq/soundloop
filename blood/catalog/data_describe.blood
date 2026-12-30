@@ -1199,7 +1199,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "review": {
-      "description": "After bounce: prioritized findings with evidence and next tools, numeric and PNG log spectra, dynamics, translation, score critique and section-role checks (explicit sectionIntents, expectLift and energyTarget override role defaults; setup sections judged on headroom with the ending described, lift sections on level, brightness or width, prechorus/bridge on preparation before a lift; findings carry rule ids, thresholds and measured values). Set detailed:true for per-profile peaks and stereo-channel tone analysis. Optional sectionBars starts with 1. Optional sectionIntents maps a bar to lift|contrast|reduction|sustain|release|breakdown, e.g. {\"21\":\"breakdown\"}, so deliberate quiet sections are judged against their intent. Optional reference (WAV/asset ID) adds mix-vs-reference findings; optional vocal (vocal stem WAV ID) with bed adds vocal findings. Optional PsychoScript source assesses score and review against the brief; advisory. Also reports stolenVoices recorded by the bounce of this audio and hiss measured on it, when present.",
+      "description": "After bounce: prioritized findings with evidence and next tools, numeric and PNG log spectra, dynamics, translation, score critique and section-role checks (explicit sectionIntents, expectLift and energyTarget override role defaults; setup sections judged on headroom with the ending described, lift sections on level, brightness or width, prechorus/bridge on preparation before a lift; findings carry rule ids, thresholds and measured values). Set detailed:true for per-profile peaks and stereo-channel tone analysis. Optional sectionBars starts with 1. Optional sectionIntents maps a bar to lift|contrast|reduction|sustain|release|breakdown, e.g. {\"21\":\"breakdown\"}, so deliberate quiet sections are judged against their intent. Optional reference (WAV/asset ID) adds mix-vs-reference findings; optional vocal (vocal stem WAV ID) with bed adds vocal findings. Optional PsychoScript source assesses score and review against the brief; advisory. Also reports stolenVoices recorded by the bounce of this audio and hiss measured on it, when present. Optional groove measures written attacks against a grid or paired tracks. Without a target, timing stays ungraded. Optional phrasing measures whole-bar rests across foreground and answers, and locates motif returns. phraseAudio compares levels in the supplied WAV by written activity.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1261,6 +1261,131 @@ priv const DESCRIBE_JSON: str = r####"{
           },
           "bed": {
             "type": "string"
+          },
+          "groove": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Optional whole-score timing target for written note starts. Set anchorTracks or lockedPairs. Reports deviations without editing or blocking the score.",
+            "properties": {
+              "grid": {
+                "type": "string",
+                "enum": [
+                  "1/8",
+                  "1/16",
+                  "1/32",
+                  "1/8t",
+                  "1/16t"
+                ],
+                "default": "1/16"
+              },
+              "swing": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.5,
+                "default": 0,
+                "description": "Delay offbeat eighths by round(swing × 480) ticks, as in music.swing."
+              },
+              "anchorTracks": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "description": "Track IDs to check against the grid. Leave intentionally free parts out."
+              },
+              "lockedPairs": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "description": "Track ID pairs expected to attack together, one onset per side."
+              },
+              "maxTimingDeviationMs": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100,
+                "default": 5
+              }
+            }
+          },
+          "phrasing": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Optional written role analysis. Foreground and answers share a rest budget. Only an explicit maxConsecutiveBars grades continuous activity. Bars are 1-based, untilBar exclusive. Limit 1024 bars.",
+            "properties": {
+              "foreground": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 1
+              },
+              "answers": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "accompaniment": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "atmosphere": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "anchors": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "fromBar": {
+                "type": "integer",
+                "minimum": 1,
+                "default": 1
+              },
+              "untilBar": {
+                "type": "integer",
+                "minimum": 2
+              },
+              "maxConsecutiveBars": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "foreground"
+            ]
           }
         },
         "required": [
@@ -3176,7 +3301,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "preflight": {
-      "description": "Score first, without rendering or editing. Optional PsychoScript source assesses score, music, review.checks and review.layers.density. The signature-sound check counts authored dsl, custom sampled/SFZ material (stock.sampler asset, custom stock.multisampler sfz referencing project/imported samples/pack/asset), adapted library patches, or plugin state/non-default params; stock presets, inline gen/ SFZ placeholders and stock parameter tweaks only warn. review.arrangement requires all three: fromBar, untilBar (exclusive), againstBar. Optional sectionIntents {\"bar\":\"lift|contrast|reduction|sustain|release|breakdown\"} informs transition and arrangement checks.",
+      "description": "Score first, without rendering or editing. Optional PsychoScript source assesses score, music, review.checks and review.layers.density. The signature-sound check counts authored dsl, custom sampled/SFZ material (stock.sampler asset, custom stock.multisampler sfz referencing project/imported samples/pack/asset), adapted library patches, or plugin state/non-default params; stock presets, inline gen/ SFZ placeholders and stock parameter tweaks only warn. review.arrangement requires all three: fromBar, untilBar (exclusive), againstBar. Optional sectionIntents {\"bar\":\"lift|contrast|reduction|sustain|release|breakdown\"} informs transition and arrangement checks. Optional groove measures written attacks against a grid or paired tracks. Without a target, timing stays ungraded. Optional phrasing measures whole-bar rests across foreground and answers, and locates motif returns.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3232,6 +3357,131 @@ priv const DESCRIBE_JSON: str = r####"{
           },
           "sectionIntents": {
             "type": "object"
+          },
+          "groove": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Optional whole-score timing target for written note starts. Set anchorTracks or lockedPairs. Reports deviations without editing or blocking the score.",
+            "properties": {
+              "grid": {
+                "type": "string",
+                "enum": [
+                  "1/8",
+                  "1/16",
+                  "1/32",
+                  "1/8t",
+                  "1/16t"
+                ],
+                "default": "1/16"
+              },
+              "swing": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.5,
+                "default": 0,
+                "description": "Delay offbeat eighths by round(swing × 480) ticks, as in music.swing."
+              },
+              "anchorTracks": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "description": "Track IDs to check against the grid. Leave intentionally free parts out."
+              },
+              "lockedPairs": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "description": "Track ID pairs expected to attack together, one onset per side."
+              },
+              "maxTimingDeviationMs": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100,
+                "default": 5
+              }
+            }
+          },
+          "phrasing": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Optional written role analysis. Foreground and answers share a rest budget. Only an explicit maxConsecutiveBars grades continuous activity. Bars are 1-based, untilBar exclusive. Limit 1024 bars.",
+            "properties": {
+              "foreground": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 1
+              },
+              "answers": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "accompaniment": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "atmosphere": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "anchors": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "fromBar": {
+                "type": "integer",
+                "minimum": 1,
+                "default": 1
+              },
+              "untilBar": {
+                "type": "integer",
+                "minimum": 2
+              },
+              "maxConsecutiveBars": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "foreground"
+            ]
           }
         },
         "required": [
@@ -4513,7 +4763,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "critique": {
-      "description": "The same craft checklist as preflight.checks (velocity, humanization, voicing, arrangement, register, transitions, repetition, signature sound). The signature-sound check counts authored dsl, custom sampled/SFZ material (stock.sampler asset, custom stock.multisampler sfz referencing project/imported samples/pack/asset), adapted library patches, or plugin state/non-default params; stock presets, inline gen/ SFZ placeholders and stock parameter tweaks only warn. Use preflight with source for a brief-specific rubric.",
+      "description": "The same craft checklist as preflight.checks (velocity, timing, voicing, arrangement, register, transitions, repetition, signature sound). The signature-sound check counts authored dsl, custom sampled/SFZ material (stock.sampler asset, custom stock.multisampler sfz referencing project/imported samples/pack/asset), adapted library patches, or plugin state/non-default params; stock presets, inline gen/ SFZ placeholders and stock parameter tweaks only warn. Use preflight with source for a brief-specific rubric. Optional groove measures written attacks against a grid or paired tracks. Without a target, timing stays ungraded. Optional phrasing measures whole-bar rests across foreground and answers, and locates motif returns.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -4562,6 +4812,131 @@ priv const DESCRIBE_JSON: str = r####"{
               "type": "string"
             },
             "description": "Bar → intent (lift|contrast|reduction|sustain|release|breakdown), e.g. {\"21\":\"breakdown\"}"
+          },
+          "groove": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Optional whole-score timing target for written note starts. Set anchorTracks or lockedPairs. Reports deviations without editing or blocking the score.",
+            "properties": {
+              "grid": {
+                "type": "string",
+                "enum": [
+                  "1/8",
+                  "1/16",
+                  "1/32",
+                  "1/8t",
+                  "1/16t"
+                ],
+                "default": "1/16"
+              },
+              "swing": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.5,
+                "default": 0,
+                "description": "Delay offbeat eighths by round(swing × 480) ticks, as in music.swing."
+              },
+              "anchorTracks": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "description": "Track IDs to check against the grid. Leave intentionally free parts out."
+              },
+              "lockedPairs": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "description": "Track ID pairs expected to attack together, one onset per side."
+              },
+              "maxTimingDeviationMs": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100,
+                "default": 5
+              }
+            }
+          },
+          "phrasing": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Optional written role analysis. Foreground and answers share a rest budget. Only an explicit maxConsecutiveBars grades continuous activity. Bars are 1-based, untilBar exclusive. Limit 1024 bars.",
+            "properties": {
+              "foreground": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 1
+              },
+              "answers": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "accompaniment": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "atmosphere": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "anchors": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "fromBar": {
+                "type": "integer",
+                "minimum": 1,
+                "default": 1
+              },
+              "untilBar": {
+                "type": "integer",
+                "minimum": 2
+              },
+              "maxConsecutiveBars": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "foreground"
+            ]
           }
         },
         "required": [

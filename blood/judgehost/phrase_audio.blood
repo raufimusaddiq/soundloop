@@ -1,0 +1,123 @@
+namespace judgehost
+
+@derive(Copy)
+priv struct PhraseMeter {
+    count: u64,
+    samples: u64,
+    power: f64,
+    loudest: f64,
+    bar: u64,
+}
+
+priv fn phrase_level(m: PhraseMeter) -> std.json.Value {
+    let row = std.json.object()
+    row.push("bars", uval(m.count))
+    if m.samples > 0 {
+        row.push("silent", bval(m.power == 0.0))
+        if power_db(m.power / m.samples.to_f64()) is .Some(level) { row.push("rmsDbfs", fval(level)) }
+        if power_db(m.loudest) is .Some(loudest) {
+            row.push("loudestBar", uval(m.bar))
+            row.push("loudestBarRmsDbfs", fval(loudest))
+        }
+    }
+    row.finish()
+}
+
+priv fn listening_window(tm: timing.Timing, rate: u64, session: str, revision: str, audio_id: str, from: u64, until: u64, target: u64) -> Option<std.json.Value> {
+    if target < from || target >= until || until > timing.MAX_TICK { return .None }
+    let low = if target > from { target - 1 } else { from }
+    let high = std.num.min(until, target + 2)
+    let tick = timing.bar_start(tm, target)
+    let next = timing.bar_start(tm, target + 1)
+    if timing.bar_start(tm, high) > timing.MAX_TICK { return .None }
+    let max_frames = 12 * rate
+    if timing.frame_at(tm, next, rate) - timing.frame_at(tm, tick, rate) > max_frames { return .None }
+    if timing.frame_at(tm, timing.bar_start(tm, high), rate) - timing.frame_at(tm, timing.bar_start(tm, low), rate) > max_frames {
+        high = target + 1
+        if timing.frame_at(tm, next, rate) - timing.frame_at(tm, timing.bar_start(tm, low), rate) > max_frames { low = target }
+    }
+    let args = std.json.object()
+    args.push("session", sval(session))
+    args.push("revision", sval(revision))
+    args.push("audio", sval(audio_id))
+    args.push("fromBar", uval(low))
+    args.push("untilBar", uval(high))
+    let request = std.json.object()
+    request.push("tool", sval("audition"))
+    request.push("arguments", args.finish())
+    request.push("question", sval("Listen to the entrance and decay near bar $target. Which sound carries the phrase? Compare the same bars with that part removed; report where the pulse or hook changes."))
+    .Some(request.finish())
+}
+
+priv fn phrase_audio(checks: std.json.Value, audio: wav.Audio, tm: timing.Timing, window: RenderedWindow, revision: str, id: str, session: str) -> Result<std.json.Value, str> {
+    let ctx: std.json.Value = .Null
+    for i in 0..checks.len() {
+        let check = checks.at(i) ?? .Null
+        if jtext(check, "id") == "phrasing" { ctx = jget(check, "context"); break }
+    }
+    let map = jtext(ctx, "barMap")
+    let first = jget(ctx, "fromBar").as_u64() ?? 0
+    if map.is_empty() || first == 0 { return .Err("ERROR: cannot locate the written phrase map") }
+    let out = std.json.object()
+    out.push("audio", sval(id))
+    out.push("listening", sval("unknown"))
+    if window.revision != revision || window.tap != "master" {
+        out.push("status", sval("unknown"))
+        out.push("reason", sval("Bounce the master for this revision to compare written phrases with the mix."))
+        return .Ok(out.finish())
+    }
+    let blank = PhraseMeter { count: 0, samples: 0, power: 0.0, loudest: 0.0, bar: 0 }
+    let groups = [blank, blank]
+    let end = window.origin + audio.channels[0].len()
+    for i in 0..map.len() {
+        let bar = first + i
+        if bar >= timing.MAX_TICK { return .Err("INVALID_ARGUMENT: phrasing exceeds the bar range") }
+        let begin_tick = timing.bar_start(tm, bar)
+        let end_tick = timing.bar_start(tm, bar + 1)
+        if end_tick > timing.MAX_TICK { return .Err("INVALID_ARGUMENT: phrasing exceeds the tick range") }
+        let begin_frame = timing.frame_at(tm, begin_tick, audio.rate)
+        let end_frame = timing.frame_at(tm, end_tick, audio.rate)
+        if begin_frame < window.origin || end_frame > end || begin_frame >= end_frame { continue }
+        let p = 0.0
+        for ch in audio.channels {
+            for frame in (begin_frame - window.origin)..(end_frame - window.origin) {
+                let sample = ch[frame].to_f64()
+                p += sample * sample
+            }
+        }
+        let samples = (end_frame - begin_frame) * audio.channels.len()
+        let group: u64 = if map[i..i + 1] == "-" { 1 } else { 0 }
+        groups[group].count += 1
+        groups[group].samples += samples
+        groups[group].power += p
+        if p > groups[group].loudest * samples.to_f64() {
+            groups[group].loudest = p / samples.to_f64()
+            groups[group].bar = bar
+        }
+    }
+    let covered = groups[0].count + groups[1].count
+    out.push("status", sval(if covered == 0 { "unknown" } else if covered < map.len() { "partial" } else { "measured" }))
+    out.push("excludedBars", uval(map.len() - covered))
+    out.push("occupied", phrase_level(groups[0]))
+    out.push("rest", phrase_level(groups[1]))
+    if groups[0].power > 0.0 && groups[1].power > 0.0 {
+        let ratio = (groups[1].power / groups[1].samples.to_f64()) / (groups[0].power / groups[0].samples.to_f64())
+        if power_db(ratio) is .Some(delta) { out.push("restMinusOccupiedDb", fval(delta)) }
+    }
+    out.push("method", sval("Full-mix RMS over complete bars in this WAV, grouped by written foreground and answers. A rest can include the beat, ambience and tails."))
+    if covered == 0 {
+        out.push("suggestion", sval("Include at least one complete bar in the master bounce."))
+    } else if groups[1].count == 0 {
+        out.push("suggestion", sval("No complete rest in this excerpt. Compare a version with one foreground phrase and its reply muted."))
+    } else if groups[1].bar > 0 {
+        let bar = groups[1].bar
+        out.push("suggestion", sval("Audition bar $bar, the loudest written rest. Check whether an echo or another lead takes over before adding anything."))
+    }
+    if covered > 0 && window.origin == 0 {
+        let target = if groups[1].bar > 0 { groups[1].bar } else { groups[0].bar }
+        if listening_window(tm, audio.rate, session, revision, id, first, first + covered, target) is .Some(request) {
+            out.push("audition", request)
+        }
+    }
+    .Ok(out.finish())
+}
