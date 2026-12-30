@@ -29,27 +29,21 @@ test "native-vst3-event-and-stream-layout" {
 }
 
 test "native-vst3-protocol-ping-and-typed-errors" {
-    provide { std.Unsafe } {
-        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Fs.Empty } {
-            provide { VstSys } {
-                provide { VstCall } {
-                    std.sys.Stdio.Capture.feed_text("{\"op\":\"ping\"}\nnot json\n{\"op\":\"no_such_op\"}\n{\"op\":\"list\"}\n{\"op\":\"list\",\"path\":\"/nonexistent/x.vst3\"}\n{\"op\":\"activate\"}\n{\"op\":\"params\"}\n{\"op\":\"get_param\",\"id\":1}\n{\"op\":\"save_state\"}\n{\"op\":\"load_state\",\"state\":\"AA==\"}\n{\"op\":\"list_presets\"}\n{\"op\":\"load_preset\",\"kind\":1,\"loadKey\":\"x\"}\n{\"op\":\"quit\"}\n")
-                    assert serve() == 0u8
-                    let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
-                    assert out.contains("\"pong\":true")
-                    assert out.contains("\"code\":\"BAD_REQUEST\"")
-                    assert out.contains("\"code\":\"UNKNOWN_OP\"")
-                    assert out.contains("\"code\":\"LOAD_FAILED\"")
-                    assert out.contains("\"code\":\"NOT_LOADED\"")
-                    assert out.contains("\"code\":\"UNSUPPORTED\"")
-                    assert out.contains("no params extension")
-                    assert out.contains("no state extension")
-                    assert out.contains("\"supported\":false")
-                    assert out.contains("no preset-load extension")
-                    assert !out.contains("/nonexistent")
-                }
-            }
-        }
+    provide { std.Unsafe, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Fs.Empty, VstSys, VstCall } {
+        std.sys.Stdio.Capture.feed_text("{\"op\":\"ping\"}\nnot json\n{\"op\":\"no_such_op\"}\n{\"op\":\"list\"}\n{\"op\":\"list\",\"path\":\"/nonexistent/x.vst3\"}\n{\"op\":\"activate\"}\n{\"op\":\"params\"}\n{\"op\":\"get_param\",\"id\":1}\n{\"op\":\"save_state\"}\n{\"op\":\"load_state\",\"state\":\"AA==\"}\n{\"op\":\"list_presets\"}\n{\"op\":\"load_preset\",\"kind\":1,\"loadKey\":\"x\"}\n{\"op\":\"quit\"}\n")
+        assert serve() == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("\"pong\":true")
+        assert out.contains("\"code\":\"BAD_REQUEST\"")
+        assert out.contains("\"code\":\"UNKNOWN_OP\"")
+        assert out.contains("\"code\":\"LOAD_FAILED\"")
+        assert out.contains("\"code\":\"NOT_LOADED\"")
+        assert out.contains("\"code\":\"UNSUPPORTED\"")
+        assert out.contains("no params extension")
+        assert out.contains("no state extension")
+        assert out.contains("\"supported\":false")
+        assert out.contains("no preset-load extension")
+        assert !out.contains("/nonexistent")
     }
 }
 

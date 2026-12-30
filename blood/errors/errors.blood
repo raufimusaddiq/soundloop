@@ -64,7 +64,11 @@ priv fn add_input(mut roots: Vec<Root>, raw: str, label: str, base: str) {
         let p: str = if std.path.is_abs_in(std.path.PathFlavor.Windows, raw) {
             raw.clone()
         } else if base.len() > 0 && is_windows_path(base) {
-            std.path.join_in(std.path.PathFlavor.Windows, base, raw)
+            if raw.len() >= 2 && raw.byte(1) == ':' {
+                let original = root(raw, label)
+                add_root(mut roots, original.text, original.label, original.mode)
+            }
+            std.path.anchor_in(std.path.PathFlavor.Windows, base, raw)
         } else {
             raw.clone()
         }
@@ -81,30 +85,6 @@ priv fn add_input(mut roots: Vec<Root>, raw: str, label: str, base: str) {
         let r: Root = root(p, label)
         add_root(mut roots, r.text, r.label, r.mode)
     }
-}
-
-priv fn order_roots(roots: Vec<Root>) -> Vec<Root> {
-    let out: Vec<Root> = Vec.with_capacity<Root>(roots.len())
-    let used: Vec<bool> = Vec.new<bool>()
-    for i in 0..roots.len() { used.push(false) }
-    for _ in 0..roots.len() {
-        let best: u64 = std.u64.MAX
-        let best_len: u64 = 0
-        for i in 0..roots.len() {
-            if !used[i] {
-                let n: u64 = roots[i].text.len()
-                if best == std.u64.MAX || n > best_len {
-                    best = i
-                    best_len = n
-                }
-            }
-        }
-        if best != std.u64.MAX {
-            used[best] = true
-            out.push(roots[best].clone())
-        }
-    }
-    out
 }
 
 priv fn byte_eq(a: u8, b: u8, fold: bool, sep_fold: bool) -> bool {
@@ -189,12 +169,13 @@ priv fn sanitize_value(value: std.json.Value, roots: [Root]) -> std.json.Value {
     }
 }
 
-priv fn dedup_roots(roots: Vec<Root>) -> Vec<Root> {
+priv fn ordered_roots(roots: Vec<Root>) -> Vec<Root> {
     let out: Vec<Root> = Vec.new<Root>()
     for i in 0..roots.len() {
-        let r: Root = roots[i].clone()
+        let r = roots[i]
         add_root(mut out, r.text, r.label, r.mode)
     }
+    out.sort_by_key { r => std.u64.MAX - r.text.len() }
     out
 }
 
@@ -230,15 +211,13 @@ priv fn needs_scrub(v: view std.json.Value, roots: [Root]) -> bool {
 }
 
 pub fn scrub(value: std.json.Value, roots: Vec<Root>) -> std.json.Value {
-    let unique: Vec<Root> = dedup_roots(roots)
-    let ordered: Vec<Root> = order_roots(unique)
+    let ordered = ordered_roots(roots)
     if !needs_scrub(value, ordered.view_of()) { return value.clone() }
     sanitize_value(value, ordered.view_of())
 }
 
 pub fn scrub_owned(move value: std.json.Value, roots: Vec<Root>) -> std.json.Value {
-    let unique: Vec<Root> = dedup_roots(roots)
-    let ordered: Vec<Root> = order_roots(unique)
+    let ordered = ordered_roots(roots)
     if !needs_scrub(value, ordered.view_of()) { return value }
     sanitize_value(value, ordered.view_of())
 }
