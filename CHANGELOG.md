@@ -7,6 +7,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-30
+
+### Changed
+
 - Use Blood's native `audio` package for mono PCM WAV decoding and named
   notes in scores and SFZ instruments. Preserve Soundloop's numeric key syntax.
 - Read frame-aligned WAV streams with both sizes marked unknown. Check RIFF
@@ -210,6 +214,7 @@ First release of the Soundloop agent-native audio workstation.
   enforcing a studio-quality bar across sound design, effects, mixing,
   mastering and spatial/stereo spacing.
 
+[0.2.8]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.8
 [0.2.7]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.7
 [0.2.6]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.6
 [0.2.5]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.5
