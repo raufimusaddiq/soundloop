@@ -66,7 +66,7 @@ commits and refuses to overwrite changed or extra files.
 
 | Staged path | Upstream repository and commit | Upstream path | Git object |
 | --- | --- | --- | --- |
-| `blood/pkg/psychoscript/src` | [anomalyco/psychoscript `02a954549d25e0fe9feaaa66fe1cdd1566300155`](https://github.com/anomalyco/psychoscript/tree/02a954549d25e0fe9feaaa66fe1cdd1566300155) | `blood/psychoscript/src` | tree `7db376474200e9414c8fe3cb35c36c0aefd713cd` |
+| `blood/pkg/psychoscript/src` | [anomalyco/psychoscript `aebf7d674d4c1467d543d125d1b00e3827797ac8`](https://github.com/anomalyco/psychoscript/tree/aebf7d674d4c1467d543d125d1b00e3827797ac8) | `blood/psychoscript/src` | tree `a549fefc89f3396514dd1fc735b355b427b5e8f5` |
 | `blood/pkg/psychoscript/package.blood` | same | `blood/psychoscript/package.blood` | blob `a5d2cca25e09b9a5eef96c026e5274cb234bc488` |
 | `blood/pkg/regex` | [anomalyco/blood `5e39bf1df33b6f948a10ad29dc8060682bf0233d`](https://github.com/anomalyco/blood/tree/5e39bf1df33b6f948a10ad29dc8060682bf0233d) | `pkg/regex` | tree `c19f381a4652f3b9f2b9eb1c60117b99bb65d825` |
 | `blood/pkg/verify` | same | `pkg/verify` | tree `3bddd1c60ee61dbc9ada8046b231debdde22f9b4` |
