@@ -7,6 +7,32 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-30
+
+### Added
+
+- `script` and `generate` can read a local `.js` file separately from the
+  request, for example `soundloop script edit.js @request.json`.
+- Local request files and stdin accept UTF-8 with an optional byte order
+  mark and UTF-16LE or UTF-16BE with a byte order mark.
+
+### Changed
+
+- Upgrade PsychoScript to 0.22.0 for UTF-16 `TextDecoder` support and a
+  fix that keeps Unicode literals alive during garbage collection.
+- Generators that use top-level `await` and return no audio now explain
+  when to add an explicit `return`.
+
+## [0.2.5] - 2026-12-29
+
+### Changed
+
+- Build with Blood 0.0.26. Share cached track audio across master bounces,
+  mixing and mastering. Reduce memory use in analysis and mastering.
+- Preserve generated audio beyond 65,536 frames. Add DSP work estimates,
+  beat positions for phase checks, bar windows for timbre and palette,
+  active-track masking and optional ramp removal for MIDI export.
+
 ## [0.2.4] - 2026-12-28
 
 ### Changed
@@ -158,6 +184,8 @@ First release of the Soundloop agent-native audio workstation.
   enforcing a studio-quality bar across sound design, effects, mixing,
   mastering and spatial/stereo spacing.
 
+[0.2.6]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.6
+[0.2.5]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.5
 [0.2.4]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.4
 [0.2.3]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.3
 [0.2.2]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.2
