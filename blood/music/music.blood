@@ -418,36 +418,12 @@ fn root_pitch(tonic: str) -> Result<i64, str> {
 }
 
 fn note_pitch(name: str) -> Result<i64, str> {
-    let t: str = name.trim()
-    let n: u64 = t.len()
-    if n < 2 { return .Err("Invalid note name: ${name}; expected e.g. C4, F#3 or Bb2") }
-    let lp: i64 = match letter_pitch(t.byte(0)) {
-        .Some(x) => x,
-        .None => return .Err("Invalid note name: ${name}; expected e.g. C4, F#3 or Bb2"),
+    let t = name.trim_view()
+    if !note_name_matches(t) { return .Err("Invalid note name: ${name}; expected e.g. C4, F#3 or Bb2") }
+    match audio.parse_sfz_note(t) {
+        .Some(key) => .Ok(key.to_i64()),
+        .None => .Err("Note name out of MIDI range 0..127: $name"),
     }
-    let pc: i64 = lp
-    let idx: u64 = 1
-    let c1: u8 = t.byte(1)
-    if c1 == '#' { pc += 1; idx = 2 }
-    else if c1 == 'b' { pc -= 1; idx = 2 }
-    if idx >= n { return .Err("Invalid note name: ${name}; expected e.g. C4, F#3 or Bb2") }
-    let neg: bool = false
-    if t.byte(idx) == '-' { neg = true; idx += 1 }
-    if idx >= n { return .Err("Invalid note name: ${name}; expected e.g. C4, F#3 or Bb2") }
-    for i in idx..n {
-        let c: u8 = t.byte(i)
-        if c < '0' || c > '9' { return .Err("Invalid note name: ${name}; expected e.g. C4, F#3 or Bb2") }
-    }
-    let digits: str = if neg { t[(idx)..n].clone() } else { t[idx..n].clone() }
-    let mag: i64 = try { std.num.parse_i64(digits)? } catch {
-        std.Malformed { .. } => return .Err("Note name out of MIDI range 0..127: $name"),
-        std.Overflow { .. } => return .Err("Note name out of MIDI range 0..127: $name"),
-    }
-    let oct: i64 = if neg { -mag } else { mag }
-    if oct > 100 || oct < -100 { return .Err("Note name out of MIDI range 0..127: $name") }
-    let pitch: i64 = 12 * (oct + 1) + pc
-    if pitch < 0 || pitch > 127 { return .Err("Note name out of MIDI range 0..127: $name") }
-    .Ok(pitch)
 }
 
 fn note_name_matches(t: str) -> bool {

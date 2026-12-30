@@ -15,13 +15,11 @@ priv struct Fmt {
     extensible: bool,
 }
 
+@derive(Copy)
 priv struct Parsed {
-    info: std.json.Value,
+    fmt: Fmt,
     dataOff: u64,
-    rate: u64,
-    formatTag: u16,
-    bitDepth: u64,
-    channels: u64,
+    dataBytes: u64,
     frames: u64,
 }
 
@@ -53,22 +51,22 @@ priv fn guid_ok(data: [u8], o: u64) -> bool {
     true
 }
 
-priv fn build_info(code: u16, channels: u64, rate: u64, align: u64, bits: u64, extensible: bool, frames: u64, dataBytes: u64, fileBytes: u64) -> std.json.Value {
-    let encoding: str = if code == 1u16 { "pcm" } else { "float" }
-    let format: str = "${encoding}${bits}"
+priv fn build_info(p: Parsed, fileBytes: u64) -> std.json.Value {
+    let encoding: str = if p.fmt.code == 1u16 { "pcm" } else { "float" }
+    let format: str = "${encoding}${p.fmt.bits}"
     let obj: std.json.ObjectBuilder = std.json.object()
     obj.push("container", std.json.Value.Str { value: "RIFF/WAVE" })
     obj.push("encoding", std.json.Value.Str { value: encoding })
     obj.push("format", std.json.Value.Str { value: format })
-    obj.push("formatTag", std.json.Value.from_u64(code.to_u64()))
-    obj.push("extensible", std.json.Value.Bool { value: extensible })
-    obj.push("bitDepth", std.json.Value.from_u64(bits))
-    obj.push("channels", std.json.Value.from_u64(channels))
-    obj.push("sampleRate", std.json.Value.from_u64(rate))
-    obj.push("blockAlign", std.json.Value.from_u64(align))
-    obj.push("frames", std.json.Value.from_u64(frames))
-    obj.push("dataBytes", std.json.Value.from_u64(dataBytes))
-    obj.push("durationMs", std.json.Value.from_f64(frames.to_f64() * 1000.0 / rate.to_f64()))
+    obj.push("formatTag", std.json.Value.from_u64(p.fmt.code.to_u64()))
+    obj.push("extensible", std.json.Value.Bool { value: p.fmt.extensible })
+    obj.push("bitDepth", std.json.Value.from_u64(p.fmt.bits))
+    obj.push("channels", std.json.Value.from_u64(p.fmt.channels))
+    obj.push("sampleRate", std.json.Value.from_u64(p.fmt.rate))
+    obj.push("blockAlign", std.json.Value.from_u64(p.fmt.align))
+    obj.push("frames", std.json.Value.from_u64(p.frames))
+    obj.push("dataBytes", std.json.Value.from_u64(p.dataBytes))
+    obj.push("durationMs", std.json.Value.from_f64(p.frames.to_f64() * 1000.0 / p.fmt.rate.to_f64()))
     obj.push("fileBytes", std.json.Value.from_u64(fileBytes))
     obj.finish()
 }
@@ -78,15 +76,26 @@ priv fn parse(data: [u8], partial_frame: bool) -> Result<Parsed, str> {
     if len < 44 || !tag_is(data, 0, 'R', 'I', 'F', 'F') || !tag_is(data, 8, 'W', 'A', 'V', 'E') {
         return .Err("Not a RIFF/WAVE file")
     }
+    let declared = std.bytes.load_u32_le(data, 4)
+    let streaming = declared == std.u32.MAX
+    let end = if streaming { len } else { declared.to_u64() + 8 }
+    let limit = if end < 44 || end > len { len } else { end }
     let o: u64 = 12
     let have_fmt: bool = false
     let fmt: Fmt = Fmt { code: 0u16, channels: 0, rate: 0, align: 0, bits: 0, extensible: false }
     let have_data: bool = false
     let data_size: u64 = 0
     let data_off: u64 = 0
-    while o + 8 <= len {
+    while o < limit {
+        if limit - o < 8 { return .Err("Truncated WAV chunk header") }
         let size: u64 = std.bytes.load_u32_le(data, o + 4).to_u64()
-        if o + 8 + size > len {
+        let is_data = tag_is(data, o, 'd', 'a', 't', 'a')
+        let available = limit - o - 8
+        if streaming && is_data {
+            if size != std.u32.MAX_U64 { return .Err("Invalid RIFF/WAVE size") }
+            size = available
+        }
+        if size > available {
             let id: str = chunk_id(data, o)
             return .Err("Truncated ${id} chunk")
         }
@@ -97,10 +106,14 @@ priv fn parse(data: [u8], partial_frame: bool) -> Result<Parsed, str> {
             let extensible: bool = code == 0xfffe
             if extensible {
                 if size < 40 { return .Err("Truncated extensible fmt chunk") }
-                if std.bytes.load_u16_le(data, o + 24) < 22u16 || !guid_ok(data, o + 34) {
+                let extra = std.bytes.load_u16_le(data, o + 24).to_u64()
+                if extra < 22 || 18 + extra > size || !guid_ok(data, o + 34) {
                     return .Err("Unsupported extensible WAV subtype")
                 }
                 code = std.bytes.load_u16_le(data, o + 32)
+                if std.bytes.load_u16_le(data, o + 26) > std.bytes.load_u16_le(data, o + 22) {
+                    return .Err("Invalid WAV valid bits per sample")
+                }
             }
             fmt = Fmt {
                 code: code,
@@ -111,14 +124,17 @@ priv fn parse(data: [u8], partial_frame: bool) -> Result<Parsed, str> {
                 extensible: extensible,
             }
             have_fmt = true
-        } else if tag_is(data, o, 'd', 'a', 't', 'a') {
+        } else if is_data {
             if have_data { return .Err("Duplicate data chunk") }
             data_size = size
             data_off = o + 8
             have_data = true
         }
+        if size == available && limit == len { break }
+        if size + (size & 1) > available { return .Err("Truncated WAV chunk padding") }
         o += 8 + size + (size & 1)
     }
+    if end != limit { return .Err("Invalid RIFF/WAVE size") }
     if !have_fmt { return .Err("Missing fmt chunk") }
     if !have_data { return .Err("Missing data chunk") }
     if fmt.channels < 1 { return .Err("WAV channel count must be >= 1") }
@@ -136,20 +152,11 @@ priv fn parse(data: [u8], partial_frame: bool) -> Result<Parsed, str> {
     if fmt.align != (fmt.channels * fmt.bits) / 8 {
         return .Err("WAV blockAlign mismatch")
     }
-    if !partial_frame && data_size % fmt.align != 0 {
+    if (streaming || !partial_frame) && data_size % fmt.align != 0 {
         return .Err("WAV data chunk is not frame-aligned")
     }
     let frames: u64 = data_size / fmt.align
-    let info: std.json.Value = build_info(fmt.code, fmt.channels, fmt.rate, fmt.align, fmt.bits, fmt.extensible, frames, data_size, len)
-    .Ok(Parsed {
-        info: info,
-        dataOff: data_off,
-        rate: fmt.rate,
-        formatTag: fmt.code,
-        bitDepth: fmt.bits,
-        channels: fmt.channels,
-        frames: frames,
-    })
+    .Ok(Parsed { fmt, dataOff: data_off, dataBytes: data_size, frames })
 }
 
 priv fn sample_at(data: [u8], at: u64, code: u16, bits: u64) -> f32 {
@@ -164,13 +171,7 @@ priv fn sample_at(data: [u8], at: u64, code: u16, bits: u64) -> f32 {
     } else if bits == 16 {
         (std.bytes.load_u16_le(data, at).to_i16().to_f64() / 32768.0).to_f32()
     } else if bits == 24 {
-        let raw: u32 = std.bytes.load_u24_le(data, at)
-        let v: i32 = if (raw & 0x800000u32) != 0u32 {
-            raw.to_i32() - 0x1000000
-        } else {
-            raw.to_i32()
-        }
-        (v.to_f64() / 8388608.0).to_f32()
+        std.bytes.load_i24_le(data, at).to_f32() / 8388608.0f32
     } else {
         (std.bytes.load_u32_le(data, at).to_i32().to_f64() / 2147483648.0).to_f32()
     }
@@ -182,11 +183,18 @@ pub fn decode(data: [u8]) -> Result<Audio, str> {
         .Err(e) => return .Err(e),
     }
     let frames: u64 = parsed.frames
-    let channels: u64 = parsed.channels
-    let code: u16 = parsed.formatTag
-    let bits: u64 = parsed.bitDepth
+    let channels: u64 = parsed.fmt.channels
+    let code: u16 = parsed.fmt.code
+    let bits: u64 = parsed.fmt.bits
     let off: u64 = parsed.dataOff
     let out: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(channels)
+    if code == 1u16 && channels == 1u64 {
+        let clip = try { audio.decode_wav_mono(data)? } catch {
+            audio.Error { detail } => return .Err(detail),
+        }
+        out.push(move clip.samples)
+        return .Ok(Audio { rate: parsed.fmt.rate, channels: out })
+    }
     if code == 1u16 && bits == 16u64 && channels == 2u64 {
         let ch0: Vec<f32> = Vec.with_capacity<f32>(frames)
         let ch1: Vec<f32> = Vec.with_capacity<f32>(frames)
@@ -198,17 +206,7 @@ pub fn decode(data: [u8]) -> Result<Audio, str> {
         }
         out.push(ch0)
         out.push(ch1)
-        return .Ok(Audio { rate: parsed.rate, channels: out })
-    }
-    if code == 1u16 && bits == 16u64 && channels == 1u64 {
-        let ch0: Vec<f32> = Vec.with_capacity<f32>(frames)
-        let scale: f64 = 1.0 / 32768.0
-        for f in 0..frames {
-            let at = off + f * 2u64
-            ch0.push((std.bytes.load_u16_le(data, at).to_i16().to_f64() * scale).to_f32())
-        }
-        out.push(ch0)
-        return .Ok(Audio { rate: parsed.rate, channels: out })
+        return .Ok(Audio { rate: parsed.fmt.rate, channels: out })
     }
     if code == 1u16 && bits == 24u64 && channels == 2u64 {
         let ch0: Vec<f32> = Vec.with_capacity<f32>(frames)
@@ -216,28 +214,12 @@ pub fn decode(data: [u8]) -> Result<Audio, str> {
         let scale: f64 = 1.0 / 8388608.0
         for f in 0..frames {
             let at = off + f * 6u64
-            let r0: u32 = std.bytes.load_u24_le(data, at)
-            let v0: i32 = if (r0 & 0x800000u32) != 0u32 { r0.to_i32() - 0x1000000 } else { r0.to_i32() }
-            ch0.push((v0.to_f64() * scale).to_f32())
-            let r1: u32 = std.bytes.load_u24_le(data, at + 3u64)
-            let v1: i32 = if (r1 & 0x800000u32) != 0u32 { r1.to_i32() - 0x1000000 } else { r1.to_i32() }
-            ch1.push((v1.to_f64() * scale).to_f32())
+            ch0.push((std.bytes.load_i24_le(data, at).to_f64() * scale).to_f32())
+            ch1.push((std.bytes.load_i24_le(data, at + 3).to_f64() * scale).to_f32())
         }
         out.push(ch0)
         out.push(ch1)
-        return .Ok(Audio { rate: parsed.rate, channels: out })
-    }
-    if code == 1u16 && bits == 24u64 && channels == 1u64 {
-        let ch0: Vec<f32> = Vec.with_capacity<f32>(frames)
-        let scale: f64 = 1.0 / 8388608.0
-        for f in 0..frames {
-            let at = off + f * 3u64
-            let r0: u32 = std.bytes.load_u24_le(data, at)
-            let v0: i32 = if (r0 & 0x800000u32) != 0u32 { r0.to_i32() - 0x1000000 } else { r0.to_i32() }
-            ch0.push((v0.to_f64() * scale).to_f32())
-        }
-        out.push(ch0)
-        return .Ok(Audio { rate: parsed.rate, channels: out })
+        return .Ok(Audio { rate: parsed.fmt.rate, channels: out })
     }
     if code == 3u16 && bits == 32u64 && channels == 2u64 {
         let ch0: Vec<f32> = Vec.with_capacity<f32>(frames)
@@ -249,7 +231,7 @@ pub fn decode(data: [u8]) -> Result<Audio, str> {
         }
         out.push(ch0)
         out.push(ch1)
-        return .Ok(Audio { rate: parsed.rate, channels: out })
+        return .Ok(Audio { rate: parsed.fmt.rate, channels: out })
     }
     if code == 3u16 && bits == 32u64 && channels == 1u64 {
         let ch0: Vec<f32> = Vec.with_capacity<f32>(frames)
@@ -258,7 +240,7 @@ pub fn decode(data: [u8]) -> Result<Audio, str> {
             ch0.push(std.f32.from_bits(std.bytes.load_u32_le(data, at)))
         }
         out.push(ch0)
-        return .Ok(Audio { rate: parsed.rate, channels: out })
+        return .Ok(Audio { rate: parsed.fmt.rate, channels: out })
     }
     let step: u64 = bits / 8u64
     for _c in 0..channels {
@@ -271,19 +253,15 @@ pub fn decode(data: [u8]) -> Result<Audio, str> {
             at += step
         }
     }
-    .Ok(Audio { rate: parsed.rate, channels: out })
+    .Ok(Audio { rate: parsed.fmt.rate, channels: out })
 }
 
 pub fn whole_frame_info(data: [u8]) -> Result<std.json.Value, str> {
-    let header = parse(data, true)?
-    .Ok(header.info)
+    .Ok(build_info(parse(data, true)?, data.len()))
 }
 
 pub fn info(data: [u8]) -> Result<std.json.Value, str> {
-    match parse(data, false) {
-        .Ok(p) => .Ok(p.info),
-        .Err(e) => .Err(e),
-    }
+    .Ok(build_info(parse(data, false)?, data.len()))
 }
 
 priv fn header_push(mut out: std.bytes.Bytes, channelCount: u64, rate: u64, pcm: bool, align: u64, bits: u64, dataSize: u64, riffSize: u64) {

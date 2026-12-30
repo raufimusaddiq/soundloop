@@ -61,7 +61,7 @@ PsychoScript package is covered by the PsychoScript MIT notice in
 the ignored `blood/pkg/` directory with `git archive`; no npm or Rust build
 is involved. Use `tools/blood-deps --fetch` once, then `tools/blood-deps --check` offline.
 Local Git repositories can also be supplied as positional arguments in the
-order PsychoScript, Blood. The script compares staged files to the two pinned
+order PsychoScript, Blood. The script compares staged files to the pinned
 commits and refuses to overwrite changed or extra files.
 
 | Staged path | Upstream repository and commit | Upstream path | Git object |
@@ -70,6 +70,7 @@ commits and refuses to overwrite changed or extra files.
 | `blood/pkg/psychoscript/package.blood` | same | `blood/psychoscript/package.blood` | blob `a5d2cca25e09b9a5eef96c026e5274cb234bc488` |
 | `blood/pkg/regex` | [anomalyco/blood `c3b7430d145ebedb7248e0b92a86780d14c8c211`](https://github.com/anomalyco/blood/tree/c3b7430d145ebedb7248e0b92a86780d14c8c211) | `pkg/regex` | tree `cff302f673aea583d79c4c4aa047f7ce82659b01` |
 | `blood/pkg/verify` | same | `pkg/verify` | tree `5a1baca339605d6cd1ab6b54a72b128d983a4c45` |
+| `blood/pkg/audio` | [anomalyco/blood `1d74852ad7c01e6fd5e5c6adcb3b91ec65122101`](https://github.com/anomalyco/blood/tree/1d74852ad7c01e6fd5e5c6adcb3b91ec65122101/pkg/audio) | `pkg/audio` | tree `9e7732ebcef6405ff20f6c031962f0ed1c5d8c14` |
 
 Both upstream repositories license these files under MIT (Copyright (c) 2026
 Anomaly) via the same `LICENSE` blob

@@ -708,51 +708,30 @@ priv fn bad_key_error(v: str) -> Fail {
     fail_msg(msg)
 }
 
-priv fn semi_of(b: u8) -> i64 {
-    let l: u8 = if b >= 65 && b <= 90 { b + 32 } else { b }
-    if l == 99 { return 0 }
-    if l == 100 { return 2 }
-    if l == 101 { return 4 }
-    if l == 102 { return 5 }
-    if l == 103 { return 7 }
-    if l == 97 { return 9 }
-    if l == 98 { return 11 }
-    -1
+priv fn valid_key_spelling(t: str) -> bool {
+    if t.len() < 2 { return true }
+    let acc = t.byte(1)
+    if acc == 'B' || acc == '+' { return false }
+    (acc != '#' && acc != 'b') || t.len() < 3 || t.byte(2) != '+'
 }
 
 priv fn note_number_fail(v: str) -> u64 fails { Fail } {
-    let t = std.text.trim(v)
-    let n: u64 = t.len()
-    if n >= 2 {
-        let first: u8 = t.byte(0)
-        let semi: i64 = semi_of(first)
-        if semi >= 0 {
-            let i: u64 = 1
-            let acc: bool = false
-            let flat: bool = false
-            if i < n {
-                let b: u8 = t.byte(i)
-                if b == 35 { acc = true; i += 1 }
-                else if b == 98 { flat = true; i += 1 }
+    if audio.parse_sfz_note(v) is .Some(key) {
+        let valid = if std.text.is_ascii_alpha(v.byte(0)) { valid_key_spelling(v) } else { valid_key_spelling(v.trim_view()) }
+        if !valid { fail bad_key_error(v) }
+        return key.to_u64()
+    }
+    let t = v.trim_view()
+    if t.len() >= 2 {
+        let first = std.text.ascii_lower(t.byte(0))
+        if first >= 'a' && first <= 'g' {
+            let offset: u64 = if t.byte(1) == '#' || t.byte(1) == 'b' { 2 } else { 1 }
+            if offset < t.len() && t.byte(offset) == '-' { offset += 1 }
+            if offset == t.len() { fail bad_key_error(v) }
+            for i in offset..t.len() {
+                if !std.text.is_ascii_digit(t.byte(i)) { fail bad_key_error(v) }
             }
-            let neg: bool = false
-            if i < n && t.byte(i) == 45 { neg = true; i += 1 }
-            let ds: u64 = i
-            let oct: i64 = 0
-            let too_big: bool = false
-            while i < n && t.byte(i) >= 48 && t.byte(i) <= 57 {
-                if oct > 1000000 { too_big = true } else { oct = oct * 10 + (t.byte(i).to_u64() - 48).to_i64() }
-                i += 1
-            }
-            if i > ds && i == n {
-                if too_big { fail note_out_error(v) }
-                if neg { oct = -oct }
-                let nn: i64 = (oct + 1) * 12 + semi
-                if acc { nn += 1 }
-                if flat { nn -= 1 }
-                if nn < 0 || nn > 127 { fail note_out_error(v) }
-                return nn.to_u64()
-            }
+            fail note_out_error(v)
         }
     }
     match js_parse_num(v) {
