@@ -196,6 +196,49 @@ test "native-local-input-helpers-enforce-byte-caps-and-utf8-boundaries" {
     assert paths.utf16_cut("😀x", 2u64) == 4
     assert paths.utf16_cut("😀x", 1u64) == 0
 }
+
+priv fn ok_text(r: Result<str, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Ok(s) => s.clone(),
+        .Err(e) => { std.test.fail_msg(e); "" },
+    }
+}
+
+test "native-local-input-decodes-bom-marked-utf8-and-strict-utf16" {
+    let text: str = "{\"session\":\"s1\",\"q\":\"é😀\"}"
+    let marked: std.bytes.Bytes = std.bytes.Bytes.new()
+    marked.push_byte(239u8)
+    marked.push_byte(187u8)
+    marked.push_byte(191u8)
+    marked.push_str(text)
+    assert ok_text(paths.local_input_text(marked.view_of(), 1024u64)) == text
+    assert ok_text(paths.local_input_bytes(marked, 1024u64)) == text
+    let le: Vec<u8> = []
+    let be: Vec<u8> = []
+    for unit in std.utf16.utf8_to_utf16("\u{feff}$text") {
+        le.push_u16_le(unit)
+        be.push_u16_be(unit)
+    }
+    assert ok_text(paths.local_input_text(le.view_of(), 1024u64)) == text
+    assert ok_text(paths.local_input_text(be.view_of(), 1024u64)) == text
+    assert ok_text(paths.local_input_bytes(std.bytes.Bytes.from_vec(move le), 1024u64)) == text
+    assert ok_text(paths.local_input_bytes(std.bytes.Bytes.from_vec(move be), 1024u64)) == text
+    let only_bom_le: Vec<u8> = [255u8, 254u8]
+    assert ok_text(paths.local_input_text(only_bom_le.view_of(), 2u64)) == ""
+    let only_bom_be: Vec<u8> = [254u8, 255u8]
+    assert ok_text(paths.local_input_text(only_bom_be.view_of(), 2u64)) == ""
+    assert err_of(paths.local_input_text([255u8, 254u8, 123u8], 1024u64)) == "USAGE: Input is not valid UTF-16"
+    assert err_of(paths.local_input_text([254u8, 255u8, 0u8], 1024u64)) == "USAGE: Input is not valid UTF-16"
+    assert err_of(paths.local_input_text([255u8, 254u8, 0u8, 216u8], 1024u64)) == "USAGE: Input is not valid UTF-16"
+    assert err_of(paths.local_input_text([254u8, 255u8, 220u8, 0u8], 1024u64)) == "USAGE: Input is not valid UTF-16"
+    assert err_of(paths.local_input_text([239u8, 187u8, 191u8, 255u8], 1024u64)) == "USAGE: Input is not valid UTF-8"
+    let euros: Vec<u8> = [0xff, 0xfe, 0xac, 0x20, 0xac, 0x20, 0xac, 0x20]
+    assert err_of(paths.local_input_text(euros.view_of(), 8u64)) == "USAGE: Input exceeds 8 MiB"
+    assert ok_text(paths.local_input_text(euros.view_of(), 9u64)) == "€€€"
+    assert err_of(paths.local_input_text([255u8, 255u8, 255u8], 3u64)) == "USAGE: Input exceeds 8 MiB"
+    assert err_of(paths.local_input_bytes(std.bytes.Bytes.from_vec([97u8, 98u8]), 1u64)) == "USAGE: Input exceeds 8 MiB"
+}
+
 test "native-session-dir-read-errors-match-boundaries-rpc-fixture" {
     provide { std.sys.SystemFs } {
         let text: str = std.sys.Fs.read_text("../fixtures/blood/boundaries.json")?

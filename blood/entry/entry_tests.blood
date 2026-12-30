@@ -88,12 +88,16 @@ priv layer TestOps(home_path: str, names: Vec<str>, kind: u8): entry.Operations 
 }
 
 priv fn run_cli(args: Vec<str>, stdin_text: str) -> (u8, str, str) needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Env.TestControl, std.sys.Stdio.CaptureControl } {
+    run_cli_bytes(args, stdin_text)
+}
+
+priv fn run_cli_bytes(args: Vec<str>, stdin_bytes: [u8]) -> (u8, str, str) needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Env.TestControl, std.sys.Stdio.CaptureControl } {
     std.sys.Env.Test.clear_args()
     for i in 0..args.len() {
         std.sys.Env.Test.push_arg(args[i].clone())
     }
-    if stdin_text.len() > 0u64 {
-        std.sys.Stdio.Capture.feed_text(stdin_text)
+    if stdin_bytes.len() > 0u64 {
+        std.sys.Stdio.Capture.feed(stdin_bytes)
     }
     let code: u8 = entry.run()
     let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
@@ -101,6 +105,14 @@ priv fn run_cli(args: Vec<str>, stdin_text: str) -> (u8, str, str) needs { entry
     std.sys.Stdio.Capture.clear_stdout()
     std.sys.Stdio.Capture.clear_stderr()
     (code, out, err)
+}
+
+priv fn utf16_test_bytes(text: str, little: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for unit in std.utf16.utf8_to_utf16("\u{feff}$text") {
+        if little { out.push_u16_le(unit) } else { out.push_u16_be(unit) }
+    }
+    out
 }
 
 priv fn load_boundaries() -> std.json.Value needs { std.sys.Fs } {
@@ -252,6 +264,74 @@ test "native-cli-input-forms-and-validation" {
         let cap: (u8, str, str) = run_cli(["capabilities", "plugin"], "")
         assert cap.0 == 0u8
         assert sfield(parse_raw(cap.1.trim()), "query") == "plugin"
+    }
+}
+
+test "native-cli-bom-requests-sources-and-stdin" {
+    provide { TestOps("", ["read", "create", "dsl", "probe"], 0u8), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let req: str = r####"{"session":"b1"}"####
+        let src: str = "function voice() { return 0 }"
+        std.sys.Fs.write("/utf8.json", std.bytes.of_str("\u{feff}$req"))?
+        std.sys.Fs.write("/utf16le.json", utf16_test_bytes(req, true))?
+        std.sys.Fs.write("/utf16be.json", utf16_test_bytes(req, false))?
+        std.sys.Fs.write("/score.js", utf16_test_bytes(src, false))?
+        std.sys.Fs.write("/bad-odd.json", [255u8, 254u8, 123u8])?
+        std.sys.Fs.write("/bad-utf8.json", [239u8, 187u8, 191u8, 255u8])?
+        let expect: str = "{\"session\":\"b1\"}\n"
+        let at8: (u8, str, str) = run_cli(["read", "@/utf8.json"], "")
+        assert at8.0 == 0u8 && at8.1 == expect && at8.2 == ""
+        let flag_le: (u8, str, str) = run_cli(["read", "--file", "/utf16le.json"], "")
+        assert flag_le.0 == 0u8 && flag_le.1 == expect && flag_le.2 == ""
+        let at_be: (u8, str, str) = run_cli(["read", "@/utf16be.json"], "")
+        assert at_be.0 == 0u8 && at_be.1 == expect && at_be.2 == ""
+        let stdin8: (u8, str, str) = run_cli_bytes(["read", "-"], std.bytes.of_str("\u{feff}$req"))
+        assert stdin8.0 == 0u8 && stdin8.1 == expect && stdin8.2 == ""
+        let stdin_le: (u8, str, str) = run_cli_bytes(["read", "--stdin"], utf16_test_bytes(req, true))
+        assert stdin_le.0 == 0u8 && stdin_le.1 == expect && stdin_le.2 == ""
+        let stdin_be: (u8, str, str) = run_cli_bytes(["read", "-"], utf16_test_bytes(req, false))
+        assert stdin_be.0 == 0u8 && stdin_be.1 == expect && stdin_be.2 == ""
+        let new_file: (u8, str, str) = run_cli(["new", "@/score.js"], "")
+        assert new_file.0 == 0u8 && new_file.1 == "{\"source\":\"function voice() { return 0 }\"}\n" && new_file.2 == ""
+        let new_plain: (u8, str, str) = run_cli(["new", "/score.js"], "")
+        assert new_plain.0 == 0u8 && new_plain.1 == new_file.1 && new_plain.2 == ""
+        let new_stdin: (u8, str, str) = run_cli_bytes(["new", "--stdin"], utf16_test_bytes(src, true))
+        assert new_stdin.0 == 0u8 && new_stdin.1 == new_file.1 && new_stdin.2 == ""
+        let create_req: str = r####"{"source":"return score"}"####
+        std.sys.Fs.write("/utf16create.json", utf16_test_bytes(create_req, false))?
+        let create_json: (u8, str, str) = run_cli(["create", "@/utf16create.json"], "")
+        assert create_json.0 == 0u8 && create_json.1 == "{\"source\":\"return score\"}\n" && create_json.2 == ""
+        std.sys.Fs.write("/dt16.js", utf16_test_bytes("return score", true))?
+        let dsl_ok: (u8, str, str) = run_cli(["dsl", "@/dt16.js"], "")
+        assert dsl_ok.0 == 0u8 && dsl_ok.2 == ""
+        let probe_src: (u8, str, str) = run_cli(["probe", "/score.js", req, "--stdout"], "")
+        assert probe_src.0 == 0u8 && probe_src.2 == ""
+        assert parse_raw(probe_src.1.trim()).encode().contains("\"source\":\"function voice() { return 0 }\"")
+        let bad_odd: (u8, str, str) = run_cli(["read", "@/bad-odd.json"], "")
+        assert bad_odd.0 == 1u8 && bad_odd.1 == ""
+        assert sfield(parse_raw(bad_odd.2.trim()), "code") == "USAGE"
+        assert sfield(parse_raw(bad_odd.2.trim()), "message") == "Input is not valid UTF-16"
+        let bad_sur: (u8, str, str) = run_cli_bytes(["read", "--stdin"], [255u8, 254u8, 0u8, 216u8])
+        assert bad_sur.0 == 1u8 && bad_sur.1 == ""
+        assert sfield(parse_raw(bad_sur.2.trim()), "message") == "Input is not valid UTF-16"
+        let bad_utf8: (u8, str, str) = run_cli(["read", "@/bad-utf8.json"], "")
+        assert bad_utf8.0 == 1u8 && bad_utf8.1 == ""
+        assert sfield(parse_raw(bad_utf8.2.trim()), "message") == "Input is not valid UTF-8"
+    }
+}
+
+test "native-cli-edit-and-generator-file-errors" {
+    provide { TestOps("", ["script", "generate"], 0), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.write_text("/input.js", "return {}")?
+        for command in ["script", "generate"] {
+            let missing = run_cli([command.clone(), "/absent.js", "{}"], "")
+            assert missing.0 == 1 && missing.2.contains("File not found")
+            let no_request = run_cli([command.clone(), "/input.js"], "")
+            assert no_request.0 == 1 && no_request.2.contains("Usage: soundloop")
+            let conflict = run_cli([command.clone(), "/input.js", r#"{"source":"return {}"}"#], "")
+            assert conflict.0 == 1 && conflict.2.contains("Remove source")
+            let extra = run_cli([command.clone(), "/input.js", "{}", "extra"], "")
+            assert extra.0 == 1 && extra.2.contains("Unexpected argument")
+        }
     }
 }
 

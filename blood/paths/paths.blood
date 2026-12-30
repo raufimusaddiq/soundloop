@@ -44,9 +44,46 @@ pub fn new_id() -> Result<str, str> needs { std.sys.Random } {
     .Ok(id)
 }
 
+priv fn decode_utf16_input(payload: [u8], little: bool, cap: u64) -> Result<str, str> {
+    if payload.len() % 2 != 0 { return .Err("USAGE: Input is not valid UTF-16") }
+    let count: u64 = payload.len() / 2
+    let units: Vec<u16> = Vec.with_capacity<u16>(count)
+    for i in 0..count {
+        let at: u64 = i * 2
+        let unit: u16 = if little { std.bytes.load_u16_le(payload, at) } else { std.bytes.load_u16_be(payload, at) }
+        units.push(unit)
+    }
+    let text: str = try {
+        std.utf16.utf16_to_utf8_strict(units.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("USAGE: Input is not valid UTF-16"),
+    }
+    if text.len() > cap { return .Err("USAGE: Input exceeds 8 MiB") }
+    .Ok(text)
+}
+
 pub fn local_input_text(bytes: [u8], cap: u64) -> Result<str, str> {
     if bytes.len() > cap { return .Err("USAGE: Input exceeds 8 MiB") }
-    .Ok(std.text.from_utf8_lossy(bytes))
+    local_input_bytes(std.bytes.Bytes.from_vec(bytes.to_vec()), cap)
+}
+
+pub fn local_input_bytes(move bytes: std.bytes.Bytes, cap: u64) -> Result<str, str> {
+    if bytes.len() > cap { return .Err("USAGE: Input exceeds 8 MiB") }
+    if bytes.len() >= 2 {
+        let marker = std.bytes.load_u16_be(bytes.view_of(), 0)
+        if marker == 0xfffe || marker == 0xfeff {
+            return decode_utf16_input(bytes.view_of()[2..bytes.len()], marker == 0xfffe, cap)
+        }
+        if marker == 0xefbb && bytes.len() >= 3 && bytes.byte(2) == 0xbf {
+            bytes.consume(3)
+            return try { .Ok(std.bytes.Bytes.into_str(move bytes)?) } catch {
+                std.Malformed { .. } => .Err("USAGE: Input is not valid UTF-8"),
+            }
+        }
+    }
+    let text = std.bytes.Bytes.into_str_lossy(move bytes)
+    if text.len() > cap { return .Err("USAGE: Input exceeds 8 MiB") }
+    .Ok(text)
 }
 
 pub fn utf16_cut(text: str, units: u64) -> u64 {

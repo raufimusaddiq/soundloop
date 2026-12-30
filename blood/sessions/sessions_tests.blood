@@ -328,3 +328,66 @@ test "native-sessions-import-instrument-from-a-folder-in-one-revision" {
         assert call(home, "import-instrument", wrong).is_err()
     }
 }
+
+test "native-sessions-psychoscript-textdecoder-utf16-score" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, plugrun.Unavailable } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let create_source = r#"(() => { const d = new TextDecoder('utf-16le'); const a = d.decode(Uint8Array.fromHex('ff'), {stream:true}); const b = d.decode(Uint8Array.fromHex('fe6800'), {stream:true}); const c = d.decode(Uint8Array.fromHex('69003d'), {stream:true}); const e = d.decode(Uint8Array.fromHex('d800de'), {stream:true}); const f = d.decode(Uint8Array.fromHex('604f'), {stream:true}); const g = d.decode(); return {version:1,bpm:120,patterns:[],tracks:[{id:'main',name:a+b+c+e+f+g,clips:[]}]}; })()"#
+        let create_args = std.json.object()
+        create_args.push("source", .Str { value: create_source })
+        let made = success(call(home, "create", create_args.finish()))
+        let created = must(store.read(home, field(made, "session"), field(made, "revision")))
+        assert field(created.get("tracks")?.at(0)?, "name") == "hi\u{1f600}\u{4f60}"
+        let edit_source = r#"(() => { const d = new TextDecoder('utf-16be'); const a = d.decode(Uint8Array.fromHex('fe'), {stream:true}); const b = d.decode(Uint8Array.fromHex('ff0041'), {stream:true}); const c = d.decode(Uint8Array.fromHex('00e9d8'), {stream:true}); const e = d.decode(Uint8Array.fromHex('3dde00'), {stream:true}); const f = d.decode(); return {replace:[{kind:'track',id:'main',name:a+b+c+e+f,clips:[]}]}; })()"#
+        let edited = success(call(home, "script", edit_args(made, "ps16", "\"source\":${std.json.encode(edit_source)}")))
+        assert field(edited, "revision") != field(made, "revision")
+        let updated = must(store.read(home, field(made, "session"), field(edited, "revision")))
+        assert field(updated.get("tracks")?.at(0)?, "name") == "A\u{e9}\u{1f600}"
+    }
+}
+
+test "native-sessions-psychoscript-textdecoder-malformed-fatal-no-commit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, plugrun.Unavailable } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad_create = r#"(() => { const d = new TextDecoder('utf-16le', {fatal:true}); d.decode(Uint8Array.fromHex('41'), {stream:true}); const name = d.decode(); return {version:1,bpm:120,patterns:[],tracks:[{id:'main',name:name,clips:[]}]}; })()"#
+        let create_args = std.json.object()
+        create_args.push("source", .Str { value: bad_create })
+        assert refusal(call(home, "create", create_args.finish())).encode().contains("not valid UTF-16")
+        assert must(store.list(home)).len() == 0
+        let made = success(call(home, "create", std.json.object().finish()))
+        let session = field(made, "session")
+        let base = field(made, "revision")
+        let bad_edit = r#"(() => { const name = new TextDecoder('utf-16be', {fatal:true}).decode(Uint8Array.fromHex('d800')); return {replace:[{kind:'track',id:'main',name:name,clips:[]}]}; })()"#
+        assert refusal(call(home, "script", edit_args(made, "bad", "\"source\":${std.json.encode(bad_edit)}"))).encode().contains("not valid UTF-16")
+        assert must(store.head(home, session)) == base
+        assert field(must(store.read(home, session, base)).get("tracks")?.at(0)?, "name") == "Main"
+    }
+}
+
+test "native-sessions-psychoscript-textdecoder-generate-input" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, plugrun.Unavailable } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let initial = success(call(home, "create", std.json.object().finish()))
+        let session = field(initial, "session")
+        let revision = field(initial, "revision")
+        let source = r#"(() => { const text = new TextDecoder('utf-16le').decode(Uint8Array.fromHex('fffe41004200')); const out = []; for (let i = 0; i < length(); i++) out.push(i % 2 ? -text.charCodeAt(1) / 512 : text.charCodeAt(0) / 512); return out; })()"#
+        let args = std.json.Value.parse("{\"session\":\"$session\",\"base\":\"$revision\",\"requestId\":\"utf16\",\"kind\":\"oneshot\",\"seconds\":0.001,\"source\":${std.json.encode(source)}}")?
+        let generated = success(call(home, "generate", args))
+        assert field(generated, "revision") == must(store.head(home, session))
+        let asset = field(generated, "asset")
+        let bytes = std.sys.Fs.read("$home/sessions/$session/assets/$asset")?
+        let audio: wav.Audio = must(wav.decode(bytes.view_of()))
+        assert audio.channels.len() == 1
+        assert audio.channels[0].len() == 48
+        let first: f64 = 65.0f64 / 512.0f64
+        let second: f64 = -66.0f64 / 512.0f64
+        assert audio.channels[0][0] == first.to_f32()
+        assert audio.channels[0][1] == second.to_f32()
+    }
+}

@@ -210,6 +210,21 @@ test "native-scripting-bindings-escapes-numbers-and-rejections" {
     }
 }
 
+test "native-scripting-unicode-score-labels-survive-allocation-pressure" {
+    provide { std.sys.Clock.Live } {
+        let source = r#"let batch = []
+for (let i = 0; i < 6000; i++) {
+    batch.push({id: "note-" + i, value: i})
+    if (batch.length > 64) batch = []
+}
+const bar = await music.bar(2)
+return {name: "弦楽 🎻", section: `間奏 ${bar}`}"#
+        let result = run_ok(source)
+        assert result.get("name")?.as_str() == .Some("弦楽 🎻")
+        assert result.get("section")?.as_str() == .Some("間奏 3840")
+    }
+}
+
 test "native-scripting-caps-and-timeouts" {
     provide { std.sys.Clock.Live } {
         let small_ok = ok_value(execute("return 'ok'", .Null, .Null))

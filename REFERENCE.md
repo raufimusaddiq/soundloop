@@ -47,12 +47,17 @@ fields are rejected. MCP takes JSON objects and IDs. In the CLI:
 - `new` accepts a PsychoScript score or plain score JSON. `create` without
   `source` starts one empty track at 128 BPM. See `soundloop guide starter`
   for a complete score.
+- For `script` and `generate`, put reusable code in a `.js` file and pass
+  the remaining fields as a separate request. Omit `source` from that
+  request. The CLI reads the file; MCP still takes `source` as text.
 - Short forms include `device stock.eq`, `patch NAME`, `patches QUERY`,
   `packages QUERY`, `plugins.describe ID`, `preset.list QUERY`, `rules TOOL`
   and session commands such as `status ID`, `read ID`, `graph ID` and
   `critique ID`.
 
-Requests are limited to 8 MiB. A score script gets 1 s; source and result
+CLI files and stdin accept UTF-8, or UTF-16LE and UTF-16BE with a byte
+order mark. A UTF-8 byte order mark is optional. Requests are limited to
+8 MiB before and after decoding. A score script gets 1 s; source and result
 are limited to 2 MiB each. `generate` has separate limits below.
 
 The `script` tool passes an isolated score copy and `music` helpers to
@@ -69,6 +74,26 @@ session and `REV` with its current revision from `read`.
 ```sh
 soundloop script '{"session":"ID","base":"REV","requestId":"delay-01","source":"const p=score.patterns.find(p=>p.id===\"drop-bass\"); p.notes[1].at+=240; return {replace:[{kind:\"pattern\",...p}]}"}'
 ```
+
+For a reusable edit, save the following as `rename.js`. PsychoScript
+v0.22.0 can decode UTF-16 labels supplied as bytes inside a script. This
+example decodes the name “弦” with a strict decoder, so a malformed label
+stops the edit before it commits.
+
+```js
+const label = new TextDecoder("utf-16le", { fatal: true })
+  .decode(new Uint8Array([0x26, 0x5f]))
+const track = score.tracks[0]
+return { replace: [{ kind: "track", ...track, name: label }] }
+```
+
+```sh
+soundloop script rename.js '{"session":"ID","base":"REV","requestId":"name-01"}'
+```
+
+Use the resulting revision as `base` for the next edit. A generator
+works the same way: `soundloop generate plate.js @request.json`, with
+`session`, `base`, `requestId`, `kind` and optionally `seconds` in the JSON.
 
 ## Production guidance for any client
 
@@ -458,6 +483,7 @@ original chain.
   a 16 MiB script result. Use `dsl` for `voice` or `process` declarations.
   Generator scripts receive `sampleRate()` and `length()` and return a mono
   array, `[left, right]`, or flat or nested 2,048-sample wavetable frames.
+  With top-level `await`, return the buffer explicitly (`return samples`).
 - A `dsl` device may reference a built-in patch by name:
   `{id:"keys", type:"dsl", patch:"rhodes_tine",
   params:{...}}`, or `source:"patch:rhodes_tine"` / `source:"rhodes_tine"`.
