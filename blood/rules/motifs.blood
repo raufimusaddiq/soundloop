@@ -1,0 +1,75 @@
+namespace rules
+
+@derive(Copy)
+priv struct MotifNote {
+    at: i64,
+    pitch: i64,
+}
+
+@derive(Copy)
+priv struct MotifGroup {
+    first_bar: i64,
+    root: i64,
+}
+
+priv fn motif_note_cmp(a: MotifNote, b: MotifNote) -> std.Ordering {
+    if a.at != b.at {
+        return if a.at < b.at { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    std.Ord.cmp(a.pitch, b.pitch)
+}
+
+priv fn phrase_motifs(events: [Ev], foreground: Vec<str>, first: i64, until: i64, meters: Vec<MeterRun>) -> std.json.Value {
+    let notes: Vec<MotifNote> = []
+    let range_start = bar_start_tick(first, meters)
+    let range_end = bar_start_tick(until, meters)
+    for e in events {
+        if e.at >= range_start && e.at < range_end && foreground.contains(e.track) {
+            notes.push(MotifNote { at: e.at, pitch: e.pitch })
+        }
+    }
+    notes.sort_by { a, b => motif_note_cmp(a, b) }
+    let next: u64 = 0
+    let eligible: u64 = 0
+    let repeated: u64 = 0
+    let seen: Map<str, MotifGroup> = Map.new()
+    let examples = std.buf.new<std.json.Value>()
+    let bar = first
+    while bar < until {
+        let start = bar_start_tick(bar, meters)
+        let end = bar_start_tick(bar + 1, meters)
+        let begin = next
+        while next < notes.len() && notes[next].at < end { next += 1 }
+        if next > begin && notes[begin].at != notes[next - 1].at {
+            eligible += 1
+            let root = notes[begin].pitch
+            let key = ""
+            key.push_i64(end - start)
+            for i in begin..next {
+                key.push(";")
+                key.push_i64(notes[i].at - start)
+                key.push(":")
+                key.push_i64(notes[i].pitch - root)
+            }
+            if seen.lookup(key) is .Some(g) {
+                repeated += 1
+                if examples.len() < 8 {
+                    let row = std.json.object()
+                    row.push("firstBar", std.json.Value.from_i64(g.first_bar))
+                    row.push("returnBar", std.json.Value.from_i64(bar))
+                    row.push("transpose", std.json.Value.from_i64(root - g.root))
+                    row.push("noteCount", std.json.Value.from_u64(next - begin))
+                    examples.push(row.finish())
+                }
+            } else {
+                seen.insert(key, MotifGroup { first_bar: bar, root })
+            }
+        }
+        bar += 1
+    }
+    let o = std.json.object()
+    o.push("eligibleBars", std.json.Value.from_u64(eligible))
+    o.push("repeatedBars", std.json.Value.from_u64(repeated))
+    o.push("examples", .List { items: examples })
+    o.finish()
+}

@@ -542,6 +542,38 @@ priv fn packet(id: u64, name: str, args: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}\n"
 }
 
+test "native-phrasing-bars-and-master-evidence-through-cli-and-mcp" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = r#"return {version:1,bpm:150,patterns:[{id:'a',length:7680,notes:[{id:'a1',at:0,pitch:60,duration:240,velocity:107},{id:'a2',at:960,pitch:63,duration:240,velocity:95}]},{id:'b',length:3840,notes:[{id:'b1',at:0,pitch:48,duration:960,velocity:90}]}],tracks:[{id:'call',name:'A',clips:[{pattern:'a',at:0,repeats:2,transpose:0}]},{id:'bed',name:'B',clips:[{pattern:'b',at:0,repeats:4,transpose:0}]}]}"#
+        let made = run(home, ["create", source])?
+        let id = made.get("session")?.encode()
+        let cfg = r#"{"foreground":["call"],"anchors":["bed"],"untilBar":5,"maxConsecutiveBars":1}"#
+        let req = "{\"session\":$id,\"phrasing\":$cfg}"
+        let row = run(home, ["critique", req.clone()])?.at(8)?
+        assert row.get("context")?.get("barMap")?.as_str() == .Some("C-C-")
+        assert row.get("status")?.as_str() == .Some("pass")
+        let pre = run(home, ["preflight", req.clone()])?
+        assert pre.get("checks")?.at(8)? == row
+        let reply = command(home, ["mcp"], packet(1, "preflight", req))?
+        assert std.json.Value.parse(reply.stdout)?.get("result")?.get("structuredContent")?.get("checks")?.at(8)? == row
+        let bounce = run(home, ["bounce", "{\"session\":$id,\"untilFrame\":307200}"])?
+        let audio = bounce.get("id")?.encode()
+        let review = run(home, ["review", "{\"session\":$id,\"audio\":$audio,\"textOnly\":true,\"phrasing\":$cfg}"])?
+        assert review.get("checks")?.at(8)? == row
+        let heard = review.get("phraseAudio")?
+        assert heard.get("status")?.as_str() == .Some("measured")
+        assert heard.get("listening")?.as_str() == .Some("unknown")
+        assert heard.get("occupied")?.get("bars")?.as_u64() == .Some(2)
+        assert heard.get("rest")?.get("bars")?.as_u64() == .Some(2)
+        assert heard.get("rest")?.get("silent")?.as_bool() == .Some(false)
+        assert heard.get("restMinusOccupiedDb")?.as_f64().is_some()
+        assert review.get("revision")? == made.get("revision")?
+    }
+}
+
 test "native-groove-targets-cross-cli-mcp-and-review" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?

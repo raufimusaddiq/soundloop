@@ -105,14 +105,22 @@ addressed before `deliver`:
    to `preflight`/`critique` for written-timing evidence only: no automatic
    edits and no blocking unless custom `source` requests it. Do not humanize
    notes to pass a check; keep intentional swing, triplets or exact grid, and
-   assess percussion in the rendered mix by ear. See
+   assess the rendered percussion. Before writing a sparse score, reserve whole
+   bars for the beat. Count the lead and all replies together. Keep intentional
+   repeats and check whether a tail covers a written rest. Try removing a part
+   before adding one. Pass `phrasing` with explicit roles to `preflight`,
+   `critique` and `review`; repeat the same options on every call. Read the
+   bar map and check the WAV passage selected by `review.phraseAudio.audition`.
+   See [subtractive review](references/subtractive-review.md) and
    [score and listening checks](references/score-first.md).
 4. After each authorized preview, inspect `sheet` (included in `review`).
    Open the PNG or use the numeric peak/RMS bins. Look for level plateaus,
    gaps, missing attacks and unexpected tails; check the spectrogram against
    the intended register changes. Text-only MCP clients can request
    `textOnly:true` and inspect `sheet.spectrogram.timeline`. Don't claim
-   visual or auditory review from IDs or measurements.
+   visual or auditory review from IDs or measurements. An audio critic must
+   explicitly consume the rendered audio; if none is available, report the
+   review as `unlistened`.
 5. Test the intended entrance on a short preview: `impact`, `transients`,
    `masking`, `translation`, then `audition` where audio input is supported.
    A loudness pass does not demonstrate musical impact.
@@ -145,6 +153,7 @@ Read only the relevant reference:
 |---|---|
 | Start a project, set tempo, draft a motif | references/start-and-compose.md |
 | Check the written score, then test how a section lands | references/score-first.md |
+| Test a full section by subtracting foreground and answers | references/subtractive-review.md |
 | Map a genre brief or reference to a section plan | references/genre-and-arrangement.md |
 | Inspect, snapshot and vary a patch | references/sound-design.md |
 | Check routing, kick/bass timing, gain, mono, masking | references/mix.md |

@@ -1,0 +1,24 @@
+namespace judgehost
+
+test "native-phrase-audio-compares-only-complete-matching-bars" {
+    let checks = std.json.Value.parse(r#"[{"id":"phrasing","context":{"fromBar":1,"barMap":"C-C-"}}]"#)?
+    let .Ok(tm) = timing.parse(std.json.Value.parse(r#"{"bpm":120}"#)?) else { assert false; return }
+    let samples: Vec<f32> = Vec.filled(40000, 0.25f32)
+    for i in 16000..32000 { samples[i] = 0.5f32 }
+    let audio = wav.Audio { rate: 8000, channels: [samples] }
+    let window = RenderedWindow { revision: "r", origin: 16000, tap: "master" }
+    let .Ok(result) = phrase_audio(checks, audio, tm, window, "r", "test", "session") else { assert false; return }
+    assert result.get("status")?.as_str() == .Some("partial")
+    assert result.get("excludedBars")?.as_u64() == .Some(2)
+    assert result.get("rest")?.get("loudestBar")?.as_u64() == .Some(2)
+    assert result.get("occupied")?.get("loudestBar")?.as_u64() == .Some(3)
+    assert result.get("restMinusOccupiedDb")?.as_f64() == .Some(-6.02)
+    let .Ok(wrong) = phrase_audio(checks, audio, tm, window, "other", "test", "session") else { assert false; return }
+    assert wrong.get("status")?.as_str() == .Some("unknown")
+    assert wrong.get_view("rest").is_none()
+    let silence = wav.Audio { rate: 8000, channels: [Vec.filled(16000, 0.0f32)] }
+    let .Ok(silent) = phrase_audio(checks, silence, tm, window, "r", "test", "session") else { assert false; return }
+    assert silent.get("rest")?.get("silent")?.as_bool() == .Some(true)
+    assert silent.get("rest")?.get_view("rmsDbfs").is_none()
+    assert silent.get_view("restMinusOccupiedDb").is_none()
+}

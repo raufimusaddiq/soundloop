@@ -1,0 +1,238 @@
+namespace rules
+
+priv const PHRASE_ROLES: [str; 5] = ["foreground", "answers", "accompaniment", "atmosphere", "anchors"]
+
+priv fn phrase_number(spec: std.json.Value, key: str, fallback: i64) -> Result<i64, str> {
+    let .Some(v) = spec.get_view(key) else { return .Ok(fallback) }
+    let n = v.as_u64() ?? 0u64
+    if n < 1 || n > MAX_TICK.to_u64() {
+        return .Err("INVALID_ARGUMENT: phrasing.$key must be a positive integer up to $MAX_TICK")
+    }
+    .Ok(n.to_i64())
+}
+
+priv fn phrase_roles(spec: std.json.Value, tracks: Vec<TrackRow>) -> Result<Vec<Vec<str>>, str> {
+    let .Object { keys, .. } = spec else { return .Err("INVALID_ARGUMENT: phrasing must be an object") }
+    for i in 0..keys.len() {
+        let key = keys.get(i).clone()
+        if key != "foreground" && key != "answers" && key != "accompaniment" && key != "atmosphere" && key != "anchors" && key != "fromBar" && key != "untilBar" && key != "maxConsecutiveBars" {
+            return .Err("INVALID_ARGUMENT: unknown phrasing key ${json_quote(key)}; use foreground, answers, accompaniment, atmosphere, anchors, fromBar, untilBar or maxConsecutiveBars")
+        }
+    }
+    let roles: Vec<Vec<str>> = []
+    let seen: Vec<str> = []
+    for role in PHRASE_ROLES {
+        let ids: Vec<str> = []
+        if spec.get_view(role) is .Some(items) {
+            if !items.is_array() || items.len() > 16 {
+                return .Err("INVALID_ARGUMENT: phrasing.$role must be an array of at most 16 track IDs")
+            }
+            for i in 0..items.len() {
+                let id = written_track(items.at(i) ?? .Null, "phrasing.${role}[$i]", tracks)?
+                if seen.contains(id) {
+                    return .Err("INVALID_ARGUMENT: phrasing repeats ${json_quote(id)}; assign each track to just one role")
+                }
+                if track_find(tracks, id) is .Some(track) {
+                    for clip in json_rows(track.audio_clips) {
+                        if !jbool(jv(clip, "muted", NIL)) {
+                            return .Err("INVALID_ARGUMENT: phrasing requires written notes; check audio clips on ${json_quote(id)} with audition")
+                        }
+                    }
+                }
+                seen.push(id.clone())
+                ids.push(id)
+            }
+        }
+        roles.push(ids)
+    }
+    if roles[0].is_empty() { return .Err("INVALID_ARGUMENT: supply at least one track ID in phrasing.foreground") }
+    .Ok(roles)
+}
+
+priv fn phrase_coverage(roles: Vec<Vec<str>>, bars: Vec<Vec<str>>, first: i64, until: i64) -> (std.json.Value, str) {
+    let coverage = std.json.object()
+    let map: str = ""
+    for r in 0..roles.len() {
+        if roles[r].is_empty() { continue }
+        let counts = Vec.filled<u64>(roles[r].len(), 0)
+        let active: u64 = 0
+        for offset in 0..(until - first).to_u64() {
+            let bar = first + offset.to_i64()
+            let idx = (bar - 1).to_u64()
+            let played = false
+            if idx < bars.len() {
+                for i in 0..roles[r].len() {
+                    if bars[idx].contains(roles[r][i]) {
+                        counts[i] += 1
+                        played = true
+                    }
+                }
+            }
+            if played { active += 1 }
+        }
+        let per_track = std.json.object()
+        for i in 0..counts.len() { per_track.push(roles[r][i], std.json.Value.from_u64(counts[i])) }
+        let group = std.json.object()
+        group.push("activeBars", std.json.Value.from_u64(active))
+        group.push("byTrack", per_track.finish())
+        coverage.push(PHRASE_ROLES[r], group.finish())
+    }
+    for offset in 0..(until - first).to_u64() {
+        let bar = first + offset.to_i64()
+        let idx = (bar - 1).to_u64()
+        let lead = false
+        let answer = false
+        if idx < bars.len() {
+            for id in bars[idx] {
+                if roles[0].contains(id) { lead = true }
+                if roles[1].contains(id) { answer = true }
+            }
+        }
+        map.push(if lead && answer { "+" } else if lead { "C" } else if answer { "A" } else { "-" })
+    }
+    (coverage.finish(), map)
+}
+
+@derive(Copy)
+priv struct PhraseEdge {
+    tick: i64,
+    track: u64,
+    change: i64,
+}
+
+priv fn simultaneous_lines(events: [Ev], roles: Vec<Vec<str>>, first: i64, until: i64, meters: Vec<MeterRun>) -> std.json.Value {
+    let ids = roles[0].clone()
+    for id in roles[1] { ids.push(id.clone()) }
+    let start = bar_start_tick(first, meters)
+    let end = bar_start_tick(until, meters)
+    let edges: Vec<PhraseEdge> = []
+    for e in events {
+        let .Some(i) = index_of(ids, e.track) else { continue }
+        let a = std.num.max(e.at, start)
+        let b = std.num.min(e.at + e.duration, end)
+        if b <= a { continue }
+        edges.push(PhraseEdge { tick: a, track: i, change: 1 })
+        edges.push(PhraseEdge { tick: b, track: i, change: -1 })
+    }
+    edges.sort_by { a, b => std.Ord.cmp(a.tick, b.tick) }
+    let counts = Vec.filled<i64>(ids.len(), 0)
+    let active: i64 = 0
+    let last = start
+    let overlap: i64 = 0
+    let busy: i64 = 0
+    let info = std.json.object()
+    for edge in edges {
+        if edge.tick > last {
+            if active > 0 { busy += edge.tick - last }
+            if active > 1 {
+                if overlap == 0 {
+                    let together: Vec<str> = []
+                    for i in 0..ids.len() {
+                        if counts[i] > 0 { together.push(ids[i].clone()) }
+                    }
+                    info.push("firstBar", std.json.Value.from_i64(bar_at_tick(last, meters)))
+                    info.push("firstTick", std.json.Value.from_i64(last))
+                    info.push("tracks", json_str_list(together))
+                }
+                overlap += edge.tick - last
+            }
+        }
+        if counts[edge.track] == 0 { active += 1 }
+        counts[edge.track] += edge.change
+        if counts[edge.track] == 0 { active -= 1 }
+        last = edge.tick
+    }
+    info.push("occupiedTicks", std.json.Value.from_i64(busy))
+    info.push("overlapTicks", std.json.Value.from_i64(overlap))
+    info.push("rangeTicks", std.json.Value.from_i64(end - start))
+    info.finish()
+}
+
+priv fn phrase_check(spec: std.json.Value, tracks: Vec<TrackRow>, events: [Ev], meters: Vec<MeterRun>, bars: Vec<Vec<str>>) -> Result<std.json.Value, str> {
+    let roles = phrase_roles(spec, tracks)?
+    let first = phrase_number(spec, "fromBar", 1)?
+    let until = phrase_number(spec, "untilBar", std.num.max<i64>(first, bars.len().to_i64()) + 1)?
+    let limit = phrase_number(spec, "maxConsecutiveBars", 0)?
+    if until <= first || until - first > 1024 || bar_start_tick(until, meters) > MAX_TICK {
+        return .Err("INVALID_ARGUMENT: phrasing needs 1..1024 bars within the timeline; set fromBar and exclusive untilBar")
+    }
+    let (coverage, map) = phrase_coverage(roles, bars, first, until)
+    let active: u64 = 0
+    let run: u64 = 0
+    let longest: u64 = 0
+    let start: u64 = 0
+    let gap: u64 = 0
+    let rest: u64 = 0
+    let rest_at: u64 = 0
+    let calls: u64 = 0
+    let answered: u64 = 0
+    let unpaired: Vec<i64> = []
+    let shared: u64 = 0
+    let prior_call = false
+    for i in 0..map.len() {
+        let bar = first.to_u64() + i
+        let c = map[i..i + 1]
+        if c == "-" {
+            run = 0
+            gap += 1
+            if gap > rest { rest = gap; rest_at = bar + 1 - gap }
+        } else {
+            active += 1
+            run += 1
+            gap = 0
+            if run > longest { longest = run; start = bar + 1 - run }
+        }
+        if c == "+" { shared += 1 }
+        let call = c == "C" || c == "+"
+        if call && !prior_call { calls += 1 }
+        if prior_call && !call {
+            if c == "A" || (c == "-" && i + 1 < map.len() && map[i + 1..i + 2] == "A") { answered += 1 }
+            else if unpaired.len() < 8 { unpaired.push(bar.to_i64() - 1) }
+        }
+        prior_call = call
+    }
+    if prior_call && unpaired.len() < 8 { unpaired.push(until - 1) }
+    let ctx = std.json.object()
+    ctx.push("fromBar", std.json.Value.from_i64(first))
+    ctx.push("untilBar", std.json.Value.from_i64(until))
+    ctx.push("roles", coverage)
+    ctx.push("barMap", json_str(map))
+    ctx.push("activeBars", std.json.Value.from_u64(active))
+    ctx.push("restBars", std.json.Value.from_u64(map.len() - active))
+    ctx.push("longestRun", std.json.Value.from_u64(longest))
+    if longest > 0 { ctx.push("runStartBar", std.json.Value.from_u64(start)) }
+    ctx.push("longestRest", std.json.Value.from_u64(rest))
+    if rest > 0 { ctx.push("restStartBar", std.json.Value.from_u64(rest_at)) }
+    ctx.push("sharedBars", std.json.Value.from_u64(shared))
+    if limit > 0 { ctx.push("maxConsecutiveBars", std.json.Value.from_i64(limit)) }
+    if !roles[1].is_empty() {
+        ctx.push("callRuns", std.json.Value.from_u64(calls))
+        ctx.push("answeredRuns", std.json.Value.from_u64(answered))
+        let ends = std.buf.new<std.json.Value>()
+        for bar in unpaired { ends.push(std.json.Value.from_i64(bar)) }
+        ctx.push("unansweredEndBars", .List { items: ends })
+    }
+    ctx.push("simultaneous", simultaneous_lines(events, roles, first, until, meters))
+    ctx.push("motifs", phrase_motifs(events, roles[0], first, until, meters))
+    let bad = limit > 0 && longest > limit.to_u64()
+    let status = if bad { "warn" } else if limit == 0 || active == 0 { "unknown" } else { "pass" }
+    let evidence = "Foreground ${join_strings(roles[0], ", ")}"
+    if !roles[1].is_empty() { evidence.push(" and answers ${join_strings(roles[1], ", ")}") }
+    evidence.push(": $active/${map.len()} bars occupied, ${map.len() - active} full bars clear.")
+    if longest > 0 { evidence.push(" Longest run: $longest from bar $start.") }
+    if limit > 0 { evidence.push(" Limit: $limit.") }
+    let advice = if bad {
+        "Audition the reported run with both lead and reply removed for a full bar. Keep the rhythm fixed. Check whether tails fill the gap."
+    } else if active == 0 {
+        "No audible written foreground in this range. Check the selected tracks, mute state and bar range."
+    } else {
+        "Keep deliberate rests and repeated hooks. Shared bars can be a handoff; compare the actual mix before calling them competition."
+    }
+    let row = std.json.object()
+    row.push("id", json_str("phrasing"))
+    row.push("status", json_str(status))
+    row.push("evidence", json_str(evidence))
+    row.push("suggestion", json_str(advice))
+    row.push("context", ctx.finish())
+    .Ok(row.finish())
+}

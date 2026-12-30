@@ -22,15 +22,15 @@ priv fn groove_grid_step(v: std.json.Value) -> Result<i64, str> {
     }
 }
 
-priv fn groove_track(v: std.json.Value, path: str, tracks: Vec<TrackRow>) -> Result<str, str> {
+priv fn written_track(v: std.json.Value, path: str, tracks: Vec<TrackRow>) -> Result<str, str> {
     let .Some(id) = v.as_str() else {
-        return .Err("INVALID_ARGUMENT: groove.$path must be a track ID string")
+        return .Err("INVALID_ARGUMENT: $path must be a track ID string")
     }
     let .Some(track) = track_find(tracks, id) else {
-        return .Err("INVALID_ARGUMENT: groove.$path unknown track ID ${json_quote(id)}; use a track ID from the score")
+        return .Err("INVALID_ARGUMENT: $path unknown track ID ${json_quote(id)}; use a track ID from the score")
     }
     if track.frozen {
-        return .Err("INVALID_ARGUMENT: groove.$path selects frozen track ${json_quote(id)}; thaw it to inspect the written notes")
+        return .Err("INVALID_ARGUMENT: $path selects frozen track ${json_quote(id)}; thaw it to inspect the written notes")
     }
     .Ok(id.clone())
 }
@@ -70,7 +70,7 @@ priv fn parse_groove(v: std.json.Value, tracks: Vec<TrackRow>) -> Result<GrooveC
             return .Err("INVALID_ARGUMENT: groove.anchorTracks must be an array of at most 16 track IDs")
         }
         for i in 0..list.len() {
-            let id = groove_track(list.at(i) ?? .Null, "anchorTracks[$i]", tracks)?
+            let id = written_track(list.at(i) ?? .Null, "groove.anchorTracks[$i]", tracks)?
             if has_str(anchors, id) {
                 return .Err("INVALID_ARGUMENT: groove.anchorTracks has duplicate track ID ${json_quote(id)}; list each track once")
             }
@@ -86,8 +86,8 @@ priv fn parse_groove(v: std.json.Value, tracks: Vec<TrackRow>) -> Result<GrooveC
             if !pair.is_array() || pair.len() != 2 {
                 return .Err("INVALID_ARGUMENT: groove.lockedPairs[$i] must be a two-track array like [\"kick\",\"sub\"]")
             }
-            let a = groove_track(pair.at(0) ?? .Null, "lockedPairs[$i][0]", tracks)?
-            let b = groove_track(pair.at(1) ?? .Null, "lockedPairs[$i][1]", tracks)?
+            let a = written_track(pair.at(0) ?? .Null, "groove.lockedPairs[$i][0]", tracks)?
+            let b = written_track(pair.at(1) ?? .Null, "groove.lockedPairs[$i][1]", tracks)?
             if a == b {
                 return .Err("INVALID_ARGUMENT: groove.lockedPairs[$i] pairs ${json_quote(a)} with itself; list two different tracks")
             }

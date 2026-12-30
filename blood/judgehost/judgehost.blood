@@ -1,9 +1,9 @@
 namespace judgehost
 
 priv const MIX_KEYS: [str; 6] = ["session", "revision", "fromFrame", "untilFrame", "verifyTails", "monoTones"]
-priv const CRITIQUE_KEYS: [str; 5] = ["session", "revision", "sectionBars", "sectionIntents", "groove"]
-priv const PREFLIGHT_KEYS: [str; 9] = ["session", "revision", "source", "fromBar", "untilBar", "againstBar", "sectionBars", "sectionIntents", "groove"]
-priv const REVIEW_KEYS: [str; 11] = ["session", "audio", "detailed", "sectionBars", "sectionIntents", "source", "textOnly", "reference", "vocal", "bed", "groove"]
+priv const CRITIQUE_KEYS: [str; 6] = ["session", "revision", "sectionBars", "sectionIntents", "groove", "phrasing"]
+priv const PREFLIGHT_KEYS: [str; 10] = ["session", "revision", "source", "fromBar", "untilBar", "againstBar", "sectionBars", "sectionIntents", "groove", "phrasing"]
+priv const REVIEW_KEYS: [str; 12] = ["session", "audio", "detailed", "sectionBars", "sectionIntents", "source", "textOnly", "reference", "vocal", "bed", "groove", "phrasing"]
 priv const BAND_EDGES: [f64; 4] = [60.0, 250.0, 2000.0, 6000.0]
 priv const DYNAMICS_MAX_WINDOWS: u64 = 64
 priv const DYNAMICS_MIN_WINDOW_MS: f64 = 100.0
@@ -97,7 +97,7 @@ priv fn type_ok(key: str, v: std.json.Value) -> bool {
     if key == "sectionBars" {
         return v.is_array()
     }
-    if key == "sectionIntents" || key == "groove" {
+    if key == "sectionIntents" || key == "groove" || key == "phrasing" {
         return v.is_object()
     }
     false
@@ -209,6 +209,7 @@ priv fn critique_options(home: str, dir: str, score: std.json.Value, args: std.j
     let o = std.json.object()
     if has(args, "sectionBars") { o.push("sectionBars", jget(args, "sectionBars")) }
     if has(args, "sectionIntents") { o.push("sectionIntents", jget(args, "sectionIntents")) }
+    if has(args, "phrasing") { o.push("phrasing", jget(args, "phrasing")) }
     if has(args, "groove") { o.push("groove", jget(args, "groove")) }
     let pd: std.json.Value = plugin_defaults(home, dir, score)
     if !pd.is_null() { o.push("pluginDefaults", pd) }
@@ -1714,6 +1715,7 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     let warnings: Vec<str> = Vec.new()
     for i in 0..checks.len() {
         let c: std.json.Value = checks[i].clone()
+        if jtext(c, "id") == "phrasing" && jtext(c, "status") == "unknown" && !has(jget(c, "context"), "maxConsecutiveBars") { continue }
         if jtext(c, "id") == "microTiming" && !has(args, "groove") { continue }
         if jtext(c, "status") != "pass" {
             warnings.push("${jtext(c, "id")}: ${jtext(c, "evidence")}")
@@ -1851,6 +1853,9 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     }
     base.push("impacts", push_value_list(impacts_list))
     base.push("translation", translation)
+    if has(args, "phrasing") {
+        base.push("phraseAudio", phrase_audio(checks_base, audio, tm, window, revision, audio_id, asked)?)
+    }
     base.push("checks", checks_value)
     base.push("layers", layers_v)
     base.push("integrity", signal_v)

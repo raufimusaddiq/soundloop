@@ -37,6 +37,45 @@ both weight and punch. Do not impose a kit or numeric grade on every brief.
 `repeated` compares written notes, not automation or effects; `varied` may
 reflect only a velocity change. Frozen audio is `unknown`.
 
+## Phrase plan and negative space
+
+For sparse material, plan phrases at bar level before writing: which bars the
+foreground speaks, where an answer replies and which bars stay empty. Check releases
+and delay tails separately from written rests. When several foreground and answer parts share the
+texture, plan them together so they do not all occupy the same bars.
+
+Pass optional `phrasing` to `preflight`, `critique` or `review`:
+
+```json
+{"session":"ID","phrasing":{"foreground":["lead"],"answers":["reply"],"accompaniment":["bow"],"atmosphere":["air"],"anchors":["kick"],"fromBar":1,"untilBar":35,"maxConsecutiveBars":2}}
+```
+
+Roles are explicit track IDs. Set one role per track. Each call takes a
+1-based range `[fromBar,untilBar)` of at most 1,024 bars. Set `untilBar`
+to include a silent ending. Supply the same options to each tool; delivery
+does not save the role assignment. Only an explicit `maxConsecutiveBars`
+sets a limit, and only a custom assessment can block delivery.
+
+Find `id: "phrasing"` in `checks`. Read `context.barMap` starting at
+`fromBar`: `C` for foreground, `A` for answers, `+` for both, `-` for
+neither. Held notes count in every bar they touch. Muted, soloed-out or
+empty parts can show zero coverage; inspect `roles` and `byTrack` before
+treating that as intentional. `simultaneous.overlapTicks` counts actual
+overlap across distinct tracks. A shared bar can also be a handoff.
+
+`motifs.examples` identifies matching onset patterns and pitch intervals
+across bars, including transposed returns. It ignores velocity and duration.
+A reply-only bar following a run of foreground bars, immediately or after
+one clear bar, counts as an answer. `unansweredEndBars` lists up to eight
+call endings with no such response inside the selection. A longer pause
+or an unchanged hook may be exactly right.
+
+Use `review.phraseAudio` to compare complete bars in a matching master.
+The levels include all instruments and effects. Pass the supplied
+`audition.arguments` to `audition` when available. Compare what you hear
+with the same passage after removing the lead and reply together. See
+[subtractive review](subtractive-review.md).
+
 ## Written rhythm and groove
 
 Check two bars of the anchored pulse (usually drums and bass) before worrying
@@ -99,8 +138,9 @@ at 1; `untilBar` is exclusive. `phase` and `masking` render from the score.
 - `audition`: compare the original passage and a filtered one. MCP returns
   actual WAV audio, not a listening verdict. On the CLI pipe `--stdout` to a
   WAV player, or use `artifact-path` to open the clip. If audio input is not
-  available, say so and ask for a listening judgment. Do not claim a drop hits
-  or a snare is audible from meter readings alone.
+  available, report the review as `unlistened`, ask for a listening judgment,
+  and do not claim a drop hits or a snare is audible from meter readings alone.
+  An audio critic must explicitly consume the actual WAV audio.
 - `sheet`: MCP returns a PNG alongside JSON; `sheet <json> --stdout` emits PNG
   bytes locally. Compare the peak envelope with RMS across the timeline; a
   thin spike followed by the same RMS is not sustained energy. Use `review`

@@ -69,7 +69,7 @@ pub fn score_findings(checks_value: std.json.Value) -> Result<std.json.Value, st
         if status != "warn" && status != "fail" { continue }
         let cid: str = jtext(jv(c.clone(), "id", NIL))
         let section: bool = cid.starts_with("section-")
-        let priority: str = if section { "investigate" } else { "context" }
+        let priority: str = if section || cid == "phrasing" { "investigate" } else { "context" }
         let ev_o: std.json.ObjectBuilder = std.json.object()
         ev_o.push("source", .Str { value: if section { "section-role" } else { "score" } })
         ev_o.push("status", .Str { value: status.clone() })
@@ -77,8 +77,8 @@ pub fn score_findings(checks_value: std.json.Value) -> Result<std.json.Value, st
             .Object { .. } => ev_o.push("context", jv(c.clone(), "context", NIL)),
             _ => {}
         }
-        let tools: [str; 3] = if section { ["impact", "audition", "fingerprint"] } else { ["preflight", "layers", ""] }
-        let tools_vec: Vec<str> = if section { str_array_x(tools, 3) } else { str_array_x(tools, 2) }
+        let tools: [str; 3] = if section { ["impact", "audition", "fingerprint"] } else if cid == "phrasing" { ["audition", "contribution", "compare"] } else { ["preflight", "layers", ""] }
+        let tools_vec: Vec<str> = if section || cid == "phrasing" { str_array_x(tools, 3) } else { str_array_x(tools, 2) }
         let rules_v: Option<std.json.Value> = match jv(c.clone(), "rules", NIL) {
             .List { items } => if items.len() > 0 { .Some(.List { items: items.clone() }) } else { .None },
             _ => .None,

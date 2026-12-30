@@ -65,7 +65,10 @@ before arranging the rest of the track.
   inversions that keep common tones and move the top line by step. Don't double the bass
   root in several octaves.
 - **Melody:** a short motif with a clear contour and rests; state it, answer it (alter one
-  note or the rhythm), fragment it later. Keep one element simple.
+  note or the rhythm), fragment it later. Keep one element simple. Plan sparse
+  phrases at bar level before writing: plan whole-bar rests across all lead and answer parts, then
+  check how far tails extend. Repetition is valid; do not force novelty or set a blanket density
+  target.
 
 ## 5. Groove, articulation and phrasing
 
@@ -77,7 +80,11 @@ before arranging the rest of the track.
 - Do not humanize notes to pass a timing check. If a part still sounds robotic, change
   articulation and phrasing: accents, ghost notes, note lengths, rests, velocity
   layers, vibrato, attack/release envelopes, legato overlap and filter or saturation
-  movement. Let those choices shape the phrase.
+  movement. Let those choices shape the phrase. A rest and a tail differ: a tail
+  can mask the next attack. When a passage is crowded, subtract before adding and
+  test removing foreground and answers together; compare rendered candidates and
+  listen to them. An audio critic must consume the audio; if unavailable, report
+  the result as `unlistened`. See [subtractive review](subtractive-review.md).
 - If the brief calls for natural looseness, use `music.humanize(notes, seed)` with an
   explicit per-part seed and `music.swing(notes, ratio)` for swing; rendering stays
   deterministic. Keep the low end tight, leave margin so notes never run past the
@@ -117,7 +124,8 @@ before arranging the rest of the track.
    close, sparse; B: wide, smoky, laid-back". Change sound design, voicing, groove or
    density, not only volume or one EQ band.
 2. `snapshot` A, build B from the same base, `snapshot` B. Keep both.
-3. Render the same range for both, compare level-matched (`compare`), and run `timbre`/
-   `critique` on each.
+3. Render the same range for both, compare level-matched (`compare`), run `timbre`/
+   `critique` on each, and listen to both rendered candidates (or state `unlistened`
+   if audio cannot be consumed).
 4. Present both with musical descriptions and measured trade-offs. Never delete the
    alternative or decide on one metric alone.
