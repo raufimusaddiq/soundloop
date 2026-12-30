@@ -7,6 +7,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Use Blood's native `audio` package for mono PCM WAV decoding and named
+  notes in scores and SFZ instruments. Preserve Soundloop's numeric key syntax.
+- Read frame-aligned WAV streams with both sizes marked unknown. Check RIFF
+  boundaries, final padding and extensible sample precision during import.
+
 ## [0.2.7] - 2026-12-30
 
 ### Added

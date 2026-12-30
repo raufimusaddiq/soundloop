@@ -576,3 +576,44 @@ test "native-verify-wav-pcm24-roundtrip-quantization" {
         }
     }
 }
+
+test "native-wav-pipe-sizes-require-paired-markers-and-complete-frames" {
+    let bytes = wave(1, 1, 48000, 16, vec_u8([0, 64, 0, 192]))
+    for i in 4..8u64 { bytes[i] = 255 }
+    assert info_err(bytes) == "Invalid RIFF/WAVE size"
+    for i in 40..44u64 { bytes[i] = 255 }
+    let decoded = val(wav.decode(bytes))?
+    assert decoded.channels[0][0] == 0.5f32
+    assert decoded.channels[0][1] == -0.5f32
+    assert val(wav.info(bytes))?.get("frames")?.as_u64() == .Some(2)
+    assert decode_err(bytes.slice(0, 47)) == "WAV data chunk is not frame-aligned"
+    assert wav.whole_frame_info(bytes.slice(0, 47)).is_err()
+    for i in 4..8u64 { bytes[i] = 0 }
+    bytes[4] = 40
+    assert decode_err(bytes) == "Truncated data chunk"
+}
+
+test "native-wav-riff-bounds-and-final-odd-chunk" {
+    let bytes = wave(1, 1, 48000, 8, vec_u8([192]))
+    bytes[4] = 37
+    assert val(wav.decode(bytes.slice(0, 45)))?.channels[0][0] == 0.5f32
+    assert info_err(bytes) == "Truncated WAV chunk padding"
+    bytes[4] = 36
+    assert info_err(bytes) == "Truncated data chunk"
+    bytes[4] = 39
+    assert info_err(bytes) == "Invalid RIFF/WAVE size"
+    bytes[4] = 38
+    bytes.push(1)
+    assert val(wav.decode(bytes))?.channels[0].len() == 1
+    bytes[4] = 39
+    assert info_err(bytes) == "Truncated WAV chunk header"
+}
+
+test "native-wav-valid-precision-fits-container" {
+    let bytes = extensible_wave(22, false)
+    assert info_err(extensible_wave(23, false)) == "Unsupported extensible WAV subtype"
+    bytes[38] = 17
+    assert decode_err(bytes) == "Invalid WAV valid bits per sample"
+    bytes[38] = 0
+    assert val(wav.decode(bytes))?.channels[0][0] == 0.5f32
+}
