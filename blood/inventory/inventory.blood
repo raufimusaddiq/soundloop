@@ -5,6 +5,10 @@ const MAX_BINARY_BYTES: u64 = 536870912u64
 const HOST_NAME: str = "clap-host"
 const VST3_HOST_NAME: str = "vst3-host"
 
+priv fn host_file_name(base: str) -> str {
+    if std.os.windows() { "${base}.exe" } else { base.clone() }
+}
+
 priv struct Inv {
     plugins: Vec<std.json.Value>,
     trusted_roots: Vec<str>,
@@ -218,7 +222,7 @@ priv fn usable_executable(path: str) -> bool needs { std.sys.Fs } {
     }
     if !(st.kind is std.sys.FileKind.File) { return false }
     if st.len < 64u64 { return false }
-    if (st.mode & 73u16) == 0u16 { return false }
+    if !std.os.windows() && (st.mode & 73u16) == 0u16 { return false }
     let fd: std.os.Fd = try {
         std.sys.Fs.open(real, std.sys.OpenHow.ReadNonBlock)?
     } catch {
@@ -240,7 +244,11 @@ priv fn usable_executable(path: str) -> bool needs { std.sys.Fs } {
     }
     if n != 4u64 || into.len() != 4u64 { return false }
     let b: [u8] = into.view_of()
-    b[0] == 0x7fu8 && b[1] == 0x45u8 && b[2] == 0x4cu8 && b[3] == 0x46u8
+    if std.os.windows() {
+        b[0] == 0x4du8 && b[1] == 0x5au8
+    } else {
+        b[0] == 0x7fu8 && b[1] == 0x45u8 && b[2] == 0x4cu8 && b[3] == 0x46u8
+    }
 }
 
 priv fn push_secret(mut out: Vec<str>, s: str) {
@@ -541,8 +549,8 @@ pub fn readiness(root: str) -> Result<std.json.Value, str> needs { std.sys.Fs } 
         return .Ok(empty_readiness("unscanned", false, false))
     }
     let build_dir: str = std.path.join(root, "plugins-build")
-    let clap_ok: bool = usable_executable(std.path.join(build_dir, HOST_NAME))
-    let vst3_ok: bool = usable_executable(std.path.join(build_dir, VST3_HOST_NAME))
+    let clap_ok: bool = usable_executable(std.path.join(build_dir, host_file_name(HOST_NAME)))
+    let vst3_ok: bool = usable_executable(std.path.join(build_dir, host_file_name(VST3_HOST_NAME)))
     let inv: Inv = match read_inventory(root) {
         .Ok(v) => v,
         .Err(e) => {
@@ -829,8 +837,8 @@ pub fn list(root: str, args: std.json.Value) -> Result<std.json.Value, str> need
     }
     let total: u64 = all.len()
     let build_dir: str = std.path.join(root, "plugins-build")
-    let clap_ok: bool = usable_executable(std.path.join(build_dir, HOST_NAME))
-    let vst3_ok: bool = usable_executable(std.path.join(build_dir, VST3_HOST_NAME))
+    let clap_ok: bool = usable_executable(std.path.join(build_dir, host_file_name(HOST_NAME)))
+    let vst3_ok: bool = usable_executable(std.path.join(build_dir, host_file_name(VST3_HOST_NAME)))
     let roots: Vec<str> = inv.trusted_roots.clone()
     let base: Vec<str> = home_secrets(root, inv.trusted_roots)
     let page: Vec<std.json.Value> = Vec.new<std.json.Value>()
@@ -867,8 +875,8 @@ pub fn describe(root: str, id: str) -> Result<std.json.Value, str> needs { std.s
         .None => return .Err("NOT_FOUND: plugin not found in inventory: ${id}"),
     }
     let build_dir: str = std.path.join(root, "plugins-build")
-    let clap_ok: bool = usable_executable(std.path.join(build_dir, HOST_NAME))
-    let vst3_ok: bool = usable_executable(std.path.join(build_dir, VST3_HOST_NAME))
+    let clap_ok: bool = usable_executable(std.path.join(build_dir, host_file_name(HOST_NAME)))
+    let vst3_ok: bool = usable_executable(std.path.join(build_dir, host_file_name(VST3_HOST_NAME)))
     let roots: Vec<str> = inv.trusted_roots.clone()
     let base: Vec<str> = home_secrets(root, inv.trusted_roots)
     let live: std.json.Value = readiness_entry(entry, base.view_of(), roots.view_of(), clap_ok, vst3_ok)

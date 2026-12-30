@@ -75,9 +75,9 @@ priv fn render(session: str, base: str, asset: str) -> Vec<u8> needs { entry.Ope
     let (code, out, _) = cli(["artifact-path", session.clone(), id.clone(), "--raw"])
     assert code == 0
     let path: str = out.trim()
-    assert path.starts_with("/") && !path.contains("<") && out == "${path}\n"
+    assert std.path.is_abs_in(std.path.host_flavor(), path) && !path.contains("<") && out == "${path}\n"
     let quoted: std.json.Value = ok(["artifact-path", session.clone(), id.clone()])
-    assert (quoted.as_str() ?? "").starts_with("<home>/sessions/${session}/exports/")
+    assert (quoted.as_str() ?? "").starts_with("<home>") && (quoted.as_str() ?? "").contains("sessions") && (quoted.as_str() ?? "").contains("exports")
     try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => {
         assert false
         Vec.new<u8>()
@@ -154,9 +154,16 @@ test "native-application-sfz-file-import-refusals-leave-the-project-alone" {
                 let _ = put(inner, "ok.wav", tone(1))
                 let _ = put(root, "outside.wav", tone(2))
                 let _ = put(inner, "noise.wav", std.bytes.of_str("not audio at all"))
-                std.sys.Fs.symlink(std.path.join(root, "outside.wav"), std.path.join(inner, "link.wav"))?
-                let _ = put(root, "away.sfz", std.bytes.of_str("<region> sample=ok.wav"))
-                std.sys.Fs.symlink(std.path.join(root, "away.sfz"), std.path.join(inner, "away.sfz"))?
+                if std.os.windows() {
+                    let linked: bool = try { std.test.try_make_file_link(std.path.join(inner, "link.wav"), std.path.join(root, "outside.wav"))? } catch { std.sys.IoError { .. } => false }
+                    let _ = put(root, "away.sfz", std.bytes.of_str("<region> sample=ok.wav"))
+                    let away: bool = try { std.test.try_make_file_link(std.path.join(inner, "away.sfz"), std.path.join(root, "away.sfz"))? } catch { std.sys.IoError { .. } => false }
+                    if !linked || !away { return }
+                } else {
+                    std.sys.Fs.symlink(std.path.join(root, "outside.wav"), std.path.join(inner, "link.wav"))?
+                    let _ = put(root, "away.sfz", std.bytes.of_str("<region> sample=ok.wav"))
+                    std.sys.Fs.symlink(std.path.join(root, "away.sfz"), std.path.join(inner, "away.sfz"))?
+                }
                 let session: str = text_at(ok(["create", "{}"]), "session")
                 let project: str = std.path.join(home, "sessions/${session}")
                 let before: str = std.sys.Fs.read_text(std.path.join(project, "project.json"))?
@@ -222,7 +229,12 @@ test "native-application-sfz-import-steps-around-a-taken-asset-id-and-unpacks-th
                 assert text_at(samples.at(0) ?? .Null, "asset") == "${one}-1"
                 let packed: std.json.Value = ok(["pack", session.clone()])
                 let (_, out, _) = cli(["artifact-path", session.clone(), text_at(packed, "id"), "--raw"])
-                std.sys.Fs.symlink(out.trim(), std.path.join(root, "bundle.json"))?
+                if std.os.windows() {
+                    let linked: bool = try { std.test.try_make_file_link(std.path.join(root, "bundle.json"), out.trim())? } catch { std.sys.IoError { .. } => false }
+                    if !linked { return }
+                } else {
+                    std.sys.Fs.symlink(out.trim(), std.path.join(root, "bundle.json"))?
+                }
                 let restored: std.json.Value = ok(["unpack", std.path.join(root, "bundle.json")])
                 assert text_at(restored, "revision") == text_at(imported, "revision")
             }

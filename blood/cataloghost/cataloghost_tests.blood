@@ -43,11 +43,13 @@ test "native-cataloghost-engine-missing-and-present-on-path" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         let args = std.json.object().finish()
         let blocks = cache.BlockCache.default()
-        std.sys.Env.Test.set("PATH", "/bin")
-        std.sys.Fs.make_dir_all("/bin")?
+        let dir: str = if std.os.windows() { "C:\\bin" } else { "/bin" }
+        let tool: str = if std.os.windows() { "uapmd-apply.exe" } else { "uapmd-apply" }
+        std.sys.Env.Test.set("PATH", dir)
+        std.sys.Fs.make_dir_all(dir)?
         let .Ok(absent) = call("/home", "engine", args, .Null, blocks) else { assert false; return }
         assert absent.encode() == r#"{"apply":false,"scan":false,"app":false}"#
-        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("/bin/uapmd-apply"), .CreateNew, 493)?
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(dir, tool)), .CreateNew, 493)?
         std.sys.Fs.close(move file)?
         let .Ok(found) = call("/home", "engine", args, .Null, blocks) else { assert false; return }
         assert found.encode() == r#"{"apply":true,"scan":false,"app":false}"#

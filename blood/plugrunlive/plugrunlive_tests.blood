@@ -4,22 +4,45 @@ priv fn t_assets_root() -> str needs { std.sys.Env } {
     std.path.join(std.sys.temp_dir(), "soundloop-pluginhost-test-assets")
 }
 
-priv fn t_prepare() -> bool needs { std.sys.Env, std.sys.Process } {
+priv fn t_prepare() -> bool needs { std.sys.Env, std.sys.Process, std.test.Asserts } {
     let root: str = t_assets_root()
-    let cmd = std.sys.command("/bin/bash")
-    std.sys.arg(mut cmd, "pluginhost/prepare-assets.sh")
-    std.sys.arg(mut cmd, root)
+    let cmd = if std.os.windows() {
+        let c = std.sys.command("pwsh")
+        std.sys.arg(mut c, "-NoProfile")
+        std.sys.arg(mut c, "-File")
+        std.sys.arg(mut c, "pluginhost/prepare-assets.ps1")
+        std.sys.arg(mut c, root)
+        c
+    } else {
+        let c = std.sys.command("/bin/bash")
+        std.sys.arg(mut c, "pluginhost/prepare-assets.sh")
+        std.sys.arg(mut c, root)
+        c
+    }
     let out = try {
         std.sys.run_bytes(cmd, 65536u64)?
     } catch {
-        std.sys.IoError { .. } => return false,
+        std.sys.IoError { .. } => {
+            if (std.sys.Env.var("SOUNDLOOP_ALLOW_PLUGIN_SKIP") ?? "") == "1" { return false }
+            std.test.fail_msg("cannot run pluginhost/prepare-assets; set SOUNDLOOP_ALLOW_PLUGIN_SKIP=1 to skip plugin tests without clang")
+            return false
+        },
     }
     match out.status {
         std.sys.Exit.Code { code } => {
-            if code == 3u8 { return false }
-            code == 0u8
+            if code == 0u8 { return true }
+            if code == 3u8 {
+                if (std.sys.Env.var("SOUNDLOOP_ALLOW_PLUGIN_SKIP") ?? "") == "1" { return false }
+                std.test.fail_msg("no C compiler to build test plugins; set SOUNDLOOP_ALLOW_PLUGIN_SKIP=1 to skip")
+                return false
+            }
+            std.test.fail_msg("building the test plugins failed with exit code ${code}")
+            false
         },
-        _ => false,
+        _ => {
+            std.test.fail_msg("building the test plugins did not exit cleanly")
+            false
+        },
     }
 }
 
@@ -181,8 +204,8 @@ priv fn t_home_setup(temp: std.r#test.TempDir, root: str) -> Result<str, str> ne
     try { std.sys.Fs.make_dir_all(std.path.join(home, "plugins"))? } catch { std.sys.IoError { .. } => return .Err("mkdir") }
     try { std.sys.Fs.make_dir_all(std.path.join(home, "plugins-build"))? } catch { std.sys.IoError { .. } => return .Err("mkdir") }
     let hd: str = std.path.join(root, "build")
-    t_copy(std.path.join(hd, "clap-host"), std.path.join(std.path.join(home, "plugins-build"), "clap-host"))?
-    t_copy(std.path.join(hd, "vst3-host"), std.path.join(std.path.join(home, "plugins-build"), "vst3-host"))?
+    t_copy(std.path.join(hd, scanhost.host_binary_name("clap-host")), std.path.join(std.path.join(home, "plugins-build"), scanhost.host_binary_name("clap-host")))?
+    t_copy(std.path.join(hd, scanhost.host_binary_name("vst3-host")), std.path.join(std.path.join(home, "plugins-build"), scanhost.host_binary_name("vst3-host")))?
     let clap_dir: str = std.path.join(std.path.join(root, "fixtures"), "clap-valid")
     let vst3_dir: str = std.path.join(std.path.join(root, "fixtures"), "vst3-valid")
     t_inventory(home, root, clap_dir, vst3_dir)?
@@ -220,7 +243,7 @@ test "native-process-line-preserves-event-order-and-clamps-known-parameters" {
 
 test "native-plugrun-live-open-process-close" {
     provide { plugrun.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
-        if !t_prepare() { std.test.fail_msg("prepare assets failed"); return }
+        if !t_prepare() { return }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = match t_home_setup(temp, t_assets_root()) {
@@ -309,7 +332,7 @@ priv fn t_audio_digest(audio: wav.Audio, frames: u64) -> Result<str, str> {
 
 test "native-plugrun-renderer-matches-recorded-legacy" {
     provide { plugrun.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
-        if !t_prepare() { std.test.fail_msg("prepare assets failed"); return }
+        if !t_prepare() { return }
         let fixture: std.json.Value = std.json.Value.parse(std.sys.Fs.read_text("plugrunlive/testdata/pluginrender.json")?)?
         let cases = fixture.get("cases")?
         let temp = std.r#test.TempDir.new()?
@@ -416,7 +439,7 @@ priv fn t_multi_process_line(n: u64, gain: Option<f64>) -> std.json.ObjectBuilde
 
 test "native-plugrun-vst3-multi-outputs-sidechain-controller" {
     provide { plugrun.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
-        if !t_prepare() { std.test.fail_msg("prepare assets failed"); return }
+        if !t_prepare() { return }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root: str = t_assets_root()
@@ -426,7 +449,7 @@ test "native-plugrun-vst3-multi-outputs-sidechain-controller" {
         }
         let vst_multi_dir: str = std.path.join(std.path.join(root, "fixtures"), "vst3-multi-valid")
         let plugin_path: str = scanhost.vst3_module(std.path.join(vst_multi_dir, "testmulti.vst3"))
-        let program: str = std.path.join(std.path.join(home, "plugins-build"), "vst3-host")
+        let program: str = std.path.join(std.path.join(home, "plugins-build"), scanhost.host_binary_name("vst3-host"))
         let roots_vec: Vec<str> = Vec.new<str>()
         roots_vec.push(vst_multi_dir.clone())
         let cfg: pluginio.HostConfig = pluginio.HostConfig.new(program, home)
@@ -542,7 +565,7 @@ test "native-plugrun-vst3-multi-outputs-sidechain-controller" {
 
 test "native-plugrun-vst3-multi-aux-outputs-and-taps" {
     provide { plugrun.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
-        if !t_prepare() { std.test.fail_msg("prepare assets failed"); return }
+        if !t_prepare() { return }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root: str = t_assets_root()

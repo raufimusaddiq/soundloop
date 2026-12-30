@@ -11,11 +11,25 @@ if [[ -z "${repo:-}" ]]; then
   fi
 fi
 want="$(cd "$repo" && find blood/claphost blood/vsthost blood/pluginhost/prepare-assets.sh blood/pluginhost/testdata/fixture-src blood/pluginhost/testdata/plugins blood/pluginhost/testdata/abi -follow -type f -not -path '*/.blood/*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
-if [[ -f "$out/.ready" && "$(cat "$out/.ready")" == "$want" && -x "$out/build/clap-host" && -x "$out/build/vst3-host" && -f "$out/fixtures/clap-valid/testsynth.clap" ]]; then
+exe=""
+gain_vst3="vst3-valid/testgain.vst3/Contents/x86_64-linux/testgain.so"
+multi_vst3="vst3-multi-valid/testmulti.vst3/Contents/x86_64-linux/testmulti.so"
+case "$(uname -s)" in
+  Darwin)
+    gain_vst3="vst3-valid/testgain.vst3/Contents/MacOS/testgain"
+    multi_vst3="vst3-multi-valid/testmulti.vst3/Contents/MacOS/testmulti"
+    ;;
+  MINGW*|MSYS*|CYGWIN*)
+    exe=".exe"
+    gain_vst3="vst3-valid/testgain.vst3/Contents/x86_64-win/testgain.vst3"
+    multi_vst3="vst3-multi-valid/testmulti.vst3/Contents/x86_64-win/testmulti.vst3"
+    ;;
+esac
+if [[ -f "$out/.ready" && "$(cat "$out/.ready")" == "$want" && -f "$out/build/clap-host$exe" && -f "$out/build/vst3-host$exe" && -f "$out/fixtures/clap-valid/testsynth.clap" ]]; then
   exit 0
 fi
-if ! command -v rustc >/dev/null 2>&1; then
-  echo "no Rust compiler: test plugins cannot be built" >&2
+if ! command -v clang >/dev/null 2>&1; then
+  echo "no C compiler: test plugins cannot be built" >&2
   exit 3
 fi
 mkdir -p "$out"
@@ -23,22 +37,16 @@ lock="$out.lock"
 while ! mkdir "$lock" 2>/dev/null; do sleep 1; done
 cleanup() { rm -rf "$out/stage.$$" "$out.lock"; }
 trap cleanup EXIT
-if [[ -f "$out/.ready" && "$(cat "$out/.ready")" == "$want" && -x "$out/build/clap-host" && -x "$out/build/vst3-host" && -f "$out/fixtures/clap-valid/testsynth.clap" ]]; then
+if [[ -f "$out/.ready" && "$(cat "$out/.ready")" == "$want" && -f "$out/build/clap-host$exe" && -f "$out/build/vst3-host$exe" && -f "$out/fixtures/clap-valid/testsynth.clap" ]]; then
   exit 0
 fi
 stage="$out/stage.$$"
 mkdir -p "$stage/build" "$stage/fixtures" "$stage/work/blood"
 cp -a "$repo/blood/claphost" "$repo/blood/vsthost" "$stage/work/blood/"
 printf 'Workspace { members: ["claphost", "vsthost"] }\n' > "$stage/work/blood/workspace.blood"
-(cd "$stage/work/blood" && "${BLOOD:-blood}" build claphost -o "$stage/build/clap-host" >&2 && "${BLOOD:-blood}" build vsthost -o "$stage/build/vst3-host" >&2)
+(cd "$stage/work/blood" && "${BLOOD:-blood}" build claphost -o "$stage/build/clap-host$exe" >&2 && "${BLOOD:-blood}" build vsthost -o "$stage/build/vst3-host$exe" >&2)
 rm -rf "$stage/work"
 fx="$stage/fixtures"
-gain_vst3="vst3-valid/testgain.vst3/Contents/x86_64-linux/testgain.so"
-multi_vst3="vst3-multi-valid/testmulti.vst3/Contents/x86_64-linux/testmulti.so"
-if [[ "$(uname -s)" == Darwin ]]; then
-  gain_vst3="vst3-valid/testgain.vst3/Contents/MacOS/testgain"
-  multi_vst3="vst3-multi-valid/testmulti.vst3/Contents/MacOS/testmulti"
-fi
 mkdir -p "$fx/clap-valid" "$fx/clap-multi-valid" "$fx/corrupt" "$fx/crash" "$fx/empty" "$fx/$(dirname "$gain_vst3")" "$fx/$(dirname "$multi_vst3")" "$fx/hang"
 info_plist() {
   printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
@@ -56,13 +64,28 @@ fi
 : > "$fx/empty/.keep"
 printf 'not a plugin\n' > "$fx/corrupt/text.clap"
 : > "$fx/corrupt/empty.clap"
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/testsynth.rs" -o "$fx/clap-valid/testsynth.clap"
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/testgain.rs" -o "$fx/clap-valid/testgain.clap"
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/testmulti.rs" -o "$fx/clap-multi-valid/testmulti.clap"
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/scancrash.rs" -o "$fx/crash/scancrash.clap"
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/vst3/testgain.rs" -o "$fx/$gain_vst3"
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/fixture-src/vst3_multi.rs" -o "$fx/$multi_vst3"
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/fixture-src/hanginit.rs" -o "$fx/hang/hanginit.clap"
+build_plugin() {
+  local src="$1" dst="$2"
+  case "$(uname -s)" in
+    Darwin)
+      clang -std=c11 -O2 -dynamiclib -fvisibility=hidden -ffp-contract=off -I "$repo/blood/pluginhost/testdata/abi" "$src" -lm -o "$dst"
+      ;;
+    MINGW*|MSYS*|CYGWIN*)
+      clang -std=c11 -O2 -shared -fuse-ld=lld -ffp-contract=off -I "$repo/blood/pluginhost/testdata/abi" "$src" -o "$dst"
+      rm -f "${dst%.*}.lib" "${dst%.*}.exp" "${dst%.*}.pdb"
+      ;;
+    *)
+      clang -std=c11 -O2 -shared -fPIC -fvisibility=hidden -ffp-contract=off -I "$repo/blood/pluginhost/testdata/abi" "$src" -lm -o "$dst"
+      ;;
+  esac
+}
+build_plugin "$repo/blood/pluginhost/testdata/plugins/testsynth.c" "$fx/clap-valid/testsynth.clap"
+build_plugin "$repo/blood/pluginhost/testdata/plugins/testgain.c" "$fx/clap-valid/testgain.clap"
+build_plugin "$repo/blood/pluginhost/testdata/plugins/testmulti.c" "$fx/clap-multi-valid/testmulti.clap"
+build_plugin "$repo/blood/pluginhost/testdata/plugins/scancrash.c" "$fx/crash/scancrash.clap"
+build_plugin "$repo/blood/pluginhost/testdata/plugins/vst3/testgain.c" "$fx/$gain_vst3"
+build_plugin "$repo/blood/pluginhost/testdata/fixture-src/vst3_multi.c" "$fx/$multi_vst3"
+build_plugin "$repo/blood/pluginhost/testdata/fixture-src/hanginit.c" "$fx/hang/hanginit.clap"
 for f in "$fx/clap-valid/testsynth.clap" "$fx/clap-valid/testgain.clap" "$fx/clap-multi-valid/testmulti.clap" "$fx/crash/scancrash.clap" "$fx/$gain_vst3" "$fx/$multi_vst3" "$fx/hang/hanginit.clap"; do
   strip "$f" 2>/dev/null || true
 done

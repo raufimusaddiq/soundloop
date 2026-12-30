@@ -93,6 +93,10 @@ priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.Io
     write_bytes(path, std.bytes.of_str(text).view_of())?
 }
 
+priv fn host_name(base: str) -> str {
+    if std.os.windows() { "${base}.exe" } else { base.clone() }
+}
+
 priv fn chmod_exec(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
     defer std.sys.close_quiet(move fd)
@@ -101,17 +105,23 @@ priv fn chmod_exec(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 priv fn executable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let bytes: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
-    bytes[0] = 0x7fu8
-    bytes[1] = 0x45u8
-    bytes[2] = 0x4cu8
-    bytes[3] = 0x46u8
-    write_bytes(path, bytes.view_of())?
-    chmod_exec(path)?
+    if std.os.windows() {
+        bytes[0] = 0x4du8
+        bytes[1] = 0x5au8
+        write_bytes(path, bytes.view_of())?
+    } else {
+        bytes[0] = 0x7fu8
+        bytes[1] = 0x45u8
+        bytes[2] = 0x4cu8
+        bytes[3] = 0x46u8
+        write_bytes(path, bytes.view_of())?
+        chmod_exec(path)?
+    }
 }
 
 priv fn executable_text(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     write_text(path, "#!/bin/sh\necho nope\n")?
-    chmod_exec(path)?
+    if !std.os.windows() { chmod_exec(path)? }
 }
 
 priv fn digest_of(text: str) -> str {
@@ -284,8 +294,8 @@ test "native-inventory-usable-hosts-and-readiness-states" {
         let build = std.path.join(home, "plugins-build")
         mkdir(build)?
         mkdir(roots)?
-        let clap_host = std.path.join(build, "clap-host")
-        let vst3_host = std.path.join(build, "vst3-host")
+        let clap_host = std.path.join(build, host_name("clap-host"))
+        let vst3_host = std.path.join(build, host_name("vst3-host"))
         executable(clap_host)?
         write_bytes(vst3_host, "short")?
         let no_host = okv(inventory.readiness(home))
@@ -311,7 +321,7 @@ test "native-inventory-usable-hosts-and-readiness-states" {
         let e_vst = with_format(entry("vst3:good", vst, "plugin-vst"), "ok", "vst3", "")
         let e_scan = with_format(entry("vst3:scan", vst, "plugin-vst"), "unsupported", "vst3", "VST3 host not built: this build supports discovery only")
         let plugins: str = "${e_good.encode()},${e_vst.encode()},${e_bad.encode()},${e_lv2.encode()},${e_scan.encode()}"
-        write_inventory(home, inventory_json("\"${roots}\"", plugins, "2026-12-19T00:00:00.000Z"))?
+        write_inventory(home, inventory_json(std.json.Value.Str { value: roots.clone() }.encode(), plugins, "2026-12-19T00:00:00.000Z"))?
         let r = okv(inventory.readiness(home))
         assert fs(r, "inventoryState") == "scanned"
         assert fb(r, "scanned")
@@ -349,7 +359,7 @@ test "native-inventory-digest-binary-and-trust-distinctions" {
         let build = std.path.join(home, "plugins-build")
         mkdir(build)?
         mkdir(roots)?
-        executable(std.path.join(build, "clap-host"))?
+        executable(std.path.join(build, host_name("clap-host")))?
         let stale = std.path.join(roots, "stale.clap")
         write_text(stale, "plugin-stale")?
         let gone = std.path.join(roots, "gone.clap")
@@ -358,7 +368,7 @@ test "native-inventory-digest-binary-and-trust-distinctions" {
         let stale_e = entry("clap:stale", stale, "plugin-stale")
         let gone_e = entry("clap:gone", gone, "plugin-gone")
         let plugins: str = "${no_digest.encode()},${stale_e.encode()},${gone_e.encode()}"
-        write_inventory(home, inventory_json("\"${roots}\"", plugins, "2026-12-19T00:00:00.000Z"))?
+        write_inventory(home, inventory_json(std.json.Value.Str { value: roots.clone() }.encode(), plugins, "2026-12-19T00:00:00.000Z"))?
         let r = okv(inventory.readiness(home))
         assert status_of(r, "clap:no-digest") == "digest-missing"
         assert status_of(r, "clap:stale") == "verified"
@@ -378,7 +388,7 @@ test "native-inventory-digest-binary-and-trust-distinctions" {
         let bad_digest = with_digest(entry("clap:bad-digest", stale, "plugin-stale"), "not-a-sha")
         let leaky = with_status(entry("clap:leaky", stale, "plugin-stale"), "unsupported", "cannot load ${outside} from ${home}/secret and C:\\Users\\me\\plugin.clap")
         let plugins3: str = "${escaped.encode()},${bad_digest.encode()},${leaky.encode()}"
-        write_inventory(home, inventory_json("\"${roots}\"", plugins3, "2026-12-19T00:00:00.000Z"))?
+        write_inventory(home, inventory_json(std.json.Value.Str { value: roots.clone() }.encode(), plugins3, "2026-12-19T00:00:00.000Z"))?
         let r3 = okv(inventory.readiness(home))
         assert status_of(r3, "clap:escaped") == "untrusted"
         assert status_of(r3, "clap:bad-digest") == "digest-missing"
@@ -402,7 +412,7 @@ test "native-inventory-list-pages-filters-and-projects" {
         mkdir(build)?
         mkdir(roots)?
         mkdir(build)?
-        executable(std.path.join(build, "clap-host"))?
+        executable(std.path.join(build, host_name("clap-host")))?
         let a = std.path.join(roots, "a.clap")
         let b = std.path.join(roots, "b.vst3")
         let c = std.path.join(roots, "c.clap")
@@ -413,7 +423,7 @@ test "native-inventory-list-pages-filters-and-projects" {
         let eb = with_format(entry("vst3:beta", b, "plugin-b"), "unsupported", "vst3", "VST3 host not built: this build supports discovery only")
         let ec = with_status(entry("clap:gamma", c, "plugin-c"), "unsupported", "unsupported audio port layout: no audio output port")
         let plugins: str = "${ea.encode()},${eb.encode()},${ec.encode()}"
-        write_inventory(home, inventory_json("\"${roots}\"", plugins, "2026-12-19T01:02:03Z"))?
+        write_inventory(home, inventory_json(std.json.Value.Str { value: roots.clone() }.encode(), plugins, "2026-12-19T01:02:03Z"))?
 
         let page = okv(inventory.list(home, obj()))
         assert fu(page, "total") == 3u64
@@ -496,11 +506,11 @@ test "native-inventory-describe-and-state-objects" {
         let build = std.path.join(home, "plugins-build")
         mkdir(roots)?
         mkdir(build)?
-        executable(std.path.join(build, "clap-host"))?
+        executable(std.path.join(build, host_name("clap-host")))?
         let a = std.path.join(roots, "a.clap")
         write_text(a, "plugin-a")?
         let ea = entry("clap:alpha", a, "plugin-a")
-        write_inventory(home, inventory_json("\"${roots}\"", ea.encode(), "2026-12-19T00:00:00.000Z"))?
+        write_inventory(home, inventory_json(std.json.Value.Str { value: roots.clone() }.encode(), ea.encode(), "2026-12-19T00:00:00.000Z"))?
         let d = okv(inventory.describe(home, "clap:alpha"))
         assert fs(d, "id") == "clap:alpha"
         assert fs(f(d, "readiness"), "status") == "verified"
@@ -532,7 +542,7 @@ test "native-inventory-pinned-plugin-digest-must-match" {
         std.sys.Fs.make_dir_all(std.path.join(home, "plugins"))?
         let actual = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         let wrong = "0000000000000000000000000000000000000000000000000000000000000000"
-        let entry = "{\"id\":\"clap:x\",\"format\":\"clap\",\"status\":\"ok\",\"path\":\"$binary\",\"binaryDigest\":\"$actual\"}"
+        let entry = "{\"id\":\"clap:x\",\"format\":\"clap\",\"status\":\"ok\",\"path\":${std.json.Value.Str { value: binary.clone() }.encode()},\"binaryDigest\":\"$actual\"}"
         std.sys.write_text(std.path.join(home, "plugins/inventory.json"), "{\"version\":1,\"plugins\":[$entry]}")?
         let device = "{\"id\":\"d\",\"type\":\"plugin\",\"plugin\":\"clap:x\",\"binaryDigest\":\"PIN\"}"
         let score = "{\"devices\":[$device],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"d\"]}]}"

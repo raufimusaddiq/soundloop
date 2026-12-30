@@ -124,6 +124,19 @@ priv shareable extern service ClapCall {
     @indirect priv fn i32_2(fp: u64, a: u64, b: u64) -> i32;
 }
 
+@derive(Copy)
+@repr(transparent)
+priv struct WinPtr {
+    priv addr: u64
+}
+
+priv fn win_ptr_raw(p: Option<WinPtr>) -> u64 {
+    match p {
+        .Some(v) => v.addr,
+        .None => 0u64,
+    }
+}
+
 priv shareable extern service ClapSys {
     fn read_plugin(mut dst: ClapPlugin, src: u64, bytes: u64) -> u64 = "memcpy"
     fn read_descriptor(mut dst: ClapPluginDescriptor, src: u64, bytes: u64) -> u64 = "memcpy"
@@ -133,15 +146,27 @@ priv shareable extern service ClapSys {
     fn write_transport(dst: u64, src: ClapEventTransport, bytes: u64) -> u64 = "memcpy"
     fn write_indexer(dst: u64, src: ClapPresetDiscoveryIndexer, bytes: u64) -> u64 = "memcpy"
     fn write_receiver(dst: u64, src: ClapPresetDiscoveryMetadataReceiver, bytes: u64) -> u64 = "memcpy"
+    @target(os: "linux", os: "macos")
     fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "linux", os: "macos")
     fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @target(os: "linux", os: "macos")
     fn dlclose(handle: u64) -> i32 = "dlclose"
     fn malloc(size: u64) -> u64 = "malloc"
     fn calloc(count: u64, size: u64) -> u64 = "calloc"
     fn realloc(p: u64, size: u64) -> u64 = "realloc"
     fn free(p: u64) = "free"
     fn memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy"
+    @target(os: "linux", os: "macos")
     fn setrlimit(resource: i32, limits: u64) -> i32 = "setrlimit"
+    @target(os: "windows")
+    fn load_library_ex_w(@ptr path: [u16], reserved: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    @target(os: "windows")
+    fn get_proc_address(module: u64, name: std.ffi.CStr) -> Option<WinPtr> = "GetProcAddress"
+    @target(os: "windows")
+    fn free_library(module: u64) -> i32 = "FreeLibrary"
+    @target(os: "windows")
+    fn get_last_error() -> u32 = "GetLastError"
     @c_symbol("claphost_host_get_extension") fn host_get_extension_fn() -> std.ffi.CFn<fn(u64, u64) -> u64>
     @c_symbol("claphost_host_request_restart") fn host_request_restart_fn() -> std.ffi.CFn<fn(u64)>
     @c_symbol("claphost_host_request_process") fn host_request_process_fn() -> std.ffi.CFn<fn(u64)>
@@ -180,9 +205,16 @@ priv fn read_descriptor(ptr: u64) -> ClapPluginDescriptor needs { ClapSys } {
 }
 
 priv fn dlopen_probe(path: str) -> u64 needs { ClapSys } {
-    provide { std.mem.Arena } {
-        let c: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return 0u64 }
-        ClapSys.dlopen(c, 2i32)
+    if std.os.target() is .Windows {
+        let wide: Vec<u16> = std.sys.utf8_to_utf16_nul(path)
+        let h: u64 = ClapSys.load_library_ex_w(wide.view_of(), 0u64, 0x0000_1100u32)
+        let _keep: u64 = wide.len()
+        h
+    } else {
+        provide { std.mem.Arena } {
+            let c: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return 0u64 }
+            ClapSys.dlopen(c, 2i32)
+        }
     }
 }
 

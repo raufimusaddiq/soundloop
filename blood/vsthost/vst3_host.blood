@@ -529,17 +529,41 @@ priv fn release_obj(obj: u64) needs { VstCall, std.Unsafe } {
     let _ = VstCall.u32_1(fp, obj)
 }
 
-priv fn c_dlopen(path: str) -> u64 needs { VstSys } {
-    provide { std.mem.Arena } {
-        let c: std.ffi.CStr = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return 0u64 }
-        VstSys.dlopen(c, 2i32)
+priv fn c_dlopen_err(path: str) -> (u64, u32) needs { VstSys } {
+    if std.os.target() is .Windows {
+        if has_nul(path) { return (0u64, 87u32) }
+        let wide: Vec<u16> = std.sys.utf8_to_utf16_nul(path)
+        let h: u64 = VstSys.load_library_ex_w(wide.view_of(), 0u64, 0x0000_1100u32)
+        let e: u32 = if h == 0u64 { VstSys.get_last_error() } else { 0u32 }
+        let _keep: u64 = wide.len()
+        (h, e)
+    } else {
+        provide { std.mem.Arena } {
+            let c: std.ffi.CStr = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return (0u64, 0u32) }
+            (VstSys.dlopen(c, 2i32), 0u32)
+        }
     }
 }
 
 priv fn c_dlsym(handle: u64, name: str) -> u64 needs { VstSys } {
-    provide { std.mem.Arena } {
-        let c: std.ffi.CStr = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return 0u64 }
-        VstSys.dlsym(handle, c)
+    if std.os.target() is .Windows {
+        provide { std.mem.Arena } {
+            let c: std.ffi.CStr = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return 0u64 }
+            win_ptr_raw(VstSys.get_proc_address(handle, c))
+        }
+    } else {
+        provide { std.mem.Arena } {
+            let c: std.ffi.CStr = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return 0u64 }
+            VstSys.dlsym(handle, c)
+        }
+    }
+}
+
+priv fn c_dlclose(handle: u64) needs { VstSys } {
+    if std.os.target() is .Windows {
+        let _ = VstSys.free_library(handle)
+    } else {
+        let _ = VstSys.dlclose(handle)
     }
 }
 
@@ -559,7 +583,8 @@ priv fn last_segment(p: str) -> str {
     let n: u64 = p.len
     let i: u64 = n
     while i > 0u64 {
-        if p.byte(i - 1u64) == 47u8 { return p[i..n].clone() }
+        let c: u8 = p.byte(i - 1u64)
+        if c == 47u8 || c == 92u8 { return p[i..n].clone() }
         i -= 1u64
     }
     p.clone()
@@ -642,15 +667,22 @@ pub fn close_binary(mut host: Host) needs { VstCall, VstSys, std.Unsafe } {
     }
     if host.lib != 0u64 {
         if host.module_inited {
-            let exit_sym: u64 = c_dlsym(host.lib, if std.os.macos() { "bundleExit" } else { "ModuleExit" })
+            let exit_name: str = if std.os.target() is .MacOs {
+                "bundleExit"
+            } else if std.os.target() is .Windows {
+                "ExitDll"
+            } else {
+                "ModuleExit"
+            }
+            let exit_sym: u64 = c_dlsym(host.lib, exit_name)
             if exit_sym != 0u64 {
                 let _ = VstCall.u8_0(exit_sym)
             }
         }
         host.module_inited = false
-        mac_release(host.bundle_ref)
+        if std.os.macos() { mac_release(host.bundle_ref) }
         host.bundle_ref = 0u64
-        let _ = VstSys.dlclose(host.lib)
+        c_dlclose(host.lib)
         host.lib = 0u64
     }
     if host.pool != 0u64 {
@@ -678,7 +710,7 @@ priv fn mac_bundle_of(module: str) -> Option<str> {
 }
 
 priv fn mac_bundle_ref(bundle: str) -> u64 needs { VstCall, VstSys, std.Unsafe } {
-    let core: u64 = c_dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    let (core, _) = c_dlopen_err("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
     if core == 0u64 { return 0u64 }
     let url_fn: u64 = c_dlsym(core, "CFURLCreateFromFileSystemRepresentation")
     let bundle_fn: u64 = c_dlsym(core, "CFBundleCreate")
@@ -698,7 +730,7 @@ priv fn mac_bundle_ref(bundle: str) -> u64 needs { VstCall, VstSys, std.Unsafe }
 
 priv fn mac_release(object: u64) needs { VstCall, VstSys } {
     if object == 0u64 { return }
-    let core: u64 = c_dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    let (core, _) = c_dlopen_err("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
     if core == 0u64 { return }
     let release_fn: u64 = c_dlsym(core, "CFRelease")
     if release_fn != 0u64 { let _ = VstCall.u64_1(release_fn, object) }
@@ -715,56 +747,82 @@ pub fn open_binary(mut host: Host, path: str) needs { VstCall, VstSys, std.Unsaf
     }
     let full: str = path.clone()
     if is_dir {
-        while full.len > 1u64 && full.byte(full.len - 1u64) == 47u8 {
+        while full.len > 1u64 && (full.byte(full.len - 1u64) == 47u8 || full.byte(full.len - 1u64) == 92u8) {
             full = full[0..full.len - 1u64].clone()
         }
         let base: str = last_segment(full)
         let stem: str = bundle_stem(base)
-        full = if std.os.macos() { "${full}/Contents/MacOS/${stem}" } else { "${full}/Contents/x86_64-linux/${stem}.so" }
+        full = if std.os.target() is .MacOs {
+            "${full}/Contents/MacOS/${stem}"
+        } else if std.os.target() is .Windows {
+            std.path.join(std.path.join(full, "Contents"), std.path.join("x86_64-win", "${stem}.vst3"))
+        } else {
+            "${full}/Contents/x86_64-linux/${stem}.so"
+        }
     }
-    if has_nul(full) { fail HostErr.make(.LoadFailed, "dlopen failed: invalid path") }
-    let handle: u64 = c_dlopen(full)
+    if has_nul(full) {
+        if std.os.target() is .Windows {
+            fail HostErr.make(.LoadFailed, "LoadLibrary failed: invalid path")
+        } else {
+            fail HostErr.make(.LoadFailed, "dlopen failed: invalid path")
+        }
+    }
+    let (handle, load_err): (u64, u32) = c_dlopen_err(full)
     if handle == 0u64 {
-        let eptr: u64 = VstSys.dlerror()
-        let emsg: str = if eptr == 0u64 { "unknown error" } else { read_cstr(eptr, 4096u64) }
-        fail HostErr.make(.LoadFailed, "dlopen failed: ${emsg}")
+        if std.os.target() is .Windows {
+            fail HostErr.make(.LoadFailed, "LoadLibrary failed: code ${load_err}")
+        } else {
+            let eptr: u64 = VstSys.dlerror()
+            let emsg: str = if eptr == 0u64 { "unknown error" } else { read_cstr(eptr, 4096u64) }
+            fail HostErr.make(.LoadFailed, "dlopen failed: ${emsg}")
+        }
     }
     let get_factory_sym: u64 = c_dlsym(handle, "GetPluginFactory")
     if get_factory_sym == 0u64 {
-        let _ = VstSys.dlclose(handle)
+        c_dlclose(handle)
         fail HostErr.make(.LoadFailed, "missing GetPluginFactory symbol")
     }
-    if std.os.macos() {
+    if std.os.target() is .MacOs {
         let bundle_entry: u64 = c_dlsym(handle, "bundleEntry")
         if bundle_entry == 0u64 {
-            let _ = VstSys.dlclose(handle)
+            c_dlclose(handle)
             fail HostErr.make(.LoadFailed, "missing bundleEntry symbol")
         }
         let bundle: str = match mac_bundle_of(full) {
             .Some(found) => found,
             .None => {
-                let _ = VstSys.dlclose(handle)
+                c_dlclose(handle)
                 fail HostErr.make(.LoadFailed, "a macOS VST3 module must be inside Contents/MacOS of its bundle")
             },
         }
         let bundle_ref: u64 = mac_bundle_ref(bundle)
         if bundle_ref == 0u64 {
-            let _ = VstSys.dlclose(handle)
+            c_dlclose(handle)
             fail HostErr.make(.LoadFailed, "could not open the VST3 bundle")
         }
         if VstCall.u8_1(bundle_entry, bundle_ref) == 0u8 {
             mac_release(bundle_ref)
-            let _ = VstSys.dlclose(handle)
+            c_dlclose(handle)
             fail HostErr.make(.LoadFailed, "bundleEntry failed")
         }
         host.lib = handle
         host.bundle_ref = bundle_ref
         host.module_inited = true
+    } else if std.os.target() is .Windows {
+        let entry_sym: u64 = c_dlsym(handle, "InitDll")
+        if entry_sym != 0u64 {
+            if VstCall.u8_0(entry_sym) == 0u8 {
+                c_dlclose(handle)
+                fail HostErr.make(.LoadFailed, "InitDll failed")
+            }
+        }
+        host.lib = handle
+        host.module_inited = entry_sym != 0u64
     } else {
         let entry_sym: u64 = c_dlsym(handle, "ModuleEntry")
         if entry_sym != 0u64 {
             if VstCall.u8_1(entry_sym, handle) == 0u8 {
-                let _ = VstSys.dlclose(handle)
+                c_dlclose(handle)
                 fail HostErr.make(.LoadFailed, "ModuleEntry failed")
             }
         }
@@ -793,7 +851,7 @@ priv fn get_class(host: Host, idx: i32) -> Result<ClassDesc, ()> needs { VstCall
     let f2_out: u64 = base + SCR_F2PTR
     st_u64(f2_out, 0u64)
     let iid2: u64 = base + SCR_IID
-    write_bytes_at(iid2, IID_IPLUGINFACTORY2)
+    write_bytes_at(iid2, iid_os(IID_IPLUGINFACTORY2))
     let qr: i32 = query_interface(host.factory, iid2, f2_out)
     let f2: u64 = ld_u64(f2_out)
     let found: bool = false
@@ -804,7 +862,7 @@ priv fn get_class(host: Host, idx: i32) -> Result<ClassDesc, ()> needs { VstCall
         release_obj(f2)
         if r == K_RESULT_OK {
             if fixed_cstr(info.category, 32u64) != "Audio Module Class" { return .Err(()) }
-            d.cid = info.cid
+            d.cid = iid_os(info.cid)
             d.name = fixed_cstr(info.name, 64u64).clone()
             d.vendor = fixed_cstr(info.vendor, 64u64).clone()
             d.version = fixed_cstr(info.version, 64u64).clone()
@@ -816,7 +874,7 @@ priv fn get_class(host: Host, idx: i32) -> Result<ClassDesc, ()> needs { VstCall
         let f3_out: u64 = base + SCR_F3PTR
         st_u64(f3_out, 0u64)
         let iid3: u64 = base + SCR_IID
-        write_bytes_at(iid3, IID_IPLUGINFACTORY3)
+        write_bytes_at(iid3, iid_os(IID_IPLUGINFACTORY3))
         let qr3: i32 = query_interface(host.factory, iid3, f3_out)
         let f3: u64 = ld_u64(f3_out)
         if qr3 == K_RESULT_OK && f3 != 0u64 {
@@ -826,7 +884,7 @@ priv fn get_class(host: Host, idx: i32) -> Result<ClassDesc, ()> needs { VstCall
             release_obj(f3)
             if r == K_RESULT_OK {
                 if fixed_cstr(info.category, 32u64) != "Audio Module Class" { return .Err(()) }
-                d.cid = info.cid
+                d.cid = iid_os(info.cid)
                 d.name = utf16_to_utf8(info.name, 64u64)
                 d.vendor = utf16_to_utf8(info.vendor, 64u64)
                 d.version = utf16_to_utf8(info.version, 64u64)
@@ -841,7 +899,7 @@ priv fn get_class(host: Host, idx: i32) -> Result<ClassDesc, ()> needs { VstCall
         let r: i32 = if fp == 0u64 { K_NO_INTERFACE } else { VstCall.class_info(fp, host.factory, idx, mut info) }
         if r != K_RESULT_OK { return .Err(()) }
         if fixed_cstr(info.category, 32u64) != "Audio Module Class" { return .Err(()) }
-        d.cid = info.cid
+        d.cid = iid_os(info.cid)
         d.name = fixed_cstr(info.name, 64u64).clone()
         found = true
     }
@@ -1269,9 +1327,9 @@ pub fn op_init(mut host: Host, req: std.json.Value) -> str needs { VstCall, VstS
     host.cls = chosen
     let base: u64 = host.com + OFF_SCRATCH
     let cid_ptr: u64 = base + SCR_CID
-    write_bytes_at(cid_ptr, host.cls.cid)
+    write_bytes_at(cid_ptr, iid_os(host.cls.cid))
     let iid_ptr: u64 = base + SCR_IID
-    write_bytes_at(iid_ptr, IID_ICOMPONENT)
+    write_bytes_at(iid_ptr, iid_os(IID_ICOMPONENT))
     let obj_ptr: u64 = base + SCR_QIOBJ
     st_u64(obj_ptr, 0u64)
     let create_fp: u64 = slot(host.factory, 6u64)
@@ -1291,7 +1349,7 @@ pub fn op_init(mut host: Host, req: std.json.Value) -> str needs { VstCall, VstS
     }
     host.comp_init = true
     st_u64(obj_ptr, 0u64)
-    write_bytes_at(iid_ptr, IID_IAUDIOPROCESSOR)
+    write_bytes_at(iid_ptr, iid_os(IID_IAUDIOPROCESSOR))
     let qp: i32 = query_interface(host.comp, iid_ptr, obj_ptr)
     let proc: u64 = ld_u64(obj_ptr)
     if qp != K_RESULT_OK || proc == 0u64 {
@@ -1300,7 +1358,7 @@ pub fn op_init(mut host: Host, req: std.json.Value) -> str needs { VstCall, VstS
     }
     host.proc = proc
     st_u64(obj_ptr, 0u64)
-    write_bytes_at(iid_ptr, IID_IEDITCONTROLLER)
+    write_bytes_at(iid_ptr, iid_os(IID_IEDITCONTROLLER))
     let qc: i32 = query_interface(host.comp, iid_ptr, obj_ptr)
     let ctrl: u64 = ld_u64(obj_ptr)
     if qc == K_RESULT_OK && ctrl != 0u64 {
@@ -1311,7 +1369,7 @@ pub fn op_init(mut host: Host, req: std.json.Value) -> str needs { VstCall, VstS
         let rc: i32 = if cc_fp == 0u64 { K_NO_INTERFACE } else { VstCall.i32_2(cc_fp, host.comp, ccid_ptr) }
         if rc == K_RESULT_OK {
             st_u64(obj_ptr, 0u64)
-            write_bytes_at(iid_ptr, IID_IEDITCONTROLLER)
+            write_bytes_at(iid_ptr, iid_os(IID_IEDITCONTROLLER))
             let c2: i32 = if create_fp == 0u64 { K_NO_INTERFACE } else { VstCall.i32_4(create_fp, host.factory, ccid_ptr, iid_ptr, obj_ptr) }
             let obj2: u64 = ld_u64(obj_ptr)
             if c2 == K_RESULT_OK && obj2 != 0u64 {
@@ -1355,7 +1413,7 @@ pub fn op_init(mut host: Host, req: std.json.Value) -> str needs { VstCall, VstS
         st_u64(stream_obj + 32u64, 0u64)
         st_u32(stream_obj + 40u64, 0u32)
         st_u64(obj_ptr, 0u64)
-        write_bytes_at(iid_ptr, IID_IMIDIMAPPING)
+        write_bytes_at(iid_ptr, iid_os(IID_IMIDIMAPPING))
         let qm: i32 = query_interface(host.ctrl, iid_ptr, obj_ptr)
         if qm == K_RESULT_OK {
             host.midi = ld_u64(obj_ptr)
@@ -1521,7 +1579,7 @@ pub fn op_activate(mut host: Host, req: std.json.Value) -> str needs { VstCall, 
     host.active = true
     let setp_fp: u64 = slot(host.proc, 8u64)
     let start_r: i32 = if setp_fp == 0u64 { K_NOT_IMPLEMENTED } else { VstCall.i32_2(setp_fp, host.proc, 1u64) }
-    if !(start_r == K_RESULT_OK || start_r == K_NOT_IMPLEMENTED) {
+    if !(start_r == K_RESULT_OK || not_implemented(start_r)) {
         if sa_fp != 0u64 { let _ = VstCall.i32_2(sa_fp, host.comp, 0u64) }
         host.active = false
         return err_line("ACTIVATE_FAILED", "start_processing failed")
@@ -1564,7 +1622,7 @@ pub fn op_reset(mut host: Host) -> str needs { VstCall, std.Unsafe } {
         host.active = on_r == K_RESULT_OK
         let setp_fp: u64 = slot(host.proc, 8u64)
         let start_r: i32 = if !host.active { K_NOT_IMPLEMENTED } else if setp_fp == 0u64 { K_NOT_IMPLEMENTED } else { VstCall.i32_2(setp_fp, host.proc, 1u64) }
-        host.processing = host.active && (start_r == K_RESULT_OK || start_r == K_NOT_IMPLEMENTED)
+        host.processing = host.active && (start_r == K_RESULT_OK || not_implemented(start_r))
         if !host.processing {
             if host.active && fa != 0u64 { let _ = VstCall.i32_2(fa, host.comp, 0u64) }
             host.active = false

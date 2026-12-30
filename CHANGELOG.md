@@ -7,6 +7,15 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Native Windows x86-64 support: Windows CLAP and VST3 plugin host loading
+  (`LoadLibraryExW`, `GetProcAddress`, `FreeLibrary`, `InitDll`/`ExitDll`,
+  `x86_64-win` VST3 bundles, COM GUID byte order), portable path/lock/temp
+  handling, PowerShell build and release staging scripts (`tools/build-blood.ps1`,
+  `tools/release-stage.ps1`), and the `windows` GitHub Actions workflow publishing
+  `soundloop-<version>-windows-x64.zip`.
+
 ## [0.2.8] - 2026-12-30
 
 ### Changed

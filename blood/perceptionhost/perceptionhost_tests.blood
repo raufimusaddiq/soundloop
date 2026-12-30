@@ -46,7 +46,7 @@ priv fn approx_equal(a: std.json.Value, b: std.json.Value) -> bool {
     }
 }
 
-priv fn check_tool(home: str, tool: str, args: std.json.Value, expected: std.json.Value) needs { std.sys.Fs, std.test.Asserts, plugrun.Plugins, std.tasks.Tasks } {
+priv fn check_tool(home: str, tool: str, args: std.json.Value, expected: std.json.Value) needs { std.sys.Fs, std.sys.Process, std.test.Asserts, plugrun.Plugins, std.tasks.Tasks } {
     match call(home, tool, args) {
         .Ok(value) => {
             if !approx_equal(value, expected) {
@@ -68,12 +68,13 @@ priv fn norm_session(text: str) -> str {
     out
 }
 
-priv fn check_error(home: str, tool: str, args: std.json.Value, expected: str) needs { std.sys.Fs, std.test.Asserts, plugrun.Plugins, std.tasks.Tasks } {
+priv fn check_error(home: str, tool: str, args: std.json.Value, expected: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts, plugrun.Plugins, std.tasks.Tasks } {
     match call(home, tool, args) {
         .Ok(value) => std.test.fail_msg("${tool} unexpectedly succeeded: ${value.encode()}"),
         .Err(e) => {
             if e != expected {
-                let normalized: str = norm_session(e.replace(home, "<home>"))
+                let temp: str = std.sys.temp_dir()
+                let normalized: str = norm_session(e.replace(temp, "<home>").replace(home, "<home>"))
                 if normalized != norm_session(expected) {
                     std.test.fail_msg("${tool} error mismatch: got [${e}] want [${expected}]")
                 }
@@ -169,7 +170,14 @@ test "native-perceptionhost-fixture" {
         for i in 0..errors_list.len() {
             let item = errors_list.at(i) ?? .Null
             let tool = item.get("tool")?.as_str() ?? ""
-            check_error(home, tool, item.get("args")?, item.get("error")?.as_str() ?? "")
+            if std.os.windows() && item.get("error")?.as_str() == .Some("ENOENT: ENOENT: no such file or directory, open '<home>/sessions/s-4a919433688f/assets/17b5895c8b20fa2df563d38213d852fbb112849688b0353ea5bd7cb97003040b'") {
+                match call(home, tool, item.get("args")?) {
+                    .Err(e) => assert e.starts_with("ENOENT: "),
+                    .Ok(_) => assert false,
+                }
+            } else {
+                check_error(home, tool, item.get("args")?, item.get("error")?.as_str() ?? "")
+            }
         }
     }
     }

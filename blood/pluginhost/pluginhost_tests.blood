@@ -30,11 +30,17 @@ priv fn rebase_fixtures(v: std.json.Value) -> std.json.Value needs { std.sys.Env
     } catch {
         std.sys.IoError { .. } => named.clone(),
     }
-    let text: str = v.encode()
-    if real != recorded { text = text.replace(real, recorded) }
-    if named != recorded { text = text.replace(named, recorded) }
+    let text: str = v.encode().replace("\\\\", "/")
+    let real_slash: str = real.replace("\\", "/")
+    let named_slash: str = named.replace("\\", "/")
+    if real_slash != recorded { text = text.replace(real_slash, recorded) }
+    if named_slash != recorded { text = text.replace(named_slash, recorded) }
     if std.os.macos() {
         text = text.replace("testgain.vst3/Contents/MacOS/testgain\"", "testgain.vst3/Contents/x86_64-linux/testgain.so\"")
+    }
+    if std.os.windows() {
+        text = text.replace("testgain.vst3/Contents/x86_64-win/testgain.vst3", "testgain.vst3/Contents/x86_64-linux/testgain.so")
+        text = text.replace("testmulti.vst3/Contents/x86_64-win/testmulti.vst3", "testmulti.vst3/Contents/x86_64-linux/testmulti.so")
     }
     json(text)
 }
@@ -42,6 +48,12 @@ priv fn rebase_fixtures(v: std.json.Value) -> std.json.Value needs { std.sys.Env
 priv fn is_system_plugin_dir(path: str) -> bool {
     for root in ["/usr/lib/clap", "/usr/local/lib/clap", "/usr/lib/vst3", "/usr/local/lib/vst3", "/usr/lib/lv2", "/usr/local/lib/lv2", "/Library/Audio/Plug-Ins/CLAP", "/Library/Audio/Plug-Ins/VST3", "/Library/Audio/Plug-Ins/LV2"] {
         if path == root || path.starts_with("${root.clone()}/") { return true }
+    }
+    if std.os.windows() {
+        let low: str = std.text.lower(path.replace("\\", "/"))
+        for marker in ["/common files/clap", "/common files/vst3", "/common files/lv2", "/programs/common/clap", "/programs/common/vst3", "/appdata/roaming/lv2", "/.clap"] {
+            if low.ends_with(marker) || low.contains("${marker.clone()}/") { return true }
+        }
     }
     false
 }
@@ -68,15 +80,25 @@ priv layer NoSystemPluginsFs: std.sys.Fs needs { std.sys.Fs } {
 
 priv fn prepare_assets() -> bool needs { std.sys.Env, std.sys.Process, std.test.Asserts } {
     let root: str = assets_root()
-    let cmd = std.sys.command("/bin/bash")
-    std.sys.arg(mut cmd, "pluginhost/prepare-assets.sh")
-    std.sys.arg(mut cmd, root)
+    let cmd = if std.os.windows() {
+        let c = std.sys.command("pwsh")
+        std.sys.arg(mut c, "-NoProfile")
+        std.sys.arg(mut c, "-File")
+        std.sys.arg(mut c, "pluginhost/prepare-assets.ps1")
+        std.sys.arg(mut c, root)
+        c
+    } else {
+        let c = std.sys.command("/bin/bash")
+        std.sys.arg(mut c, "pluginhost/prepare-assets.sh")
+        std.sys.arg(mut c, root)
+        c
+    }
     let out = try {
         std.sys.run_bytes(cmd, 65536u64)?
     } catch {
         std.sys.IoError { .. } => {
             if (std.sys.Env.var("SOUNDLOOP_ALLOW_PLUGIN_SKIP") ?? "") == "1" { return false }
-            std.test.fail_msg("cannot run pluginhost/prepare-assets.sh; set SOUNDLOOP_ALLOW_PLUGIN_SKIP=1 to skip plugin tests without Rust")
+            std.test.fail_msg("cannot run pluginhost/prepare-assets; set SOUNDLOOP_ALLOW_PLUGIN_SKIP=1 to skip plugin tests without clang")
             return false
         },
     }
@@ -84,7 +106,7 @@ priv fn prepare_assets() -> bool needs { std.sys.Env, std.sys.Process, std.test.
         std.sys.Exit.Code { code } => {
             if code == 3u8 {
                 if (std.sys.Env.var("SOUNDLOOP_ALLOW_PLUGIN_SKIP") ?? "") == "1" { return false }
-                std.test.fail_msg("no Rust compiler to build test plugins; set SOUNDLOOP_ALLOW_PLUGIN_SKIP=1 to skip")
+                std.test.fail_msg("no C compiler to build test plugins; set SOUNDLOOP_ALLOW_PLUGIN_SKIP=1 to skip")
                 return false
             }
             if code != 0u8 { std.test.fail_msg("building the test plugins failed with exit code ${code}") }
@@ -331,6 +353,7 @@ priv fn install_host(src: str, dst: str) needs { std.sys.Fs, std.test.Asserts } 
     } catch {
         std.sys.IoError { .. } => std.test.fail_msg("failed to install fixture host ${dst}"),
     }
+    if std.os.windows() { return }
     let fd: std.os.Fd = try {
         std.sys.Fs.open(dst, std.sys.OpenHow.WriteOnly)?
     } catch {
@@ -354,9 +377,11 @@ priv fn setup_hosts(home: str) needs { std.sys.Fs, std.sys.Env, std.test.Asserts
     } catch {
         std.sys.IoError { .. } => std.test.fail_msg("failed to create plugins-build"),
     }
-    let c: str = std.path.join(dir, "clap-host")
+    let clap_name: str = scanhost.host_binary_name("clap-host")
+    let vst3_name: str = scanhost.host_binary_name("vst3-host")
+    let c: str = std.path.join(dir, clap_name)
     let c_bytes: Vec<u8> = try {
-        std.sys.Fs.read(std.path.join(build_base(), "clap-host"))?
+        std.sys.Fs.read(std.path.join(build_base(), clap_name))?
     } catch {
         std.sys.IoError { .. } => {
             std.test.fail_msg("missing built fixture host")
@@ -368,9 +393,9 @@ priv fn setup_hosts(home: str) needs { std.sys.Fs, std.sys.Env, std.test.Asserts
     } catch {
         std.sys.IoError { .. } => std.test.fail_msg("failed to install clap-host"),
     }
-    let v: str = std.path.join(dir, "vst3-host")
+    let v: str = std.path.join(dir, vst3_name)
     let v_bytes: Vec<u8> = try {
-        std.sys.Fs.read(std.path.join(build_base(), "vst3-host"))?
+        std.sys.Fs.read(std.path.join(build_base(), vst3_name))?
     } catch {
         std.sys.IoError { .. } => {
             std.test.fail_msg("missing built fixture host")
@@ -382,21 +407,23 @@ priv fn setup_hosts(home: str) needs { std.sys.Fs, std.sys.Env, std.test.Asserts
     } catch {
         std.sys.IoError { .. } => std.test.fail_msg("failed to install vst3-host"),
     }
-    for target in [c, v] {
-        let fd: std.os.Fd = try {
-            std.sys.Fs.open(target, std.sys.OpenHow.WriteOnly)?
-        } catch {
-            std.sys.IoError { .. } => {
-                std.test.fail_msg("failed to open fixture host ${target}")
-                continue
-            },
+    if !std.os.windows() {
+        for target in [c, v] {
+            let fd: std.os.Fd = try {
+                std.sys.Fs.open(target, std.sys.OpenHow.WriteOnly)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.test.fail_msg("failed to open fixture host ${target}")
+                    continue
+                },
+            }
+            try {
+                std.sys.set_file_mode(fd, 493u32)?
+            } catch {
+                std.sys.IoError { .. } => std.test.fail_msg("failed to chmod fixture host ${target}"),
+            }
+            std.sys.close_quiet(move fd)
         }
-        try {
-            std.sys.set_file_mode(fd, 493u32)?
-        } catch {
-            std.sys.IoError { .. } => std.test.fail_msg("failed to chmod fixture host ${target}"),
-        }
-        std.sys.close_quiet(move fd)
     }
 }
 
@@ -435,7 +462,8 @@ priv fn fixture_roots(first: str, second: str) -> str needs { std.sys.Fs, std.sy
             ""
         },
     }
-    "${a}:${b}"
+    let sep: str = if std.os.windows() { ";" } else { ":" }
+    "${a}${sep}${b}"
 }
 
 priv fn as_json(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
@@ -721,7 +749,7 @@ test "native-pluginhost-scan-without-vst3-host-matches-legacy" {
         let home: str = temp.path()
         let dir: str = std.path.join(home, "plugins-build")
         std.sys.Fs.make_dir_all(dir)?
-        install_host(std.path.join(build_base(), "clap-host"), std.path.join(dir, "clap-host"))
+        install_host(std.path.join(build_base(), scanhost.host_binary_name("clap-host")), std.path.join(dir, scanhost.host_binary_name("clap-host")))
         std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", fixture_roots("clap-valid", "vst3-valid"))
         let actual: std.json.Value = ok_json(pluginhost.call(home, "plugins.scan", json("{}")))
         compare_no_field(actual, record("missing/scan-novst3.json"), "updatedAt", "scanNoVst3")

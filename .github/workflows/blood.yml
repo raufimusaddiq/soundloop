@@ -11,9 +11,6 @@ on:
 permissions:
   contents: read
 
-env:
-  RUSTUP_TOOLCHAIN: "1.93.1"
-
 jobs:
   lint:
     runs-on: ubuntu-24.04
@@ -29,14 +26,10 @@ jobs:
       - name: Check script syntax
         run: |
           for script in tools/* blood/pluginhost/*.sh; do
-            if [[ -f $script ]]; then bash -n "$script"; fi
+            if [[ -f $script && $script != *.ps1 ]]; then bash -n "$script"; fi
           done
       - name: Check the version pins match entry.blood and workspace.blood
         run: tools/release-versions --check
-      - name: Install pinned Rust compiler for plugin tests
-        run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
-          rustc --version --verbose
       - name: Download pinned legacy release binary for the rollback drill
         working-directory: ${{ runner.temp }}
         run: |
@@ -70,7 +63,7 @@ jobs:
       - name: Test and lint first-party Blood packages
         run: |
           mkdir "$RUNNER_TEMP/native-path"
-          for tool in bash sh env git tar diff grep mkdir rm mktemp dirname find tr paste xargs chmod cat sort head sed ln file mv sha256sum ld as ar gcc cc realpath pwd clang rustc rustup cp strip sleep cut readlink uname ls; do
+          for tool in bash sh env git tar diff grep mkdir rm mktemp dirname find tr paste xargs chmod cat sort head sed ln file mv sha256sum ld as ar gcc cc realpath pwd clang cp strip sleep cut readlink uname ls; do
             ln -s "$(type -P "$tool")" "$RUNNER_TEMP/native-path/$tool"
           done
           ln -s "$(clang -print-prog-name=ld.lld)" "$RUNNER_TEMP/native-path/ld.lld"

@@ -18,11 +18,11 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 ## Commands
 
 - `tools/blood-deps --fetch` stages the pinned packages in `blood/pkg`. Run it once.
-- `tools/build-blood` builds the app and both plugin hosts into `artifacts/`. Rebuild them together: an old host beside a new app gives misleading results.
+- `tools/build-blood` builds the app and both plugin hosts into `artifacts/`. On Windows run `pwsh -File tools/build-blood.ps1` instead. Rebuild them together: an old host beside a new app gives misleading results.
 - `tools/check-blood` runs every test, check and lint. `--release` repeats the tests in the optimized build; only publishing runs it. While working, run `blood test PACKAGE/` from `blood/`.
 - `tools/check-candidate` tests the finished program. Set `SOUNDLOOP_PEER` to a v0.1.0 binary to add the rollback tests.
-- Pull requests are checked on Linux only. The macOS check runs on request: `gh workflow run macos --ref BRANCH`. Say when a change touches macOS code and it has not run.
-- When changing Blood versions, update `blood/workspace.blood`, `--build-info` in `blood/application/main.blood`, both archive hashes in `tools/release-versions` and `THIRD_PARTY.md`. Run `tools/release-versions --check` to compare the workspace and app toolchain versions.
+- Pull requests are checked on Linux only. The macOS and Windows checks run on request: `gh workflow run macos --ref BRANCH`, `gh workflow run windows --ref BRANCH`. Say when a change touches macOS or Windows code and it has not run.
+- When changing Blood versions, update `blood/workspace.blood`, `--build-info` in `blood/application/main.blood`, the Linux, macOS and Windows archive hashes in `tools/release-versions` and `THIRD_PARTY.md`. Run `tools/release-versions --check` to compare the workspace and app toolchain versions.
 
 ## Before writing Blood
 
@@ -39,7 +39,7 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 
 ## The product is native Blood
 
-- Everything the app ships or starts is written in Blood, including the CLAP and VST3 hosts. It never calls Bun, Node, TypeScript, Rust or Wasm. Rust builds only the test plugins in `blood/pluginhost/testdata`.
+- Everything the app ships or starts is written in Blood, including the CLAP and VST3 hosts. It never calls Bun, Node, TypeScript, Rust or Wasm. C11 built with `clang` is used only for the synthetic test plugins in `blood/pluginhost/testdata`.
 - PsychoScript is Blood too: scripts run on `blood/pkg/psychoscript`, and custom instruments and effects run on `blood/dspvm`. Never compile untrusted DSP source into a loadable native library; run it in the interpreter.
 - Do not modify `blood/pkg`; it holds pinned upstream packages.
 

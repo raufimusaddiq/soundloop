@@ -20,20 +20,17 @@ priv fn sfz_refusal(message: str) -> std.json.Value {
 }
 
 priv fn absolute_from(cwd: str, path: str) -> str {
-    if path.starts_with("/") { return std.path.normalize(path) }
-    std.path.normalize(std.path.join(cwd, path))
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, path) { return std.path.normalize_in(flavor, path) }
+    std.path.normalize_in(flavor, std.path.join_in(flavor, cwd, path))
 }
 
 priv fn inside_directory(root: str, target: str) -> bool {
-    let prefix: str = if root.ends_with("/") { root.clone() } else { "${root}/" }
-    target.len() > prefix.len() && target.starts_with(prefix)
+    std.path.is_under_in(std.path.host_flavor(), target, root)
 }
 
 priv fn parent_of(path: str) -> str {
-    let at: u64 = path.len()
-    while at > 1 && path.byte(at - 1) != '/' { at -= 1 }
-    if at <= 1 { return "/" }
-    path[0..at - 1].clone()
+    std.path.parent_in(std.path.host_flavor(), path) catch { std.NotFound { .. } => path.clone() }
 }
 
 priv fn existing_path(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -85,15 +82,15 @@ priv fn gather_sample(mut samples: SfzSamples, parent: str, name: str) -> Result
         samples.references.insert(name.clone(), name.clone())
         return .Ok(())
     }
+    if name.ends_with("/") { return .Err("SFZ: sample path is a directory: ${std.json.encode(name)}") }
     let quoted: str = std.json.encode(name)
-    let candidate: str = std.path.normalize(std.path.join(parent, name))
+    let candidate: str = std.path.normalize_in(std.path.host_flavor(), std.path.join(parent, name))
     if !inside_directory(parent, candidate) { return .Err("SFZ: sample path escapes the SFZ directory: ${quoted}") }
     let real: str = match existing_path(candidate) {
         .Some(found) => found,
         .None => return .Err("SFZ: missing sample file ${quoted}"),
     }
     if !inside_directory(parent, real) { return .Err("SFZ: sample symlink escapes the SFZ directory: ${quoted}") }
-    if name.ends_with("/") { return .Err("SFZ: sample path is a directory: ${quoted}") }
     let digest: str = match samples.paths.lookup_str(real) {
         .Some(known) => known,
         .None => {

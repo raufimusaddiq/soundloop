@@ -334,7 +334,7 @@ priv fn edit_score(pitch: u64, preset: str, bell: u64) -> std.json.Value {
     std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":240,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":96,\"pitch\":$pitch,\"velocity\":100}]},{\"id\":\"q\",\"length\":240,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":96,\"pitch\":67,\"velocity\":90}]}],\"tracks\":[{\"id\":\"a\",\"name\":\"a\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"b\",\"name\":\"b\",\"clips\":[{\"pattern\":\"q\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"da\",\"type\":\"stock.multisampler\",\"preset\":\"$preset\",\"params\":{}},{\"id\":\"db\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"eq\",\"type\":\"stock.eq\",\"params\":{\"bellGainDb\":$bell}}],\"chains\":[{\"id\":\"ca\",\"owner\":\"a\",\"order\":[\"da\"]},{\"id\":\"cb\",\"owner\":\"b\",\"order\":[\"db\"]},{\"id\":\"cm\",\"owner\":\"master\",\"order\":[\"eq\"]}]}") ?? .Null
 }
 
-priv fn bounced(mut host: publication.Host, home: str, session: str, verify_cache: bool) -> str needs { std.sys.Fs, std.test.Asserts, plugrun.Plugins, std.tasks.Tasks } {
+priv fn bounced(mut host: publication.Host, home: str, session: str, verify_cache: bool) -> str needs { std.sys.Fs, std.sys.Process, std.test.Asserts, plugrun.Plugins, std.tasks.Tasks } {
     let args = std.json.object()
     args.push("session", .Str { value: session.clone() })
     if verify_cache { args.push("verifyCache", .Bool { value: true }) }
@@ -393,7 +393,7 @@ test "native-renderhost-warm-bounce-after-a-preset-edit-matches-a-fresh-host" {
     }
 }
 
-priv fn refused(mut host: publication.Host, home: str) -> str needs { std.sys.Fs, plugrun.Plugins, std.tasks.Tasks } {
+priv fn refused(mut host: publication.Host, home: str) -> str needs { std.sys.Fs, std.sys.Process, plugrun.Plugins, std.tasks.Tasks } {
     let args = std.json.object()
     args.push("session", .Str { value: "clip" })
     match call(mut host, home, "bounce", args.finish(), cache.BlockCache.default()) {

@@ -188,8 +188,9 @@ test "native-application-soundfont-list-and-import-recorded-legacy" {
         assert bank.len() == 364u64
         assert sf_digest(bank.view_of()) == "bc288665d878c23d80070b14869a352421f874d1610bd4b2ae1a2e677f807ff5"
         let bank_path: str = std.path.join(home, "test.sf2")
+        let escaped_path: str = std.json.encode(bank_path)
         std.sys.Fs.write(bank_path, bank)?
-        let list_args: std.json.Value = std.json.Value.parse("{\"path\":\"${bank_path}\"}")?
+        let list_args: std.json.Value = std.json.Value.parse("{\"path\":${escaped_path}}")?
         let listed: std.json.Value = match soundfont_list(list_args) {
             .Ok(v) => v,
             .Err(e) => { std.test.fail_msg(e); .Null },
@@ -201,7 +202,7 @@ test "native-application-soundfont-list-and-import-recorded-legacy" {
             .Err(e) => { std.test.fail_msg(e); "" },
         }
         assert base == "654ae98f475160812000cfed87aaf98ab5c48c94f8b32a9da297a33ec037fd8d"
-        let import_args: std.json.Value = std.json.Value.parse("{\"session\":\"s1\",\"path\":\"${bank_path}\",\"bank\":0,\"program\":0}")?
+        let import_args: std.json.Value = std.json.Value.parse("{\"session\":\"s1\",\"path\":${escaped_path},\"bank\":0,\"program\":0}")?
         let imported: std.json.Value = match soundfont_import(home, import_args) {
             .Ok(v) => v,
             .Err(e) => { std.test.fail_msg(e); .Null },

@@ -221,10 +221,12 @@ test "native-encodehost-checks-session-audio-and-storage-boundaries" {
             assert txt(missing_audio, "code") == "MISSING"
             assert_no_home(missing_audio, home)
             let linked: str = std.path.join(std.path.join(home, "sessions"), "linked")
-            symlink(dir, linked)
-            let linked_err: std.json.Value = err(encodehost.call(home, json("{\"session\":\"linked\",\"audio\":\"${id}\",\"format\":\"aac\",\"ceilingDbtp\":-1}")))
-            assert txt(linked_err, "code") == "SYMLINK"
-            assert_no_home(linked_err, home)
+            if !std.os.windows() {
+                symlink(dir, linked)
+                let linked_err: std.json.Value = err(encodehost.call(home, json("{\"session\":\"linked\",\"audio\":\"${id}\",\"format\":\"aac\",\"ceilingDbtp\":-1}")))
+                assert txt(linked_err, "code") == "SYMLINK"
+                assert_no_home(linked_err, home)
+            }
             assert !exists(std.path.join(dir, "exports"))
             assert !exists(std.path.join(dir, "production"))
         }
@@ -265,21 +267,23 @@ test "native-encodehost-preserves-codec-errors-and-does-not-publish-on-failure" 
             assert !exists(std.path.join(dir, "exports"))
             assert !exists(std.path.join(dir, "production"))
             let outside: str = std.path.join(home, "outside")
-            mkdir(outside)
-            symlink(outside, std.path.join(dir, "exports"))
-            let symlinked_exports: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"${id}\",\"format\":\"mp3\",\"ceilingDbtp\":-1}")))
-            assert txt(symlinked_exports, "code") == "SYMLINK"
-            assert txt(symlinked_exports, "message") == "export storage must not be a symbolic link"
-            assert_no_home(symlinked_exports, home)
-            let entries: Vec<std.sys.DirEntry> = try {
-                std.sys.Fs.list(outside)?
-            } catch {
-                std.sys.IoError { kind, .. } => {
-                    std.test.fail_msg("list failed: ${kind.message()}")
-                    Vec.new<std.sys.DirEntry>()
-                },
+            if !std.os.windows() {
+                mkdir(outside)
+                symlink(outside, std.path.join(dir, "exports"))
+                let symlinked_exports: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"${id}\",\"format\":\"mp3\",\"ceilingDbtp\":-1}")))
+                assert txt(symlinked_exports, "code") == "SYMLINK"
+                assert txt(symlinked_exports, "message") == "export storage must not be a symbolic link"
+                assert_no_home(symlinked_exports, home)
+                let entries: Vec<std.sys.DirEntry> = try {
+                    std.sys.Fs.list(outside)?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        std.test.fail_msg("list failed: ${kind.message()}")
+                        Vec.new<std.sys.DirEntry>()
+                    },
+                }
+                assert entries.len() == 0u64
             }
-            assert entries.len() == 0u64
         }
     }
 }
@@ -296,7 +300,12 @@ test "native-encodehost-rejects-symlinked-assets" {
         let outside_file: str = std.path.join(home, "outside.wav")
         write_bytes(outside_file, wav_bytes.view_of())
         mkdir(std.path.join(dir, "assets"))
-        symlink(outside_file, std.path.join(std.path.join(dir, "assets"), id))
+        if std.os.windows() {
+            let linked: bool = try { std.test.try_make_file_link(std.path.join(std.path.join(dir, "assets"), id), outside_file)? } catch { std.sys.IoError { .. } => false }
+            if !linked { return }
+        } else {
+            symlink(outside_file, std.path.join(std.path.join(dir, "assets"), id))
+        }
         provide { std.sys.Env.Test, std.sys.Process.Test } {
             std.sys.Env.Test.set("SOUNDLOOP_FFMPEG", "/no/such/ffmpeg")
             let refused: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"${id}\",\"format\":\"aac\",\"ceilingDbtp\":-1}")))

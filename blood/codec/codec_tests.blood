@@ -224,18 +224,27 @@ test "native-codec-ffmpeg-timeout-env-boundaries" {
 
 test "native-codec-process-boundary-cleans-temp-on-failed-deliverable" {
     provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
-        std.sys.Env.Test.set("TMPDIR", "/tmp")
-        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG", "/fake/ffmpeg")
-        std.sys.Fs.make_dir_all("/tmp")?
-        std.sys.Fs.make_dir_all("/fake")?
-        std.sys.Fs.write("/fake/ffmpeg", vec_u8([1u8]))?
+        let tmp: str = if std.os.windows() { "C:\\Temp" } else { "/tmp" }
+        let fake: str = if std.os.windows() { "C:\\fake" } else { "/fake" }
+        let ffmpeg: str = std.path.join(fake, if std.os.windows() { "ffmpeg.com" } else { "ffmpeg" })
+        std.sys.Env.Test.set("TMPDIR", tmp)
+        if std.os.windows() {
+            std.sys.Env.Test.set("TEMP", tmp)
+            std.sys.Env.Test.set("TMP", tmp)
+            std.sys.Env.Test.set("PATHEXT", ".COM;.EXE")
+        }
+        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG", ffmpeg)
+        std.sys.Fs.make_dir_all(tmp)?
+        std.sys.Fs.make_dir_all(fake)?
+        std.sys.Fs.write(ffmpeg, vec_u8([1u8]))?
         let audio = mono(48000u64, vec_f32([0.1f32, -0.1f32, 0.0f32, 0.2f32]))
         let err = enc_err(audio, parse("{\"format\":\"mp3\",\"ceilingDbtp\":-1,\"bitrateKbps\":128}"))
+        if !err.starts_with("CODEC_ENCODE_FAILED") { std.test.fail_msg(err) }
         assert err.starts_with("CODEC_ENCODE_FAILED")
-        assert !err.contains("/tmp")
-        assert !err.contains("/fake")
+        assert !err.contains(tmp)
+        assert !err.contains(fake)
         let entries: Vec<std.sys.DirEntry> = try {
-            std.sys.Fs.list("/tmp")?
+            std.sys.Fs.list(tmp)?
         } catch {
             std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
         }

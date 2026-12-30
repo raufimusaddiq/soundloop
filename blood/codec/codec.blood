@@ -315,7 +315,12 @@ priv fn make_temp_dir() -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
                     return .Err("CODEC_TEMP_FAILED: Could not create a private temporary directory for codec verification")
                 },
             }
-            if canon != candidate || !std.path.is_abs_in(flavor, candidate) || !std.path.is_under_in(flavor, candidate, root) {
+            let same_canon: bool = if std.os.target() is .Windows {
+                std.path.is_under_in(flavor, canon, root)
+            } else {
+                canon == candidate
+            }
+            if !same_canon || !std.path.is_abs_in(flavor, candidate) || !std.path.is_under_in(flavor, candidate, root) {
                 remove_tree_quiet(candidate)
                 return .Err("CODEC_TEMP_FAILED: Could not create a private temporary directory for codec verification")
             }

@@ -26,19 +26,45 @@ priv shareable extern service VstCall {
     @indirect priv fn i32_u64_f64_u64(fp: u64, a: u64, b: u64, v: f64, c: u64) -> i32;
 }
 
+@derive(Copy)
+@repr(transparent)
+priv struct WinPtr {
+    priv addr: u64
+}
+
+priv fn win_ptr_raw(p: Option<WinPtr>) -> u64 {
+    match p {
+        .Some(v) => v.addr,
+        .None => 0u64,
+    }
+}
+
 priv shareable extern service VstSys {
     fn write_context(dst: u64, src: ProcessContext, bytes: u64) -> u64 = "memcpy"
+    @target(os: "linux", os: "macos")
     fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "linux", os: "macos")
     fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @target(os: "linux", os: "macos")
     fn dlclose(handle: u64) -> i32 = "dlclose"
+    @target(os: "linux", os: "macos")
     fn dlerror() -> u64 = "dlerror"
     fn malloc(size: u64) -> u64 = "malloc"
     fn calloc(count: u64, size: u64) -> u64 = "calloc"
     fn realloc(p: u64, size: u64) -> u64 = "realloc"
     fn free(p: u64) = "free"
     fn memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy"
+    @target(os: "linux", os: "macos")
     fn setrlimit(resource: i32, limits: u64) -> i32 = "setrlimit"
     fn memset(dst: u64, c: i32, n: u64) -> u64 = "memset"
+    @target(os: "windows")
+    fn load_library_ex_w(@ptr path: [u16], reserved: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    @target(os: "windows")
+    fn get_proc_address(module: u64, name: std.ffi.CStr) -> Option<WinPtr> = "GetProcAddress"
+    @target(os: "windows")
+    fn free_library(module: u64) -> i32 = "FreeLibrary"
+    @target(os: "windows")
+    fn get_last_error() -> u32 = "GetLastError"
     @c_symbol("vsthost_app_qi") fn app_qi_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
     @c_symbol("vsthost_app_addref") fn app_addref_fn() -> std.ffi.CFn<fn(u64) -> u32>
     @c_symbol("vsthost_app_release") fn app_release_fn() -> std.ffi.CFn<fn(u64) -> u32>
@@ -96,11 +122,20 @@ priv fn st_f32(addr: u64, v: f32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw
 priv fn ld_f64(addr: u64) -> f64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<f64>(addr).read() }
 priv fn st_f64(addr: u64, v: f64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<f64>(addr).write(v) }
 
+priv fn iid_os(iid: [u8; 16]) -> [u8; 16] {
+    if std.os.target() is .Windows {
+        [iid[3], iid[2], iid[1], iid[0], iid[5], iid[4], iid[7], iid[6], iid[8], iid[9], iid[10], iid[11], iid[12], iid[13], iid[14], iid[15]]
+    } else {
+        iid
+    }
+}
+
 priv fn iid_eq(addr: u64, expected: [u8; 16]) -> bool needs { std.Unsafe } {
     if addr == 0u64 { return false }
     let p = std.ffi.Ptr.from_raw<u8>(addr)
+    let exp: [u8; 16] = iid_os(expected)
     for i in 0..16u64 {
-        if p.read_at(i) != expected[i] { return false }
+        if p.read_at(i) != exp[i] { return false }
     }
     true
 }

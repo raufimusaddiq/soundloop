@@ -241,13 +241,27 @@ test "native-rollback-bidirectional-packages-install-and-ensure" {
 }
 
 priv fn build_test_plugin(out: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let cmd = std.sys.command("rustc")
-    std.sys.arg(mut cmd, "--edition")
-    std.sys.arg(mut cmd, "2024")
-    std.sys.arg(mut cmd, "-O")
-    std.sys.arg(mut cmd, "--crate-type")
-    std.sys.arg(mut cmd, "cdylib")
-    std.sys.arg(mut cmd, "../../blood/pluginhost/testdata/plugins/testgain.rs")
+    let cmd = std.sys.command("clang")
+    std.sys.arg(mut cmd, "-std=c11")
+    std.sys.arg(mut cmd, "-O2")
+    if std.os.macos() {
+        std.sys.arg(mut cmd, "-dynamiclib")
+        std.sys.arg(mut cmd, "-fvisibility=hidden")
+    } else if std.os.windows() {
+        std.sys.arg(mut cmd, "-shared")
+        std.sys.arg(mut cmd, "-fuse-ld=lld")
+    } else {
+        std.sys.arg(mut cmd, "-shared")
+        std.sys.arg(mut cmd, "-fPIC")
+        std.sys.arg(mut cmd, "-fvisibility=hidden")
+    }
+    std.sys.arg(mut cmd, "-ffp-contract=off")
+    std.sys.arg(mut cmd, "-I")
+    std.sys.arg(mut cmd, "../../blood/pluginhost/testdata/abi")
+    std.sys.arg(mut cmd, "../../blood/pluginhost/testdata/plugins/testgain.c")
+    if !std.os.windows() {
+        std.sys.arg(mut cmd, "-lm")
+    }
     std.sys.arg(mut cmd, "-o")
     std.sys.arg(mut cmd, out)
     let result = try { std.sys.run_bytes(cmd, 65536u64)? } catch {
@@ -270,7 +284,7 @@ test "native-rollback-bidirectional-plugin-inventory" {
         std.sys.Fs.make_dir_all(plugins)?
         let plugin = std.path.join(plugins, "testgain.clap")
         if !build_test_plugin(plugin) {
-            std.test.fail_msg("native-rollback-bidirectional-plugin-inventory needs rustc to build blood/pluginhost/testdata/plugins/testgain.rs")
+            std.test.fail_msg("native-rollback-bidirectional-plugin-inventory needs clang to build blood/pluginhost/testdata/plugins/testgain.c")
             return
         }
         let hosts = std.path.join(home, "plugins-build")

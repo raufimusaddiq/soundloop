@@ -489,17 +489,48 @@ pub fn write_cstr_at(addr: u64, s: str) needs { std.Unsafe } {
     std.ffi.MutPtr.from_raw<u8>(addr + bytes.len).write(0u8)
 }
 
-priv fn c_dlopen(path: str) -> u64 needs { ClapSys } {
-    provide { std.mem.Arena } {
-        let c: std.ffi.CStr = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return 0u64 }
-        ClapSys.dlopen(c, 2i32)
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn c_dlopen_err(path: str) -> (u64, u32) needs { ClapSys } {
+    if std.os.target() is .Windows {
+        if has_nul(path) { return (0u64, 87u32) }
+        let wide: Vec<u16> = std.sys.utf8_to_utf16_nul(path)
+        let h: u64 = ClapSys.load_library_ex_w(wide.view_of(), 0u64, 0x0000_1100u32)
+        let e: u32 = if h == 0u64 { ClapSys.get_last_error() } else { 0u32 }
+        let _keep: u64 = wide.len()
+        (h, e)
+    } else {
+        provide { std.mem.Arena } {
+            let c: std.ffi.CStr = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return (0u64, 0u32) }
+            (ClapSys.dlopen(c, 2i32), 0u32)
+        }
     }
 }
 
 priv fn c_dlsym(handle: u64, name: str) -> u64 needs { ClapSys } {
-    provide { std.mem.Arena } {
-        let c: std.ffi.CStr = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return 0u64 }
-        ClapSys.dlsym(handle, c)
+    if std.os.target() is .Windows {
+        provide { std.mem.Arena } {
+            let c: std.ffi.CStr = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return 0u64 }
+            win_ptr_raw(ClapSys.get_proc_address(handle, c))
+        }
+    } else {
+        provide { std.mem.Arena } {
+            let c: std.ffi.CStr = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return 0u64 }
+            ClapSys.dlsym(handle, c)
+        }
+    }
+}
+
+priv fn c_dlclose(handle: u64) needs { ClapSys } {
+    if std.os.target() is .Windows {
+        let _ = ClapSys.free_library(handle)
+    } else {
+        let _ = ClapSys.dlclose(handle)
     }
 }
 
@@ -585,7 +616,7 @@ pub fn close_binary(mut host: Host) needs { ClapCall, ClapSys, std.Unsafe } {
                 ClapCall.v_0(e.deinit)
             }
         }
-        let _ = ClapSys.dlclose(host.lib)
+        c_dlclose(host.lib)
         host.lib = 0u64
     }
     if host.host_ptr != 0u64 {
@@ -641,28 +672,34 @@ priv fn mac_bundle_of(module: str) -> Option<str> {
 pub fn open_binary(mut host: Host, path: str) needs { ClapCall, ClapSys, std.Unsafe } fails { HostErr } {
     if host.lib != 0u64 { return }
     if path.len == 0u64 { fail HostErr.make(.LoadFailed, "missing path") }
-    let handle: u64 = c_dlopen(path)
-    if handle == 0u64 { fail HostErr.make(.LoadFailed, "dlopen failed") }
+    let (handle, load_err): (u64, u32) = c_dlopen_err(path)
+    if handle == 0u64 {
+        if std.os.target() is .Windows {
+            fail HostErr.make(.LoadFailed, "LoadLibrary failed: code ${load_err}")
+        } else {
+            fail HostErr.make(.LoadFailed, "dlopen failed")
+        }
+    }
     let entry_addr: u64 = c_dlsym(handle, "clap_entry")
     if entry_addr == 0u64 {
-        let _ = ClapSys.dlclose(handle)
+        c_dlclose(handle)
         fail HostErr.make(.LoadFailed, "missing clap_entry symbol")
     }
     let entry: ClapPluginEntry = std.ffi.Ptr.from_raw<ClapPluginEntry>(entry_addr).read()
     if entry.clap_version.major != CLAP_VERSION_MAJOR {
         let msg: str = "incompatible CLAP version ${entry.clap_version.major}.${entry.clap_version.minor}.${entry.clap_version.revision}"
-        let _ = ClapSys.dlclose(handle)
+        c_dlclose(handle)
         fail HostErr.make(.LoadFailed, msg)
     }
     let init_path: str = if std.os.macos() { mac_bundle_of(path) ?? path.clone() } else { path.clone() }
     if call_entry_init(entry.init, init_path) == 0u8 {
-        let _ = ClapSys.dlclose(handle)
+        c_dlclose(handle)
         fail HostErr.make(.LoadFailed, "clap_entry.init failed")
     }
     let factory: u64 = call_entry_factory(entry.get_factory, CLAP_PLUGIN_FACTORY_ID)
     if factory == 0u64 {
         if entry.deinit != 0u64 { ClapCall.v_0(entry.deinit) }
-        let _ = ClapSys.dlclose(handle)
+        c_dlclose(handle)
         fail HostErr.make(.LoadFailed, "no plugin factory")
     }
     host.lib = handle
