@@ -1,0 +1,168 @@
+namespace acceptance
+
+test "native-probe-every-patch-by-name-and-by-source" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let created = run(home, ["create"])?
+        let sid = created.get("session")?.as_str() ?? ""
+        let catalog = run(home, ["capabilities"])?
+        let patches = catalog.get("builtins")?.get("patches")?
+        assert patches.len() >= 26
+        for i in 0..patches.len() {
+            let patch = patches.at(i)?
+            let name = patch.get("name")?.as_str() ?? ""
+            let source = run(home, ["patch", name.clone()])?.get("source")?.encode()
+            let kind = patch.get("kind")?.as_str() ?? ""
+            let prefix = "{\"session\":\"$sid\",\"seconds\":0.5,\"textOnly\":true,\"chain\":[{\"id\":\"test\",\"type\":\"dsl\",\"params\":{},"
+            let named = "$prefix\"patch\":\"$name\"}]}"
+            let inline = "$prefix\"source\":$source}]}"
+            let reply = command(home, ["mcp"], packet(1, "probe", named))?
+            let one = std.json.Value.parse(reply.stdout)?.get("result")?.get("structuredContent")?
+            let two = run(home, ["probe", inline])?
+            let stimulus = if kind == "effect" { "impulse" } else { "notes" }
+            assert one.get("stimulus")?.as_str() == .Some(stimulus)
+            assert one.get("stimulus")? == two.get("stimulus")?
+            let first = one.get("name")?.as_str() ?? ""
+            let second = two.get("name")?.as_str() ?? ""
+            let a = std.sys.Fs.read("$home/sessions/$sid/$first")?
+            let b = std.sys.Fs.read("$home/sessions/$sid/$second")?
+            assert a.len() > 44 && a == b
+        }
+    }
+}
+
+test "native-agent-replay-after-concurrent-edit-and-restore" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let original = run(home, ["create"])?
+        let id = original.get("session")?.encode()
+        let base = original.get("revision")?.encode()
+        let guide = run(home, ["guide", "recovery"])?
+        assert guide.encode().contains("requestId")
+        let snap = run(home, ["snapshot", "{\"session\":$id,\"name\":\"A\"}"])?
+        assert snap.get("revision")?.encode() == base
+        let lost = "{\"session\":$id,\"base\":$base,\"requestId\":\"tempo\",\"bpm\":110}"
+        let first = run(home, ["edit", lost.clone()])?
+        let b = first.get("revision")?.encode()
+        let other = run(home, ["edit", "{\"session\":$id,\"base\":$b,\"requestId\":\"peer\",\"bpm\":112}"])?
+        let replay = command(home, ["mcp"], packet(3, "edit", lost))?
+        assert std.json.Value.parse(replay.stdout)?.get("result")?.get("structuredContent")?.get("revision")? == first.get("revision")?
+        let head = run(home, ["read", "{\"session\":$id}"])?
+        assert head.get("revision")? == other.get("revision")?
+        let refused = command(home, ["restore", "{\"session\":$id,\"base\":$b,\"requestId\":\"stale\",\"name\":\"A\"}"], "")?
+        assert std.json.Value.parse(refused.stderr)?.get("code")?.as_str() == .Some("STALE_REVISION")
+        let current = head.get("revision")?.encode()
+        let restored = run(home, ["restore", "{\"session\":$id,\"base\":$current,\"requestId\":\"restore\",\"name\":\"A\"}"])?
+        let after = restored.get("revision")?.encode()
+        let delta = run(home, ["diff", "{\"session\":$id,\"before\":$base,\"after\":$after}"])?
+        assert after != base && delta.get("changes")?.len() == 0
+    }
+}
+
+test "native-score-errors-have-bounded-repairs-in-cli-and-mcp" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = r#"return {version:1,bpm:120,tracks:[{id:'mel',name:'Mel',clips:[{pattern:'p',at:0,repeats:1,transpose:0}]}],patterns:[{id:'p',length:3840,notes:Array.from({length:40},(_,i)=>({id:'n'+i,at:i*30,pitch:60,duration:60,velocity:80}))}]}"#
+        let req = "{\"source\":${std.json.encode(source)}}"
+        let response = command(home, ["create", req.clone()], "")?
+        let err = std.json.Value.parse(response.stderr)?
+        assert err.get("code")?.as_str() == .Some("OVERLAPPING_NOTES")
+        assert err.get("total")?.as_u64() == .Some(39)
+        assert err.get("truncated")?.as_bool() == .Some(true)
+        let rows = err.get("overlaps")?
+        assert rows.len() == 25
+        assert rows.at(0)?.get("earlier")?.get("note")?.as_str() == .Some("n0")
+        assert rows.at(0)?.get("later")?.get("note")?.as_str() == .Some("n1")
+        assert rows.at(0)?.get("fix")?.len() > 0
+        let result = command(home, ["mcp"], packet(1, "create", req))?
+        assert std.json.Value.parse(result.stdout)?.get("result")?.get("structuredContent")?.get("error")? == err
+    }
+}
+
+
+test "native-probe-measures-wet-reverb-decay-and-damping" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let id = run(home, ["create"])?.get("session")?.encode()
+        let clean = 0.0
+        for damping in [0u64, 18u64] {
+            let arg = "{\"session\":$id,\"chain\":[{\"id\":\"room\",\"type\":\"stock.reverb\",\"params\":{\"mix\":1,\"preDelayMs\":0,\"decayS\":0.8,\"dampingDb\":$damping}}],\"seconds\":3.4,\"textOnly\":true}"
+            let measured = run(home, ["probe", arg])?
+            assert measured.get("stimulus")?.as_str() == .Some("impulse")
+            let ir = measured.get("impulseResponse")?
+            let t60 = ir.get("estimatedT60Seconds")?.as_f64() ?? -1.0
+            assert t60 > 0.0
+            if damping == 0 {
+                assert t60 > 0.8 * 0.85 && t60 < 0.8 * 1.1
+                assert (ir.get("decayFitR2")?.as_f64() ?? 0.0) > 0.99
+                clean = t60
+            } else {
+                assert t60 < clean
+            }
+        }
+    }
+}
+
+
+test "native-deliver-pins-the-whole-brief-even-when-a-weaker-check-passes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = r#"return {version:1,bpm:120,patterns:[{id:"p",length:3840,notes:[{id:"n",at:0,duration:960,pitch:60,velocity:100}]}],tracks:[{id:"keys",name:"Keys",gainDb:-12,clips:[{pattern:"p",at:0,repeats:1,transpose:0}]}]}"#
+        let created = run(home, ["create", source])?
+        let id = created.get("session")?.encode()
+        let _ = run(home, ["preflight", "{\"session\":$id}"])?
+        let master = run(home, ["bounce", "{\"session\":$id,\"untilFrame\":96000}"])?
+        let audio = master.get("id")?.encode()
+        let prefix = "{\"session\":$id,\"audio\":$audio"
+        let review = run(home, ["review", "$prefix,\"textOnly\":true,\"source\":\"return true\"}"])?
+        let status = run(home, ["status", "$prefix}"])?
+        assert (status.get("creative")?.get("reviewRubricId")?.as_str() ?? "").len() == 64
+        let sheet = run(home, ["sheet", "$prefix,\"textOnly\":true}"])?
+        assert sheet.get("match")?.as_str() == .Some("matched")
+        for key in ["audioRevision", "scoreRevision", "tap", "fromFrame", "untilFrame", "match"] {
+            assert sheet.get(key)?.encode() == review.get(key)?.encode()
+        }
+        let full = "$prefix,\"expectedLimits\":{\"maxTruePeakDbtp\":-1,\"minDurationMs\":1500}}"
+        let _ = run(home, ["verify", "$prefix,\"limits\":{\"minDurationMs\":1500,\"maxTruePeakDbtp\":-1}}"])?
+        assert run(home, ["deliver", full.clone()])?.get("ready")?.as_bool() == .Some(true)
+        let _ = run(home, ["verify", "$prefix,\"limits\":{\"maxSamplePeakDbfs\":0}}"])?
+        let denied = command(home, ["mcp"], packet(2, "deliver", full))?
+        let result = std.json.Value.parse(denied.stdout)?.get("result")?.get("structuredContent")?
+        assert result.get("error")?.get("code")?.as_str() == .Some("LIMITS_CHANGED")
+        assert result.get_view("artifact").is_none()
+    }
+}
+
+
+test "native-generator-controls-and-retained-preflight-rubric" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let created = run(home, ["create", "{}"])?
+        let id = created.get("session")?.encode()
+        let base = created.get("revision")?.encode()
+        let gen = "{\"session\":$id,\"base\":$base,\"requestId\":\"voice\",\"kind\":\"oneshot\",\"pitch\":64,\"velocity\":89,\"gateS\":0.02,\"seconds\":0.05,\"params\":{},\"source\":\"function voice(v,p,s,d){return 0.1*v.gate}\"}"
+        let response = command(home, ["mcp"], packet(9, "generate", gen))?
+        let asset = std.json.Value.parse(response.stdout)?.get("result")?.get("structuredContent")?
+        assert asset.get("meta")?.get("engine")?.as_str() == .Some("dspvm")
+        let checked = "{\"session\":$id,\"source\":\"return true\"}"
+        assert run(home, ["preflight", checked.clone()])?.get("blocked")?.as_bool() == .Some(false)
+        for _ in 0..2 {
+            let next = run(home, ["preflight", "{\"session\":$id}"])?
+            assert next.get("blocked")?.as_bool() == .Some(true)
+            assert (next.get("next")?.as_str() ?? "").contains("source")
+        }
+        assert run(home, ["preflight", checked])?.get("blocked")?.as_bool() == .Some(false)
+    }
+}

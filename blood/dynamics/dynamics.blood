@@ -1567,3 +1567,18 @@ pub fn telemetry(d: Device) -> std.json.Value {
     }
     o.finish()
 }
+
+
+pub fn gate_state(d: Device) -> Option<Vec<f64>> {
+    if d.kind != GATE { return .None }
+    .Some([d.st.g_env, d.st.g_hold.to_f64(), d.st.g_gr, d.st.g_peak])
+}
+
+pub fn restore_gate_state(mut d: Device, state: [f64]) -> bool {
+    if d.kind != GATE || state.len() != 4 || !(state[1] >= 0.0 && state[1] <= MAX_HOLD_FRAMES.to_f64()) { return false }
+    d.st.g_env = state[0]
+    d.st.g_hold = state[1].to_u64()
+    d.st.g_gr = state[2]
+    d.st.g_peak = state[3]
+    true
+}

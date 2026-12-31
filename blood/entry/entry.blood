@@ -1,6 +1,6 @@
 namespace entry
 
-pub const VERSION: str = "0.2.8"
+pub const VERSION: str = "0.2.9"
 pub const MAX_INPUT_BYTES: u64 = 8388608
 
 pub enum Attachment {
@@ -269,7 +269,7 @@ priv fn parse_json_object(text: str, command: str, tools: std.json.Value) -> Res
     let parsed: std.json.Value = try {
         std.json.Value.parse(text)?
     } catch {
-        std.json.Bad { .. } => return .Err(bad_json_error(command, text, "unexpected token", tools)),
+        err => return .Err(bad_json_error(command, text, err.format_in(text), tools)),
     }
     if parsed.is_object() {
         .Ok(parsed)
@@ -543,7 +543,7 @@ priv fn help_text() -> str needs { entry.Operations } {
     let names: str = join_strings(object_keys(tools), ", ")
     let locals: str = join_strings(local_lines, "\n  ")
     let stage_text: str = join_strings(stages, " → ")
-    "soundloop <command> [JSON | @file.json | --file file.json | - | --stdin | bare-word]\nAll session tools take the same request forms: inline JSON, @file, --file file, - or --stdin.\ndsl and new also take raw PsychoScript (inline, file, @file, --file, stdin). One-word forms:\ndevice stock.eq, patch <name>, patches <query>, and session-only tools such as status <session>.\nUse soundloop help <command> for a schema; describe lists all schemas.\nStart with guide for production decisions. Use guide synthesis, guide layering or guide evaluation.\nInstrument design: capabilities → guide instruments / guide design → dsl / device / patches → probe. Real instruments: guide acoustic. Writing dsl: guide resonance, envelopes, budget and sections. Judge a whole range with probe test (one call, per-note measurements); build an instrument from a folder of recordings with import-instrument. Check layering with layers and A/B the mix with contribution.\nProduction: new → ${stage_text}. Run status to resume.\nnew always starts a separate session. Use script or edit to revise an existing one.\nReview includes sheet (waveform + spectrogram). Use --stdout for PNG.\nVersion: soundloop --version, soundloop -V or soundloop version prints ${VERSION} (add --json for JSON).\nLocal commands:\n  ${locals}\nSession tools:\n  ${names}"
+    "soundloop <command> [JSON | @file.json | --file file.json | - | --stdin | bare-word]\nAll session tools take the same request forms: inline JSON, @file, --file file, - or --stdin.\ndsl and new also take raw PsychoScript (inline, file, @file, --file, stdin). One-word forms:\ndevice stock.eq, patch <name>, patches <query>, and session-only tools such as status <session>.\nUse soundloop help <command> for a schema; describe lists all schemas.\nStart with capabilities and schema. Use guide for production decisions: guide starter, guide groove, guide phrasing or guide recovery.\nInstrument design: capabilities → guide instruments / guide design → dsl / device / patches → probe. Real instruments: guide acoustic. Writing dsl: guide resonance, envelopes, budget and sections. Judge a whole range with probe test (one call, per-note measurements); build an instrument from a folder of recordings with import-instrument. Check layering with layers and A/B the mix with contribution.\nProduction: new → ${stage_text}. Run status and read to resume. For the delivered WAV use artifact-path SESSION WAV_ID --raw.\nnew accepts a score script or plain JSON and always starts a separate session. Use script or edit to revise an existing one.\nReview includes sheet (waveform + spectrogram). Use --stdout for PNG.\nVersion: soundloop --version, soundloop -V or soundloop version prints ${VERSION} (add --json for JSON).\nLocal commands:\n  ${locals}\nSession tools:\n  ${names}"
 }
 
 priv fn describe_value() -> std.json.Value needs { entry.Operations } {
@@ -628,10 +628,12 @@ priv fn unknown_command_error(command: str, tools: std.json.Value) -> std.json.V
         },
         _ => {},
     }
-    let suggestion: str = match closest_name(command, known) {
+    let suggestion: str = if command == "monitor" {
+        "For offline transport use transport.swap with device offline in a persistent MCP session. Use bounce or audition for a WAV."
+    } else { match closest_name(command, known) {
         .Some(h) => "Did you mean ${h}?",
         .None => "Run soundloop help.",
-    }
+    } }
     let ent = std.json.object()
     ent.push("kind", vstr("command"))
     ent.push("id", vstr(command))
@@ -643,10 +645,10 @@ priv fn unknown_command_error(command: str, tools: std.json.Value) -> std.json.V
     usage_with("Unknown command ${command}. Run soundloop help", det.finish())
 }
 
-priv fn sanitize_error(e: std.json.Value) -> std.json.Value needs { entry.Operations, std.sys.Env } {
+priv fn sanitize_error(e: std.json.Value) -> std.json.Value needs { entry.Operations, std.sys.Env, std.sys.Fs } {
     let home: str = entry.Operations.home()
-    let cwd: str = std.sys.Env.var("PWD") ?? ""
-    let temp: str = std.sys.Env.var("TMPDIR") ?? ""
+    let cwd: str = std.sys.Fs.resolve(".") ?? ""
+    let temp: str = std.sys.temp_dir()
     errors.sanitize(e, home, cwd, temp)
 }
 
@@ -669,13 +671,7 @@ priv fn media_command(name: str) -> bool {
 }
 
 priv fn allowed_mode(command: str, mode: str) -> bool {
-    if command == "audition" || command == "probe" || command == "contribution" {
-        mode == "--stdout"
-    } else if command == "sheet" || command == "review" {
-        mode == "--stdout"
-    } else {
-        false
-    }
+    media_command(command) && mode == "--stdout"
 }
 
 priv fn text_only_of(args: std.json.Value) -> bool {
@@ -685,7 +681,7 @@ priv fn text_only_of(args: std.json.Value) -> bool {
     }
 }
 
-priv fn run_local_op(name: str, args: std.json.Value) -> u8 needs { entry.Operations, std.sys.Env, std.sys.Stdio } {
+priv fn run_local_op(name: str, args: std.json.Value) -> u8 needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     match entry.Operations.call(name, args) {
         .Ok(v) => if write_line(v.encode()) { 0u8 } else { 1u8 },
         .Err(e) => {
@@ -696,7 +692,7 @@ priv fn run_local_op(name: str, args: std.json.Value) -> u8 needs { entry.Operat
     }
 }
 
-priv fn dispatch_mcp_call(id: std.json.Value, name: str, args: std.json.Value, modern: bool, tools: std.json.Value) -> str needs { entry.Operations, std.sys.Env } {
+priv fn dispatch_mcp_call(id: std.json.Value, name: str, args: std.json.Value, modern: bool, tools: std.json.Value) -> str needs { entry.Operations, std.sys.Env, std.sys.Fs } {
     match protocol.validate(name, args, tools) {
         .Err(err) => protocol.respond(id, modern, .Err(err)),
         .Ok(valid) => {
@@ -704,7 +700,7 @@ priv fn dispatch_mcp_call(id: std.json.Value, name: str, args: std.json.Value, m
             match invoke_tool(name, valid) {
                 .Err(e) => protocol.respond(id, modern, .Err(sanitize_error(e))),
                 .Ok(v) => {
-                    if media_command(name) {
+                    if media_command(name) && !text_only {
                         match entry.Operations.attachment() {
                             .Audio { bytes } => protocol.respond_media(id, .Ok(v), "audio/wav", std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard), protocol.ReplyFlags { modern: modern, text_only: text_only }),
                             .Image { bytes } => protocol.respond_media(id, .Ok(v), "image/png", std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard), protocol.ReplyFlags { modern: modern, text_only: text_only }),
@@ -719,7 +715,7 @@ priv fn dispatch_mcp_call(id: std.json.Value, name: str, args: std.json.Value, m
     }
 }
 
-priv fn mcp_handle_line(text: str, tools: std.json.Value) -> Option<str> needs { entry.Operations, std.sys.Env } {
+priv fn mcp_handle_line(text: str, tools: std.json.Value) -> Option<str> needs { entry.Operations, std.sys.Env, std.sys.Fs } {
     match protocol.request(text, tools, VERSION) {
         .Silent => .None,
         .Reply { text: reply } => .Some(reply),
@@ -727,7 +723,7 @@ priv fn mcp_handle_line(text: str, tools: std.json.Value) -> Option<str> needs {
     }
 }
 
-priv fn mcp_serve() -> u8 needs { entry.Operations, std.sys.Env, std.sys.Stdio } {
+priv fn mcp_serve() -> u8 needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let tools: std.json.Value = filtered_tools()
     let line: std.bytes.Bytes = std.bytes.Bytes.new()
     let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -778,7 +774,7 @@ priv fn mcp_serve() -> u8 needs { entry.Operations, std.sys.Env, std.sys.Stdio }
     0u8
 }
 
-priv fn dispatch_tool_cli(command: str, valid: std.json.Value, mode: Option<str>) -> u8 needs { entry.Operations, std.sys.Env, std.sys.Stdio } {
+priv fn dispatch_tool_cli(command: str, valid: std.json.Value, mode: Option<str>) -> u8 needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     match invoke_tool(command, valid) {
         .Err(e) => {
             emit_error(sanitize_error(project_value(e)))
@@ -805,7 +801,10 @@ priv fn dispatch_tool_cli(command: str, valid: std.json.Value, mode: Option<str>
                             _ => {},
                         }
                     },
-                    .None => {},
+                    .None => if mode == .Some("--stdout") {
+                        emit_error(error_value("ATTACHMENT_UNAVAILABLE", "No media returned for $command. Omit --stdout to inspect the JSON.", .Null))
+                        return 1
+                    },
                 }
             }
             if write_line(v.encode()) { 0u8 } else { 1u8 }
@@ -864,6 +863,10 @@ priv fn run_tool(command: str, arg: Option<str>, path: Option<str>, end: Option<
     }
     match mode {
         .Some(m) => if !allowed_mode(command, m) {
+            if m == "--play" && media_command(command) {
+                emit_error(usage_error("Unexpected argument --play. This host has no speaker output. Use --stdout and redirect the media to a file."))
+                return 1
+            }
             emit_error(usage_error("Unexpected argument ${m}"))
             return 1u8
         },

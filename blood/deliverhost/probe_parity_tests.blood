@@ -1,0 +1,157 @@
+namespace deliverhost.probe_parity_tests
+
+priv fn create_probe_score(home: str, score: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts } {
+    match store.create(home, "test", score) {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.test.fail_msg("create failed: ${e}")
+            ""
+        }
+    }
+}
+
+priv fn ok_probe(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg("unexpected error: ${e}")
+            std.json.Value.Null
+        }
+    }
+}
+
+priv fn err_probe(r: Result<std.json.Value, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(v) => {
+            std.test.fail_msg("expected error, got ${v.encode()}")
+            ""
+        }
+    }
+}
+
+priv fn field_str(v: std.json.Value, key: str) -> str {
+    (v.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn probe_score_text() -> str {
+    r#"{"version":1,"bpm":120,"patterns":[{"id":"p","length":1920,"notes":[{"id":"n","at":0,"pitch":60,"duration":1920,"velocity":100}]}],"tracks":[{"id":"lead","name":"Lead","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}],"devices":[{"id":"syn","type":"stock.synth","params":{}}],"chains":[{"id":"c1","owner":"lead","order":["syn"]}]}"#
+}
+
+priv fn range_score_text() -> str {
+    r#"{"version":1,"bpm":120,"patterns":[{"id":"p","length":1920,"notes":[{"id":"n","at":0,"duration":480,"pitch":48,"velocity":90}]}],"tracks":[{"id":"kick","name":"Kick","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]},{"id":"bass","name":"Bass","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]},{"id":"pad","name":"Pad","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]},{"id":"fxonly","name":"FX","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}],"devices":[{"id":"sub","type":"stock.synth","params":{}},{"id":"duck","type":"stock.compressor","params":{},"key":{"track":"kick","tap":"postFader"}},{"id":"padSyn","type":"stock.synth","params":{}},{"id":"eq","type":"stock.eq","params":{}}],"chains":[{"id":"cb","owner":"bass","order":["sub","duck"]},{"id":"cp","owner":"pad","order":["padSyn"]},{"id":"cf","owner":"fxonly","order":["eq"]}]}"#
+}
+
+test "native-probe-named-and-inline-effects-match" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let _ = create_probe_score(home.clone(), std.json.Value.parse(probe_score_text())?)
+        let host: publication.Host = publication.Host.new()
+        let source: str = catalog.patch_source("gated_reverb") ?? ""
+        assert !source.is_empty()
+        let named = ok_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse(r#"{"session":"test","seconds":0.05,"chain":[{"id":"d","type":"dsl","patch":"gated_reverb","params":{}}]}"#)?))
+        let inline = ok_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse("{\"session\":\"test\",\"seconds\":0.05,\"chain\":[{\"id\":\"d\",\"type\":\"dsl\",\"source\":${std.json.encode(source)},\"params\":{}}]}")?))
+        let prefixed_chain = ok_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse(r#"{"session":"test","seconds":0.05,"chain":[{"id":"d","type":"dsl","source":"patch:gated_reverb","params":{}}]}"#)?))
+        let prefixed_source = ok_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse(r#"{"session":"test","seconds":0.05,"source":"patch:gated_reverb"}"#)?))
+        assert field_str(named, "stimulus") == "impulse"
+        assert field_str(inline, "stimulus") == "impulse"
+        assert field_str(prefixed_chain, "stimulus") == "impulse"
+        assert field_str(prefixed_source, "stimulus") == "impulse"
+        assert (named.get("impulseResponse") ?? .Null).is_object()
+        assert (named.get("harmonics") ?? .Null).is_null()
+        assert field_str(named, "id") == field_str(inline, "id")
+        assert field_str(named, "id") == field_str(prefixed_chain, "id")
+        assert field_str(named, "id") == field_str(prefixed_source, "id")
+    }
+    }
+    }
+}
+
+test "native-probe-named-instrument-and-notes-controls" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let _ = create_probe_score(home.clone(), std.json.Value.parse(probe_score_text())?)
+        let host: publication.Host = publication.Host.new()
+        let named = ok_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse(r#"{"session":"test","seconds":0.05,"chain":[{"id":"d","type":"dsl","patch":"rhodes_tine","params":{}}]}"#)?))
+        assert field_str(named, "stimulus") == "notes"
+        assert (named.get("harmonics") ?? .Null).is_object()
+        assert (named.get("impulseResponse") ?? .Null).is_null()
+        let instrument_then_effect = ok_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse(r#"{"session":"test","seconds":0.05,"chain":[{"id":"i","type":"dsl","patch":"rhodes_tine","params":{}},{"id":"f","type":"dsl","patch":"gated_reverb","params":{}}]}"#)?))
+        assert field_str(instrument_then_effect, "stimulus") == "notes"
+        let custom = ok_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse(r#"{"session":"test","seconds":0.1,"chain":[{"id":"d","type":"dsl","patch":"rhodes_tine","params":{}}],"notes":[{"id":"n","at":0,"duration":100,"pitch":60,"velocity":100}]}"#)?))
+        assert field_str(custom, "stimulus") == "notes"
+    }
+    }
+    }
+}
+
+test "native-probe-rejects-malformed-devices-and-effect-notes" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let _ = create_probe_score(home.clone(), std.json.Value.parse(probe_score_text())?)
+        let host: publication.Host = publication.Host.new()
+        let effect_notes = err_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse(r#"{"session":"test","seconds":0.05,"chain":[{"id":"d","type":"dsl","patch":"gated_reverb","params":{}}],"notes":[{"id":"n","at":0,"duration":10,"pitch":60,"velocity":100}]}"#)?))
+        assert effect_notes.contains("For custom notes, place an instrument before the effects")
+        let bad_patch = err_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse(r#"{"session":"test","seconds":0.05,"chain":[{"id":"bad","type":"dsl","patch":"nope","params":{}}]}"#)?))
+        assert bad_patch.contains("device bad: unknown built-in patch")
+        let bad_source = err_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse(r#"{"session":"test","seconds":0.05,"chain":[{"id":"bad","type":"dsl","source":"function voice( {","params":{}}]}"#)?))
+        assert bad_source.starts_with("ERROR: device bad:")
+        let bad_top = err_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse(r#"{"session":"test","seconds":0.05,"source":"patch:nope"}"#)?))
+        assert bad_top.contains("unknown built-in patch")
+        let bad_stock = err_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse(r#"{"session":"test","seconds":0.05,"chain":[{"id":"bad","type":"stock.nope","params":{}}]}"#)?))
+        assert bad_stock.contains("unknown device type stock.nope")
+        let malformed = err_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse(r#"{"session":"test","seconds":0.05,"chain":[{"id":"bad"}]}"#)?))
+        assert malformed == "ERROR: Each chain device needs id and type"
+        let sidechain = err_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse(r#"{"session":"test","seconds":0.05,"chain":[{"id":"duck","type":"stock.compressor","params":{},"key":{"track":"kick","tap":"postFader"}}]}"#)?))
+        assert sidechain == "ERROR: Use bounce for sample assets or external sidechain tracks"
+    }
+    }
+    }
+}
+
+test "native-probe-range-track-errors-guide" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let _ = create_probe_score(home.clone(), std.json.Value.parse(range_score_text())?)
+        let host: publication.Host = publication.Host.new()
+        let test_body = r#""test":{"pitches":[48],"velocities":[90],"seconds":0.03,"tail":0.2,"chordVoices":0}"#
+        let sidechain = err_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse("{\"session\":\"test\",\"track\":\"bass\",${test_body}}")?))
+        assert sidechain.contains("external sidechain key (track kick)")
+        assert sidechain.contains("bounce with tap")
+        assert sidechain.contains("source or chain")
+        let implicit = err_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse("{\"session\":\"test\",\"track\":\"kick\",${test_body}}")?))
+        assert implicit.contains("implicit default instrument")
+        assert implicit.contains("bounce with tap")
+        let fxonly = err_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse("{\"session\":\"test\",\"track\":\"fxonly\",${test_body}}")?))
+        assert fxonly.contains("no instrument")
+        assert fxonly.contains("implicit default instrument")
+        let missing = err_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse("{\"session\":\"test\",\"track\":\"nope\",${test_body}}")?))
+        assert missing == "NOT_FOUND: the project has no track nope"
+        let chain_key = err_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse(r#"{"session":"test","chain":[{"id":"sub","type":"stock.synth","params":{}},{"id":"duck","type":"stock.compressor","params":{},"key":{"track":"kick","tap":"postFader"}}],"test":{"pitches":[48],"velocities":[90],"seconds":0.03,"tail":0.2,"chordVoices":0}}"#)?))
+        assert chain_key.contains("test chain device duck")
+        assert chain_key.contains("external sidechain key (track kick)")
+        let bad_key = err_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse(r#"{"session":"test","chain":[{"id":"eq","type":"stock.eq","params":{},"key":"bad"}],"test":{"pitches":[48],"velocities":[90],"seconds":0.03,"tail":0.2,"chordVoices":0}}"#)?))
+        assert bad_key.contains("malformed sidechain key")
+        let pad = ok_probe(deliverhost.call(mut host, home, "probe", std.json.Value.parse("{\"session\":\"test\",\"track\":\"pad\",${test_body}}")?))
+        assert field_str(pad.get("test") ?? .Null, "instrument") == "track pad"
+        assert (pad.get("notes") ?? .Null).len() == 1
+    }
+    }
+    }
+}

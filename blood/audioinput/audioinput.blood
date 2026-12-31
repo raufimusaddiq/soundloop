@@ -655,8 +655,18 @@ priv fn decode_pcm(bytes: [u8], rate: u64, where: str) -> Result<Pcm, str> {
         return .Ok(Pcm { left: left, right: right, source_rate: sr })
     }
     if b0 == 'f' && b1 == 'L' && b2 == 'a' && b3 == 'C' {
-        let sr = flacdecode.sample_rate(bytes)?
-        let block = flacdecode.decode(bytes)?
+        let info = match flacdecode.info(bytes) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("${where}: ${e}"),
+        }
+        let sr = info.rate
+        if info.total > MAX_SOURCE_FRAMES {
+            return .Err("${where}: source audio exceeds ${MAX_SOURCE_FRAMES} frames")
+        }
+        let block = match flacdecode.decode(bytes) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("${where}: ${e}"),
+        }
         let n = block.left.len()
         if block.right.len() != n {
             return .Err("${where}: FLAC channels have unequal length")

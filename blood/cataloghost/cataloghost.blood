@@ -83,7 +83,7 @@ priv fn project(home: str, args: std.json.Value) -> Result<std.json.Value, str> 
     .Ok(out.finish())
 }
 
-pub fn call(home: str, name: str, args: std.json.Value, plugins: std.json.Value, blocks: cache.BlockCache) -> Result<std.json.Value, str> needs { std.sys.Env, std.sys.Fs } {
+pub fn call(home: str, name: str, args: std.json.Value, plugins: std.json.Value, blocks: cache.BlockCache) -> Result<std.json.Value, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if name == "engine" {
         let result = std.json.object()
         for tool in ["apply", "scan", "app"] {
@@ -93,8 +93,9 @@ pub fn call(home: str, name: str, args: std.json.Value, plugins: std.json.Value,
         return .Ok(result.finish())
     }
     if name == "lab" {
+        let readiness: std.json.Value = if plugins.is_null() { inventory.readiness(home)? } else { plugins.clone() }
         let availability = std.json.object()
-        availability.push("plugins", plugins)
+        availability.push("plugins", readiness)
         availability.push("blockCache", block_stats(blocks))
         return .Ok(discovery.lab(availability.finish()))
     }
@@ -105,7 +106,8 @@ pub fn call(home: str, name: str, args: std.json.Value, plugins: std.json.Value,
     if name == "capabilities" {
         let context = project(home, args)?
         let entries = samplesets.search(registry()?, "")?
-        return discovery.capabilities(args, context, plugins, entries, samplesets.installed(home)?)
+        let readiness: std.json.Value = if plugins.is_null() { inventory.readiness(home)? } else { plugins.clone() }
+        return discovery.capabilities(args, context, readiness, entries, samplesets.installed(home)?)
     }
     .Err("UNKNOWN_COMMAND: Unknown command $name")
 }

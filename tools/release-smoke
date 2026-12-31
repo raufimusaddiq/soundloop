@@ -27,7 +27,7 @@ bundle="$(find "$root" -mindepth 1 -maxdepth 1 -type d -name 'soundloop-*-linux-
 [[ -n $bundle ]] || { echo "release-smoke: archive has no soundloop-*-linux-x64 bundle" >&2; exit 1; }
 ( cd "$bundle" && sha256sum -c --quiet CHECKSUMS.sha256 )
 bin="$bundle/soundloop"
-for f in "$bin" "$bundle/clap-host" "$bundle/vst3-host" "$bundle/LICENSE" "$bundle/THIRD_PARTY.md" "$bundle/README.md" "$bundle/REFERENCE.md" "$bundle/docs/dsp.md" "$bundle/examples/drop.js" "$bundle/notices/blood-LICENSE.txt" "$bundle/notices/blood-THIRD-PARTY-NOTICES.md" "$bundle/notices/blood-UNICODE-LICENSE.txt" "$bundle/skills/soundloop/SKILL.md" "$bundle/skills/soundloop/references/sound-design.md"; do
+for f in "$bin" "$bundle/clap-host" "$bundle/vst3-host" "$bundle/LICENSE" "$bundle/THIRD_PARTY.md" "$bundle/README.md" "$bundle/REFERENCE.md" "$bundle/docs/dsp.md" "$bundle/examples/drop.js" "$bundle/notices/blood-LICENSE.txt" "$bundle/notices/blood-THIRD-PARTY-NOTICES.md" "$bundle/notices/blood-UNICODE-LICENSE.txt" "$bundle/skills/soundloop/SKILL.md" "$bundle/skills/soundloop/references/sound-design.md" "$bundle/skills/soundloop/references/subtractive-review.md" "$bundle/skills/soundloop/references/subtract.js"; do
   [[ -x $f || -s $f ]] || { echo "release-smoke: missing $f" >&2; exit 1; }
   [[ -x $f ]] || [[ -s $f ]] || { echo "release-smoke: empty $f" >&2; exit 1; }
 done
@@ -56,6 +56,20 @@ run_app "$root/guide.json" guide
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d["topics"], list) and d["topics"]' "$root/guide.json"
 run_app "$root/workflow.json" workflow
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert any(s["tool"]=="bounce" for s in d["stages"])' "$root/workflow.json"
+mkdir -p "$root/dsp"
+python3 - "$bundle/docs/dsp.md" "$root/dsp" <<'PY'
+import json, pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+out = pathlib.Path(sys.argv[2])
+blocks = re.findall(r'```js\n(.*?)```', text, re.S)
+assert blocks, "docs/dsp.md has no JS examples"
+for i, src in enumerate(blocks):
+    (out / f"{i}.json").write_text(json.dumps({"source": src}))
+PY
+for request in "$root"/dsp/*.json; do
+  run_app "$request.out" dsl "$(cat "$request")"
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("ok") is True, d' "$request.out"
+done
 
 score='return {version:1,bpm:120,patterns:[{id:"p",length:960,notes:[{id:"n",at:0,duration:48,pitch:60,velocity:100}]}],tracks:[{id:"lead",name:"lead",clips:[{pattern:"p",at:0,repeats:1,transpose:0}]}]}'
 run_app "$root/example.json" new "$bundle/examples/drop.js"
@@ -73,6 +87,9 @@ run_app "$root/verify.json" verify "{\"session\":\"${session}\",\"audio\":\"${au
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d, list) and d and d[0]["status"] in ("pass","fail")' "$root/verify.json"
 run_app "$root/deliver.json" deliver "{\"session\":\"${session}\",\"audio\":\"${audio}\"}"
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["revision"] and d["audio"]==sys.argv[2] and "ready" in d' "$root/deliver.json" "$audio"
+run_app "$root/artifact-path.txt" artifact-path "$session" "$audio" --raw
+resolved="$(cat "$root/artifact-path.txt")"
+[[ -f $resolved && $resolved != *"<home>"* ]] || { echo "release-smoke: artifact-path --raw did not resolve a file" >&2; exit 1; }
 
 run_app "$root/scan.json" plugins.scan '{}'
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("total",0) >= 3 and any("testgain" in p["id"] for p in d["plugins"])' "$root/scan.json"

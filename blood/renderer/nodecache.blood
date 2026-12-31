@@ -30,10 +30,10 @@ pub fn Disk.off() -> Disk { Disk { root: "", engine: "", budget: 0 } }
 
 pub fn Disk.enabled(disk: Disk) -> bool { disk.budget > 0 && !disk.root.is_empty() }
 
-pub fn Disk.open(home: str) -> Disk needs { std.sys.Fs } {
+pub fn Disk.open(home: str) -> Disk needs { std.sys.Fs, std.sys.Process } {
     if home.is_empty() { return Disk.off() }
     let engine = try {
-        let meta = std.sys.Fs.stat(std.sys.Fs.resolve("/proc/self/exe")?)?
+        let meta = std.sys.Fs.stat(std.sys.Process.self_path()?)?
         "${meta.len}:${meta.modified.ns}"
     } catch { std.sys.IoError { .. } => return Disk.off() }
     Disk { root: std.path.join(home, "nodecache"), engine, budget: NODE_CACHE_BYTES }

@@ -46,7 +46,7 @@ priv fn approx_equal(a: std.json.Value, b: std.json.Value) -> bool {
     }
 }
 
-priv fn check_tool(home: str, tool: str, args: std.json.Value, expected: std.json.Value) needs { std.sys.Fs, std.test.Asserts, plugrun.Plugins, std.tasks.Tasks } {
+priv fn check_tool(home: str, tool: str, args: std.json.Value, expected: std.json.Value) needs { std.sys.Fs, std.sys.Process, std.test.Asserts, plugrun.Plugins, std.tasks.Tasks } {
     match call(home, tool, args) {
         .Ok(value) => {
             if !approx_equal(value, expected) {
@@ -68,13 +68,13 @@ priv fn norm_session(text: str) -> str {
     out
 }
 
-priv fn check_error(home: str, tool: str, args: std.json.Value, expected: str) needs { std.sys.Fs, std.test.Asserts, plugrun.Plugins, std.tasks.Tasks } {
+priv fn check_error(home: str, tool: str, args: std.json.Value, expected: str) needs { std.sys.Fs, std.sys.Process, std.test.Asserts, plugrun.Plugins, std.tasks.Tasks } {
     match call(home, tool, args) {
         .Ok(value) => std.test.fail_msg("${tool} unexpectedly succeeded: ${value.encode()}"),
         .Err(e) => {
             if e != expected {
-                let normalized: str = norm_session(e.replace(home, "<home>"))
-                if normalized != norm_session(expected) {
+                let normalized: str = norm_session(e.replace("\\", "/").replace(home.replace("\\", "/"), "<home>"))
+                if normalized != norm_session(expected.replace("\\", "/")) {
                     std.test.fail_msg("${tool} error mismatch: got [${e}] want [${expected}]")
                 }
             }

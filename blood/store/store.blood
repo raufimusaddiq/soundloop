@@ -155,8 +155,10 @@ priv fn remove_file(path: str, label: str) -> Result<(), str> needs { std.sys.Fs
 }
 
 priv fn open_dir(dir: str) -> Result<std.os.Fd, str> needs { std.sys.Fs } {
+    let path: str = if std.os.windows() { std.path.join(dir, ".dir.lock") } else { dir.clone() }
+    let how: std.sys.OpenHow = if std.os.windows() { std.sys.OpenHow.ReadWriteCreateNoFollow } else { std.sys.OpenHow.Read }
     try {
-        .Ok(std.sys.Fs.open(dir, std.sys.OpenHow.Read)?)
+        .Ok(std.sys.Fs.open(path, how)?)
     } catch {
         std.sys.IoError { kind, .. } => .Err(io_msg("IO_ERROR: could not open project directory", kind)),
     }

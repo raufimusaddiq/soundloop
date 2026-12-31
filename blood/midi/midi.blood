@@ -294,10 +294,43 @@ priv fn parse_note(v: std.json.Value, index: u64) -> Result<ExpNote, str> {
     })
 }
 
+priv fn track_limit_details(actual: u64) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    let expected: std.json.ObjectBuilder = std.json.object()
+    expected.push("tracks", .Str { value: "1–${MIDI_MAX_TRACKS}".clone() })
+    o.push("expected", expected.finish())
+    o.push("actual", std.json.Value.from_u64(actual))
+    let suggestions: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    suggestions.push(.Str { value: "Export a copy of the score with at most 16 tracks (merge or drop parts), or bounce audio stems instead." })
+    o.push("suggestions", .List { items: suggestions })
+    o.finish()
+}
+
+priv fn tempo_limit_details(actual: u64) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    let entity: std.json.ObjectBuilder = std.json.object()
+    entity.push("kind", .Str { value: "argument" })
+    entity.push("id", .Str { value: "tempoMap" })
+    o.push("entity", entity.finish())
+    let expected: std.json.ObjectBuilder = std.json.object()
+    expected.push("tempoEvents", .Str { value: "<= ${MIDI_MAX_TEMPO_EVENTS}".clone() })
+    o.push("expected", expected.finish())
+    o.push("actual", std.json.Value.from_u64(actual))
+    let suggestions: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    suggestions.push(.Str { value: "Use fewer linear tempoMap segments (step points are exported exactly), or export .dawproject, which keeps linear tempo automation." })
+    o.push("suggestions", .List { items: suggestions })
+    o.finish()
+}
+
+priv fn error_with_details(message: str, details: std.json.Value) -> str {
+    "${message}\u{1f}${details.encode()}"
+}
+
 priv fn parse_tracks(expanded: std.json.Value) -> Result<Vec<ExpTrack>, str> {
     let items = as_array(expanded, "expanded tracks")?
     if items.len() > MIDI_MAX_TRACKS {
-        return .Err("MIDI_TRACK_LIMIT: MIDI export supports at most ${MIDI_MAX_TRACKS} tracks (one channel each); the score has ${items.len()}")
+        let message = "MIDI_TRACK_LIMIT: MIDI export supports at most ${MIDI_MAX_TRACKS} tracks (one channel each); the score has ${items.len()}"
+        return .Err(error_with_details(message, track_limit_details(items.len())))
     }
     let tracks: Vec<ExpTrack> = []
     for i in 0..items.len() {
@@ -586,7 +619,8 @@ priv fn build_tempo_events(segs: Vec<TempoSeg>) -> Result<Vec<TempoEvent>, str> 
         }
     }
     if out.len() > MIDI_MAX_TEMPO_EVENTS {
-        return .Err("MIDI_TEMPO_EVENTS: MIDI export would need ${out.len()} tempo events to approximate the linear tempo ramps (limit ${MIDI_MAX_TEMPO_EVENTS})")
+        let message = "MIDI_TEMPO_EVENTS: MIDI export would need ${out.len()} tempo events to approximate the linear tempo ramps (limit ${MIDI_MAX_TEMPO_EVENTS})"
+        return .Err(error_with_details(message, tempo_limit_details(out.len())))
     }
     .Ok(out)
 }
@@ -851,7 +885,13 @@ pub struct EncodeResult {
 }
 
 pub fn encode(score: std.json.Value, expanded: std.json.Value) -> Result<Vec<u8>, str> {
-    let res = encode_with(score, expanded, false)?
+    let res = match encode_with(score, expanded, false) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let sep: u64 = e.find("\u{1f}") ?? e.len()
+            return .Err(if sep < e.len() { e[0..sep].clone() } else { e })
+        },
+    }
     .Ok(res.bytes)
 }
 

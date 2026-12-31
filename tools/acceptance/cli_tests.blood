@@ -1,10 +1,20 @@
 namespace acceptance
 
 priv fn invocation(home: str, args: Vec<str>) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    let program = std.sys.Env.var("SOUNDLOOP_BIN") ?? "../../artifacts/soundloop-blood"
+    let default_bin = if std.os.windows() { "../../artifacts/soundloop-blood.exe" } else { "../../artifacts/soundloop-blood" }
+    let program = std.sys.Env.var("SOUNDLOOP_BIN") ?? default_bin
     let cmd = std.sys.command(std.sys.Fs.resolve(program)?)
     cmd.cwd = home.clone()
-    cmd.env = .Some(["SOUNDLOOP_HOME=$home", "HOME=$home", "TMPDIR=$home", "PATH="])
+    let env: Vec<str> = ["SOUNDLOOP_HOME=$home", "HOME=$home", "TMPDIR=$home", "PATH="]
+    if std.os.windows() {
+        env.push("USERPROFILE=$home")
+        env.push("TEMP=$home")
+        env.push("TMP=$home")
+        env.push("APPDATA=$home")
+        env.push("LOCALAPPDATA=$home")
+        env.push("COMMONPROGRAMFILES=$home")
+    }
+    cmd.env = .Some(env)
     cmd.timeout_ns = 15_000_000_000
     for arg in args { std.sys.arg(mut cmd, arg) }
     cmd

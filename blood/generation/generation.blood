@@ -167,6 +167,120 @@ priv fn scripting_error_text(raw: str) -> str {
     }
 }
 
+priv fn dsp_error_text(info: std.json.Value) -> str {
+    let line = (info.get("line") ?? std.json.Value.Null).as_u64() ?? 1u64
+    let col = (info.get("col") ?? std.json.Value.Null).as_u64() ?? 1u64
+    let message = (info.get("message") ?? std.json.Value.Null).as_str() ?? "invalid DSL source"
+    let hint = (info.get("hint") ?? std.json.Value.Null).as_str() ?? ""
+    if hint.is_empty() {
+        return "generateAsset dsl: ${line}:${col} ${message}"
+    }
+    "generateAsset dsl: ${line}:${col} ${message} — ${hint}"
+}
+
+priv fn optional_f64_field(args: std.json.Value, key: str) -> Result<Option<f64>, str> {
+    match field(args, key) {
+        .None => .Ok(.None),
+        .Some(v) => match v.as_f64() {
+            .Some(x) => if std.f64.is_finite(x) { .Ok(.Some(x)) } else { .Err("generateAsset: ${key} must be a finite number") },
+            .None => .Err("generateAsset: ${key} must be a finite number"),
+        },
+    }
+}
+
+priv fn generate_dsp(normalized: str, args: std.json.Value, sr: u64, kind: str, max_frames: u64) -> Result<Vec<Vec<f32>>, str> {
+    if kind == "wavetable" {
+        return .Err("generateAsset: dsl voice/process cannot build wavetables; use a script returning 2048-sample frames")
+    }
+    let desc = match dspcheck.describe(normalized) {
+        .Ok(v) => v,
+        .Err(reason) => return .Err("generateAsset dsl: ${reason}"),
+    }
+    if (desc.get("ok") ?? std.json.Value.Null).as_bool() == .Some(false) {
+        let info = desc.get("error") ?? std.json.Value.Null
+        return .Err(dsp_error_text(info))
+    }
+    let program = match dspvm.compile(normalized) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("generateAsset dsl: ${dspvm.Error.text(e)}"),
+    }
+    let seconds_opt: Option<f64> = seconds_of(args)?
+    let seconds: f64 = seconds_opt ?? 1.0
+    let rounded: f64 = std.f64.floor(seconds * sr.to_f64() + 0.5)
+    let frames: u64 = if rounded < 1.0 { 1u64 } else { rounded.to_u64() }
+    if frames > max_frames {
+        return .Err("generateAsset: output exceeds ${MAX_SECONDS}s at ${sr} Hz")
+    }
+    let params: std.json.Value = field(args, "params") ?? std.json.Value.Null
+    let inst = match dspvm.Program.instantiate(program, params) {
+        .Ok(i) => i,
+        .Err(e) => return .Err("generateAsset dsl: ${dspvm.Error.text(e)}"),
+    }
+    match dspvm.Instance.set_sample_rate(mut inst, sr.to_f64()) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("generateAsset dsl: ${dspvm.Error.text(e)}"),
+    }
+    let instrument = dspvm.Instance.mode(inst) == dspvm.Mode.Instrument
+    if instrument && kind == "ir" {
+        return .Err("generateAsset: impulse responses need an effect patch (function process)")
+    }
+    let left: Vec<f32> = Vec.filled<f32>(frames, 0.0)
+    let right: Vec<f32> = Vec.filled<f32>(frames, 0.0)
+    let empty_sc: [f32] = []
+    let empty_auto: [dspvm.ParamEvent] = []
+    if instrument {
+        let pitch_opt: Option<f64> = optional_f64_field(args, "pitch")?
+        let pitch: f64 = pitch_opt ?? 60.0
+        let velocity_opt: Option<f64> = optional_f64_field(args, "velocity")?
+        let velocity: f64 = velocity_opt ?? 100.0
+        let gate_frames: u64 = match field(args, "gateS") {
+            .None => frames,
+            .Some(v) => match v.as_f64() {
+                .Some(g) => {
+                    if !std.f64.is_finite(g) { return .Err("generateAsset: gateS must be a finite number") }
+                    let gf = std.f64.floor(g * sr.to_f64() + 0.5)
+                    if gf < 1.0 { 1u64 } else if gf > 9007199254740991.0 { return .Err("generateAsset: gateS is too large") } else { gf.to_u64() }
+                },
+                .None => return .Err("generateAsset: gateS must be a finite number"),
+            },
+        }
+        let events: Vec<dspvm.Event> = [dspvm.Event.note(0u64, pitch, velocity, gate_frames)]
+        match dspvm.Instance.process_f32_into(mut inst, mut left.items.slice_mut(0u64, frames), mut right.items.slice_mut(0u64, frames), empty_sc, empty_sc, events.view_of(), empty_auto) {
+            .Ok(_) => {},
+            .Err(e) => return .Err("generateAsset dsl: ${dspvm.Error.text(e)}"),
+        }
+    } else {
+        left[0] = 1.0
+        right[0] = 1.0
+        let no_events: [dspvm.Event] = []
+        match dspvm.Instance.process_f32_into(mut inst, mut left.items.slice_mut(0u64, frames), mut right.items.slice_mut(0u64, frames), empty_sc, empty_sc, no_events, empty_auto) {
+            .Ok(_) => {},
+            .Err(e) => return .Err("generateAsset dsl: ${dspvm.Error.text(e)}"),
+        }
+    }
+    let mono = instrument || (field(args, "channels") ?? std.json.Value.Null).as_f64() == .Some(1.0)
+    if mono {
+        for i in 0..frames {
+            if !std.f32.is_finite(left[i]) {
+                return .Err("samples element ${i} is not a finite number")
+            }
+        }
+    } else {
+        for i in 0..frames {
+            if !std.f32.is_finite(left[i]) {
+                return .Err("channel 0 element ${i} is not a finite number")
+            }
+            if !std.f32.is_finite(right[i]) {
+                return .Err("channel 1 element ${i} is not a finite number")
+            }
+        }
+    }
+    let out: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+    out.push(left)
+    if !mono { out.push(right) }
+    .Ok(out)
+}
+
 pub fn generate(source: str, args: std.json.Value) -> Result<(Vec<u8>, std.json.Value), str> needs { std.sys.Clock } {
     if source.len() == 0u64 {
         return .Err("generateAsset: source must be a non-empty string")
@@ -175,13 +289,38 @@ pub fn generate(source: str, args: std.json.Value) -> Result<(Vec<u8>, std.json.
     if utf16_length(normalized) > MAX_SOURCE_UNITS {
         return .Err("generateAsset: source exceeds 64 KB")
     }
-    if has_dsp_entry(normalized) {
-        return .Err("generateAsset: unsupported engine dsp-wasm for source declaring function voice/process; the DSP interpreter host is separate")
-    }
     let sr: u64 = sample_rate_of(args)?
     let kind: str = kind_of(args)?
     let max_frames: u64 = MAX_SECONDS * sr
     let source_digest: str = identity.digest(normalized)
+    let is_dsp: bool = has_dsp_entry(normalized)
+    if is_dsp {
+        let channels: Vec<Vec<f32>> = match generate_dsp(normalized, args, sr, kind, max_frames) {
+            .Ok(v) => v,
+            .Err(reason) => return .Err(reason),
+        }
+        let channel_count: u64 = channels.len()
+        let frame_count: u64 = channels[0].len()
+        let audio: wav.Audio = wav.Audio { rate: sr, channels: channels }
+        let wav_bytes: Vec<u8> = match wav.encode(audio, "float32") {
+            .Ok(bytes) => bytes,
+            .Err(e) => return .Err(e),
+        }
+        let meta: std.json.ObjectBuilder = std.json.object()
+        meta.push("source", std.json.Value.Str { value: "generated" })
+        meta.push("engine", std.json.Value.Str { value: "dspvm" })
+        meta.push("sourceDigest", std.json.Value.Str { value: source_digest })
+        meta.push("kind", std.json.Value.Str { value: kind.clone() })
+        meta.push("sampleRate", std.json.Value.from_u64(sr))
+        meta.push("channels", std.json.Value.from_u64(channel_count))
+        meta.push("frames", std.json.Value.from_u64(frame_count))
+        meta.push("role", std.json.Value.Str { value: kind.clone() })
+        let tags: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        tags.push(std.json.Value.Str { value: "generated" })
+        tags.push(std.json.Value.Str { value: kind })
+        meta.push("tags", std.json.Value.List { items: tags })
+        return .Ok((wav_bytes, meta.finish()))
+    }
     let seconds_opt: Option<f64> = seconds_of(args)?
     let explicit_frames: Option<u64> = .None
     if kind == "wavetable" {

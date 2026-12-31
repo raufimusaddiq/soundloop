@@ -133,7 +133,7 @@ test "native-describe-shape-tools-guide-workflow-music-local" {
     assert keys_joined(d, ",") == "guide,workflow,tools,music,local"
     let guide = member_or(d, "guide")
     assert keys_joined(guide, ",") == "topics,use,capabilities"
-    assert list_len(member_or(guide, "topics")) == 23
+    assert list_len(member_or(guide, "topics")) == 26
     assert text_of(member_or(guide, "use")) == "guide <topic> or guide {topic}. Follow the evidence back to any stage. Set textOnly:true to omit MCP attachments without losing numeric results."
     let caps = member_or(guide, "capabilities")
     assert text_of(member_or(caps, "text")) == "Measurements, time windows, rules and next tools"
@@ -165,11 +165,12 @@ test "native-describe-shape-tools-guide-workflow-music-local" {
     assert text_of(member_or(at(music, 0), "name")) == "players"
     assert text_of(member_or(at(music, 17), "signature")) == "music.humanize(notes, seed, bounds?)"
     let local = member_or(d, "local")
-    assert list_len(local) == 23
+    assert list_len(local) == 24
     assert text_of(at(local, 0)) == "soundfont-list <bank.sf2|bank.sf3>"
     assert text_of(at(local, 4)).starts_with("script <edit.js>")
     assert text_of(at(local, 5)).starts_with("generate <generator.js>")
-    assert text_of(at(local, 22)) == "version [--json]"
+    assert text_of(at(local, 23)) == "version [--json]"
+    assert local.encode().contains("probe <voice.js>")
     assert text_of(at(local, 2)) == "guide [topic]"
 }
 
@@ -199,7 +200,7 @@ test "native-guide-topics-filtering-alias-and-errors" {
         assert member_or(page, "tools").encode() == member_or(at(topics, i), "tools").encode()
     }
     let unknown = err_text(catalog.query("guide", args("{\"topic\":\"nope\"}")))
-    assert unknown == "UNKNOWN_TOPIC: Choose a guide topic: instruments, design, restoration, timeline, plugins, brief, synthesis, performance, drums, vocals, layering, spatial, mixing, evaluation, delivery, film, metrics, acoustic, resonance, envelopes, budget, sections, starter"
+    assert unknown == "UNKNOWN_TOPIC: Choose a guide topic: instruments, design, restoration, timeline, plugins, brief, synthesis, performance, drums, vocals, layering, spatial, mixing, evaluation, delivery, film, metrics, acoustic, resonance, envelopes, budget, sections, starter, groove, phrasing, recovery"
     assert err_text(catalog.query("guide", args("{\"topic\":5}"))) == "INVALID_ARGUMENT: Invalid argument topic"
     assert err_text(catalog.query("guide", args("{\"bogus\":\"x\"}"))) == "UNKNOWN_ARGUMENT: Invalid argument bogus"
     assert err_text(catalog.query("guide", .Null)) == "BAD_ARGUMENTS: Expected a JSON object"
@@ -435,4 +436,19 @@ test "native-patch-source-raw-js-and-patch-command" {
     assert err_text(catalog.query("patch", args("{}"))) == "MISSING_ARGUMENT: Missing name"
     assert err_text(catalog.query("patch", args("{\"name\":7}"))) == "INVALID_ARGUMENT: Invalid argument name"
     assert err_text(catalog.query("patch", args("{\"name\":\"808\",\"x\":1}"))) == "UNKNOWN_ARGUMENT: Invalid argument x"
+}
+
+
+test "native-agent-guides-route-score-recovery-and-offline-preview" {
+    let recovery = ok_value(catalog.query("guide", args(r#"{"topic":"recovery"}"#))).encode()
+    assert recovery.contains("requestId") && recovery.contains("STALE_REVISION")
+    assert recovery.contains("restore") && recovery.contains("diff")
+    let timeline = ok_value(catalog.query("guide", args(r#"{"topic":"timeline"}"#))).encode()
+    assert timeline.contains("offline") && !timeline.contains("live preview")
+    let phrasing = ok_value(catalog.query("guide", args(r#"{"topic":"phrasing"}"#))).encode()
+    assert phrasing.contains("barMap") && phrasing.contains("answers")
+    let groove = ok_value(catalog.query("guide", args(r#"{"topic":"groove"}"#))).encode()
+    assert groove.contains("lockedPairs") && groove.contains("noOnsets")
+    let delivery = ok_value(catalog.query("guide", args(r#"{"topic":"delivery"}"#))).encode()
+    assert delivery.contains("--raw") && delivery.contains("verify.limits")
 }

@@ -1,0 +1,114 @@
+namespace presentation.credits_tests
+
+priv fn ok_val(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg(e)
+            .Null
+        },
+    }
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    (v.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn sha_text(text: str) -> str {
+    let b: Vec<u8> = std.bytes.of_str(text)
+    std.enc.hex_32(std.crypto.sha256(b.view_of()))
+}
+
+priv fn write_text(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?;
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("write failed"),
+    }
+}
+
+priv fn metadata_xml(bytes: Vec<u8>) -> str needs { std.test.Asserts } {
+    match nativezip.decode(bytes.view_of()) {
+        .Ok(entries) => {
+            for i in 0..entries.len() {
+                if entries[i].name == "metadata.xml" {
+                    return std.text.from_utf8_lossy(entries[i].data.view_of())
+                }
+            }
+            std.test.fail_msg("metadata.xml missing")
+            ""
+        },
+        .Err(e) => {
+            std.test.fail_msg(e)
+            ""
+        },
+    }
+}
+
+priv fn read_export(home: str, session: str, name: str) -> Vec<u8> needs { std.sys.Fs, std.test.Asserts } {
+    let path: str = std.path.join(std.path.join(std.path.join(home, "sessions"), session), name)
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.test.fail_msg("export archive missing")
+            Vec.new<u8>()
+        },
+    }
+}
+
+test "native-credits-dawproject-direct-delivered-and-offline" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        let h: str = sha_text("pack")
+        let hash: str = "sha256-$h"
+        let score: std.json.Value = std.json.Value.parse(r#"{"version":1,"bpm":120,"packages":[{"id":"audit","version":"1.0.0","hash":"INTEGRITY"},{"id":"mirror","version":"1.0.0","hash":"INTEGRITY"}],"patterns":[{"id":"p","length":480,"notes":[{"id":"n","at":0,"pitch":60,"duration":240,"velocity":100}]}],"tracks":[{"id":"lead","name":"Lead","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}]}"#.replace("INTEGRITY", hash))?
+        let created: Result<str, str> = store.create(home, "test", score)
+        assert created.is_ok()
+        let dir: str = std.path.join(std.path.join(home, "sessions"), "test")
+        let registry_path: str = std.path.join(home, "registry.json")
+        let registry_text: str = r#"{"audit":[{"version":"1.0.0","integrity":"INTEGRITY","kind":"sample-pack","license":"CC-BY-4.0","attribution":"AUDIT CREDIT 028","platform":"any","url":"https://example.invalid/pack"}],"mirror":[{"version":"1.0.0","integrity":"INTEGRITY","kind":"sample-pack","license":"CC-BY-4.0","attribution":"AUDIT CREDIT 028","platform":"any","url":"https://example.invalid/mirror"}]}"#.replace("INTEGRITY", hash)
+        assert write_text(registry_path, registry_text).is_ok()
+        std.sys.Env.Test.set("SOUNDLOOP_REGISTRY", registry_path)
+        let args: std.json.Value = std.json.Value.parse(r#"{"session":"test","title":"Custom & Title"}"#)?
+        let direct: std.json.Value = ok_val(presentation.dawproject(home, args))
+        assert (direct.get("verification")?.get("valid") ?? .Null).as_bool() == .Some(true)
+        let direct_xml: str = metadata_xml(read_export(home, "test", text_of(direct, "name")))
+        assert direct_xml.contains("<Title>Custom &amp; Title</Title>")
+        assert direct_xml.contains("revision ")
+        assert std.text.count(direct_xml, "AUDIT CREDIT 028") == 1u64
+        let credits: std.json.Value = std.json.Value.parse(r#"[{"id":"audit","version":"1.0.0","kind":"sample-pack","license":"CC-BY-4.0","attribution":"AUDIT CREDIT 028"}]"#)?
+        let packed: Result<str, str> = bundle.pack(dir, credits)
+        let bundle_text: str = match packed {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); "" },
+        }
+        assert bundle_text.len() > 0u64
+        let imported_dir: str = std.path.join(std.path.join(home, "sessions"), "imported")
+        let unpacked: Result<str, str> = bundle.unpack(bundle_text, imported_dir)
+        assert unpacked.is_ok()
+        let empty_attrs: std.json.Value = std.json.Value.parse("[]")?
+        let repacked: Result<str, str> = bundle.pack(imported_dir, empty_attrs)
+        let repacked_text: str = match repacked {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); "" },
+        }
+        assert repacked_text.contains("AUDIT CREDIT 028")
+        std.sys.Env.Test.set("SOUNDLOOP_REGISTRY", "")
+        let offline_args: std.json.Value = std.json.Value.parse(r#"{"session":"imported"}"#)?
+        let offline: std.json.Value = ok_val(presentation.dawproject(home, offline_args))
+        let offline_xml: str = metadata_xml(read_export(home, "imported", text_of(offline, "name")))
+        assert offline_xml.contains("<Title>imported</Title>")
+        assert offline_xml.contains("AUDIT CREDIT 028")
+        std.sys.Env.Test.set("SOUNDLOOP_REGISTRY", std.path.join(home, "missing-registry.json"))
+        let missing_args: std.json.Value = std.json.Value.parse(r#"{"session":"imported"}"#)?
+        let missing: std.json.Value = ok_val(presentation.dawproject(home, missing_args))
+        let missing_xml: str = metadata_xml(read_export(home, "imported", text_of(missing, "name")))
+        assert missing_xml.contains("AUDIT CREDIT 028")
+    }
+    }
+}

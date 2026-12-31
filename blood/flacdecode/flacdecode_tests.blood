@@ -226,6 +226,13 @@ priv fn val_block(move r: Result<signal.Block, str>) -> signal.Block fails { Not
     }
 }
 
+priv fn val_channels(move r: Result<Vec<Vec<f32>>, str>) -> Vec<Vec<f32>> fails { NotFound } {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => fail NotFound {},
+    }
+}
+
 test "native-flac-metadata-sample-rate-and-bounds" {
     let w: BitOut = bw_new(128u64)
     write_magic(mut w)
@@ -378,6 +385,43 @@ test "native-flac-channel-modes-and-multichannel" {
     let bmc = val_block(flacdecode.decode(mc.bytes.view_of()))?
     assert bmc.left[0] == norm(1000.0f64, 16u64)
     assert bmc.right[0] == norm(-1000.0f64, 16u64)
+}
+
+test "native-flac-six-channel-first-two-and-per-frame-bounds" {
+    let w: BitOut = file_begin(2048u64, 6u64, 48000u64, 16u64, 6u64)
+    frame_header(mut w, 6u64, 0u64, 5u64, 0u64, 4u64)
+    for c in 0..6u64 {
+        let vals: Vec<i64> = Vec.with_capacity(4u64)
+        for i in 0..4u64 {
+            vals.push((c * 1000u64 + i * 100u64).to_i64() - 3000i64)
+        }
+        sub_verbatim(mut w, 16u64, vals.view_of(), 0u64)
+    }
+    frame_end(mut w)
+    frame_header(mut w, 6u64, 0u64, 5u64, 0u64, 4u64)
+    for c in 0..6u64 {
+        let vals: Vec<i64> = Vec.with_capacity(4u64)
+        for i in 0..4u64 {
+            vals.push((c * 1000u64 + (i + 4u64) * 100u64).to_i64() - 3000i64)
+        }
+        sub_verbatim(mut w, 16u64, vals.view_of(), 0u64)
+    }
+    frame_end(mut w)
+    let raw: Vec<u8> = bw_finish(move w)
+    let block = val_block(flacdecode.decode(raw.view_of()))?
+    assert block.left.len() == 6u64 && block.right.len() == 6u64
+    let all = val_channels(flacdecode.decode_channels(raw.view_of()))?
+    assert all.len() == 6u64
+    for c in 0..6u64 {
+        assert all[c].len() == 6u64
+        for i in 0..6u64 {
+            let want: f32 = norm(((c * 1000u64 + i * 100u64).to_i64() - 3000i64).to_f64(), 16u64)
+            assert all[c][i] == want
+            if c == 0u64 { assert block.left[i] == want }
+            if c == 1u64 { assert block.right[i] == want }
+        }
+    }
+    assert block.left[5] != all[2u64][5]
 }
 
 test "native-flac-rejects-invalid-frames" {

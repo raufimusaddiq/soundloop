@@ -1,0 +1,260 @@
+namespace progress.visibility_tests
+
+priv fn vval(text: str) -> std.json.Value {
+    let out: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => .Null,
+    }
+    out
+}
+
+priv fn vmember(v: std.json.Value, key: str) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let out: std.json.Value = .Null
+            for i in 0..n {
+                if keys.get(i) == key { out = values.get(i).clone() }
+            }
+            out
+        },
+        _ => .Null,
+    }
+}
+
+priv fn vhas(v: std.json.Value, key: str) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) == key { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn vlist_has(v: std.json.Value, needle: str) -> bool {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items.get(i).as_str() {
+                    .Some(s) => if s == needle { return true },
+                    .None => {},
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn vlist_contains_text(v: std.json.Value, needle: str) -> bool {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items.get(i).as_str() {
+                    .Some(s) => if s.contains(needle) { return true },
+                    .None => {},
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn vstatus(project_dir: str, revision: str, audio: Option<str>) -> std.json.Value needs { std.sys.Fs, std.test.Asserts } {
+    match progress.status(project_dir, revision, audio) {
+        .Ok(v) => v,
+        .Err(e) => { std.test.fail_msg("status failed: ${e}"); .Null },
+    }
+}
+
+priv fn vrecord_verify(project_dir: str, revision: str, audio: str, limits: str, verdicts: str) needs { std.sys.Fs, std.test.Asserts } {
+    match progress.record_verify(project_dir, revision, audio, vval(limits), vval(verdicts)) {
+        .Ok(_) => {},
+        .Err(e) => std.test.fail_msg("record_verify failed: ${e}"),
+    }
+}
+
+priv fn vseed(project_dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir: str = std.path.join(project_dir, "exports")
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(std.path.join(dir, name), "x")?
+}
+
+priv const REV: str = "1111111111111111111111111111111111111111111111111111111111111111"
+priv const AUDIO: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const PNG: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+priv fn prepare(project_dir: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    match progress.record(project_dir, REV, Option.None, "preflight", vval("{\"blocked\":false}")) {
+        .Ok(_) => {},
+        .Err(e) => std.test.fail_msg("preflight record failed: ${e}"),
+    }
+    match progress.master(project_dir, REV, AUDIO, 480, "float32", true) {
+        .Ok(_) => {},
+        .Err(e) => std.test.fail_msg("master failed: ${e}"),
+    }
+    vseed(project_dir, "${AUDIO}.wav")?
+    vseed(project_dir, "${PNG}.png")?
+    match progress.record(project_dir, REV, Option.Some(AUDIO), "review", vval("{\"png\":\"${PNG}\",\"railWindows\":0}")) {
+        .Ok(_) => {},
+        .Err(e) => std.test.fail_msg("review record failed: ${e}"),
+    }
+}
+
+test "native-verify-limits-change-and-drop-are-visible-warnings" {
+    provide { std.sys.MemFs } {
+        prepare("/p")?
+        vrecord_verify("/p", REV, AUDIO, "{\"maxTruePeakDbtp\":-100}", "[{\"check\":\"truePeakDbtp\",\"status\":\"fail\"}]")
+        let failed: std.json.Value = vstatus("/p", REV, Option.Some(AUDIO))
+        assert vmember(failed, "ready").as_bool() == .Some(false)
+        vrecord_verify("/p", REV, AUDIO, "{\"maxSamplePeakDbfs\":0}", "[{\"check\":\"samplePeakDbfs\",\"status\":\"pass\"}]")
+        let changed: std.json.Value = vstatus("/p", REV, Option.Some(AUDIO))
+        assert vmember(changed, "ready").as_bool() == .Some(true)
+        assert vmember(changed, "blockers").len() == 0u64
+        assert vhas(changed, "warnings")
+        assert vlist_contains_text(vmember(changed, "warnings"), "maxTruePeakDbtp dropped")
+        assert vlist_contains_text(vmember(changed, "warnings"), "maxSamplePeakDbfs added")
+        let verify: std.json.Value = vmember(changed, "verify")
+        let history: std.json.Value = vmember(verify, "history")
+        assert history.len() == 1u64
+        let prev: std.json.Value = history.at(0) ?? .Null
+        assert (vmember(vmember(prev, "limits"), "maxTruePeakDbtp").as_f64() ?? 0.0) == -100.0
+        assert (vmember(verify, "limitsId").as_str() ?? "").len() == 64u64
+        vrecord_verify("/p", REV, AUDIO, "{\"maxSamplePeakDbfs\":0}", "[{\"check\":\"samplePeakDbfs\",\"status\":\"pass\"}]")
+        let same: std.json.Value = vstatus("/p", REV, Option.Some(AUDIO))
+        assert vmember(vmember(same, "verify"), "history").len() == 1u64
+        assert vlist_contains_text(vmember(same, "warnings"), "maxTruePeakDbtp dropped")
+    }
+}
+
+test "native-rebounce-makes-review-and-verify-stale-even-with-same-audio" {
+    provide { std.sys.MemFs } {
+        prepare("/s")?
+        vrecord_verify("/s", REV, AUDIO, "{\"maxTruePeakDbtp\":0}", "[{\"check\":\"truePeakDbtp\",\"status\":\"pass\"}]")
+        let fresh: std.json.Value = vstatus("/s", REV, Option.Some(AUDIO))
+        assert vmember(fresh, "ready").as_bool() == .Some(true)
+        assert !vhas(fresh, "staleEvidence")
+        assert !vhas(fresh, "warnings")
+        match progress.master("/s", REV, AUDIO, 480, "float32", true) {
+            .Ok(_) => {},
+            .Err(e) => std.test.fail_msg("master failed: ${e}"),
+        }
+        let stale: std.json.Value = vstatus("/s", REV, Option.Some(AUDIO))
+        assert vmember(stale, "ready").as_bool() == .Some(false)
+        assert vlist_has(vmember(stale, "missing"), "review")
+        assert vlist_has(vmember(stale, "missing"), "verify")
+        assert vlist_has(vmember(stale, "staleEvidence"), "review")
+        assert vlist_has(vmember(stale, "staleEvidence"), "verify")
+        assert vlist_contains_text(vmember(stale, "warnings"), "Stale review evidence")
+        assert vlist_contains_text(vmember(stale, "warnings"), "Stale verify evidence")
+        assert !vhas(stale, "verify")
+        match progress.record("/s", REV, Option.Some(AUDIO), "review", vval("{\"png\":\"${PNG}\",\"railWindows\":0}")) {
+            .Ok(_) => {},
+            .Err(e) => std.test.fail_msg("review record failed: ${e}"),
+        }
+        vrecord_verify("/s", REV, AUDIO, "{\"maxTruePeakDbtp\":0}", "[{\"check\":\"truePeakDbtp\",\"status\":\"pass\"}]")
+        let again: std.json.Value = vstatus("/s", REV, Option.Some(AUDIO))
+        assert vmember(again, "ready").as_bool() == .Some(true)
+        assert !vhas(again, "staleEvidence")
+    }
+}
+
+test "native-preflight-rubric-marker-is-visible-and-omission-retains-blocker" {
+    provide { std.sys.MemFs } {
+        let denied: std.json.Value = preflight.marker(true, "return {ok:false}", vval("{\"ok\":false}"))
+        match progress.record("/r", REV, Option.None, "preflight", denied) {
+            .Ok(_) => {},
+            .Err(e) => std.test.fail_msg("preflight record failed: ${e}"),
+        }
+        let blocked: std.json.Value = vstatus("/r", REV, Option.None)
+        assert vmember(blocked, "ready").as_bool() == .Some(false)
+        assert vmember(blocked, "blockers").encode() == "[\"Preflight rubric rejected the score\"]"
+        assert vmember(vmember(blocked, "creative"), "rubricRun").as_bool() == .Some(true)
+        let rubric: std.json.Value = vmember(blocked, "preflightRubric")
+        assert vmember(rubric, "run").as_bool() == .Some(true)
+        assert (vmember(rubric, "status").as_str() ?? "") == "blocked"
+        assert (vmember(rubric, "identity").as_str() ?? "") == preflight.rubric_id("return {ok:false}")
+        let plain: std.json.Value = preflight.marker(false, "", .Null)
+        match progress.record("/r", REV, Option.None, "preflight", plain) {
+            .Ok(_) => {},
+            .Err(e) => std.test.fail_msg("plain preflight record failed: ${e}"),
+        }
+        let dropped: std.json.Value = vstatus("/r", REV, Option.None)
+        assert (vmember(vmember(dropped, "preflightRubric"), "change").as_str() ?? "") == "dropped"
+        assert vlist_has(vmember(dropped, "staleEvidence"), "preflightRubric")
+        assert vlist_contains_text(vmember(dropped, "blockers"), "rubric was dropped")
+        assert vlist_contains_text(vmember(dropped, "blockers"), "Preflight rubric rejected the score")
+        assert (vmember(dropped, "next").as_str() ?? "") == "preflight"
+        let passed: std.json.Value = preflight.marker(true, "return {ok:true}", vval("{\"ok\":true}"))
+        match progress.record("/r", REV, Option.None, "preflight", passed) {
+            .Ok(_) => {},
+            .Err(e) => std.test.fail_msg("passing preflight record failed: ${e}"),
+        }
+        let updated: std.json.Value = vstatus("/r", REV, Option.None)
+        assert vmember(updated, "blockers").len() == 0u64
+        assert vlist_contains_text(vmember(updated, "warnings"), "Preflight rubric changed")
+        let updated_rubric: std.json.Value = vmember(updated, "preflightRubric")
+        assert (vmember(updated_rubric, "status").as_str() ?? "") == "pass"
+        assert (vmember(updated_rubric, "change").as_str() ?? "") == "changed"
+        let prev: std.json.Value = vmember(updated_rubric, "previous")
+        assert vmember(prev, "run").as_bool() == .Some(true)
+        assert vmember(prev, "blocked").as_bool() == .Some(true)
+        assert (vmember(prev, "identity").as_str() ?? "") == preflight.rubric_id("return {ok:false}")
+        match progress.record("/legacy", REV, Option.None, "preflight", vval("{\"blocked\":true}")) {
+            .Ok(_) => {},
+            .Err(e) => std.test.fail_msg("legacy blocked record failed: ${e}"),
+        }
+        match progress.record("/legacy", REV, Option.None, "preflight", vval("{\"blocked\":false}")) {
+            .Ok(_) => {},
+            .Err(e) => std.test.fail_msg("legacy plain record failed: ${e}"),
+        }
+        let legacy: std.json.Value = vstatus("/legacy", REV, Option.None)
+        assert vlist_contains_text(vmember(legacy, "blockers"), "Preflight rubric rejected the score")
+        assert vlist_contains_text(vmember(legacy, "blockers"), "rubric was dropped")
+    }
+}
+
+test "native-review-rubric-identity-is-validated-and-kept" {
+    provide { std.sys.MemFs } {
+        prepare("/q")?
+        let rid: str = preflight.rubric_id("return {ok:true}")
+        match progress.record("/q", REV, Option.Some(AUDIO), "review", vval("{\"png\":\"${PNG}\",\"railWindows\":0,\"rubricRun\":true,\"rubricId\":\"${rid}\"}")) {
+            .Ok(_) => {},
+            .Err(e) => std.test.fail_msg("review record failed: ${e}"),
+        }
+        let s: std.json.Value = vstatus("/q", REV, Option.Some(AUDIO))
+        assert (vmember(vmember(s, "review"), "rubricId").as_str() ?? "") == rid
+        assert vmember(vmember(s, "creative"), "rubricRun").as_bool() == .Some(true)
+        match progress.record("/q", REV, Option.Some(AUDIO), "review", vval("{\"png\":\"${PNG}\",\"railWindows\":0,\"rubricRun\":true,\"rubricId\":\"bad\"}")) {
+            .Ok(_) => {},
+            .Err(e) => std.test.fail_msg("review record failed: ${e}"),
+        }
+        match progress.status("/q", REV, Option.Some(AUDIO)) {
+            .Err(e) => assert e.contains("review marker rubricId"),
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+
+test "native-preflight-repeated-omission-cannot-clear-the-last-rubric" {
+    provide { std.sys.MemFs } {
+        let rubric = preflight.marker(true, "return true", .Bool { value: true })
+        let plain = preflight.marker(false, "", .Null)
+        assert progress.record("/p", REV, .None, "preflight", rubric).is_ok()
+        for _ in 0..4 {
+            assert progress.record("/p", REV, .None, "preflight", plain).is_ok()
+            let current = vstatus("/p", REV, .None)
+            assert vlist_has(vmember(current, "staleEvidence"), "preflightRubric")
+            assert vlist_contains_text(vmember(current, "blockers"), "rubric was dropped")
+        }
+        assert progress.record("/p", REV, .None, "preflight", rubric).is_ok()
+        assert vmember(vstatus("/p", REV, .None), "blockers").len() == 0
+    }
+}

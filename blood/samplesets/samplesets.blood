@@ -951,6 +951,73 @@ pub fn ensure(home: str, registry: std.json.Value, locks: std.json.Value) -> Res
     .Ok(out.finish())
 }
 
+priv const MAX_CREDITS_BYTES: u64 = 1_048_576
+
+priv fn stored_credits(dir: str) -> Result<Vec<std.json.Value>, str> needs { std.sys.Fs } {
+    let path: str = std.path.join(dir, "attributions.json")
+    let data: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CREDITS_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound || kind is std.sys.IoKind.NotDir {
+                return .Ok(Vec.new<std.json.Value>())
+            }
+            return .Err("IO_ERROR: project credits could not be read")
+        },
+    };
+    let text: str = try {
+        data.to_str()?
+    } catch {
+        std.Malformed { .. } => return .Err("CORRUPT: project credits are invalid"),
+    };
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("CORRUPT: project credits are invalid"),
+    };
+    match parsed {
+        .Null => .Ok(Vec.new<std.json.Value>()),
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0..items.len() {
+                let item: std.json.Value = items.get(i).clone()
+                if !(item is .Object { .. }) { return .Err("Expected attributions array of objects") }
+                out.push(item)
+            }
+            .Ok(out)
+        },
+        .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => .Err("Expected attributions array"),
+    }
+}
+
+pub fn resolve_credits(dir: str, registry: Result<std.json.Value, str>, locks: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let stored: Vec<std.json.Value> = stored_credits(dir)?
+    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let seen: Set<str> = Set.new()
+    match registry {
+        .Ok(value) => {
+            let derived: std.json.Value = attributions(value, locks)?
+            match derived {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        let row: std.json.Value = items.get(i).clone()
+                        if seen.insert(identity.hash(row)) { rows.push(row) }
+                    }
+                },
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {},
+            }
+        },
+        .Err(reason) => {
+            if stored.len() == 0u64 { return .Err(reason.clone()) }
+        },
+    }
+    for i in 0..stored.len() {
+        let row: std.json.Value = stored[i].clone()
+        if seen.insert(identity.hash(row)) { rows.push(row) }
+    }
+    .Ok(.List { items: rows })
+}
+
 pub fn attributions(registry: std.json.Value, locks: std.json.Value) -> Result<std.json.Value, str> {
     if !(registry is .Object { .. }) {
         return .Err("INVALID_REGISTRY: registry must be a JSON object")

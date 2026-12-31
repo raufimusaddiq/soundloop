@@ -1,0 +1,51 @@
+namespace effects
+
+priv fn drive_alias(factor: u64) -> f64 needs { std.test.Asserts } {
+    let n = 16384u64
+    let m = 2063u64
+    let signal_in = signal.silence(2 * n)
+    for i in 0..(2 * n) {
+        let x = (0.8 * std.f64.sin(2.0 * std.f64.PI * (i * m).to_f64() / n.to_f64())).to_f32()
+        signal_in.left[i] = x
+        signal_in.right[i] = x
+    }
+    let dev = ok_device("stock.saturation", "{\"mode\":\"soft\",\"driveDb\":18,\"toneHz\":20000,\"oversample\":$factor}", 48000)
+    must(process(mut dev, mut signal_in, signal.Context {}))
+    let re = Vec.filled(n, 0.0f64)
+    let im = Vec.filled(n, 0.0f64)
+    for i in 0..n { re[i] = signal_in.left[n + i].to_f64() }
+    must(spectral.fft(mut re, mut im, false))
+    let energy = 0.0
+    for i in 1..(n / 2) {
+        if i != m && i != 3 * m { energy += re[i] * re[i] + im[i] * im[i] }
+    }
+    assert re[m] * re[m] + im[m] * im[m] > 1.0
+    energy
+}
+
+test "native-saturation-oversampling-reduces-folded-harmonics" {
+    let base = drive_alias(1)
+    let twice = drive_alias(2)
+    let four = drive_alias(4)
+    assert twice < base && four < twice && four < base * 0.1
+}
+
+test "native-saturation-mix-delays-dry-to-align-with-wet" {
+    let dry = signal.silence(9600)
+    for i in 0..9600u64 {
+        let x = (0.1 * std.f64.sin(2.0 * std.f64.PI * 440.0 * i.to_f64() / 48000.0)).to_f32()
+        dry.left[i] = x
+        dry.right[i] = x
+    }
+    let full = dry.clone()
+    let blend = dry.clone()
+    let wet = ok_device("stock.saturation", r#"{"mode":"tape","driveDb":-12,"oversample":4,"toneHz":20000,"mix":1}"#, 48000)
+    let half = ok_device("stock.saturation", r#"{"mode":"tape","driveDb":-12,"oversample":4,"toneHz":20000,"mix":0.5}"#, 48000)
+    must(process(mut wet, mut full, signal.Context {}))
+    must(process(mut half, mut blend, signal.Context {}))
+    assert latency(half) == 36
+    for i in 400..9000u64 {
+        let target = 0.5 * (dry.left[i - 36].to_f64() + full.left[i].to_f64())
+        assert (target - blend.left[i].to_f64()).abs() < 1e-6
+    }
+}

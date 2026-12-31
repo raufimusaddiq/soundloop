@@ -1,0 +1,25 @@
+namespace integrity.receipt_tests
+
+priv fn rj(text: str) -> std.json.Value {
+    let out: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => .Null,
+    }
+    out
+}
+
+test "native-recheck-preserves-warnings-rubric-and-limits-identity" {
+    let status: std.json.Value = rj("{\"revision\":\"r1\",\"audio\":\"a1\",\"completed\":[\"preflight\",\"bounce\",\"review\",\"verify\"],\"missing\":[],\"blockers\":[],\"next\":\"deliver\",\"ready\":true,\"warnings\":[\"Verify limits changed\"],\"staleEvidence\":[\"review\"],\"preflightRubric\":{\"run\":true,\"status\":\"blocked\",\"identity\":\"id\"},\"verify\":{\"limits\":{\"maxTruePeakDbtp\":0},\"limitsId\":\"lid\"}}")
+    let signal: std.json.Value = rj("{\"dc\":[0],\"rails\":[],\"railWindows\":0,\"warnings\":[],\"nonFinite\":0,\"silent\":false}")
+    let verdicts: std.json.Value = rj("[{\"check\":\"truePeakDbtp\",\"status\":\"pass\"}]")
+    let out: std.json.Value = match integrity.recheck(status, signal, verdicts) {
+        .Ok(v) => v,
+        .Err(e) => { std.test.fail_msg("recheck failed: ${e}"); .Null },
+    }
+    assert (out.get("ready") ?? .Null).as_bool() == .Some(true)
+    assert (out.get("warnings") ?? .Null).encode() == "[\"Verify limits changed\"]"
+    assert (out.get("staleEvidence") ?? .Null).encode() == "[\"review\"]"
+    assert ((out.get("preflightRubric") ?? .Null).get("identity") ?? .Null).as_str() == .Some("id")
+    assert ((out.get("verify") ?? .Null).get("limitsId") ?? .Null).as_str() == .Some("lid")
+}

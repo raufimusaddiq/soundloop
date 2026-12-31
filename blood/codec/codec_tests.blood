@@ -25,6 +25,12 @@ priv fn vec_u8(xs: [u8]) -> Vec<u8> {
     v
 }
 
+priv fn chmod_exec(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 493u32)?
+}
+
 priv fn mono(rate: u64, samples: Vec<f32>) -> wav.Audio {
     let chans: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
     chans.push(samples.clone())
@@ -224,22 +230,107 @@ test "native-codec-ffmpeg-timeout-env-boundaries" {
 
 test "native-codec-process-boundary-cleans-temp-on-failed-deliverable" {
     provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
-        std.sys.Env.Test.set("TMPDIR", "/tmp")
-        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG", "/fake/ffmpeg")
-        std.sys.Fs.make_dir_all("/tmp")?
-        std.sys.Fs.make_dir_all("/fake")?
-        std.sys.Fs.write("/fake/ffmpeg", vec_u8([1u8]))?
+        let tmp: str = if std.os.windows() { "C:\\Temp" } else { "/tmp" }
+        let fake: str = if std.os.windows() { "C:\\fake" } else { "/fake" }
+        let ffmpeg: str = std.path.join(fake, if std.os.windows() { "ffmpeg.com" } else { "ffmpeg" })
+        std.sys.Env.Test.set("TMPDIR", tmp)
+        if std.os.windows() {
+            std.sys.Env.Test.set("TEMP", tmp)
+            std.sys.Env.Test.set("TMP", tmp)
+            std.sys.Env.Test.set("PATHEXT", ".COM;.EXE")
+        }
+        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG", ffmpeg)
+        std.sys.Fs.make_dir_all(tmp)?
+        std.sys.Fs.make_dir_all(fake)?
+        std.sys.Fs.write(ffmpeg, vec_u8([1u8]))?
         let audio = mono(48000u64, vec_f32([0.1f32, -0.1f32, 0.0f32, 0.2f32]))
-        let err = enc_err(audio, parse("{\"format\":\"mp3\",\"ceilingDbtp\":-1,\"bitrateKbps\":128}"))
+        let opts = parse("{\"format\":\"mp3\",\"ceilingDbtp\":-1,\"bitrateKbps\":128}")
+        let err = enc_err(audio, opts)
         assert err.starts_with("CODEC_ENCODE_FAILED")
-        assert !err.contains("/tmp")
-        assert !err.contains("/fake")
+        assert !err.contains(tmp)
+        assert !err.contains(fake)
+        let detailed = match codec.encode_detailed(audio, opts) {
+            .Err(e) => e,
+            .Ok(_) => std.json.Value.Null,
+        }
+        assert jstr(detailed, "code") == "CODEC_ENCODE_FAILED"
+        assert jstr(detailed, "message") == "Encoded deliverable could not be read"
+        assert jfield(detailed, "actual").is_str()
+        assert !jstr(detailed, "actual").contains(tmp)
+        assert !jstr(detailed, "actual").contains(fake)
         let entries: Vec<std.sys.DirEntry> = try {
-            std.sys.Fs.list("/tmp")?
+            std.sys.Fs.list(tmp)?
         } catch {
             std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
         }
         assert entries.len() == 0u64
+    }
+}
+
+test "native-codec-ffmpeg-encode-failure-is-structured" {
+    if std.os.windows() { return }
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("codec-encode-fail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let script: str = std.path.join(td.path(), "fail-ffmpeg")
+        try {
+            std.sys.Fs.write(script, std.bytes.of_str("#!/bin/sh\nprintf 'no encoder' >&2\nexit 3\n"))?
+            chmod_exec(script)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.test.fail_msg("setup failed: ${kind.message()}")
+                return
+            },
+        }
+        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG", script)
+        std.sys.Env.Test.set("TMPDIR", td.path())
+        let audio = mono(48000u64, vec_f32([0.1f32, -0.1f32, 0.0f32, 0.2f32]))
+        let detailed = match codec.encode_detailed(audio, parse("{\"format\":\"aac\",\"ceilingDbtp\":-1}")) {
+            .Err(e) => e,
+            .Ok(_) => std.json.Value.Null,
+        }
+        assert jstr(detailed, "code") == "CODEC_ENCODE_FAILED"
+        assert jstr(detailed, "message") == "ffmpeg failed to encode aac"
+        assert jstr(detailed, "format") == "aac"
+        assert jstr(detailed, "stderr").contains("no encoder")
+        let sug = jstr_list(detailed, "suggestions")
+        assert sug.len() == 1u64
+        assert sug[0] == "Verify that ffmpeg includes the aac/libmp3lame encoder and supports the requested bitrate and sample rate."
+    }
+}
+
+test "native-codec-ffmpeg-timeout-error-is-structured" {
+    if std.os.windows() { return }
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("codec-timeout")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let script: str = std.path.join(td.path(), "slow-ffmpeg")
+        try {
+            std.sys.Fs.write(script, std.bytes.of_str("#!/bin/sh\nprintf 'slow ffmpeg' >&2\nexec sleep 5\n"))?
+            chmod_exec(script)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.test.fail_msg("setup failed: ${kind.message()}")
+                return
+            },
+        }
+        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG", script)
+        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG_TIMEOUT_MS", "100")
+        std.sys.Env.Test.set("TMPDIR", td.path())
+        let audio = mono(48000u64, vec_f32([0.1f32, -0.1f32, 0.0f32, 0.2f32]))
+        let detailed = match codec.encode_detailed(audio, parse("{\"format\":\"aac\",\"ceilingDbtp\":-1}")) {
+            .Err(e) => e,
+            .Ok(_) => std.json.Value.Null,
+        }
+        assert jstr(detailed, "code") == "FFMPEG_TIMEOUT"
+        assert jstr(detailed, "message") == "ffmpeg timed out while encoding aac after 100 ms"
+        assert jstr(detailed, "stage") == "encode"
+        assert jstr(detailed, "format") == "aac"
+        assert ju64(detailed, "timeoutMs") == 100u64
+        assert jfield(detailed, "stderr").is_str()
+        let sug = jstr_list(detailed, "suggestions")
+        assert sug.len() == 1u64
+        assert sug[0] == "Check ffmpeg health or shorten the audio; increase SOUNDLOOP_FFMPEG_TIMEOUT_MS if genuinely needed."
     }
 }
 
@@ -590,5 +681,9 @@ test "native-codec-encode-detailed-validation-errors-are-structured" {
         }
         assert jstr(err, "code") == "FFMPEG_UNAVAILABLE"
         assert jstr(err, "message") == "No ffmpeg binary available for codec delivery verification"
+        assert jstr(err, "expected") == "executable on PATH or via SOUNDLOOP_FFMPEG"
+        let sug: Vec<str> = jstr_list(err, "suggestions")
+        assert sug.len() == 1u64
+        assert sug[0] == "Install ffmpeg with aac and libmp3lame encoders, or set SOUNDLOOP_FFMPEG to an ffmpeg executable."
     }
 }

@@ -1280,7 +1280,7 @@ priv fn optional_bar_window(score: std.json.Value, args: std.json.Value) -> Resu
     }
 }
 
-priv fn fingerprint_rows(mut rows: buf<std.json.Value>, home: str, dir: str, score: std.json.Value, ids: [str], prefix: str, win: Option<(u64, u64)>) -> Result<(), str> needs { std.sys.Fs, plugrun.Plugins, std.tasks.Tasks } {
+priv fn fingerprint_rows(mut rows: buf<std.json.Value>, home: str, dir: str, score: std.json.Value, ids: [str], prefix: str, win: Option<(u64, u64)>) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, plugrun.Plugins, std.tasks.Tasks } {
     if ids.len() == 0 { return .Ok(()) }
     let from_f: Option<u64> = match win { .Some(w) => .Some(w.0), .None => .None }
     let until_f: Option<u64> = match win { .Some(w) => .Some(w.1), .None => .None }
@@ -1302,7 +1302,7 @@ priv fn fingerprint_rows(mut rows: buf<std.json.Value>, home: str, dir: str, sco
     .Ok(())
 }
 
-priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins, std.tasks.Tasks } {
+priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, plugrun.Plugins, std.tasks.Tasks } {
     let (score, revision, dir) = open_session(home, args)?
     planner.assert_deterministic(home, score)?
     let range_opt = optional_bar_window(score, args)?
@@ -1370,7 +1370,7 @@ priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value,
     .Ok(o.finish())
 }
 
-priv fn palette_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { plugrun.Plugins, std.sys.Fs, std.tasks.Tasks } {
+priv fn palette_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { plugrun.Plugins, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let (score, revision, dir) = open_session(home, args)?
     let main_range = optional_bar_window(score, args)?
     let main_win: Option<(u64, u64)> = match main_range { .Some(r) => .Some((r.0.to_u64(), r.1.to_u64())), .None => .None }
@@ -1450,7 +1450,7 @@ priv fn sounding_tracks_in_frames(score: std.json.Value, assets: std.json.Value,
     .Ok(out)
 }
 
-priv fn masking_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins, std.tasks.Tasks } {
+priv fn masking_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, plugrun.Plugins, std.tasks.Tasks } {
     let (score, revision, dir) = open_session(home, args)?
     let from_bar = int_req(args, "fromBar")?
     let until_bar = int_req(args, "untilBar")?
@@ -2143,7 +2143,7 @@ priv fn fingerprint_output(score: std.json.Value, revision: str, dir: str, args:
     .Ok(o.finish())
 }
 
-pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins, std.tasks.Tasks } {
+pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, plugrun.Plugins, std.tasks.Tasks } {
     if !handles(name) { return .Err("UNKNOWN_COMMAND: Unknown command ${name}") }
     validate_args(name, args)?
     let result: Result<std.json.Value, str> = if name == "layers" {

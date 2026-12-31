@@ -10,15 +10,19 @@ written in [Blood](https://github.com/anomalyco/blood).
 
 ## Install
 
-Download `soundloop-<version>-linux-x64.tar.gz` from the
+Download `soundloop-<version>-linux-x64.tar.gz` or
+`soundloop-<version>-windows-x64.zip` from the
 [latest release](https://github.com/raufimusaddiq/soundloop/releases/latest).
-The native build requires **Linux x86-64**, an x86-64-v3 CPU and glibc at
-least as new as the build host's. For Windows or macOS, use
+The Linux native build requires **Linux x86-64**, an x86-64-v3 CPU and glibc
+at least as new as the build host's. The Windows native build requires
+**Windows 10/11 x86-64**. For macOS, use
 [v0.1.0](https://github.com/raufimusaddiq/soundloop/releases/tag/v0.1.0).
 
-Unpack the archive and keep `soundloop`, `clap-host` and `vst3-host`
-together. From the unpacked directory, run `export PATH="$PWD:$PATH"`.
-Install FFmpeg to encode AAC/MP3 or import SF3.
+On Linux, unpack the archive and keep `soundloop`, `clap-host` and `vst3-host`
+together. From the unpacked directory, run `export PATH="$PWD:$PATH"`. On
+Windows, unpack the zip and keep `soundloop.exe`, `clap-host.exe` and
+`vst3-host.exe` together; run `$env:Path = "$PWD;$env:Path"` from the unpacked
+directory. Install FFmpeg to encode AAC/MP3 or import SF3.
 
 To build from source, install Git, Clang 16+ and the Blood toolchain named in
 `blood/workspace.blood`, then run:
@@ -30,7 +34,19 @@ export PATH="$PWD/artifacts:$PATH"
 alias soundloop=soundloop-blood
 ```
 
+On Windows, install Clang 16+, `lld-link` and the Visual Studio C++ Build
+Tools with a Windows 10/11 SDK, stage the dependencies once in Git Bash with
+`tools/blood-deps --fetch`, then run `pwsh -File tools/build-blood.ps1` and add
+`artifacts` to `PATH`; the binaries are `artifacts\soundloop-blood.exe`,
+`clap-host.exe` and `vst3-host.exe`.
+
 ## Quick start
+
+Using the older v0.1.0 archive? Its `bun run soundloop` examples assume a
+source checkout. Use the extracted `soundloop` executable instead. For
+v0.2.x, replace `monitor` and `--play` with a rendered WAV or `audition`.
+On Linux check `ldd --version` if startup fails; the v0.2.8 release binary
+requires glibc symbols through 2.38.
 
 From the unpacked directory or source checkout, start the 16-bar example:
 
@@ -52,9 +68,14 @@ you set `SOUNDLOOP_HOME`. `artifact-path` normally hides that directory
 behind `<home>`; `--raw` prints a path you can open. Use `soundloop read SESSION`
 to see the score and current revision. `new` starts a separate project.
 
-For MCP, run `soundloop mcp` over stdio. Pass IDs and JSON objects. Local
-paths are handled by the CLI. `soundloop describe` lists commands, schemas
-and music helpers; `soundloop help COMMAND` gives one command's inputs.
+For MCP, run `soundloop mcp` over stdio. Use `tools/list` to discover
+schemas and `tools/call` to invoke `create`, `read` and the other tools.
+Pass IDs and JSON objects. The CLI provides `describe`, `help COMMAND`,
+`new` and `artifact-path`; an MCP-only client hands the session and
+artifact ID to the local host for path resolution.
+
+For an existing session, start with `status` and `read`. If an edit
+response goes missing, use [the recovery steps](REFERENCE.md#recover-an-edit).
 
 ## Design-first workflow
 
@@ -81,8 +102,10 @@ Produce one finished original track in Soundloop.
 Brief: [duration, style, mood, intended use, and any delivery constraints]
 
 Use Soundloop's MCP tools or the `soundloop` command. Start with capabilities,
-guide design and guide instruments. Check names and parameters with describe,
-help and lab. Decide what should stand out in each passage.
+schema, guide design and guide instruments. Check the available tools with
+MCP tools/list or CLI describe and help. Decide what should stand out in
+each passage. Keep the pulse intentional. For a sparse arrangement, count
+the lead and replies together and leave whole bars clear.
 
 For realistic acoustic parts, prefer recordings when I allow them.
 Use external libraries, samples or plugins only

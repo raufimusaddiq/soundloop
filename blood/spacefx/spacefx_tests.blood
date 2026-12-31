@@ -518,3 +518,25 @@ test "native-conv-mac-matches-scalar-and-multiblock-spacefx" {
         assert signal.first_invalid(b) == .None
     }
 }
+
+
+test "native-asset-ir-trim-fades-only-the-cut-tail" {
+    let ir = Vec.filled(24000, 0.0f32)
+    for i in 0..ir.len() { ir[i] = (0.3 * std.f64.sin(2.0 * std.f64.PI * 300.0 * i.to_f64() / 48000.0)).to_f32() }
+    ir[11999] = 0.8
+    let cut = trim_ir(ir, 0.5)
+    let full = trim_ir(ir, 1.0)
+    assert cut.len() == 12000 && full.len() == ir.len()
+    assert full[11999].abs() > 0.01 && cut[11999].abs() < 1e-6
+    assert full == trim_ir(ir, 2.0)
+    let device = open_ok("stock.convolver", json(r#"{"preDelayMs":0,"decayTrimS":0.5,"mix":1,"width":0}"#), 48000)?
+    assert set_ir_ok(mut device, ir, ir)
+    let block = signal.silence(24576)
+    block.left[0] = 1.0
+    block.right[0] = 1.0
+    assert run_ok(mut device, mut block, signal.Context {})
+    let start = latency(device)
+    let peak = max_abs(block, start, start + 12000)
+    assert peak > 0.005
+    assert max_abs(block, start + 11996, start + 12004) < peak * 0.02
+}

@@ -150,6 +150,8 @@ priv fn normalize_mapping(item: std.json.Value) -> std.json.Value {
     o.push("hash", sval(jstr(item, "hash")))
     let avail: bool = jbool_or(item, "available", false)
     o.push("available", bval(avail))
+    o.push("sourceType", sval("sampled"))
+    o.push("note", sval("Project SFZ sample asset; verify whether its samples are recordings or generated material."))
     o.finish()
 }
 
@@ -344,11 +346,7 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
     let presets: Vec<std.json.Value> = jlist(ms_detail, "presets")
     let preset_ranked = rank_presets(q, presets)
     let stock_ranked = rank_stock(q, stock)
-    let patch_items: Vec<std.json.Value> = if q.len() > 0 {
-        items_of(catalog.search_patches(q))
-    } else {
-        items_of(catalog_ok(catalog.query("patches", empty_object()))?)
-    }
+    let patch_items: Vec<std.json.Value> = items_of(catalog_ok(catalog.query("patches", empty_object()))?)
     let patch_values: Vec<std.json.Value> = []
     let patch_scores: Vec<u64> = []
     for i in 0..patch_items.len() {
@@ -407,6 +405,8 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
                         .Some(s) => eo.push("license", sval(s)),
                         .None => {}
                     }
+                    eo.push("sourceType", sval("package"))
+                    eo.push("note", sval("Inspect the package contents before relying on a specific instrument."))
                     registry_all.push(eo.finish())
                 }
             }
@@ -434,6 +434,8 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
                     .Some(s) => eo.push("license", sval(s)),
                     .None => {}
                 }
+                eo.push("sourceType", sval("package"))
+                eo.push("note", sval("Inspect the package contents before relying on a specific instrument."))
                 registry_all.push(eo.finish())
             }
         }
@@ -477,6 +479,8 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
                     mo.push("id", sval(jstr(a, "id")))
                     mo.push("hash", sval(jstr(a, "hash")))
                     mo.push("available", bval(jbool_or(a, "available", false)))
+                    mo.push("sourceType", sval("sampled"))
+                    mo.push("note", sval("Project SFZ sample asset; verify whether its samples are recordings or generated material."))
                     mappings.push(mo.finish())
                 }
             }
@@ -506,20 +510,40 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
         let po: std.json.ObjectBuilder = std.json.object()
         po.push("preset", sval(jstr(p, "id")))
         po.push("summary", sval(jstr(p, "summary")))
+        po.push("sourceType", sval("stockPlaceholder"))
+        po.push("approximation", bval(true))
+        po.push("why", sval(why_preset(q, p)))
+        po.push("note", sval(preset_note()))
         presets_out.push(po.finish())
     }
     let patches_out: Vec<std.json.Value> = []
     for i in 0..patch_values.len() {
         let p: std.json.Value = patch_values.get_cloned(i) ?? .Null
         let po: std.json.ObjectBuilder = std.json.object()
-        po.push("name", sval(jstr(p, "name")))
+        let name: str = jstr(p, "name")
+        let approximation: bool = acoustic_query(q) || is_acoustic_patch(name)
+        po.push("name", sval(name))
         po.push("kind", sval(jstr(p, "kind")))
+        po.push("sourceType", sval("modeled"))
+        po.push("approximation", bval(approximation))
+        po.push("why", sval(why_patch(q, p)))
+        po.push("note", sval(patch_note(approximation)))
         patches_out.push(po.finish())
     }
     let stock_out: Vec<std.json.Value> = []
+    let stock_info_out: Vec<std.json.Value> = []
     for i in 0..stock_ranked.0.len() {
         let d: std.json.Value = stock_ranked.0.get_cloned(i) ?? .Null
-        stock_out.push(sval(jstr(d, "type")))
+        let ty: str = jstr(d, "type")
+        stock_out.push(sval(ty))
+        let so: std.json.ObjectBuilder = std.json.object()
+        so.push("type", sval(ty))
+        so.push("kind", sval(jstr(d, "kind")))
+        so.push("sourceType", sval(stock_source_type(ty)))
+        so.push("approximation", bval(ty == "stock.multisampler" || ty == "stock.sampler"))
+        so.push("why", sval(why_stock(q, d)))
+        so.push("note", sval(stock_note(ty)))
+        stock_info_out.push(so.finish())
     }
     let candidates: Vec<std.json.Value> = []
     let candidate_scores: Vec<u64> = []
@@ -530,10 +554,16 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
             if sc > 0 {
                 let example: std.json.ObjectBuilder = std.json.object()
                 example.push("type", sval("dsl"))
-                example.push("patch", sval(jstr(p, "name")))
+                let name: str = jstr(p, "name")
+                example.push("patch", sval(name))
+                let approximation: bool = acoustic_query(q) || is_acoustic_patch(name)
                 let co: std.json.ObjectBuilder = std.json.object()
                 co.push("kind", sval(jstr(p, "kind")))
                 co.push("example", example.finish())
+                co.push("sourceType", sval("modeled"))
+                co.push("approximation", bval(approximation))
+                co.push("why", sval(why_patch(q, p)))
+                co.push("note", sval(patch_note(approximation)))
                 candidates.push(co.finish())
                 candidate_scores.push(sc)
             }
@@ -548,6 +578,10 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
                 let co: std.json.ObjectBuilder = std.json.object()
                 co.push("kind", sval(jstr(d, "kind")))
                 co.push("example", example.finish())
+                co.push("sourceType", sval(stock_source_type(ty)))
+                co.push("approximation", bval(false))
+                co.push("why", sval(why_stock(q, d)))
+                co.push("note", sval(stock_note(ty)))
                 candidates.push(co.finish())
                 candidate_scores.push(sc)
             }
@@ -562,6 +596,10 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
                 let co: std.json.ObjectBuilder = std.json.object()
                 co.push("kind", sval(multisampler_kind))
                 co.push("example", example.finish())
+                co.push("sourceType", sval("stockPlaceholder"))
+                co.push("approximation", bval(true))
+                co.push("why", sval(why_preset(q, p)))
+                co.push("note", sval(preset_note()))
                 candidates.push(co.finish())
                 candidate_scores.push(sc)
             }
@@ -569,13 +607,16 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
     }
     let sorted_candidates = if q.len() > 0 { sort_scores_desc(candidates, candidate_scores) } else { (candidates, candidate_scores) }
     let have_example: bool = sorted_candidates.0.len() > 0
-    let example: std.json.Value = if have_example { jget(sorted_candidates.0.get_cloned(0) ?? .Null, "example") } else { .Null }
-    let example_kind: str = if have_example { jstr(sorted_candidates.0.get_cloned(0) ?? .Null, "kind") } else { "" }
+    let top_candidate: std.json.Value = if have_example { sorted_candidates.0.get_cloned(0) ?? .Null } else { .Null }
+    let example: std.json.Value = if have_example { jget(top_candidate, "example") } else { .Null }
+    let example_kind: str = if have_example { jstr(top_candidate, "kind") } else { "" }
     let percussion: bool = is_percussion(q)
     let example_preset: str = jstr(example, "preset")
     let example_type: str = jstr(example, "type")
+    let example_patch: str = jstr(example, "patch")
     let use_notes: bool = have_example && example_kind == "instrument" &&
-        (percussion || (has_key(example, "preset") && example_preset == "stock.kit") || example_type == "stock.drum")
+        (percussion || example_patch == "808" || example_patch == "clap" || example_patch == "metallic_hat" ||
+            (has_key(example, "preset") && example_preset == "stock.kit") || example_type == "stock.drum")
     let mut_pitch: u64 = 36
     if q.contains("snare") {
         mut_pitch = 38
@@ -588,7 +629,18 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
     builtins.push("patches", list_value(patches_out))
     builtins.push("presets", list_value(presets_out))
     builtins.push("stock", list_value(stock_out))
+    builtins.push("stockInfo", list_value(stock_info_out))
     out.push("builtins", builtins.finish())
+    if have_example {
+        let recommendation: std.json.ObjectBuilder = std.json.object()
+        recommendation.push("kind", sval(example_kind))
+        recommendation.push("example", example)
+        recommendation.push("sourceType", sval(jstr(top_candidate, "sourceType")))
+        recommendation.push("approximation", jget(top_candidate, "approximation"))
+        recommendation.push("why", sval(jstr(top_candidate, "why")))
+        recommendation.push("note", sval(jstr(top_candidate, "note")))
+        out.push("recommendation", recommendation.finish())
+    }
     if have_example {
         let probe: std.json.ObjectBuilder = std.json.object()
         if current {
@@ -657,10 +709,33 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
         _ => {}
     }
     plugins.push("matches", uval(plugin_ranked.0.len()))
-    let plugin_slice: Vec<std.json.Value> = empty_slice(plugin_ranked.0, 32)
+    let plugin_slice_raw: Vec<std.json.Value> = empty_slice(plugin_ranked.0, 32)
+    let plugin_slice: Vec<std.json.Value> = []
+    for i in 0..plugin_slice_raw.len() {
+        let e: std.json.Value = plugin_slice_raw[i].clone()
+        let ep: std.json.ObjectBuilder = std.json.object()
+        match e {
+            .Object { keys, values } => {
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                for j in 0..n { ep.push(keys.get(j).clone(), values.get(j).clone()) }
+            },
+            _ => {}
+        }
+        ep.push("sourceType", sval("plugin"))
+        ep.push("approximation", bval(false))
+        ep.push("note", sval("External plugin; discovery does not inspect whether its sounds are recorded or modeled."))
+        plugin_slice.push(ep.finish())
+    }
     plugins.push("entries", list_value(plugin_slice))
     plugins.push("check", sval("Discovery does not execute plugins. Use plugins.list for paging and probe to confirm processing."))
     out.push("plugins", plugins.finish())
+    let source_guide: std.json.ObjectBuilder = std.json.object()
+    source_guide.push("sampled", sval("SFZ or audio asset. The samples may be recorded or generated."))
+    source_guide.push("package", sval("Catalog entry. Inspect its contents to identify the source."))
+    source_guide.push("modeled", sval("PsychoScript synthesis or stock DSP model; an approximation, not a recording."))
+    source_guide.push("stockPlaceholder", sval("Procedurally generated SFZ preset samples; references or placeholders, not recordings."))
+    source_guide.push("plugin", sval("External plugin; discovery does not inspect whether its sounds are recorded or modeled."))
+    out.push("sourceGuide", source_guide.finish())
     let formats: std.json.ObjectBuilder = std.json.object()
     formats.push("sfz", sval("stock.multisampler: select exactly one top-level preset, sfz, asset or pack. Use local import for a .sfz plus its samples."))
     formats.push("sf2", sval("Local CLI: soundfont-list then soundfont-import to convert one preset to an SFZ asset."))

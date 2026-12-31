@@ -596,6 +596,54 @@ priv fn recipe_flac(which: u64) -> Vec<u8> {
     w.bytes.into_vec()
 }
 
+priv fn flac_verbatim(channels: u64, rate: u64, frames: u64, scale: u64) -> Vec<u8> {
+    let w: FlacBits = fb_new(4096u64)
+    for x in [102u8, 76u8, 97u8, 67u8] { fb_bits(mut w, 8u64, x.to_u64()) }
+    fb_bits(mut w, 8u64, 128u64); fb_bits(mut w, 24u64, 34u64)
+    for _ in 0..10u64 { fb_bits(mut w, 8u64, 0u64) }
+    fb_bits(mut w, 20u64, rate)
+    fb_bits(mut w, 3u64, channels - 1u64)
+    fb_bits(mut w, 5u64, 15u64)
+    fb_bits(mut w, 36u64, frames)
+    for _ in 0..16u64 { fb_bits(mut w, 8u64, 0u64) }
+    fb_bits(mut w, 14u64, 0x3ffeu64); fb_bits(mut w, 1u64, 0u64); fb_bits(mut w, 1u64, 0u64)
+    fb_bits(mut w, 4u64, 7u64); fb_bits(mut w, 4u64, 0u64); fb_bits(mut w, 4u64, channels - 1u64)
+    fb_bits(mut w, 3u64, 0u64); fb_bits(mut w, 1u64, 0u64); fb_bits(mut w, 8u64, 0u64)
+    fb_bits(mut w, 16u64, frames - 1u64); fb_bits(mut w, 8u64, 0u64)
+    for c in 0..channels {
+        fb_bits(mut w, 1u64, 0u64); fb_bits(mut w, 6u64, 1u64); fb_bits(mut w, 1u64, 0u64)
+        for i in 0..frames {
+            let phase: u64 = (i * scale + c * 4096u64) % 16384u64
+            fb_signed(mut w, 16u64, phase.to_i64() - 8192i64)
+        }
+    }
+    fb_align(mut w)
+    fb_bits(mut w, 16u64, 0u64)
+    w.bytes.into_vec()
+}
+
+test "native-library-flac-multichannel-and-oversize-reject" {
+    for channels in 3u64..=8u64 {
+        let raw: Vec<u8> = flac_verbatim(channels, 48000u64, 8u64, 97u64)
+        let audio = audio_ok(libraries.decode_audio(raw.view_of()))
+        assert audio.rate == 48000u64
+        assert audio.channels.len() == channels
+        for c in 0..channels {
+            assert audio.channels[c].len() == 8u64
+            for i in 0..8u64 {
+                let phase: u64 = (i * 97u64 + c * 4096u64) % 16384u64
+                let want: f32 = ((phase.to_i64() - 8192i64).to_f64() / 32768.0f64).to_f32()
+                assert audio.channels[c][i] == want
+            }
+        }
+    }
+    let huge: Vec<u8> = flac_header(48000u64, 6u64, 16u64, 6_000_000u64)
+    let err: str = audio_err(libraries.decode_audio(huge.view_of()))
+    assert err.contains("TOO_LARGE")
+    assert err.contains("6 channels")
+    assert err.contains("convert to mono or stereo")
+}
+
 test "native-library-flac-preserves-channel-layout-and-sample-identity" {
     let rows = provide { std.sys.SystemFs } {
         std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/media.json")?)?.get("flac")?

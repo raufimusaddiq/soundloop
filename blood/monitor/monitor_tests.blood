@@ -318,8 +318,9 @@ test "native-protocol-errors-and-bounded-stdin" {
         put_const("/one.f32", 1u64, 2u64, 0.1f32)?
         assert_err(e.handle_line("{\"cmd\":\"stream_push\",\"path\":\"/one.f32\"}"), "stream ring full")
         assert e.handle_line("{\"cmd\":\"stream_close\"}").ok
-        assert_err(e.handle_line("{\"cmd\":\"seek\",\"frame\":-1}"), "seek needs")
-        assert_err(e.handle_line("{\"cmd\":\"loop\",\"startFrame\":5,\"endFrame\":5,\"enabled\":true}"), "startFrame < endFrame")
+        assert_err(e.handle_line("{\"cmd\":\"seek\",\"frame\":-1}"), "seek needs an integer frame")
+        assert_err(e.handle_line("{\"cmd\":\"loop\",\"startFrame\":5,\"endFrame\":5,\"enabled\":true}"), "loop needs enabled and integer startFrame < endFrame")
+        assert_err(e.handle_line("{\"cmd\":\"loop\",\"startFrame\":0,\"endFrame\":2}"), "loop needs enabled and integer startFrame < endFrame")
         assert_err(e.handle_line("{\"cmd\":\"swap\",\"slot\":0}"), "swap needs")
         assert_err(e.handle_line("{\"cmd\":\"gain\",\"db\":99}"), "gain needs")
         assert_err(e.handle_line("{\"cmd\":\"mute\"}"), "mute needs")
@@ -532,5 +533,21 @@ test "native-null-stall-increments-underruns-with-a-controlled-clock" {
         std.sys.Clock.Test.advance(std.time.millis(2))
         let reply = val(e.handle_line(r#"{"cmd":"status"}"#))
         assert num(reply, "underruns") == 1
+    }
+}
+
+test "native-offline-out-of-window-loop-accepted-stops-at-audio-end" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let e: monitor.Engine = monitor.Engine.new(false)
+        assert init_offline(mut e, 48000, 1, 16).ok
+        puts("/short.f32", [0.25f32, 0.5f32, 0.75f32, 1.0f32])?
+        assert e.handle_line("{\"cmd\":\"load\",\"slot\":0,\"shmPath\":\"/short.f32\",\"barFrames\":4}").ok
+        assert e.handle_line("{\"cmd\":\"loop\",\"startFrame\":4,\"endFrame\":8,\"enabled\":true}").ok
+        assert e.handle_line("{\"cmd\":\"play\"}").ok
+        let pumped: monitor.Reply = e.handle_line("{\"cmd\":\"pump\",\"frames\":10}")
+        let pv: std.json.Value = val(pumped)
+        assert num(pv, "frame") == 4
+        assert !flag(pv, "playing")
+        assert uval(pv, "loops") == 0u64
     }
 }

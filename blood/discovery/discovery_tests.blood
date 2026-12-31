@@ -175,6 +175,35 @@ test "native-discovery-capabilities-errors" {
     assert errv(discovery.capabilities(json("{\"session\":\"s\"}"), .Null, .Null, .Null, .Null)).contains("MISSING_PROJECT")
 }
 
+test "native-discovery-source-types-and-semantic-intents" {
+    let acoustic = okv(discovery.capabilities(json("{\"query\":\"acoustic piano\"}"), .Null, .Null, .Null, .Null))
+    let rec = f(acoustic, "recommendation")
+    assert fs(rec, "sourceType") == "modeled"
+    assert fb(rec, "approximation") == true
+    assert fs(rec, "why").len() > 0
+    assert fs(rec, "note").contains("not a recording")
+    let patches = f(f(acoustic, "builtins"), "patches")
+    let first_patch = patches.at(0) ?? .Null
+    assert fs(first_patch, "sourceType") == "modeled"
+    assert fb(first_patch, "approximation") == true
+    assert fs(first_patch, "why").len() > 0
+    let presets = f(f(acoustic, "builtins"), "presets")
+    let first_preset = presets.at(0) ?? .Null
+    assert fs(first_preset, "sourceType") == "stockPlaceholder"
+    assert fs(first_preset, "note").contains("not recordings")
+    assert fs(f(acoustic, "sourceGuide"), "stockPlaceholder").contains("not recordings")
+    let duck = okv(discovery.capabilities(json("{\"query\":\"ducking\"}"), .Null, .Null, .Null, .Null))
+    let duck_chain = f(f(duck, "probe"), "chain")
+    assert fs(duck_chain.at(0) ?? .Null, "type") == "stock.compressor"
+    assert fs(f(duck, "recommendation"), "why").contains("ducking")
+    let trap = okv(discovery.capabilities(json("{\"query\":\"dark trap\"}"), .Null, .Null, .Null, .Null))
+    let trap_chain = f(f(trap, "probe"), "chain")
+    assert fs(trap_chain.at(0) ?? .Null, "patch") == "808"
+    assert fs(f(trap, "recommendation"), "why").contains("trap")
+    let trap_notes = f(f(trap, "probe"), "notes")
+    assert trap_notes.len() == 1
+}
+
 test "native-discovery-lab-dynamic" {
     let avail = json("{\"inventoryState\":\"scanned\",\"scanned\":true,\"scannedAt\":\"t\",\"installed\":{\"clap\":true,\"vst3\":false},\"supportedEntries\":2,\"inventoryEntries\":3,\"entries\":[],\"blockCache\":{\"lifetime\":\"host\",\"budget\":16}}")
     let lab = discovery.lab(avail)

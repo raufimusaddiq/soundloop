@@ -1,0 +1,65 @@
+namespace renderer
+
+priv fn prefix_config(node: NodeState, score: std.json.Value, rate: u64) -> str {
+    if node.kind != "track" || node.has_notes || node.audio.is_none() || node.slots.is_empty() ||
+        node.det_src || node.silent || !node.probes.is_empty() || node.hold_at != std.u64.MAX { return "" }
+    let parts: Vec<std.json.Value> = [std.json.Value.from_u64(rate), field(score, "bpm"), field(score, "tempoMap"), word(node.id)]
+    for i in 0..node.slots.len() {
+        let slot = node.slots[i]
+        if !cache.block_effect_supported(slot.kind) || slot.has_auto || slot.keyed ||
+            (slot.kind == "stock.eq" && get_str(slot.params, "phaseMode", "") == "linear") { return "" }
+        parts.push(word(slot.kind))
+        parts.push(std.json.Value.from_u64(slot.offset_frames))
+        parts.push(slot.params.clone())
+    }
+    cache.block_config_digest(list(parts))
+}
+
+priv fn prefix_candidate(nodes: Vec<NodeState>) -> bool {
+    for i in 0..nodes.len() {
+        if nodes[i].audio.is_some() && !nodes[i].slots.is_empty() { return true }
+    }
+    false
+}
+
+priv fn start_window(mut lane: Lane, mut job: Job, mut blocks: cache.BlockCache, start: u64, frames: u64) -> bool {
+    if start == 0 { lane.stream = std.mem.replace<Option<audioinput.AudioTrackStreamer>>(mut job.node.audio, .None) }
+    let .Some(stream) = lane.stream else { return false }
+    if add_track_audio(mut job.block, stream, start, frames, job.node.upstream_frames).is_err() { return false }
+    let src = cache.block_source_digest(start.to_i64(), job.block.left.view_of(), job.block.right.view_of(), start, frames)
+    lane.prefix = cache.next_block_prefix(lane.prefix, src)
+    if blocks.peek_block(lane.prefix).is_some() {
+        if blocks.get_state(lane.prefix) is .Some(saved) {
+            if saved.snapshots.len() != job.node.slots.len() { return false }
+            for i in 0..saved.snapshots.len() {
+                if !rack.restore_block_state(mut job.node.slots[i].dev, saved.snapshots[i].view_of()) { return false }
+            }
+            let .Some(found) = blocks.get_block(lane.prefix) else { return false }
+            if found.pair.left.len() != frames || found.pair.right.len() != frames { return false }
+            let _ = std.slice.copy_from(mut job.block.left.items.slice_mut(0, frames), found.pair.left.view_of())
+            let _ = std.slice.copy_from(mut job.block.right.items.slice_mut(0, frames), found.pair.right.view_of())
+            blocks.note_hit(frames)
+            blocks.note_restore()
+            job.skip = true
+            return true
+        }
+        blocks.note_fallback()
+    }
+    blocks.note_miss()
+    true
+}
+
+priv fn finish_window(lane: Lane, mut job: Job, mut blocks: cache.BlockCache) {
+    if job.skip {
+        job.skip = false
+        return
+    }
+    let snapshots: Vec<Vec<f64>> = []
+    for i in 0..job.node.slots.len() {
+        let .Some(state) = rack.block_state(job.node.slots[i].dev) else { return }
+        snapshots.push(move state)
+    }
+    if blocks.put_block(lane.prefix, cache.BlockOutputEntry { pair: job.block.clone(), window_key: lane.prefix.clone() }) {
+        let _ = blocks.put_state(lane.prefix, cache.BlockStateEntry { snapshots: move snapshots })
+    }
+}

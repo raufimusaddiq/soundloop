@@ -308,12 +308,17 @@ priv fn deliver(home: str, args: std.json.Value) -> Result<std.json.Value, str> 
     let id: str = text(args, "audio")
     let status: std.json.Value = progress.status(dir, revision, .Some(id.clone()))?
     if !flag(status, "ready") { return .Ok(status) }
+    let limits = value(value(status, "verify"), "limits")
+    if args.get_view("expectedLimits") is .Some(expected) {
+        if identity.canonical(expected) != identity.canonical(limits) {
+            return .Err("LIMITS_CHANGED: The last verification used different limits. Re-run verify on this WAV with all expectedLimits before delivery.")
+        }
+    }
     let master: std.json.Value = match progress.read(dir, revision, .Some(id.clone()), "bounce")? {
         .Some(m) => m,
         .None => return .Err("INVALID_MARKER: bounce marker missing"),
     }
     let audio: wav.Audio = libraries.read_audio(dir, id)?
-    let limits: std.json.Value = value(value(status, "verify"), "limits")
     let verdicts: std.json.Value = analysis.verify(audio, limits)?
     let signal: std.json.Value = integrity.inspect(audio)?
     let ack: std.json.Value = integrity.recheck(status, signal, verdicts)?
@@ -325,15 +330,13 @@ priv fn deliver(home: str, args: std.json.Value) -> Result<std.json.Value, str> 
     if !flag(ack, "ready") { return .Ok(ack) }
     let score: std.json.Value = store.read(home, session, revision)?
     let locks: std.json.Value = score.get("packages") ?? .List { items: std.buf.new<std.json.Value>() }
-    let attributions: std.json.Value = samplesets.attributions(cataloghost.registry()?, locks)?
+    let attributions: std.json.Value = samplesets.resolve_credits(dir, cataloghost.registry(), locks)?
     let out: std.json.ObjectBuilder = std.json.object()
     push_object(mut out, ack)
     out.push("attributions", attributions)
     if flag(args, "includeDawproject") {
-        let opts: std.json.ObjectBuilder = std.json.object()
-        opts.push("revision", .Str { value: revision.clone() })
-        opts.push("title", .Str { value: session.clone() })
-        let (bytes, summary) = packaging.export(score, opts.finish())?
+        let opts = presentation.dawproject_options(revision, .Str { value: session.clone() }, attributions, std.json.object().finish())
+        let (bytes, summary) = packaging.export(score, opts)?
         let art: std.json.Value = libraries.publish(dir, bytes.view_of(), "dawproject")?
         let daw: std.json.ObjectBuilder = std.json.object()
         daw.push("revision", .Str { value: revision.clone() })
@@ -431,44 +434,103 @@ priv fn probe_truthy(v: std.json.Value) -> bool {
     }
 }
 
-priv fn device_kind(d: std.json.Value, home: str) -> str needs { std.sys.Fs } {
+priv fn dsl_device_source(d: std.json.Value) -> Result<str, str> {
+    let patch: std.json.Value = value(d, "patch")
+    if !(patch is .Null) {
+        let name: str = match patch.as_str() {
+            .Some(s) => s,
+            .None => return .Err("patch must be a built-in patch name"),
+        }
+        match catalog.patch_source(name) {
+            .Some(src) => return .Ok(src.replace("\r\n", "\n").replace("\r", "\n")),
+            .None => return .Err("unknown built-in patch \"${name}\"; see patches"),
+        }
+    }
+    let raw: str = match value(d, "source").as_str() {
+        .Some(s) => s.replace("\r\n", "\n").replace("\r", "\n"),
+        .None => return .Err("dsl requires source (non-empty PsychoScript DSP) or patch (built-in patch name, e.g. \"rhodes_tine\")"),
+    }
+    match dspcheck.resolve(raw) {
+        .Ok(src) => .Ok(src.replace("\r\n", "\n").replace("\r", "\n")),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn source_kind_of(src: str) -> Result<str, str> {
+    match dspcheck.describe(src) {
+        .Ok(desc) => {
+            if !(value(desc, "ok").as_bool() ?? false) {
+                return .Err("ERROR: ${text(value(desc, "error"), "message")}")
+            }
+            let kind: str = text(desc, "kind")
+            if kind == "effect" || kind == "instrument" { return .Ok(kind) }
+            .Err("ERROR: PsychoScript kind ${kind} is neither instrument nor effect")
+        }
+        .Err(e) => .Err("ERROR: ${e}"),
+    }
+}
+
+priv fn probe_device_kind(d: std.json.Value, home: str) -> Result<str, str> needs { std.sys.Fs } {
     let typ: str = text(d, "type")
+    let id: str = text(d, "id")
     if typ == "plugin" {
         let plug: str = text(d, "plugin")
         let path: str = std.path.join(std.path.join(home, "plugins"), "inventory.json")
         let raw: str = try { std.sys.Fs.read_text(path)? } catch {
-            std.sys.IoError { .. } => return "unknown",
-            std.Malformed { .. } => return "unknown",
+            std.sys.IoError { .. } => return .Err("ERROR: device ${id}: plugin inventory is unavailable; run plugins.scan before probing plugin ${plug}"),
+            std.Malformed { .. } => return .Err("ERROR: device ${id}: plugin inventory is unavailable; run plugins.scan before probing plugin ${plug}"),
         }
-        let parsed: std.json.Value = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return "unknown" }
+        let parsed: std.json.Value = try { std.json.Value.parse(raw)? } catch {
+            std.json.Bad { .. } => return .Err("ERROR: device ${id}: plugin inventory is unreadable; run plugins.scan before probing plugin ${plug}"),
+        }
         let pv: std.json.Value = value(parsed, "plugins")
         if pv.is_array() {
             for i in 0..pv.len() {
                 let e: std.json.Value = pv.at(i) ?? .Null
                 if text(e, "id") == plug {
                     let k: str = text(e, "kind")
-                    if k == "instrument" || k == "effect" { return k }
+                    if k == "instrument" || k == "effect" { return .Ok(k) }
                 }
             }
         }
-        return "unknown"
+        return .Err("ERROR: device ${id}: plugin ${plug} is not an instrument or effect in the inventory; run plugins.scan or plugins.list")
     }
     if typ == "dsl" {
-        let src: str = match value(d, "source").as_str() {
-            .Some(s) => s,
-            .None => "",
+        let src: str = match dsl_device_source(d) {
+            .Ok(s) => s,
+            .Err(e) => return .Err("ERROR: device ${id}: ${e}"),
         }
-        match dspcheck.describe(src) {
-            .Ok(desc) => if (value(desc, "ok").as_bool() ?? false) { text(desc, "kind") } else { "unknown" },
-            .Err(_) => "unknown",
+        let desc: std.json.Value = match dspcheck.describe(src) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("ERROR: device ${id}: ${e}"),
         }
-    } else {
-        let q: std.json.ObjectBuilder = std.json.object()
-        q.push("type", .Str { value: typ.clone() })
-        match catalog.query("device", q.finish()) {
-            .Ok(dev) => text(dev, "kind"),
-            .Err(_) => "unknown",
+        if !(value(desc, "ok").as_bool() ?? false) {
+            let err: std.json.Value = value(desc, "error")
+            let msg: str = text(err, "message")
+            let hint: str = text(err, "hint")
+            if hint.is_empty() { return .Err("ERROR: device ${id}: ${msg}") }
+            return .Err("ERROR: device ${id}: ${msg} (${hint})")
         }
+        let kind: str = text(desc, "kind")
+        if kind == "effect" || kind == "instrument" { return .Ok(kind) }
+        return .Err("ERROR: device ${id}: PsychoScript kind ${kind} is neither instrument nor effect")
+    }
+    let q: std.json.ObjectBuilder = std.json.object()
+    q.push("type", .Str { value: typ.clone() })
+    match catalog.query("device", q.finish()) {
+        .Ok(dev) => {
+            let kind: str = text(dev, "kind")
+            if kind == "effect" || kind == "instrument" { return .Ok(kind) }
+            .Err("ERROR: device ${id}: unknown device kind for ${typ}")
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn device_kind(d: std.json.Value, home: str) -> str needs { std.sys.Fs } {
+    match probe_device_kind(d, home) {
+        .Ok(kind) => kind,
+        .Err(_) => "unknown",
     }
 }
 
@@ -600,7 +662,13 @@ priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> ne
     }
     let source: Option<str> = match args.get_view("source") {
         .Some(_) => match value(args, "source").as_str() {
-            .Some(s) => .Some(s.replace("\r\n", "\n").replace("\r", "\n")),
+            .Some(s) => {
+                let raw: str = s.replace("\r\n", "\n").replace("\r", "\n")
+                match dspcheck.resolve(raw) {
+                    .Ok(resolved) => .Some(resolved.replace("\r\n", "\n").replace("\r", "\n")),
+                    .Err(e) => return .Err("ERROR: ${e}"),
+                }
+            }
             .None => return .Err("ERROR: Probe source must be a string"),
         }
         .None => .None
@@ -632,22 +700,17 @@ priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> ne
             return .Err("ERROR: Use bounce for sample assets or external sidechain tracks")
         }
     }
-    let source_kind: str = "unknown"
-    match source.clone() {
-        .Some(src) => {
-            match dspcheck.describe(src) {
-                .Ok(desc) => {
-                    if !(value(desc, "ok").as_bool() ?? false) {
-                        return .Err("ERROR: ${text(value(desc, "error"), "message")}")
-                    }
-                    source_kind = text(desc, "kind")
-                },
-                .Err(e) => return .Err("ERROR: ${e}"),
-            }
-        }
-        .None => {}
+    let first_kind: str = match source.clone() {
+        .Some(src) => match source_kind_of(src) {
+            .Ok(kind) => kind,
+            .Err(e) => return .Err(e),
+        },
+        .None => match probe_device_kind(chain[0].clone(), home) {
+            .Ok(kind) => kind,
+            .Err(e) => return .Err(e),
+        },
     }
-    let impulse: bool = if has_source { source_kind == "effect" } else { device_kind(chain[0].clone(), home) == "effect" }
+    let impulse: bool = first_kind == "effect"
     if impulse && args.get_view("notes").is_some() {
         return .Err("ERROR: For custom notes, place an instrument before the effects")
     }
@@ -942,7 +1005,7 @@ priv fn db_power(power: f64, denom: f64) -> Option<f64> {
     .Some(round2(10.0 * std.f64.log10(power / denom)))
 }
 
-priv fn contribution(home: str, args: std.json.Value, metadata_only: bool) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins, std.tasks.Tasks } {
+priv fn contribution(home: str, args: std.json.Value, metadata_only: bool) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, plugrun.Plugins, std.tasks.Tasks } {
     let (session, revision, dir, score) = session_context(home, args)?
     let _ = session
     let node_opt: Option<str> = match args.get_view("node") {
@@ -1168,7 +1231,7 @@ priv fn master_plan(score: std.json.Value, inputs: renderinputs.Inputs) -> Resul
     planner.plan(score, pa.finish(), inputs)
 }
 
-priv fn rendered_master(home: str, mut cached: Cached, score: std.json.Value, inputs: renderinputs.Inputs, plan: std.json.Value, lim_id: str) -> Result<(wav.Audio, std.json.Value), str> needs { std.sys.Fs, std.tasks.Tasks, plugrun.Plugins } {
+priv fn rendered_master(home: str, mut cached: Cached, score: std.json.Value, inputs: renderinputs.Inputs, plan: std.json.Value, lim_id: str) -> Result<(wav.Audio, std.json.Value), str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, plugrun.Plugins } {
     if cached.premaster.len() == 0 {
         let first: renderer.Captured = renderer.capture_stored(score, plan, ["master", "premaster"], lim_id, inputs, renderer.Disk.open(home), .SkipTracks)?
         let audio: Vec<wav.Audio> = std.mem.take(mut first.audio)
@@ -1194,7 +1257,7 @@ priv fn rendered_master(home: str, mut cached: Cached, score: std.json.Value, in
     renderer.render_parallel_with_telemetry(score, plan, inputs)
 }
 
-priv fn measure(home: str, mut cached: Cached, known: Vec<M>, score: std.json.Value, inputs: renderinputs.Inputs, stage_devices: Vec<std.json.Value>, lim_id: str, base_params: std.json.Value, gain: f64, ceiling: f64, chain_id: str, order: Vec<str>) -> Result<M, str> needs { std.sys.Fs, std.tasks.Tasks, plugrun.Plugins } {
+priv fn measure(home: str, mut cached: Cached, known: Vec<M>, score: std.json.Value, inputs: renderinputs.Inputs, stage_devices: Vec<std.json.Value>, lim_id: str, base_params: std.json.Value, gain: f64, ceiling: f64, chain_id: str, order: Vec<str>) -> Result<M, str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, plugrun.Plugins } {
     for i in 0..known.len() {
         if known[i].gain == gain { return .Ok(known[i].clone()) }
     }
@@ -1864,7 +1927,7 @@ priv fn master_chain_list(score: std.json.Value) -> std.json.Value {
     .List { items: out }
 }
 
-priv fn render_taps(home: str, score: std.json.Value, inputs: renderinputs.Inputs, taps: [str]) -> Result<Vec<wav.Audio>, str> needs { std.sys.Fs, std.tasks.Tasks, plugrun.Plugins } {
+priv fn render_taps(home: str, score: std.json.Value, inputs: renderinputs.Inputs, taps: [str]) -> Result<Vec<wav.Audio>, str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, plugrun.Plugins } {
     let pa: std.json.ObjectBuilder = std.json.object()
     pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
     pa.push("tap", .Str { value: taps[0].clone() })

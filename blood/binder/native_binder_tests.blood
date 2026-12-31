@@ -204,6 +204,15 @@ test "native-binder-request-payload-shape-order-and-fixture-hash" {
     assert snapshot_form.encode() == "{\"base\":\"b\",\"snapshot\":\"original\"}"
 }
 
+test "native-binder-tempo-map-keys-refused-before-apply" {
+    let edit: std.json.Value = jv("{\"base\":\"b\",\"requestId\":\"r\",\"tempoMap\":[{\"tick\":0,\"bpm\":140}]}")
+    let e: str = errv(binder.pin_edit(edit))
+    assert e == "UNKNOWN_FIELD: unknown field \"tick\" in tempoMap; allowed: atTick, bpm, curve"
+    let valid: std.json.Value = jv("{\"base\":\"b\",\"requestId\":\"r\",\"tempoMap\":[{\"atTick\":0,\"bpm\":140}]}")
+    let out: std.json.Value = okv(binder.pin_edit(valid))
+    assert identity.canonical(out) == identity.canonical(valid)
+}
+
 test "native-binder-invalid-inputs-typed-errors" {
     let e1: str = errv(binder.pin_score(.Null))
     assert e1.starts_with("INVALID_SCORE:")

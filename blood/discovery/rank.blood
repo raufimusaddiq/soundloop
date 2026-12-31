@@ -232,11 +232,12 @@ priv fn family_matches(idx: u64, text: str, candidate: bool) -> bool {
     }
     if idx == 18 {
         if candidate {
-            return has_words(text, ["multiband", "dynamic", "dynamics"]) || has_prefixes(text, ["compress", "limit"])
+            return has_words(text, ["multiband", "dynamic", "dynamics", "sidechain", "side chain", "ducking", "duck", "pump", "pumping"]) || has_prefixes(text, ["compress", "limit"])
         }
         return has_words(text, [
             "compress", "compression", "compressor", "compressors", "compressed", "compressing",
             "dynamic", "dynamics", "limit", "limiter", "limiting", "limited",
+            "duck", "ducking", "sidechain", "side chain", "pump", "pumping",
         ])
     }
     if idx == 19 {
@@ -352,6 +353,7 @@ priv fn search_score(query: str, f: SearchFields) -> u64 {
             eligible = true
         }
         let words = text.split(" ")
+        let is_tags_part: bool = p.token == 4 && !p.family_match
         for qi in 0..q_tokens.len() {
             let token: str = q_tokens.get_cloned(qi) ?? ""
             let present: bool = false
@@ -360,6 +362,10 @@ priv fn search_score(query: str, f: SearchFields) -> u64 {
             }
             if present && !(suppress_bass && token == "bass") {
                 score += p.token
+                eligible = true
+                if is_tags_part && genre_word(token) {
+                    score += 120
+                }
             }
         }
         let family_hit: bool = for fi in 0..active.len() {
@@ -401,7 +407,7 @@ priv fn sort_scores_desc(values: Vec<std.json.Value>, scores: Vec<u64>) -> (Vec<
     (out_values, out_scores)
 }
 
-priv fn score_patch(q: str, item: std.json.Value) -> u64 {
+priv fn patch_fields(item: std.json.Value) -> SearchFields {
     let name: str = jget(item, "name").as_str() ?? ""
     let kind: str = jget(item, "kind").as_str() ?? ""
     let desc: str = jget(item, "description").as_str() ?? ""
@@ -417,7 +423,185 @@ priv fn score_patch(q: str, item: std.json.Value) -> u64 {
     }
     let combined: str = if detail.len() > 0 && character.len() > 0 { "${detail} ${character}" } else if detail.len() > 0 { detail } else { character }
     let tags: str = genres_join(item)
-    search_score(q, SearchFields { id: name, name: "", kind, role, detail: combined, tags })
+    SearchFields { id: name, name: "", kind, role, detail: combined, tags }
+}
+
+priv fn score_patch(q: str, item: std.json.Value) -> u64 {
+    search_score(q, patch_fields(item))
+}
+
+priv fn genre_word(token: str) -> bool {
+    if token == "trap" || token == "drill" || token == "house" || token == "techno" || token == "ambient" { return true }
+    if token == "dubstep" || token == "jungle" || token == "trance" || token == "garage" || token == "breakbeat" { return true }
+    if token == "industrial" || token == "hyperpop" || token == "glitch" || token == "lofi" || token == "pop" { return true }
+    if token == "rock" || token == "metal" || token == "jazz" || token == "funk" || token == "soul" { return true }
+    if token == "classical" || token == "baroque" || token == "cinematic" || token == "orchestral" || token == "edm" { return true }
+    false
+}
+
+priv fn semantic_hint(query: str) -> str {
+    let q: str = norm_tokens(query)
+    if has_words(q, ["ducking", "duck", "sidechain", "pump", "pumping"]) {
+        return "semantic: ducking maps to sidechain compression"
+    }
+    if has_words(q, ["trap", "drill"]) {
+        return "semantic: ${q} maps to trap genre"
+    }
+    if has_words(q, ["acoustic", "realistic", "recorded", "recording", "orchestra", "orchestral"]) {
+        return "semantic: acoustic intent; modeled and procedural results are approximations, not recordings"
+    }
+    ""
+}
+
+priv fn family_label(idx: u64) -> str {
+    if idx == 0 { return "bowed strings" }
+    if idx == 1 { return "woodwinds" }
+    if idx == 2 { return "brass" }
+    if idx == 3 { return "drums/percussion" }
+    if idx == 4 { return "kick/808" }
+    if idx == 5 { return "snare" }
+    if idx == 6 { return "clap" }
+    if idx == 7 { return "hi-hat" }
+    if idx == 8 { return "keys/piano" }
+    if idx == 9 { return "bass" }
+    if idx == 10 { return "pad/atmosphere" }
+    if idx == 11 { return "pluck/guitar/harp" }
+    if idx == 12 { return "voice/choir" }
+    if idx == 13 { return "bells/mallets" }
+    if idx == 14 { return "echo/delay" }
+    if idx == 15 { return "reverb/room" }
+    if idx == 16 { return "acoustic" }
+    if idx == 17 { return "effects" }
+    if idx == 18 { return "compressor/sidechain" }
+    if idx == 19 { return "drive/saturation" }
+    if idx == 20 { return "synth" }
+    "match"
+}
+
+priv fn tokens_in(raw: str, q_tokens: Vec<str>, suppress_bass: bool) -> str {
+    let text: str = field_text(raw)
+    let out: str = ""
+    for i in 0..q_tokens.len() {
+        let t: str = q_tokens.get_cloned(i) ?? ""
+        if suppress_bass && t == "bass" { continue }
+        if has_word(text, t) {
+            if out.len() > 0 { out.push(", ") }
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn why_for(query: str, f: SearchFields) -> str {
+    let q: str = norm_tokens(query)
+    if q.len() == 0 { return "" }
+    let q_tokens = split_unique(q)
+    let suppress: bool = low_strings(q) || bass_modifier(q)
+    let reasons: Vec<str> = []
+    let id_hit: str = tokens_in(f.id, q_tokens, suppress)
+    if id_hit.len() > 0 { reasons.push("name: ${id_hit}") }
+    let name_hit: str = tokens_in(f.name, q_tokens, suppress)
+    if name_hit.len() > 0 { reasons.push("name: ${name_hit}") }
+    let role_hit: str = tokens_in(f.role, q_tokens, suppress)
+    if role_hit.len() > 0 { reasons.push("role: ${role_hit}") }
+    let kind_hit: str = tokens_in(f.kind, q_tokens, suppress)
+    if kind_hit.len() > 0 { reasons.push("kind: ${kind_hit}") }
+    let detail_hit: str = tokens_in(f.detail, q_tokens, suppress)
+    if detail_hit.len() > 0 { reasons.push("description: ${detail_hit}") }
+    let tags_hit: str = tokens_in(f.tags, q_tokens, suppress)
+    if tags_hit.len() > 0 { reasons.push("genre/tag: ${tags_hit}") }
+    let all_text: str = field_text("${f.id} ${f.name} ${f.kind} ${f.role} ${f.detail}")
+    let active = active_families(q)
+    for fi in 0..active.len() {
+        let idx: u64 = active[fi]
+        if family_matches(idx, all_text, true) { reasons.push("family: ${family_label(idx)}") }
+    }
+    let exact_id: str = field_text(f.id)
+    let exact_name: str = field_text(f.name)
+    if exact_id == q || exact_name == q || exact_id == "stock ${q}" {
+        reasons.push("exact name")
+    }
+    let hint: str = semantic_hint(query)
+    if hint.len() > 0 { reasons.push(hint) }
+    if reasons.len() == 0 { return "query tokens matched"; }
+    join_reasons(reasons)
+}
+
+priv fn join_reasons(reasons: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..reasons.len() {
+        if i > 0 { out.push("; ") }
+        out.push(reasons[i].clone())
+    }
+    out
+}
+
+priv fn is_acoustic_patch(name: str) -> bool {
+    if name == "bowed_string" || name == "blown_flute" || name == "fm_ep" || name == "formant_vox" { return true }
+    if name == "nylon_guitar" || name == "rhodes_tine" || name == "steel_marimba" || name == "organ" { return true }
+    if name == "ks_pluck" || name == "plucked_bell" { return true }
+    false
+}
+
+priv fn acoustic_query(query: str) -> bool {
+    let q: str = norm_tokens(query)
+    if q.len() == 0 { return false }
+    return has_words(q, [
+        "acoustic", "realistic", "real", "recorded", "recording", "recordings",
+        "orchestra", "orchestral", "classical", "piano", "string", "strings",
+        "violin", "viola", "cello", "flute", "clarinet", "sax", "saxophone",
+        "trumpet", "horn", "brass", "winds", "woodwind", "harp", "guitar",
+        "choir", "voice", "vocal", "singer", "marimba", "bell", "organ",
+    ])
+}
+
+priv fn patch_note(approximation: bool) -> str {
+    if approximation {
+        return "Modeled synthesis approximation, not a recording; for a realistic acoustic instrument import or choose recorded samples (guide acoustic)."
+    }
+    "Modeled synthesis (PsychoScript); not a recording."
+}
+
+priv fn preset_note() -> str {
+    "Procedural generated SFZ samples, not recordings; a stock placeholder or reference only."
+}
+
+priv fn stock_note(type_name: str) -> str {
+    if type_name == "stock.sampler" || type_name == "stock.multisampler" {
+        return "Stock sampler device; a preset, inline gen/ or asset determines whether its samples are recordings or stock placeholders."
+    }
+    if type_name == "stock.synth" || type_name == "stock.drum" {
+        return "Modeled synthesis; not a recording."
+    }
+    "Stock DSP model; not a recording."
+}
+
+priv fn stock_source_type(type_name: str) -> str {
+    if type_name == "stock.sampler" { return "sampled" }
+    if type_name == "stock.multisampler" { return "stockPlaceholder" }
+    "modeled"
+}
+
+priv fn why_patch(query: str, item: std.json.Value) -> str {
+    why_for(query, patch_fields(item))
+}
+
+priv fn preset_fields(p: std.json.Value) -> SearchFields {
+    let id: str = jstr(p, "id")
+    let summary: str = jstr(p, "summary")
+    SearchFields { id, name: "", kind: "", role: summary, detail: "SFZ stock.multisampler", tags: "" }
+}
+
+priv fn why_preset(query: str, p: std.json.Value) -> str {
+    why_for(query, preset_fields(p))
+}
+
+priv fn stock_fields(d: std.json.Value) -> SearchFields {
+    SearchFields { id: jstr(d, "type"), name: "", kind: jstr(d, "kind"), role: jstr(d, "summary"), detail: "", tags: "" }
+}
+
+priv fn why_stock(query: str, d: std.json.Value) -> str {
+    why_for(query, stock_fields(d))
 }
 
 priv fn genres_join(v: std.json.Value) -> str {

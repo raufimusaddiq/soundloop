@@ -264,7 +264,7 @@ test "native-bundle-storage-fixtures" {
 }
 
 test "native-bundle-unsafe-target-and-symlinks" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bundle-safety")?;
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root: str = td.path();
@@ -301,7 +301,11 @@ test "native-bundle-unsafe-target-and-symlinks" {
         let real: str = std.path.join(root, "real");
         std.sys.Fs.make_dir_all(real)?;
         let link_target: str = std.path.join(root, "link-target");
-        std.sys.Fs.symlink(real, link_target)?;
+        if std.os.windows() {
+            std.test.make_dir_link(link_target, real)?
+        } else {
+            std.sys.Fs.symlink(real, link_target)?
+        }
         let err_link: str = match unpack(bundle_text, link_target) {
             .Err(e) => e,
             .Ok(_) => "",
@@ -315,7 +319,12 @@ test "native-bundle-unsafe-target-and-symlinks" {
         std.sys.Fs.write(outside, bytes_of([5u8, 4u8, 3u8, 2u8, 1u8]))?;
         let asset_path: str = std.path.join(std.path.join(src, "assets"), asset_hash);
         std.sys.Fs.remove(asset_path)?;
-        std.sys.Fs.symlink(outside, asset_path)?;
+        if std.os.windows() {
+            let linked: bool = try { std.test.try_make_file_link(asset_path, outside)? } catch { std.sys.IoError { .. } => false }
+            if !linked { return }
+        } else {
+            std.sys.Fs.symlink(outside, asset_path)?;
+        }
         let err_pack: str = match pack(src, std.json.Value.parse("[]")?) {
             .Err(e) => e,
             .Ok(_) => "",

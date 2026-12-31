@@ -345,25 +345,27 @@ priv fn read_hash(dir: str, hash: str, limit: u64) -> Result<std.bytes.Bytes, st
     }
 }
 
-priv fn audio_header(bytes: [u8]) -> Result<(u64, u64), str> {
+priv fn audio_header(bytes: [u8]) -> Result<(u64, u64, u64), str> {
     if bytes.len() >= 4u64 && bytes[0] == 82u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 70u8 {
         let info = wav.info(bytes)?
         let frames = (info.get("frames") ?? .Null).as_u64() ?? 0u64
         let rate = (info.get("sampleRate") ?? .Null).as_u64() ?? 0u64
-        return .Ok((frames, rate))
+        let channels = (info.get("channels") ?? .Null).as_u64() ?? 0u64
+        return .Ok((frames, rate, channels))
     }
     if bytes.len() >= 42u64 && bytes[0] == 102u8 && bytes[1] == 76u8 && bytes[2] == 97u8 && bytes[3] == 67u8 {
         if (bytes[4] & 0x7fu8) != 0u8 {
             return .Err("FLAC: STREAMINFO must be the first metadata block")
         }
         let rate: u64 = (bytes[18].to_u64() << 12u64) | (bytes[19].to_u64() << 4u64) | (bytes[20].to_u64() >> 4u64)
+        let channels: u64 = ((bytes[20].to_u64() >> 1u64) & 7u64) + 1u64
         let total: u64 = ((bytes[21].to_u64() & 0x0fu64) << 32u64)
             | (bytes[22].to_u64() << 24u64)
             | (bytes[23].to_u64() << 16u64)
             | (bytes[24].to_u64() << 8u64)
             | bytes[25].to_u64()
         if rate == 0u64 { return .Err("FLAC: missing STREAMINFO") }
-        return .Ok((total, rate))
+        return .Ok((total, rate, channels))
     }
     .Err("unsupported audio container (expected WAV or FLAC)")
 }
@@ -1195,8 +1197,11 @@ priv fn probe_sample(dir: str, score: std.json.Value, source: SfzSource, name: s
 priv fn probe_bytes(bytes: [u8], name: str, rate: u64) -> Result<u64, str> {
     match audio_header(bytes) {
         .Ok(pair) => {
-            if pair.0 > 0u64 && pair.0 <= libraries.MAX_MEDIA_BYTES / 8u64 && pair.1 >= 1u64 && pair.1 <= 384000u64 {
-                return .Ok(resampled_frames(pair.0, pair.1, rate))
+            if pair.0 > 0u64 && pair.1 >= 1u64 && pair.1 <= 384000u64 {
+                match libraries.check_decoded_size(pair.2, pair.0) {
+                    .Ok(_) => return .Ok(resampled_frames(pair.0, pair.1, rate)),
+                    .Err(e) => return .Err("BAD_AUDIO: multisampler: sample ${name}: ${e}"),
+                }
             }
         },
         .Err(_) => {},
@@ -1559,6 +1564,10 @@ priv fn ensure_asset_meta(mut inputs: Inputs, dir: str, hash: str, label: str) -
     if pair.1 < 1u64 || pair.1 > 384000u64 {
         return .Err("BAD_AUDIO: asset ${label} has invalid sample rate ${pair.1}")
     }
+    match libraries.check_decoded_size(pair.2, pair.0) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("BAD_AUDIO: asset ${label}: ${e}"),
+    }
     add_asset_meta(mut inputs, hash, pair.0, pair.1)
     .Ok(())
 }
@@ -1708,6 +1717,7 @@ priv fn metadata_multisampler_frames(mut inputs: Inputs, dir: str, score: std.js
         let name = names[i].clone()
         let native_frames: u64 = 0u64
         let source_rate: u64 = 0u64
+        let native_channels: u64 = 1u64
         if name.starts_with("gen/") {
             native_frames = builtin_sample_frames(name)?
             source_rate = GEN_RATE
@@ -1725,6 +1735,7 @@ priv fn metadata_multisampler_frames(mut inputs: Inputs, dir: str, score: std.js
                 .Ok(pair) => {
                     native_frames = pair.0
                     source_rate = pair.1
+                    native_channels = pair.2
                 },
                 .Err(e) => return .Err("BAD_AUDIO: multisampler: sample ${name}: ${e}"),
             }
@@ -1738,6 +1749,7 @@ priv fn metadata_multisampler_frames(mut inputs: Inputs, dir: str, score: std.js
                 .Ok(pair) => {
                     native_frames = pair.0
                     source_rate = pair.1
+                    native_channels = pair.2
                     add_asset_meta(mut inputs, hash, pair.0, pair.1)
                 },
                 .Err(e) => return .Err("BAD_AUDIO: multisampler: sample ${name}: ${e}"),
@@ -1745,6 +1757,10 @@ priv fn metadata_multisampler_frames(mut inputs: Inputs, dir: str, score: std.js
         }
         if source_rate < 1u64 || source_rate > 384000u64 {
             return .Err("BAD_AUDIO: multisampler: sample ${name}: invalid sample rate ${source_rate}")
+        }
+        match libraries.check_decoded_size(native_channels, native_frames) {
+            .Ok(_) => {},
+            .Err(e) => return .Err("BAD_AUDIO: multisampler: sample ${name}: ${e}"),
         }
         let nf = resampled_frames(native_frames, source_rate, rate)
         if i == 0u64 { total += nf } else { total += 16u64 + nf }

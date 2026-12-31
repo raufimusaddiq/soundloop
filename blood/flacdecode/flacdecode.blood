@@ -1,11 +1,11 @@
 namespace flacdecode
 
 @derive(Copy)
-priv struct Info {
-    rate: u64,
-    channels: u64,
-    bps: u64,
-    total: u64,
+pub struct StreamInfo {
+    pub rate: u64,
+    pub channels: u64,
+    pub bps: u64,
+    pub total: u64,
     frame_start: u64,
 }
 
@@ -126,7 +126,7 @@ priv fn align_reader(mut r: Reader) {
     }
 }
 
-priv fn parse_info(data: [u8]) -> Result<Info, str> {
+priv fn parse_info(data: [u8]) -> Result<StreamInfo, str> {
     let len: u64 = data.len()
     if len < 42u64 || data[0] != 'f' || data[1] != 'L' || data[2] != 'a' || data[3] != 'C' {
         return .Err("Not a FLAC file")
@@ -189,7 +189,7 @@ priv fn parse_info(data: [u8]) -> Result<Info, str> {
     if bps < 8u64 || bps > 24u64 {
         return .Err("FLAC: unsupported bit depth ${bps}")
     }
-    .Ok(Info {
+    .Ok(StreamInfo {
         rate: rate,
         channels: channels,
         bps: bps,
@@ -199,8 +199,12 @@ priv fn parse_info(data: [u8]) -> Result<Info, str> {
 }
 
 pub fn sample_rate(data: [u8]) -> Result<u64, str> {
-    let info: Info = parse_info(data)?
+    let info: StreamInfo = parse_info(data)?
     .Ok(info.rate)
+}
+
+pub fn info(data: [u8]) -> Result<StreamInfo, str> {
+    parse_info(data)
 }
 
 priv fn coded_number(mut r: Reader, data: [u8]) -> Result<u64, str> {
@@ -451,13 +455,16 @@ priv fn read_frame(mut r: Reader, data: [u8], channels: u64, stream_bps: u64) ->
     })
 }
 
-pub fn decode(data: [u8]) -> Result<signal.Block, str> {
-    let info: Info = parse_info(data)?
+priv fn decode_into(data: [u8], keep_limit: u64) -> Result<Vec<Vec<f32>>, str> {
+    let info: StreamInfo = parse_info(data)?
     let total: u64 = info.total
-    let left: Vec<f32> = Vec.new()
-    let right: Vec<f32> = Vec.new()
+    let keep: u64 = if info.channels < keep_limit { info.channels } else { keep_limit }
+    let out: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(keep)
+    for _ in 0..keep {
+        out.push(Vec.with_capacity<f32>(total))
+    }
     if total == 0u64 {
-        return .Ok(signal.Block { left: left, right: right })
+        return .Ok(out)
     }
     let r: Reader = Reader { p: info.frame_start * 8u64 }
     let at: u64 = 0u64
@@ -466,39 +473,48 @@ pub fn decode(data: [u8]) -> Result<signal.Block, str> {
         let remain: u64 = total - at
         let n: u64 = if frame.block_size < remain { frame.block_size } else { remain }
         let scale: f64 = 1.0f64 / (1u64 << (frame.fbps - 1u64)).to_f64()
-        if frame.assignment == 8u64 {
-            for i in 0..n {
-                let a: f64 = frame.chans[0u64][i]
-                let b: f64 = frame.chans[1u64][i]
-                left.push((a * scale).to_f32())
-                right.push(((a - b) * scale).to_f32())
+        if frame.assignment >= 8u64 {
+            if frame.chans.len() < 2u64 {
+                return .Err("FLAC: channel layout mismatch")
             }
-        } else if frame.assignment == 9u64 {
-            for i in 0..n {
-                let a: f64 = frame.chans[0u64][i]
-                let b: f64 = frame.chans[1u64][i]
-                left.push(((b + a) * scale).to_f32())
-                right.push((b * scale).to_f32())
+            if frame.chans[0u64].len() < n || frame.chans[1u64].len() < n {
+                return .Err("FLAC: truncated stream")
             }
-        } else if frame.assignment == 10u64 {
-            for i in 0..n {
-                let m0: f64 = frame.chans[0u64][i]
-                let s: f64 = frame.chans[1u64][i]
-                let parity: f64 = s - 2.0f64 * (s / 2.0f64).floor()
-                let m: f64 = m0 * 2.0f64 + parity
-                left.push((((m + s) / 2.0f64) * scale).to_f32())
-                right.push((((m - s) / 2.0f64) * scale).to_f32())
-            }
-        } else if info.channels == 1u64 {
-            for i in 0..n {
-                let v: f32 = (frame.chans[0u64][i] * scale).to_f32()
-                left.push(v)
-                right.push(v)
+            if frame.assignment == 8u64 {
+                for i in 0..n {
+                    let a: f64 = frame.chans[0u64][i]
+                    let b: f64 = frame.chans[1u64][i]
+                    out[0u64].push((a * scale).to_f32())
+                    out[1u64].push(((a - b) * scale).to_f32())
+                }
+            } else if frame.assignment == 9u64 {
+                for i in 0..n {
+                    let a: f64 = frame.chans[0u64][i]
+                    let b: f64 = frame.chans[1u64][i]
+                    out[0u64].push(((b + a) * scale).to_f32())
+                    out[1u64].push((b * scale).to_f32())
+                }
+            } else {
+                for i in 0..n {
+                    let m0: f64 = frame.chans[0u64][i]
+                    let s: f64 = frame.chans[1u64][i]
+                    let parity: f64 = s - 2.0f64 * (s / 2.0f64).floor()
+                    let m: f64 = m0 * 2.0f64 + parity
+                    out[0u64].push((((m + s) / 2.0f64) * scale).to_f32())
+                    out[1u64].push((((m - s) / 2.0f64) * scale).to_f32())
+                }
             }
         } else {
-            for i in 0..n {
-                left.push((frame.chans[0u64][i] * scale).to_f32())
-                right.push((frame.chans[1u64][i] * scale).to_f32())
+            if frame.chans.len() < keep {
+                return .Err("FLAC: channel layout mismatch")
+            }
+            for c in 0..keep {
+                if frame.chans[c].len() < n {
+                    return .Err("FLAC: truncated stream")
+                }
+                for i in 0..n {
+                    out[c].push((frame.chans[c][i] * scale).to_f32())
+                }
             }
         }
         at += frame.block_size
@@ -506,5 +522,30 @@ pub fn decode(data: [u8]) -> Result<signal.Block, str> {
     if at < total {
         return .Err("FLAC: stream ended early")
     }
+    .Ok(out)
+}
+
+pub fn decode_channels(data: [u8]) -> Result<Vec<Vec<f32>>, str> {
+    decode_into(data, 8u64)
+}
+
+pub fn decode(data: [u8]) -> Result<signal.Block, str> {
+    let chans: Vec<Vec<f32>> = decode_into(data, 2u64)?
+    if chans.len() == 1u64 {
+        let right: Vec<f32> = chans[0u64].clone()
+        let left: Vec<f32> = match std.Vec.try_remove(mut chans, 0u64) {
+            .Some(v) => v,
+            .None => Vec.new<f32>(),
+        };
+        return .Ok(signal.Block { left: left, right: right })
+    }
+    let left: Vec<f32> = match std.Vec.try_remove(mut chans, 0u64) {
+        .Some(v) => v,
+        .None => Vec.new<f32>(),
+    };
+    let right: Vec<f32> = match std.Vec.try_remove(mut chans, 0u64) {
+        .Some(v) => v,
+        .None => Vec.new<f32>(),
+    };
     .Ok(signal.Block { left: left, right: right })
 }

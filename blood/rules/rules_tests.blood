@@ -58,6 +58,34 @@ priv fn check_status(checks: std.json.Value, id: str) -> str {
     ""
 }
 
+priv fn check_row(checks: std.json.Value, id: str) -> std.json.Value {
+    for i in 0..checks.len() {
+        let c: std.json.Value = list_at(checks, i)
+        if jtext(fld(c, "id")) == id { return c.clone() }
+    }
+    .Null
+}
+
+test "native-velocity-advisory-is-intent-aware" {
+    let flat: std.json.Value = j("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n1\",\"at\":0,\"duration\":240,\"pitch\":36,\"velocity\":100},{\"id\":\"n2\",\"at\":960,\"duration\":240,\"pitch\":43,\"velocity\":100}]}],\"tracks\":[{\"id\":\"bass\",\"name\":\"Bass\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":2,\"transpose\":0}]}]}")
+    let plain: std.json.Value = ok(critique(flat, .Null))
+    let plain_row: std.json.Value = check_row(plain, "velocityVariation")
+    assert jtext(fld(plain_row, "status")) == "unknown"
+    assert jtext(fld(plain_row, "evidence")).contains("observed velocity distribution:")
+    assert jtext(fld(plain_row, "evidence")).contains("bass: 4 notes, flat 100")
+    assert !jtext(fld(plain_row, "suggestion")).contains("15")
+    assert jtext(fld(plain_row, "suggestion")).contains("Confirm whether a dynamic contour")
+    let phrased: std.json.Value = ok(critique(flat, j("{\"phrasing\":{\"foreground\":[\"bass\"]}}")))
+    let phrased_row: std.json.Value = check_row(phrased, "velocityVariation")
+    assert jtext(fld(phrased_row, "status")) == "unknown"
+    assert !jtext(fld(phrased_row, "suggestion")).contains("15")
+    let lifted: std.json.Value = ok(critique(flat, j("{\"sectionBars\":[{\"bar\":1,\"role\":\"chorus\"}]}")))
+    let lifted_row: std.json.Value = check_row(lifted, "velocityVariation")
+    assert jtext(fld(lifted_row, "status")) == "warn"
+    assert jtext(fld(lifted_row, "suggestion")).contains("peak section role")
+    assert !jtext(fld(lifted_row, "suggestion")).contains("15")
+}
+
 test "native-rubric-judge-and-intents" {
     let book: std.json.Value = ok(rubric(.Null))
     assert jget(book, "rules").len() == 66
@@ -383,6 +411,13 @@ test "native-critique-matches-recorded-legacy-checks" {
                         for n in 0..expected.len() {
                             if expected.at(n)?.get("id")?.as_str() == .Some("microTiming") {
                                 assert actual.at(n)?.encode() == r#"{"id":"microTiming","status":"unknown","evidence":"No timing target supplied.","suggestion":"Set groove to check written attacks. Keep a deliberate grid or swing; no timing offsets are required."}"#
+                                continue
+                            }
+                            if expected.at(n)?.get("id")?.as_str() == .Some("velocityVariation") && expected.at(n)?.get("status")?.as_str() == .Some("fail") {
+                                let row = actual.at(n) ?? .Null
+                                assert row.get("status")?.as_str() == .Some("unknown")
+                                assert (row.get("evidence")?.as_str() ?? "").starts_with("observed velocity distribution:")
+                                assert !(row.get("suggestion")?.as_str() ?? "").contains("15")
                                 continue
                             }
                             std.test.assert_eq("$name ${args.encode()} $n", (actual.at(n)?).encode(), (expected.at(n)?).encode())

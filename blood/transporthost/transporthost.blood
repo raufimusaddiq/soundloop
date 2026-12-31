@@ -533,10 +533,26 @@ priv fn swap(mut session: Session, home: str, args: std.json.Value) -> Result<st
         .Ok(value) => value,
         .Err(reason) => return .Err(with_code(reason)),
     }
-    let dir: str = paths.session_dir(std.path.join(home, "sessions"), id)?
-    let audio: wav.Audio = render_window(home, dir, score, bf.from_frame, bf.until_frame)?
     let key: str = timing.timing_key(tm)
     let existing: Option<u64> = find_entry(session, id)
+    match existing {
+        .Some(index) => {
+            if session.entries[index].from_bar == from_bar && session.entries[index].timing_key == key {
+                match session.entries[index].transport.status().r#loop {
+                    .Some(span) => {
+                        let new_until_tick: u64 = timing.bar_start(tm, until_bar)
+                        if span.end > new_until_tick {
+                            return .Err("ERROR: active loop ends at tick ${span.end}, beyond the new rendered window [${from_bar},${until_bar}) (untilBar); clear the loop with transport.loop clear:true or swap a window that includes the loop")
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    let dir: str = paths.session_dir(std.path.join(home, "sessions"), id)?
+    let audio: wav.Audio = render_window(home, dir, score, bf.from_frame, bf.until_frame)?
     match existing {
         .Some(index) => {
             if session.entries[index].from_bar != from_bar || session.entries[index].timing_key != key {
@@ -610,14 +626,18 @@ priv fn seek(mut session: Session, args: std.json.Value) -> Result<std.json.Valu
     }
     let tm: timing.Timing = session.entries[index].timing.clone()
     let from_bar: u64 = session.entries[index].from_bar
-    let _ = refresh(mut session.entries[index])?
+    let until_bar: u64 = session.entries[index].until_bar
     let tick: u64 = if has_frame {
         let frame_raw: i64 = opt_int(args, "frame") ?? 0i64
-        let frame: u64 = if frame_raw < 0i64 { 0u64 } else { frame_raw.to_u64() }
+        if frame_raw < 0i64 {
+            return .Err("ERROR: monitor-daemon: seek needs integer frame >= 0")
+        }
+        let frame: u64 = frame_raw.to_u64()
         let origin: u64 = origin_tick(tm, from_bar)
         let origin_frame: u64 = timing.frame_at(tm, origin, SAMPLE_RATE)
-        if frame > timing.MAX_SAFE_INTEGER - origin_frame {
-            return .Err("frame must be an integer in 0..9007199254740991")
+        let max_frame: u64 = timing.MAX_SAFE_INTEGER - origin_frame
+        if frame > max_frame {
+            return .Err("ERROR: seek frame must be an integer in 0..${max_frame}, got ${frame_raw}")
         }
         tick_of(tm, from_bar, frame)
     } else if has_bar {
@@ -626,6 +646,16 @@ priv fn seek(mut session: Session, args: std.json.Value) -> Result<std.json.Valu
     } else {
         (opt_int(args, "tick") ?? 0i64).to_u64()
     }
+    if has_frame {
+        match session.entries[index].transport.status().duration_ticks {
+            .Some(duration) => if tick > duration {
+                let frame_raw: i64 = opt_int(args, "frame") ?? 0i64
+                return .Err("ERROR: seek frame ${frame_raw} exceeds rendered range (${duration} ticks, bars [${from_bar},${until_bar}))")
+            },
+            .None => {},
+        }
+    }
+    let _ = refresh(mut session.entries[index])?
     match session.entries[index].transport.seek(tick) {
         .Ok(_) => {},
         .Err(reason) => return .Err(with_code(reason)),
@@ -647,32 +677,50 @@ priv fn set_loop(mut session: Session, args: std.json.Value) -> Result<std.json.
         .Some(value) => value,
         .None => return .Err("ERROR: No native transport for this session: call transport.swap first"),
     }
-    let _ = refresh(mut session.entries[index])?
     let clear: bool = opt_bool(args, "clear") ?? false
+    let has_start: bool = args.get_view("startBar").is_some()
+    let has_end: bool = args.get_view("endBar").is_some()
     if clear {
+        if has_start || has_end {
+            return .Err("ERROR: transport.loop takes either clear:true or startBar/endBar, not both")
+        }
+        let _ = refresh(mut session.entries[index])?
         let _ = session.entries[index].transport.clear_loop()
     } else {
         match (opt_int(args, "startBar"), opt_int(args, "endBar")) {
             (.Some(start_raw), .Some(end_raw)) => {
                 let from_bar: i64 = session.entries[index].from_bar.to_i64()
+                let until_bar: i64 = session.entries[index].until_bar.to_i64()
                 if start_raw < from_bar || end_raw <= start_raw {
                     return .Err("ERROR: loop bars must be integers with ${from_bar} (fromBar) <= startBar < endBar, got ${start_raw}..${end_raw}")
                 }
                 if start_raw < 1i64 || start_raw > MAX_TICK || end_raw < 1i64 || end_raw > MAX_TICK {
                     return .Err("bar must be an integer in 1..268435455")
                 }
+                if end_raw > until_bar {
+                    return .Err("ERROR: loop bars ${start_raw}..${end_raw} exceed the rendered window [${from_bar},${until_bar}) (untilBar); choose endBar <= ${until_bar}, or call transport.swap with a wider untilBar")
+                }
                 let tm: timing.Timing = session.entries[index].timing.clone()
                 let start_tick: u64 = timing.bar_start(tm, start_raw.to_u64())
                 let end_tick: u64 = timing.bar_start(tm, end_raw.to_u64())
                 if start_tick > timing.MAX_TICK || end_tick > timing.MAX_TICK {
-                    return .Err("tick must be an integer in 0..268435455")
+                    return .Err("ERROR: tick must be an integer in 0..268435455")
                 }
+                match session.entries[index].transport.status().duration_ticks {
+                    .Some(duration) => if end_tick > duration {
+                        return .Err("ERROR: loop end tick ${end_tick} exceeds rendered duration ${duration} ticks (bars [${from_bar},${until_bar}))")
+                    },
+                    .None => {},
+                }
+                let _ = refresh(mut session.entries[index])?
                 match session.entries[index].transport.set_loop(start_tick, end_tick) {
                     .Ok(_) => {},
                     .Err(reason) => return .Err(with_code(reason)),
                 }
             },
-            _ => return .Err("ERROR: transport.loop needs startBar and endBar, or clear:true"),
+            (.Some(_), .None) => return .Err("ERROR: transport.loop needs both startBar and endBar, or clear:true (missing endBar)"),
+            (.None, .Some(_)) => return .Err("ERROR: transport.loop needs both startBar and endBar, or clear:true (missing startBar)"),
+            (.None, .None) => return .Err("ERROR: transport.loop needs startBar and endBar, or clear:true"),
         }
     }
     let _ = flush(mut session.entries[index])?

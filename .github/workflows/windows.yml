@@ -1,0 +1,152 @@
+name: windows
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LLVM_VERSION: "21.1.8"
+  LLVM_WIN64_ARCHIVE: "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
+  LLVM_WIN64_SHA256: "749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47"
+
+jobs:
+  windows-candidate:
+    name: Windows x64 candidate (not published)
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git LF endings before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Enter VS DevShell amd64 (MSVC + Windows SDK)
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) { throw "No Visual Studio installation with VC.Tools.x86.x64 found." }
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [Environment]::GetEnvironmentVariable($v)
+            if ($val) { "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
+          }
+
+      - name: Install pinned LLVM
+        timeout-minutes: 15
+        run: |
+          $llvmRoot = "C:\blood-ci-tools\llvm-$($env:LLVM_VERSION)"
+          $llvmBin = Join-Path $llvmRoot "bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "clang.exe"))) {
+            New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+            $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ARCHIVE
+            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ARCHIVE)"
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM $($env:LLVM_VERSION)" }
+            $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $env:LLVM_WIN64_SHA256.ToLowerInvariant()) { throw "LLVM SHA-256 mismatch: $actual" }
+            tar.exe -xf $archive --strip-components=1 -C $llvmRoot
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract LLVM archive" }
+            Remove-Item -LiteralPath $archive -Force
+          }
+          foreach ($req in @("clang.exe", "lld-link.exe")) {
+            if (-not (Test-Path -LiteralPath (Join-Path $llvmBin $req))) { throw "Missing $req in $llvmBin" }
+          }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install pinned Blood compiler
+        run: |
+          $version = (& bash tools/release-versions blood).Trim()
+          $expected = (& bash tools/release-versions blood-sha256-windows).Trim()
+          $zip = Join-Path $env:RUNNER_TEMP 'blood.zip'
+          $root = Join-Path $env:RUNNER_TEMP 'blood'
+          curl.exe -fsSL --retry 3 -o $zip "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-windows-x86_64.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Blood $version" }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash -ne $expected) { throw 'Blood SHA-256 mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $root
+          $bin = Join-Path $root 'bin'
+          if (-not (Test-Path -LiteralPath (Join-Path $bin 'blood.exe'))) { throw 'Missing blood.exe' }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Stage pinned Blood dependencies
+        shell: bash
+        run: tools/blood-deps --fetch
+
+      - name: Check pinned versions
+        shell: bash
+        run: tools/release-versions --check
+
+      - name: Check and lint first-party Blood packages
+        run: |
+          cd blood
+          $targets = Get-ChildItem -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'package.blood') } | ForEach-Object { $_.Name + '/' }
+          & blood check @targets
+          if ($LASTEXITCODE -ne 0) { throw 'blood check failed' }
+          & blood lint @targets
+          if ($LASTEXITCODE -ne 0) { throw 'blood lint failed' }
+
+      - name: Build shared synthetic plugin fixtures before timed tests
+        run: |
+          $assets = Join-Path ([IO.Path]::GetTempPath()) 'soundloop-pluginhost-test-assets'
+          & ./blood/pluginhost/prepare-assets.ps1 $assets
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to build synthetic plugins' }
+
+      - name: Test first-party Blood packages
+        run: |
+          cd blood
+          $targets = Get-ChildItem -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'package.blood') } | ForEach-Object { $_.Name + '/' }
+          $env:BLOOD_NO_VERDICT_CACHE = '1'
+          $env:BLOOD_TEST_ALL_REACHING = '1'
+          # Windows test processes may also need to start PowerShell and native hosts.
+          $env:BLOOD_TEST_TIMEOUT_MS = '120000'
+          & blood test @targets
+          if ($LASTEXITCODE -ne 0) { throw 'blood test failed' }
+
+      - name: Build the executable and plugin hosts
+        run: ./tools/build-blood.ps1
+
+      - name: Verify the standalone executable
+        run: |
+          $exe = "$PWD\artifacts\soundloop-blood.exe"
+          $homeDir = Join-Path $env:RUNNER_TEMP "home"
+          $pluginsDir = Join-Path $env:RUNNER_TEMP "plugins"
+          New-Item -ItemType Directory -Force -Path $homeDir, (Join-Path $homeDir "plugins-build"), $pluginsDir | Out-Null
+          $env:SOUNDLOOP_HOME = $homeDir
+          $env:SOUNDLOOP_PLUGIN_PATH = $pluginsDir
+          $version = (& bash tools/release-versions app).Trim()
+          $toolchain = (& bash tools/release-versions blood).Trim()
+          if ((& $exe --version) -ne "soundloop $version") { throw 'version mismatch' }
+          if ((& $exe --build-info) -ne ('{"engine":"blood","toolchain":"' + $toolchain + '"}')) { throw 'build-info mismatch' }
+          foreach ($h in @('clap-host.exe', 'vst3-host.exe')) {
+            if (-not (Test-Path "$PWD\artifacts\$h")) { throw "missing $h" }
+            Copy-Item "$PWD\artifacts\$h" (Join-Path $homeDir "plugins-build/$h")
+          }
+          $scan = (& $exe plugins.scan '{}' | ConvertFrom-Json)
+          if ($scan.total -ne 0) { throw "expected 0 plugins, got $($scan.total)" }
+          $patches = (& $exe patches '{}' | Out-String)
+          if ($patches -notlike '*bowed_string*') { throw 'built-in patches missing' }
+
+      - name: Stage the Windows archive
+        run: ./tools/release-stage.ps1 --out "$env:RUNNER_TEMP\release" artifacts
+
+      - name: Upload the checked archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: soundloop-windows-x64
+          path: ${{ runner.temp }}/release/soundloop-*-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 7

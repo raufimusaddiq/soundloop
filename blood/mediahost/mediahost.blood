@@ -8,6 +8,116 @@ priv fn sval(s: str) -> std.json.Value {
     .Str { value: s.clone() }
 }
 
+priv fn json_text(v: std.json.Value, key: str) -> str {
+    match member(v, key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn json_u64(v: std.json.Value, key: str) -> u64 {
+    match member(v, key) {
+        .Some(x) => x.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+priv fn bounce_marker(project_dir: str, revision: str, audio_id: str) -> bool needs { std.sys.Fs } {
+    if revision.len() == 0u64 { return false }
+    let path = std.path.join(std.path.join(std.path.join(std.path.join(std.path.join(project_dir, "production"), "v1"), revision), audio_id), "bounce.json")
+    let found = false
+    try {
+        if std.sys.Fs.exists(path)? { found = true }
+    } catch { std.sys.IoError { .. } => { found = false } }
+    found
+}
+
+priv fn read_json_optional(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let out: Option<std.json.Value> = .None
+    try {
+        if std.sys.Fs.exists(path)? { out = .Some(std.json.Value.parse(std.sys.Fs.read_text(path)?)?) }
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { out = .None } }
+    out
+}
+
+priv fn bounce_revision(project_dir: str, audio_id: str) -> Option<str> needs { std.sys.Fs } {
+    let root = std.path.join(std.path.join(project_dir, "production"), "v1")
+    let entries: Vec<std.sys.DirEntry> = []
+    try {
+        if std.sys.Fs.exists(root)? { entries = std.sys.Fs.list(root)? }
+    } catch { std.sys.IoError { .. } => return .None }
+    for i in 0..entries.len() {
+        let name: str = entries[i].name.clone()
+        if bounce_marker(project_dir, name, audio_id) { return .Some(name) }
+    }
+    .None
+}
+
+pub fn provenance(project_dir: str, score_revision: str, audio_id: str, frames: u64) -> std.json.Value needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(project_dir, "faults"), "${audio_id}.window.json")
+    let window = read_json_optional(path) ?? .Null
+    let win_rev: str = json_text(window, "revision")
+    let win_tap: str = json_text(window, "tap")
+    let win_from: u64 = json_u64(window, "fromFrame")
+    let audio_rev: str = ""
+    let full: bool = false
+    if bounce_marker(project_dir, score_revision, audio_id) {
+        audio_rev = score_revision.clone()
+        full = true
+    } else if win_rev.len() > 0u64 {
+        audio_rev = win_rev.clone()
+        full = bounce_marker(project_dir, win_rev, audio_id)
+    } else {
+        match bounce_revision(project_dir, audio_id) {
+            .Some(found) => { audio_rev = found.clone(); full = true },
+            .None => {},
+        }
+    }
+    let has_audio_rev: bool = audio_rev.len() > 0u64
+    let tap_text: str = if full { "master" } else if win_tap.len() > 0u64 { win_tap.clone() } else { "" }
+    let from_frame: u64 = if full { 0u64 } else { win_from }
+    let until_frame: u64 = from_frame + frames
+    let matched: bool = has_audio_rev && audio_rev == score_revision && full && from_frame == 0u64
+    let match_state: str = if !has_audio_rev { "unknown" } else if matched { "matched" } else { "mismatch" }
+    let advice: str = if matched {
+        "Audio is a full master rendered from this score revision. Measurements describe this WAV; listening remains unknown."
+    } else if !has_audio_rev {
+        "No render provenance ties this WAV to a score revision. Score-dependent findings are unknown; audio-only measurements still describe this WAV. Bounce a master from the current revision to compare score and audio."
+    } else if audio_rev != score_revision {
+        "This WAV was rendered from revision ${audio_rev}, not the current score revision ${score_revision}. Score-dependent findings are unknown; audio-only measurements still describe this WAV. Bounce and review a master from the current revision."
+    } else if tap_text != "master" {
+        "This WAV is a ${tap_text} render, not a full master of this score revision. Score-dependent findings are unknown; audio-only measurements still describe this WAV. Bounce the full master to compare score and audio."
+    } else {
+        "This WAV covers frames ${from_frame}..${until_frame} and is not a full master of this score revision. Score-dependent findings are unknown; audio-only measurements still describe this WAV. Bounce the full master from frame 0."
+    }
+    let o = std.json.object()
+    o.push("scoreRevision", sval(score_revision))
+    if has_audio_rev { o.push("audioRevision", sval(audio_rev)) } else { o.push("audioRevision", .Null) }
+    if tap_text.len() > 0u64 { o.push("tap", sval(tap_text)) } else { o.push("tap", .Null) }
+    o.push("fromFrame", std.json.Value.from_u64(from_frame))
+    o.push("untilFrame", std.json.Value.from_u64(until_frame))
+    o.push("match", sval(match_state))
+    o.push("advice", sval(advice))
+    o.finish()
+}
+
+pub fn with_provenance(base: std.json.Value, prov: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    match base {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { out.push(keys.get(i).clone(), values.get(i).clone()) }
+        },
+        _ => {},
+    }
+    match prov {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { out.push(keys.get(i).clone(), values.get(i).clone()) }
+        },
+        _ => {},
+    }
+    out.finish()
+}
+
 priv fn err_value(home: str, reason: str) -> std.json.Value needs { std.sys.Fs } {
     errors.scrub(errors.project(reason, ""), roots(home))
 }
@@ -423,11 +533,7 @@ priv fn tool_verify(home: str, args: std.json.Value) -> Result<std.json.Value, s
         .Ok(v) => v,
         .Err(e) => return .Err(err_value(home, e)),
     }
-    let marker = std.json.object()
-    marker.push("limits", limits)
-    marker.push("verdicts", verdicts)
-    marker.push("truePeakVersion", std.json.Value.from_u64(levels.TRUE_PEAK_VERSION))
-    match progress.record(project_dir, revision, .Some(audio_id), "verify", marker.finish()) {
+    match progress.record_verify(project_dir, revision, audio_id, limits, verdicts) {
         .Ok(()) => {},
         .Err(e) => return .Err(err_value(home, e)),
     }

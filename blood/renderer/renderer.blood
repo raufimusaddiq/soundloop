@@ -3182,7 +3182,7 @@ priv fn mix_parallel(
     let lanes: Vec<Lane> = []
     let stems = cache.StemCache.new(0)
     let reels: Vec<Reel> = []
-    match mix_lanes(mut mixer, move nodes, levels, events, tm, base, windows, end, threads, mut lanes, stems, mut reels, { w, l, r => sink(w, l, r) }, banks) {
+    match mix_lanes(mut mixer, move nodes, levels, events, tm, base, windows, end, threads, mut lanes, mut stems, mut reels, { w, l, r => sink(w, l, r) }, banks) {
         .Some(found) => .Some(found.0),
         .None => .None,
     }
@@ -3199,13 +3199,13 @@ priv fn mix_lanes(
     end: u64,
     threads: u64,
     mut lanes: Vec<Lane>,
-    stems: cache.StemCache,
+    mut stems: cache.StemCache,
     mut reels: Vec<Reel>,
     sink: (u64, [f32], [f32]) -> (),
     banks: [sampler.Bank],
 ) -> Option<(Vec<TelAcc>, Vec<faults.Stolen>)> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let held_out: Vec<NodeState> = []
-    mix_lanes_holding(mut mixer, move nodes, levels, events, tm, base, windows, end, threads, mut lanes, stems, mut reels, std.u64.MAX, mut held_out, false, { w, l, r => sink(w, l, r) }, banks)
+    mix_lanes_holding(mut mixer, move nodes, levels, events, tm, base, windows, end, threads, mut lanes, mut stems, mut reels, std.u64.MAX, mut held_out, false, { w, l, r => sink(w, l, r) }, banks)
 }
 
 priv fn mix_lanes_holding(
@@ -3219,7 +3219,7 @@ priv fn mix_lanes_holding(
     end: u64,
     threads: u64,
     mut lanes: Vec<Lane>,
-    stems: cache.StemCache,
+    mut stems: cache.StemCache,
     mut reels: Vec<Reel>,
     hold_node: u64,
     mut held_out: Vec<NodeState>,
@@ -3295,6 +3295,11 @@ priv fn mix_lanes_holding(
                     }
                     continue
                 }
+                let lane_idx = group_nodes[level][j]
+                if lane_idx < lanes.len() && !lanes[lane_idx].prefix.is_empty() {
+                    if !start_window(mut lanes[lane_idx], mut groups[level][j], mut stems.blocks, start, count) { return .None }
+                    if groups[level][j].skip { continue }
+                }
                 let found = node_sidechains(mut mixer, groups[level][j].node, count)
                 for si in 0..found.len() {
                     let entry = std.mem.replace<Result<Option<signal.Block>, str>>(mut found[si], .Ok(.None))
@@ -3329,6 +3334,9 @@ priv fn mix_lanes_holding(
             for j in 0..groups[level].len() {
                 if groups[level][j].failed { return .None }
                 let at = group_nodes[level][j]
+                if at < lanes.len() && !lanes[at].prefix.is_empty() {
+                    finish_window(lanes[at], mut groups[level][j], mut stems.blocks)
+                }
                 if at < lanes.len() && lanes[at].capture { lanes[at].keep(groups[level][j].block, end) }
                 if at < reels.len() && reels[at].capture {
                     reels[at].append_block(groups[level][j].block, end)
@@ -4080,7 +4088,7 @@ priv fn run_threads(score_value: std.json.Value, mut ready: Prepared, inputs: re
     let lanes: Vec<Lane> = []
     let stems = cache.StemCache.new(0)
     let nodes = std.mem.replace<Vec<NodeState>>(mut ready.nodes, [])
-    let mixed = mix_lanes(mut ready.mixer, move nodes, levels, ready.events, ready.tm, ready.base, ready.windows, ready.end, std.num.max<u64>(count, 1), mut lanes, stems, mut reels, { w, l, r =>
+    let mixed = mix_lanes(mut ready.mixer, move nodes, levels, ready.events, ready.tm, ready.base, ready.windows, ready.end, std.num.max<u64>(count, 1), mut lanes, mut stems, mut reels, { w, l, r =>
         if limits[w].is_some() {
             append(mut left[w], l)
             append(mut right[w], r)
@@ -4237,7 +4245,7 @@ priv fn collect_lanes_threads(score_value: std.json.Value, plan: std.json.Value,
     let width = if threads == 0 { std.num.min<u64>(std.tasks.Tasks.width(), MAX_THREADS) } else { threads }
     let count = thread_count(width, threads == 0, ready.nodes, levels, ready.end)
     let reels: Vec<Reel> = if duplicate_slots(ready.nodes) { [] } else { plan_reels(score_value, ready, disk) }
-    if count < 2 && !stored(reels) {
+    if count < 2 && !stored(reels) && !(keep_stem_cache && !want_tel && prefix_candidate(ready.nodes)) {
         let res = collect_ready(score_value, mut ready, inputs, taps.len(), mut stems, mut stolen)
         close_handles(handles)
         return res
@@ -4249,7 +4257,7 @@ priv fn collect_lanes_threads(score_value: std.json.Value, plan: std.json.Value,
     let left = buffers(taps.len(), frames)
     let right = buffers(taps.len(), frames)
     let nodes = std.mem.replace<Vec<NodeState>>(mut ready.nodes, [])
-    let mixed = mix_lanes(mut ready.mixer, move nodes, levels, ready.events, ready.tm, ready.base, ready.windows, ready.end, std.num.max<u64>(count, 1), mut lanes, stems, mut reels, { w, l, r =>
+    let mixed = mix_lanes(mut ready.mixer, move nodes, levels, ready.events, ready.tm, ready.base, ready.windows, ready.end, std.num.max<u64>(count, 1), mut lanes, mut stems, mut reels, { w, l, r =>
         append(mut left[w], l)
         append(mut right[w], r)
     }, inputs.banks.view_of())
@@ -4394,7 +4402,7 @@ pub fn capture_stored(score_value: std.json.Value, plan: std.json.Value, taps: [
     let stems = cache.StemCache.new(0)
     let held_master: Vec<NodeState> = []
     let nodes = std.mem.replace<Vec<NodeState>>(mut ready.nodes, [])
-    let mixed = mix_lanes_holding(mut ready.mixer, move nodes, levels, ready.events, ready.tm, ready.base, ready.windows, ready.end, std.num.max<u64>(count, 1), mut lanes, stems, mut reels, hold_node, mut held_master, meters is .SkipTracks, { w, l, r =>
+    let mixed = mix_lanes_holding(mut ready.mixer, move nodes, levels, ready.events, ready.tm, ready.base, ready.windows, ready.end, std.num.max<u64>(count, 1), mut lanes, mut stems, mut reels, hold_node, mut held_master, meters is .SkipTracks, { w, l, r =>
         append(mut left[w], l)
         append(mut right[w], r)
     }, inputs.banks.view_of())
@@ -4533,6 +4541,8 @@ priv fn render_threads(score_value: std.json.Value, plan: std.json.Value, inputs
 priv const STEM_VERSION: str = "stem-1"
 
 priv struct Lane {
+    prefix: str = "",
+    stream: Option<audioinput.AudioTrackStreamer> = .None,
     key: str,
     hit: bool,
     capture: bool,
@@ -4906,7 +4916,10 @@ priv fn plan_lanes(score_value: std.json.Value, ready: Prepared, mut stems: cach
         let on_disk = i < reels.len() && (reels[i].hit || reels[i].capture)
         let capture = !on_disk && !keys[i].is_empty() && !hits[i] && pending + ready.end * 4 <= room
         if capture { pending += ready.end * 4 }
+        let prefix = if hits[i] || (i < reels.len() && reels[i].hit) { "" } else { prefix_config(ready.nodes[i], score_value, ready.base.rate) }
+        if prefix.is_empty() && ready.nodes[i].kind == "track" && !hits[i] && !(i < reels.len() && reels[i].hit) { stems.blocks.note_unsupported() }
         lanes.push(Lane {
+            prefix,
             key: keys[i].clone(),
             hit: hits[i],
             capture: capture,

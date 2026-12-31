@@ -745,3 +745,32 @@ test "native-plugin-host-process-stderr-flood-then-stdout-and-exit" {
         PluginHost.abort(move host)
     }
 }
+
+
+test "native-plugin-failed-process-does-not-stop-another-worker" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("pluginio-siblings")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let worker = write_fake_worker(root)?
+        let working = PluginHost.start(fake_config(worker, root, "quit"))?
+        defer PluginHost.dispose(move working)
+        let ping = std.bytes.of_str(r#"{"op":"reset"}"#)
+        assert working.request(ping.view_of(), .None).is_ok()
+        for mode in ["stall", "crash"] {
+            let config = fake_config(worker, root, mode)
+            config.timeout_ms = if mode == "stall" { 120 } else { 2000 }
+            let failing = PluginHost.start(move config)?
+            let state = failing.state_dir()
+            let frames = std.bytes.of_str(r#"{"op":"process","frames":1}"#)
+            let result = failing.request(frames.view_of(), .Some([stereo([0.25f32], [-0.25f32])]))
+            let code = rcode(result)
+            let alive = failing.is_alive()
+            PluginHost.abort(move failing)
+            assert code == if mode == "stall" { "PLUGIN_TIMEOUT" } else { "PLUGIN_CRASHED" }
+            assert !alive && !fs_path_exists(state)
+            assert working.is_alive() && working.request(ping.view_of(), .None).is_ok()
+        }
+    }
+}

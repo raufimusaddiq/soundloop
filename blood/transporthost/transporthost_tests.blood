@@ -181,7 +181,37 @@ test "native-transporthost-fixture" {
         check_error(mut session, home, "transport.loop", parse_json("{\"session\":\"errors\"}"), error_text(field(errs, "loopNone")))
         check_error(mut session, home, "transport.loop", parse_json("{\"session\":\"errors\",\"startBar\":0,\"endBar\":1}"), error_text(field(errs, "loopZero")))
         check_error(mut session, home, "transport.loop", parse_json("{\"session\":\"errors\",\"startBar\":1,\"endBar\":1}"), error_text(field(errs, "loopSame")))
-        check(mut session, home, "transport.loop", parse_json("{\"session\":\"errors\",\"startBar\":2,\"endBar\":3}"), field(errs, "loopOut"))
+        check_error(mut session, home, "transport.loop", parse_json("{\"session\":\"errors\",\"startBar\":2,\"endBar\":3}"), "ERROR: loop bars 2..3 exceed the rendered window [1,2) (untilBar); choose endBar <= 2, or call transport.swap with a wider untilBar")
+        let out_before: std.json.Value = ok_call(mut session, home, "transport.status", parse_json("{\"session\":\"errors\"}"))
+        match field(out_before, "loop") {
+            .Null => {},
+            _ => std.test.fail_msg("out-of-window loop changed state"),
+        }
+        let old_loop: std.json.Value = field(errs, "loopOut")
+        let old_span: std.json.Value = field(old_loop, "loop")
+        assert field(old_span, "start").as_u64() == .Some(3840u64)
+        assert field(old_span, "end").as_u64() == .Some(7680u64)
+        let old_duration: u64 = field(old_loop, "durationTicks").as_u64() ?? 0u64
+        let raw_transport: control.Transport = match control.Transport.new(control.TransportOptions.default()) {
+            .Ok(value) => value,
+            .Err(reason) => { std.test.fail_msg(reason); return },
+        }
+        raw_transport.set_duration(.Some(old_duration))
+        match raw_transport.set_loop(3840u64, 7680u64) {
+            .Ok(_) => {},
+            .Err(reason) => std.test.fail_msg(reason),
+        }
+        match raw_transport.status().r#loop {
+            .Some(span) => {
+                assert span.start == 3840u64 && span.end == 7680u64
+            },
+            .None => std.test.fail_msg("expected legacy out-of-window loop on control.Transport"),
+        }
+        check_error(mut session, home, "transport.loop", parse_json("{\"session\":\"errors\",\"startBar\":1}"), "ERROR: transport.loop needs both startBar and endBar, or clear:true (missing endBar)")
+        check_error(mut session, home, "transport.loop", parse_json("{\"session\":\"errors\",\"endBar\":2}"), "ERROR: transport.loop needs both startBar and endBar, or clear:true (missing startBar)")
+        check_error(mut session, home, "transport.loop", parse_json("{\"session\":\"errors\",\"clear\":true,\"startBar\":1,\"endBar\":2}"), "ERROR: transport.loop takes either clear:true or startBar/endBar, not both")
+        check_error(mut session, home, "transport.seek", parse_json("{\"session\":\"errors\",\"frame\":100000}"), "ERROR: seek frame 100000 exceeds rendered range (3840 ticks, bars [1,2))")
+        check_error(mut session, home, "transport.loop", parse_json("{\"session\":\"errors\",\"startBar\":1,\"endBar\":2,\"clear\":true}"), "ERROR: transport.loop takes either clear:true or startBar/endBar, not both")
 
         let rev1_p: str = create_with(home, "pending", base_score, score1)
         let rev2_p: str = commit_on(home, "pending", rev1_p, "p2", score2)
@@ -297,6 +327,10 @@ test "native-transporthost-close-releases-and-caps-entries" {
     provide { plugrun.Unavailable } {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Process.Test } {
         std.sys.Env.Test.set("TMPDIR", "/")
+        if std.os.windows() {
+            std.sys.Env.Test.set("TEMP", "/")
+            std.sys.Env.Test.set("TMP", "/")
+        }
         let home = "/home"
         let score = parse_json("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")
         match store.create(home, "new", score) {

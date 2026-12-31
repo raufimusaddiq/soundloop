@@ -79,8 +79,8 @@ pub fn Error.message(e: Error) -> str {
         Error.PumpRange => "pump needs frames 1..172800000"
         Error.CannotOpenOut => "cannot open out file"
         Error.WriteOut => "cannot write out file"
-        Error.SeekFrame => "seek needs integer frame >= 0"
-        Error.LoopArgs => "loop needs startFrame < endFrame and enabled"
+        Error.SeekFrame => "seek needs an integer frame in 0..1125899906842624"
+        Error.LoopArgs => "loop needs enabled and integer startFrame < endFrame with startFrame >= 0 and endFrame >= 1"
         Error.SwapSlot => "swap needs a loaded slot"
         Error.GainRange => "gain needs db in -120..12"
         Error.MuteOn => "mute needs on"
@@ -758,7 +758,7 @@ priv fn mix(mut e: Engine, mut out: [f32], n: u64) {
                 if e.fade_n < FADE_FRAMES { e.fade_n += 1 }
                 e.frame += 1
                 let af: i64 = e.slots[active.to_u64()].frames
-                if e.loop_on && (e.frame >= e.loop_e || e.frame >= af) {
+                if e.loop_on && e.loop_s < af && (e.frame >= e.loop_e || e.frame >= af) {
                     e.frame = e.loop_s
                     e.loops += 1
                     if e.pend_armed { do_swap(mut e) }

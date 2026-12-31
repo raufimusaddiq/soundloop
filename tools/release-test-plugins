@@ -2,12 +2,33 @@
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 out="${1:?usage: tools/release-test-plugins OUT_DIR}"
-mkdir -p "$out/crash" "$out/vst3/testgain.vst3/Contents/x86_64-linux"
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/testsynth.rs" -o "$out/testsynth.clap"
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/testgain.rs" -o "$out/testgain.clap"
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/scancrash.rs" -o "$out/crash/scancrash.clap"
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/vst3/testgain.rs" -o "$out/vst3/testgain.vst3/Contents/x86_64-linux/testgain.so"
-for f in "$out/testsynth.clap" "$out/testgain.clap" "$out/crash/scancrash.clap" "$out/vst3/testgain.vst3/Contents/x86_64-linux/testgain.so"; do
+gain_vst3="vst3/testgain.vst3/Contents/x86_64-linux/testgain.so"
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    gain_vst3="vst3/testgain.vst3/Contents/x86_64-win/testgain.vst3"
+    ;;
+esac
+mkdir -p "$out/crash" "$out/$(dirname "$gain_vst3")"
+build_plugin() {
+  local src="$1" dst="$2"
+  case "$(uname -s)" in
+    Darwin)
+      clang -std=c11 -O2 -dynamiclib -fvisibility=hidden -ffp-contract=off -I "$repo/blood/pluginhost/testdata/abi" "$src" -lm -o "$dst"
+      ;;
+    MINGW*|MSYS*|CYGWIN*)
+      clang -std=c11 -O2 -shared -fuse-ld=lld -ffp-contract=off -I "$repo/blood/pluginhost/testdata/abi" "$src" -o "$dst"
+      rm -f "${dst%.*}.lib" "${dst%.*}.exp" "${dst%.*}.pdb"
+      ;;
+    *)
+      clang -std=c11 -O2 -shared -fPIC -fvisibility=hidden -ffp-contract=off -I "$repo/blood/pluginhost/testdata/abi" "$src" -lm -o "$dst"
+      ;;
+  esac
+}
+build_plugin "$repo/blood/pluginhost/testdata/plugins/testsynth.c" "$out/testsynth.clap"
+build_plugin "$repo/blood/pluginhost/testdata/plugins/testgain.c" "$out/testgain.clap"
+build_plugin "$repo/blood/pluginhost/testdata/plugins/scancrash.c" "$out/crash/scancrash.clap"
+build_plugin "$repo/blood/pluginhost/testdata/plugins/vst3/testgain.c" "$out/$gain_vst3"
+for f in "$out/testsynth.clap" "$out/testgain.clap" "$out/crash/scancrash.clap" "$out/$gain_vst3"; do
   strip "$f" 2>/dev/null || true
 done
 echo "$out"

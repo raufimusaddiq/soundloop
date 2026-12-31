@@ -127,6 +127,27 @@ priv fn write_marker(dir: str, tool: str, value: std.json.Value) -> Result<(), s
     .Ok(())
 }
 
+priv fn read_state(dir: str) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
+    read_marker(dir, "_state")
+}
+
+priv fn write_state(dir: str, value: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
+    write_marker(dir, "_state", value)
+}
+
+priv fn state_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match get_or_null(v, key).as_f64() {
+        .Some(x) => if x >= 0.0 && x == std.f64.trunc(x) && x <= 9007199254740992.0 { .Some(x.to_u64()) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn note_bounce(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let old: std.json.Value = read_state(dir)? ?? std.json.object().finish()
+    let generation: u64 = (state_u64(old, "bounceGeneration") ?? 0) + 1
+    write_state(dir, put_field(old, "bounceGeneration", std.json.Value.from_u64(generation)))
+}
+
 pub fn read(project_dir: str, revision: str, audio: Option<str>, tool: str) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
     check_project(project_dir)?
     check_revision(revision)?
@@ -142,7 +163,79 @@ pub fn record(project_dir: str, revision: str, audio: Option<str>, tool: str, va
     let scope: str = check_audio(audio, tool)?
     check_tool(tool)?
     let dir: str = marker_dir(project_dir, revision, scope)
-    write_marker(dir, tool, value)
+    let stored: std.json.Value = if (tool == "verify" || tool == "preflight") && value.is_object() {
+        match read_marker(dir, tool)? {
+            .Some(previous) => if previous.is_object() {
+                if tool == "verify" {
+                    let old_limits: std.json.Value = get_or_null(previous, "limits")
+                    let new_limits: std.json.Value = get_or_null(value, "limits")
+                    let changed: bool = old_limits.is_object() && new_limits.is_object() && limits_differ(old_limits, new_limits)
+                    if changed {
+                        let history = marker_history(value, previous)
+                        let entry = std.json.object()
+                        entry.push("limits", old_limits)
+                        entry.push("blocked", .Bool { value: get_or_null(previous, "blocked").as_bool() == .Some(true) })
+                        history.push(entry.finish())
+                        put_field(value, "history", .List { items: history })
+                    } else {
+                        let carried = marker_history(value, previous)
+                        if carried.len() > 0 && field(value, "history") is .None {
+                            put_field(value, "history", .List { items: carried })
+                        } else {
+                            value.clone()
+                        }
+                    }
+                } else {
+                    let old_blocked: bool = get_or_null(previous, "blocked").as_bool() == .Some(true)
+                    let prev_src: (bool, str) = preflight_source(previous)
+                    if !prev_src.0 {
+                        if field(previous, "history") is .Some(.List { items }) {
+                            if items.len() > 0 {
+                                prev_src = preflight_source(items.get(items.len() - 1))
+                            }
+                        }
+                    }
+                    let prev_scored: bool = prev_src.0 || old_blocked
+                    let cur_src: (bool, str) = preflight_source(value)
+                    let issue: str = preflight_rubric_issue(prev_scored, prev_src.1, cur_src.0, cur_src.1)
+                    let out: std.json.Value = value.clone()
+                    if cur_src.0 || issue.len() > 0 {
+                        out = put_field(out, "sourceScored", .Bool { value: cur_src.0 })
+                        out = put_field(out, "sourceHash", .Str { value: cur_src.1.clone() })
+                    }
+                    if issue.len() > 0 {
+                        let history = marker_history(out, previous)
+                        let entry = std.json.object()
+                        entry.push("sourceScored", .Bool { value: prev_scored })
+                        entry.push("sourceHash", .Str { value: prev_src.1.clone() })
+                        entry.push("blocked", .Bool { value: old_blocked })
+                        history.push(entry.finish())
+                        out = put_field(out, "history", .List { items: history })
+                        if old_blocked && issue == "dropped" {
+                            out = put_field(out, "blocked", .Bool { value: true })
+                        }
+                    }
+                    out
+                }
+            } else {
+                value.clone()
+            },
+            .None => value.clone(),
+        }
+    } else {
+        value.clone()
+    }
+    write_marker(dir, tool, stored)?
+    if tool == "verify" || tool == "review" {
+        match read_state(dir)? {
+            .Some(st) => {
+                let generation: u64 = state_u64(st, "bounceGeneration") ?? 0
+                write_state(dir, put_field(st, "${tool}Generation", std.json.Value.from_u64(generation)))?
+            },
+            .None => {},
+        }
+    }
+    .Ok(())
 }
 
 pub fn master(project_dir: str, revision: str, audio: str, frames: u64, format: str, after_preflight: bool) -> Result<(), str> needs { std.sys.Fs } {
@@ -154,6 +247,7 @@ pub fn master(project_dir: str, revision: str, audio: str, frames: u64, format: 
     bounce.push("format", .Str { value: format.clone() })
     bounce.push("afterPreflight", .Bool { value: after_preflight })
     record(project_dir, revision, .Some(audio.clone()), "bounce", bounce.finish())?
+    note_bounce(marker_dir(project_dir, revision, audio))?
     let latest: std.json.ObjectBuilder = std.json.object()
     latest.push("audio", .Str { value: audio.clone() })
     record(project_dir, revision, .None, "latest", latest.finish())?
@@ -198,6 +292,122 @@ priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
 
 priv fn get_or_null(v: std.json.Value, key: str) -> std.json.Value {
     field(v, key) ?? .Null
+}
+
+priv fn put_field(v: std.json.Value, key: str, item: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let found: bool = false
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k == key {
+                    out_keys.push(key.clone())
+                    out_values.push(item.clone())
+                    found = true
+                } else {
+                    out_keys.push(k)
+                    out_values.push(values.get(i).clone())
+                }
+            }
+            if !found {
+                out_keys.push(key.clone())
+                out_values.push(item.clone())
+            }
+            .Object { keys: out_keys, values: out_values }
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn marker_history(current: std.json.Value, previous: std.json.Value) -> buf<std.json.Value> {
+    let history = std.buf.new<std.json.Value>()
+    let chosen: std.json.Value = match field(current, "history") {
+        .Some(v) => v,
+        .None => match field(previous, "history") {
+            .Some(v) => v,
+            .None => .Null,
+        },
+    }
+    match chosen {
+        .List { items } => {
+            if items.len() > 0 { history.push(items.get(items.len() - 1).clone()) }
+        },
+        _ => {},
+    }
+    history
+}
+
+pub fn record_verify(project_dir: str, revision: str, audio: str, limits: std.json.Value, verdicts: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
+    check_limits(limits)?
+    let marker = std.json.object()
+    marker.push("limits", limits)
+    marker.push("verdicts", verdicts)
+    marker.push("truePeakVersion", std.json.Value.from_u64(TRUE_PEAK_VERSION))
+    marker.push("limitsId", .Str { value: identity.hash(limits) })
+    record(project_dir, revision, .Some(audio.clone()), "verify", marker.finish())
+}
+
+priv fn limits_differ(prev: std.json.Value, cur: std.json.Value) -> bool {
+    let notes: Vec<str> = []
+    limits_diff(prev, cur, mut notes)
+    notes.len() > 0
+}
+
+priv fn limit_text(v: Option<f64>) -> str {
+    match v {
+        .Some(x) => std.json.Value.from_f64(x).encode(),
+        .None => "omitted",
+    }
+}
+
+priv fn limits_diff(prev: std.json.Value, cur: std.json.Value, mut out: Vec<str>) {
+    for name in ["minLufs", "maxLufs", "maxTruePeakDbtp", "maxSamplePeakDbfs", "minDurationMs", "maxDurationMs", "maxTailMs", "maxTrailingSilenceMs", "maxEndPeakDbfs", "lufsTolerance"] {
+        let a: Option<std.json.Value> = field(prev, name)
+        let b: Option<std.json.Value> = field(cur, name)
+        let av: Option<f64> = match a {
+            .Some(v) => v.as_f64(),
+            .None => .None,
+        }
+        let bv: Option<f64> = match b {
+            .Some(v) => v.as_f64(),
+            .None => .None,
+        }
+        let same: bool = match av {
+            .Some(x) => match bv {
+                .Some(y) => x == y,
+                .None => false,
+            },
+            .None => bv is .None,
+        }
+        if !same {
+            let verb: str = if av is .None { "added" } else if bv is .None { "dropped" } else { "changed" }
+            out.push("${name} ${verb}: ${limit_text(av)} -> ${limit_text(bv)}")
+        }
+    }
+}
+
+priv fn preflight_source(v: std.json.Value) -> (bool, str) {
+    match field(v, "sourceHash") {
+        .Some(h) => match h.as_str() {
+            .Some(s) => if s.len() > 0 { return (true, s.clone()) } else { return (false, "") },
+            .None => {},
+        },
+        .None => {},
+    }
+    match field(v, "source") {
+        .Some(.Str { value }) => if value.len() > 0 { (true, identity.hash(.Str { value: value.clone() })) } else { (false, "") },
+        _ => (false, ""),
+    }
+}
+
+priv fn preflight_rubric_issue(prev_scored: bool, prev_hash: str, cur_scored: bool, cur_hash: str) -> str {
+    if !prev_scored && !cur_scored { return "" }
+    if prev_scored && cur_scored && (prev_hash == cur_hash || prev_hash.len() == 0 || cur_hash.len() == 0) { return "" }
+    if prev_scored && !cur_scored { return "dropped" }
+    "changed"
 }
 
 priv fn need_bool(v: std.json.Value, key: str, label: str) -> Result<bool, str> {
@@ -343,6 +553,94 @@ priv fn check_verdicts(verdicts: std.json.Value) -> Result<(bool, Vec<str>), str
     .Ok((peak_check, blockers))
 }
 
+priv fn preflight_rubric_view(marker: std.json.Value, issue: str) -> Result<Option<std.json.Value>, str> {
+    let has_rubric: bool = field(marker, "rubric") is .Some(_)
+    let has_source: bool = field(marker, "sourceScored") is .Some(_) || field(marker, "sourceHash") is .Some(_)
+    let has_history: bool = match field(marker, "history") {
+        .Some(.List { items }) => items.len() > 0,
+        _ => false,
+    }
+    if !has_rubric && !has_source && !has_history { return .Ok(.None) }
+    let blocked: bool = get_or_null(marker, "blocked").as_bool() == .Some(true)
+    let run: bool = false
+    let status_text: str = ""
+    let identity_text: str = ""
+    match field(marker, "rubric") {
+        .Some(rubric) => {
+            if !rubric.is_object() {
+                return .Err("INVALID_MARKER: preflight marker rubric must be an object")
+            }
+            run = match field(rubric, "run") {
+                .Some(v) => match v.as_bool() {
+                    .Some(b) => b,
+                    .None => return .Err("INVALID_MARKER: preflight rubric run must be a boolean"),
+                },
+                .None => return .Err("INVALID_MARKER: preflight marker rubric must have run"),
+            }
+            match field(rubric, "status") {
+                .Some(v) => match v.as_str() {
+                    .Some(s) => status_text = s.clone(),
+                    .None => return .Err("INVALID_MARKER: preflight rubric status must be a string"),
+                },
+                .None => {},
+            }
+            match field(rubric, "identity") {
+                .Some(v) => match v.as_str() {
+                    .Some(s) => if s.len() > 0 && !paths.valid_digest(s) {
+                        return .Err("INVALID_MARKER: preflight rubric identity must be a digest")
+                    } else {
+                        identity_text = s.clone()
+                    },
+                    .None => return .Err("INVALID_MARKER: preflight rubric identity must be a digest"),
+                },
+                .None => {},
+            }
+        },
+        .None => {
+            let src: (bool, str) = preflight_source(marker)
+            run = src.0
+            identity_text = src.1
+        },
+    }
+    if status_text.len() == 0 {
+        status_text = if !run { "not_run" } else if blocked { "blocked" } else { "pass" }
+    }
+    let out = std.json.object()
+    out.push("run", .Bool { value: run })
+    out.push("status", .Str { value: status_text })
+    if identity_text.len() > 0 {
+        out.push("identity", .Str { value: identity_text })
+    }
+    out.push("blocked", .Bool { value: blocked })
+    if issue.len() > 0 {
+        out.push("change", .Str { value: issue.clone() })
+    }
+    match field(marker, "history") {
+        .Some(.List { items }) => if items.len() > 0 {
+            let prev: std.json.Value = items.get(items.len() - 1).clone()
+            if prev.is_object() {
+                let p = std.json.object()
+                let prev_run: bool = match get_or_null(prev, "sourceScored").as_bool() {
+                    .Some(b) => b,
+                    .None => preflight_source(prev).0,
+                }
+                let prev_hash: str = match get_or_null(prev, "sourceHash").as_str() {
+                    .Some(s) => s.clone(),
+                    .None => preflight_source(prev).1,
+                }
+                p.push("run", .Bool { value: prev_run })
+                p.push("blocked", .Bool { value: get_or_null(prev, "blocked").as_bool() == .Some(true) })
+                if prev_hash.len() > 0 {
+                    p.push("identity", .Str { value: prev_hash })
+                }
+                out.push("previous", p.finish())
+            }
+        },
+        _ => {},
+    }
+    .Ok(.Some(out.finish()))
+}
+
 pub fn status(project_dir: str, revision: str, audio: Option<str>) -> Result<std.json.Value, str> needs { std.sys.Fs } {
     check_project(project_dir)?
     check_revision(revision)?
@@ -376,14 +674,45 @@ pub fn status(project_dir: str, revision: str, audio: Option<str>) -> Result<std
     }
     let has_audio: bool = effective.len() > 0
     let audio_dir: str = if has_audio { marker_dir(project_dir, revision, effective) } else { "" }
+    let state: std.json.Value = if has_audio {
+        match read_state(audio_dir)? {
+            .Some(v) => v,
+            .None => .Null,
+        }
+    } else {
+        .Null
+    }
+    let state_bounce: u64 = state_u64(state, "bounceGeneration") ?? 0
+    let state_review: u64 = state_u64(state, "reviewGeneration") ?? 0
+    let state_verify: u64 = state_u64(state, "verifyGeneration") ?? 0
     let preflight_val: std.json.Value = read_marker(score_dir, "preflight")? ?? .Null
     let has_preflight: bool = js_truthy(preflight_val)
     let preflight_blocked: bool = false
+    let preflight_issue: str = ""
     if has_preflight {
         if !preflight_val.is_object() {
             return .Err("INVALID_MARKER: preflight marker must be an object")
         }
         preflight_blocked = need_bool(preflight_val, "blocked", "preflight marker")?
+        let history: Option<std.json.Value> = match field(preflight_val, "history") {
+            .Some(.List { items }) => if items.len() > 0 { .Some(items.get(items.len() - 1).clone()) } else { .None },
+            _ => .None,
+        }
+        match history {
+            .Some(prev) => if prev.is_object() {
+                let prev_scored: bool = match get_or_null(prev, "sourceScored").as_bool() {
+                    .Some(b) => b,
+                    .None => preflight_source(prev).0,
+                }
+                let prev_hash: str = match get_or_null(prev, "sourceHash").as_str() {
+                    .Some(s) => s.clone(),
+                    .None => preflight_source(preflight_val).1,
+                }
+                let current: (bool, str) = preflight_source(preflight_val)
+                preflight_issue = preflight_rubric_issue(prev_scored, prev_hash, current.0, current.1)
+            },
+            .None => {},
+        }
     }
     let master_val: std.json.Value = if has_audio { read_marker(audio_dir, "bounce")? ?? .Null } else { .Null }
     let after_preflight: bool = false
@@ -401,9 +730,11 @@ pub fn status(project_dir: str, revision: str, audio: Option<str>) -> Result<std
     let has_review_marker: bool = review_opt is .Some(_)
     let review_val: std.json.Value = review_opt ?? .Null
     let review_truthy: bool = js_truthy(review_val)
+    let stale_bounce_review: bool = has_review_marker && state_bounce > 0 && state_review < state_bounce
     let review_present: bool = false
     let review_rail: bool = false
     let review_rubric: bool = false
+    let review_id: str = ""
     if review_truthy {
         if !review_val.is_object() {
             return .Err("INVALID_MARKER: review marker must be an object")
@@ -439,10 +770,23 @@ pub fn status(project_dir: str, revision: str, audio: Option<str>) -> Result<std
             },
             .None => {},
         }
+        match field(review_val, "rubricId") {
+            .Some(v) => if !v.is_null() {
+                match v.as_str() {
+                    .Some(id) => if id.len() > 0 && !paths.valid_digest(id) {
+                        return .Err("INVALID_MARKER: review marker rubricId must be a digest")
+                    } else { review_id = id.clone() },
+                    .None => return .Err("INVALID_MARKER: review marker rubricId must be a digest"),
+                }
+            },
+            .None => {},
+        }
         review_present = export_file_exists(project_dir, "${png}.png")?
+        if stale_bounce_review { review_present = false }
     }
     let saved_opt: Option<std.json.Value> = if has_audio { read_marker(audio_dir, "verify")? } else { .None }
     let saved_present: bool = saved_opt is .Some(_)
+    let stale_bounce_verify: bool = saved_present && state_bounce > 0 && state_verify < state_bounce
     let saved_val: std.json.Value = saved_opt ?? .Null
     let stale_peak: bool = false
     let saved_is_object: bool = saved_val.is_object()
@@ -451,12 +795,24 @@ pub fn status(project_dir: str, revision: str, audio: Option<str>) -> Result<std
     }
     let peak_check: bool = false
     let verdict_blockers: Vec<str> = []
+    let limit_notes: Vec<str> = []
     if saved_is_object {
         let limits: std.json.Value = match field(saved_val, "limits") {
             .Some(v) => v,
             .None => return .Err("INVALID_MARKER: verify marker must have limits"),
         }
         check_limits(limits)?
+        match field(saved_val, "limitsId") {
+            .Some(v) => match v.as_str() {
+                .Some(id) => {
+                    if !paths.valid_digest(id) || id != identity.hash(limits) {
+                        return .Err("INVALID_MARKER: verify limitsId does not match limits")
+                    }
+                },
+                .None => return .Err("INVALID_MARKER: verify limitsId must be a digest"),
+            },
+            .None => {},
+        }
         if field(limits, "maxTruePeakDbtp") is .Some(_) {
             let fresh: bool = match field(saved_val, "truePeakVersion") {
                 .Some(v) => match v.as_f64() {
@@ -474,17 +830,49 @@ pub fn status(project_dir: str, revision: str, audio: Option<str>) -> Result<std
         let parsed: (bool, Vec<str>) = check_verdicts(verdicts)?
         peak_check = parsed.0
         verdict_blockers = parsed.1
+        match field(saved_val, "history") {
+            .Some(.List { items }) => if items.len() > 0 {
+                let prev: std.json.Value = items.get(items.len() - 1).clone()
+                if prev.is_object() {
+                    let prev_limits: std.json.Value = get_or_null(prev, "limits")
+                    if prev_limits.is_object() {
+                        limits_diff(prev_limits, limits, mut limit_notes)
+                    }
+                }
+            },
+            _ => {},
+        }
     }
-    let has_verify: bool = saved_is_object && !stale_peak
+    let has_verify: bool = saved_is_object && !stale_peak && !stale_bounce_verify
     let missing: Vec<str> = []
     let blockers: Vec<str> = []
+    let warnings: Vec<str> = []
+    let stale_evidence: Vec<str> = []
     if !has_preflight { missing.push("preflight") }
     if preflight_blocked { blockers.push("Preflight rubric rejected the score") }
+    if preflight_issue == "dropped" {
+        blockers.push("Preflight rubric was dropped: the latest preflight ran without source after an earlier rubric. Pass source again to re-check the brief.")
+    }
+    if preflight_issue.len() > 0 { stale_evidence.push("preflightRubric") }
+    if preflight_issue == "changed" {
+        warnings.push("Preflight rubric changed: the latest preflight source differs from the earlier rubric. Confirm the brief change; the earlier rubric is shown under preflightRubric.previous.")
+    }
     if !bounce_present { missing.push("bounce") }
     if !review_present { missing.push("review") }
     if review_rail { blockers.push("Sustained DC rail in master; inspect review.integrity and repair the source") }
+    if stale_bounce_review {
+        stale_evidence.push("review")
+        warnings.push("Stale review evidence: the WAV was bounced again after this review. Run review again on the current bounce before delivery.")
+    }
     if !has_verify { missing.push("verify") }
     if stale_peak { blockers.push("True-peak meter changed. Run verify again on the exact WAV.") }
+    if stale_bounce_verify {
+        stale_evidence.push("verify")
+        warnings.push("Stale verify evidence: the WAV was bounced again after this verify. Run verify again on the current bounce before delivery.")
+    }
+    if limit_notes.len() > 0 {
+        warnings.push("Verify limits changed since an earlier check on this WAV: ${std.text.join(limit_notes, "; ")}. Re-run verify with the complete limits you want to enforce; a passing check with narrower limits does not cover omitted constraints.")
+    }
     if has_verify {
         if !peak_check { blockers.push("Verify with maxTruePeakDbtp or maxSamplePeakDbfs") }
         for b in verdict_blockers {
@@ -513,7 +901,12 @@ pub fn status(project_dir: str, revision: str, audio: Option<str>) -> Result<std
         add_once(mut completed, "review")
     }
     if has_verify { add_once(mut completed, "verify") }
-    let next: str = if preflight_blocked { "preflight" }
+    let preflight_view: Option<std.json.Value> = if has_preflight { preflight_rubric_view(preflight_val, preflight_issue)? } else { .None }
+    let preflight_rubric_run: bool = match preflight_view {
+        .Some(v) => get_or_null(v, "run").as_bool() == .Some(true),
+        .None => false,
+    }
+    let next: str = if preflight_blocked || preflight_issue == "dropped" { "preflight" }
         else if review_rail { "review" }
         else if missing.len() > 0 { missing[0].clone() }
         else if blockers.len() > 0 { "verify" }
@@ -527,17 +920,21 @@ pub fn status(project_dir: str, revision: str, audio: Option<str>) -> Result<std
     out.push("blockers", strings_value(blockers.view_of()))
     out.push("next", .Str { value: next })
     out.push("ready", .Bool { value: ready })
-    if has_review_marker { out.push("review", review_val) }
-    if saved_present && !stale_peak { out.push("verify", saved_val) }
+    if has_review_marker && !stale_bounce_review { out.push("review", review_val) }
+    if saved_present && !stale_peak && !stale_bounce_verify { out.push("verify", saved_val) }
     if bounce_note is .Some(note) {
         out.push("bounceNote", .Str { value: note })
     }
     out.push("readinessScope", .Str { value: "Technical checks only. Findings and custom review assessments are advisory." })
     let creative: std.json.ObjectBuilder = std.json.object()
-    creative.push("rubricRun", .Bool { value: review_rubric })
+    creative.push("rubricRun", .Bool { value: review_rubric || preflight_rubric_run })
+    if review_present && review_rubric && !review_id.is_empty() { creative.push("reviewRubricId", .Str { value: review_id }) }
     creative.push("listening", .Str { value: "unknown" })
     creative.push("approval", .Str { value: "not assessed" })
     out.push("creative", creative.finish())
     out.push("listening", .Str { value: "Audio and images supplied by tools do not establish that anyone listened." })
+    if preflight_view is .Some(v) { out.push("preflightRubric", v) }
+    if warnings.len() > 0 { out.push("warnings", strings_value(warnings.view_of())) }
+    if stale_evidence.len() > 0 { out.push("staleEvidence", strings_value(stale_evidence.view_of())) }
     .Ok(out.finish())
 }
