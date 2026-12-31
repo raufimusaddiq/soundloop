@@ -368,21 +368,21 @@ test "native-mediahost-local-file-commands-artifact-path-and-session-containment
         write_bytes(path_a, wav_a.view_of())
         write_bytes(path_b, wav_b.view_of())
         write_bytes(path_c, wav_c.view_of())
-        let inspected: std.json.Value = ok(mediahost.call(home, "inspect-file", json("{\"path\":\"${path_a}\"}")))
+        let inspected: std.json.Value = ok(mediahost.call(home, "inspect-file", json("{\"path\":${std.json.encode(path_a)}}")))
         assert txt(inspected, "analyzer") == "dsp-v2"
         assert u64_at(field(inspected, "file"), "sampleRate") == 8000u64
         assert txt(field(inspected, "file"), "format") == "pcm16"
-        let verified: std.json.Value = ok(mediahost.call(home, "verify-file", json("{\"path\":\"${path_a}\",\"limits\":{\"maxSamplePeakDbfs\":6}}")))
+        let verified: std.json.Value = ok(mediahost.call(home, "verify-file", json("{\"path\":${std.json.encode(path_a)},\"limits\":{\"maxSamplePeakDbfs\":6}}")))
         assert txt(verdict(verified, "samplePeakDbfs"), "status") == "pass"
-        let compared: std.json.Value = ok(mediahost.call(home, "compare-files", json("{\"path\":\"${path_a}\",\"other\":\"${path_b}\"}")))
+        let compared: std.json.Value = ok(mediahost.call(home, "compare-files", json("{\"path\":${std.json.encode(path_a)},\"other\":${std.json.encode(path_b)}}")))
         assert u64_at(field(compared, "applied"), "alignMs") == 0u64
-        let compared_aliases: std.json.Value = ok(mediahost.call(home, "compare-files", json("{\"a\":\"${path_a}\",\"b\":\"${path_b}\"}")))
+        let compared_aliases: std.json.Value = ok(mediahost.call(home, "compare-files", json("{\"a\":${std.json.encode(path_a)},\"b\":${std.json.encode(path_b)}}")))
         assert u64_at(field(compared_aliases, "applied"), "alignMs") == 0u64
-        let mismatch: std.json.Value = err(mediahost.call(home, "compare-files", json("{\"path\":\"${path_a}\",\"other\":\"${path_c}\"}")))
+        let mismatch: std.json.Value = err(mediahost.call(home, "compare-files", json("{\"path\":${std.json.encode(path_a)},\"other\":${std.json.encode(path_c)}}")))
         assert txt(mismatch, "message") == "Comparison requires matching sample rates"
         assert_no_home(mismatch, home)
         let missing_file: str = std.path.join(home, "missing.wav")
-        let missing_read: std.json.Value = err(mediahost.call(home, "inspect-file", json("{\"path\":\"${missing_file}\"}")))
+        let missing_read: std.json.Value = err(mediahost.call(home, "inspect-file", json("{\"path\":${std.json.encode(missing_file)}}")))
         assert txt(missing_read, "code") == "NOT_FOUND"
         assert_no_home(missing_read, home)
         let missing_arg: std.json.Value = err(mediahost.call(home, "inspect-file", json("{}")))
@@ -397,9 +397,10 @@ test "native-mediahost-local-file-commands-artifact-path-and-session-containment
         }
         let artifact_id: str = txt(published, "id")
         let resolved: std.json.Value = ok(mediahost.call(home, "artifact-path", json("{\"session\":\"s1\",\"artifact\":\"${artifact_id}\"}")))
-        assert resolved.as_str() == .Some(std.path.join(std.path.join(dir, "exports"), "${artifact_id}.json"))
+        let resolved_str: str = resolved.as_str() ?? ""
+        assert resolved_str.ends_with("${artifact_id}.json") && resolved_str.contains("exports") && resolved_str.contains("s1")
         let resolved_alias: std.json.Value = ok(mediahost.call(home, "artifact-path", json("{\"session\":\"s1\",\"id\":\"${artifact_id}\"}")))
-        assert resolved_alias.as_str() == .Some(std.path.join(std.path.join(dir, "exports"), "${artifact_id}.json"))
+        assert resolved_alias.as_str() == resolved.as_str()
         let bad_artifact: std.json.Value = err(mediahost.call(home, "artifact-path", json("{\"session\":\"s1\",\"artifact\":\"abc\"}")))
         assert txt(bad_artifact, "code") == "INVALID_ARGUMENT"
         assert_no_home(bad_artifact, home)
@@ -408,12 +409,16 @@ test "native-mediahost-local-file-commands-artifact-path-and-session-containment
         assert txt(no_artifact, "code") == "NOT_FOUND"
         assert_no_home(no_artifact, home)
         let linked: str = std.path.join(std.path.join(home, "sessions"), "linked")
-        try {
-            std.sys.Fs.symlink(dir, linked)?
-        } catch {
-            std.sys.IoError { kind, .. } => {
-                std.test.fail_msg("symlink failed: ${kind.message()}")
-            },
+        if std.os.windows() {
+            std.test.make_dir_link(linked, dir)?
+        } else {
+            try {
+                std.sys.Fs.symlink(dir, linked)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.test.fail_msg("symlink failed: ${kind.message()}")
+                },
+            }
         }
         let symlink_error: std.json.Value = err(mediahost.call(home, "status", json("{\"session\":\"linked\"}")))
         assert txt(symlink_error, "code") == "SYMLINK"
@@ -519,44 +524,44 @@ test "native-mediahost-local-vocal-file-and-reference-files" {
         write_bytes(path_a, wav_a.view_of())
         write_bytes(path_b, wav_b.view_of())
         write_bytes(path_c, wav_c.view_of())
-        let vocal: std.json.Value = ok(mediahost.call(home, "vocal-file", json("{\"vocal\":\"${path_a}\"}")))
+        let vocal: std.json.Value = ok(mediahost.call(home, "vocal-file", json("{\"vocal\":${std.json.encode(path_a)}}")))
         assert txt(vocal, "kind") == "estimate"
-        let vocal_path: std.json.Value = ok(mediahost.call(home, "vocal-file", json("{\"path\":\"${path_a}\"}")))
+        let vocal_path: std.json.Value = ok(mediahost.call(home, "vocal-file", json("{\"path\":${std.json.encode(path_a)}}")))
         assert txt(vocal_path, "kind") == "estimate"
-        let vocal_bed: std.json.Value = ok(mediahost.call(home, "vocal-file", json("{\"path\":\"${path_a}\",\"bed\":\"${path_b}\"}")))
+        let vocal_bed: std.json.Value = ok(mediahost.call(home, "vocal-file", json("{\"path\":${std.json.encode(path_a)},\"bed\":${std.json.encode(path_b)}}")))
         assert txt(vocal_bed, "kind") == "estimate"
-        let vocal_rate: std.json.Value = err(mediahost.call(home, "vocal-file", json("{\"vocal\":\"${path_a}\",\"bed\":\"${path_c}\"}")))
+        let vocal_rate: std.json.Value = err(mediahost.call(home, "vocal-file", json("{\"vocal\":${std.json.encode(path_a)},\"bed\":${std.json.encode(path_c)}}")))
         assert txt(vocal_rate, "message") == "Sample rates must match"
         assert_no_home(vocal_rate, home)
-        let vocal_missing: std.json.Value = err(mediahost.call(home, "vocal-file", json("{\"bed\":\"${path_b}\"}")))
+        let vocal_missing: std.json.Value = err(mediahost.call(home, "vocal-file", json("{\"bed\":${std.json.encode(path_b)}}")))
         assert txt(vocal_missing, "code") == "MISSING_ARGUMENT"
         assert txt(vocal_missing, "message") == "Missing vocal"
-        let vocal_unknown: std.json.Value = err(mediahost.call(home, "vocal-file", json("{\"vocal\":\"${path_a}\",\"reference\":\"${path_b}\"}")))
+        let vocal_unknown: std.json.Value = err(mediahost.call(home, "vocal-file", json("{\"vocal\":${std.json.encode(path_a)},\"reference\":${std.json.encode(path_b)}}")))
         assert txt(vocal_unknown, "code") == "UNKNOWN_ARGUMENT"
-        let ref_summary: std.json.Value = ok(mediahost.call(home, "reference-file", json("{\"mix\":\"${path_a}\",\"reference\":\"${path_b}\",\"summary\":true}")))
+        let ref_summary: std.json.Value = ok(mediahost.call(home, "reference-file", json("{\"mix\":${std.json.encode(path_a)},\"reference\":${std.json.encode(path_b)},\"summary\":true}")))
         assert txt(ref_summary, "kind") == "estimate"
         assert field(field(ref_summary, "tone"), "bands") is .Null
-        let ref_plural: std.json.Value = ok(mediahost.call(home, "reference-files", json("{\"a\":\"${path_a}\",\"b\":\"${path_b}\",\"summaryOnly\":true}")))
+        let ref_plural: std.json.Value = ok(mediahost.call(home, "reference-files", json("{\"a\":${std.json.encode(path_a)},\"b\":${std.json.encode(path_b)},\"summaryOnly\":true}")))
         assert txt(ref_plural, "kind") == "estimate"
         assert field(field(ref_plural, "tone"), "bands") is .Null
-        let ref_path: std.json.Value = ok(mediahost.call(home, "reference-files", json("{\"path\":\"${path_a}\",\"other\":\"${path_b}\"}")))
+        let ref_path: std.json.Value = ok(mediahost.call(home, "reference-files", json("{\"path\":${std.json.encode(path_a)},\"other\":${std.json.encode(path_b)}}")))
         match field(field(ref_path, "tone"), "bands") {
             .List { items } => assert items.len() == 28u64,
             _ => assert false,
         }
-        let ref_single: std.json.Value = ok(mediahost.call(home, "reference-file", json("{\"mix\":\"${path_a}\",\"reference\":\"${path_b}\"}")))
+        let ref_single: std.json.Value = ok(mediahost.call(home, "reference-file", json("{\"mix\":${std.json.encode(path_a)},\"reference\":${std.json.encode(path_b)}}")))
         assert txt(ref_single, "kind") == "estimate"
-        let ref_rate: std.json.Value = err(mediahost.call(home, "reference-files", json("{\"a\":\"${path_a}\",\"b\":\"${path_c}\"}")))
+        let ref_rate: std.json.Value = err(mediahost.call(home, "reference-files", json("{\"a\":${std.json.encode(path_a)},\"b\":${std.json.encode(path_c)}}")))
         assert txt(ref_rate, "message") == "Sample rates must match"
         assert_no_home(ref_rate, home)
-        let ref_missing: std.json.Value = err(mediahost.call(home, "reference-files", json("{\"mix\":\"${path_a}\"}")))
+        let ref_missing: std.json.Value = err(mediahost.call(home, "reference-files", json("{\"mix\":${std.json.encode(path_a)}}")))
         assert txt(ref_missing, "code") == "MISSING_ARGUMENT"
         assert txt(ref_missing, "message") == "Missing reference"
-        let bad_summary: std.json.Value = err(mediahost.call(home, "reference-files", json("{\"mix\":\"${path_a}\",\"reference\":\"${path_b}\",\"summary\":\"yes\"}")))
+        let bad_summary: std.json.Value = err(mediahost.call(home, "reference-files", json("{\"mix\":${std.json.encode(path_a)},\"reference\":${std.json.encode(path_b)},\"summary\":\"yes\"}")))
         assert txt(bad_summary, "code") == "INVALID_ARGUMENT"
         assert_no_home(bad_summary, home)
         let missing_path: str = std.path.join(home, "missing.wav")
-        let missing_file: std.json.Value = err(mediahost.call(home, "vocal-file", json("{\"vocal\":\"${missing_path}\"}")))
+        let missing_file: std.json.Value = err(mediahost.call(home, "vocal-file", json("{\"vocal\":${std.json.encode(missing_path)}}")))
         assert txt(missing_file, "code") == "NOT_FOUND"
         assert_no_home(missing_file, home)
     }

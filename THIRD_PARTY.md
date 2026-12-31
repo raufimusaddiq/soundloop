@@ -6,9 +6,9 @@ by the app at run time unless a configured package registry is used.
 ## Plugin ABI declarations
 
 The CLAP and VST3 hosts are written in Blood (`blood/claphost`,
-`blood/vsthost`). Their ABI declarations, and the Rust declarations used only
-by the test plugins (`clap_abi.rs`
-and `vst3_abi.rs` in `blood/pluginhost/testdata/abi`), match the
+`blood/vsthost`). Their ABI declarations, and the C11 declarations used only
+by the test plugins (`clap_abi.h`
+and `vst3_abi.h` in `blood/pluginhost/testdata/abi`), match the
 published CLAP 1.2.6 binary headers and a clean-room MIT subset of the VST3 COM
 ABI. They are project-local, not a vendored copy of the Steinberg SDK. Third-party
 plugin binaries and sample libraries are separate from these declarations.

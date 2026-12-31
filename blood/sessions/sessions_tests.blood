@@ -215,9 +215,19 @@ test "native-sessions-inventory-turns-mix-refusals-into-legacy-errors-and-warnin
 
 priv fn plugin_assets() -> str needs { std.sys.Env, std.sys.Process, std.test.Asserts } {
     let root: str = std.path.join(std.sys.temp_dir(), "soundloop-pluginhost-test-assets")
-    let cmd = std.sys.command("/bin/bash")
-    std.sys.arg(mut cmd, "pluginhost/prepare-assets.sh")
-    std.sys.arg(mut cmd, root)
+    let cmd = if std.os.windows() {
+            let c = std.sys.command("pwsh")
+            std.sys.arg(mut c, "-NoProfile")
+            std.sys.arg(mut c, "-File")
+            std.sys.arg(mut c, "pluginhost/prepare-assets.ps1")
+            std.sys.arg(mut c, root)
+            c
+    } else {
+        let c = std.sys.command("/bin/bash")
+        std.sys.arg(mut c, "pluginhost/prepare-assets.sh")
+        std.sys.arg(mut c, root)
+        c
+    }
     let out = try {
         std.sys.run_bytes(cmd, 65536u64)?
     } catch {
@@ -235,7 +245,15 @@ priv fn plugin_assets() -> str needs { std.sys.Env, std.sys.Process, std.test.As
     }
 }
 
-priv fn copy_file(from: str, to: str) needs { std.sys.Process, std.test.Asserts } {
+priv fn copy_file(from: str, to: str) needs { std.sys.Process, std.sys.Fs, std.test.Asserts } {
+    if std.os.windows() {
+        try {
+            let _ = std.sys.Fs.copy_file(from, to)?
+        } catch {
+            std.sys.IoError { .. } => std.test.fail_msg("cannot copy a test binary"),
+        }
+        return
+    }
     let cmd = std.sys.command("/bin/cp")
     std.sys.arg(mut cmd, "-p")
     std.sys.arg(mut cmd, from)
@@ -257,7 +275,8 @@ test "native-sessions-create-edit-script-refuse-bad-plugin-values-like-legacy" {
         let plugins = std.path.join(dir.path(), "plugins")
         std.sys.Fs.make_dir_all(std.path.join(home, "plugins-build"))?
         std.sys.Fs.make_dir_all(plugins)?
-        for host in ["clap-host", "vst3-host"] {
+        for base in ["clap-host", "vst3-host"] {
+            let host = if std.os.windows() { "${base}.exe" } else { base.clone() }
             copy_file(std.path.join(std.path.join(assets, "build"), host), std.path.join(std.path.join(home, "plugins-build"), host))
         }
         copy_file(std.path.join(assets, "fixtures/clap-valid/testgain.clap"), std.path.join(plugins, "testgain.clap"))
@@ -279,7 +298,7 @@ test "native-sessions-create-edit-script-refuse-bad-plugin-values-like-legacy" {
         assert field(refusal(call(home, "edit", edit_args(made, "c", pinned))), "code") == "PLUGIN_MISMATCH"
         assert must(store.head(home, field(made, "session"))) == field(made, "revision")
         assert success(call(home, "edit", edit_args(made, "d", "\"bpm\":121"))).get_view("warnings").is_none()
-        std.sys.Fs.remove(std.path.join(home, "plugins-build/clap-host"))?
+        std.sys.Fs.remove(std.path.join(home, if std.os.windows() { "plugins-build/clap-host.exe" } else { "plugins-build/clap-host" }))?
         let lost = refusal(call(home, "create", source_of(gain, "{\"1\":3}", "")))
         assert lost == parsed("{\"code\":\"PLUGIN_CRASHED\",\"message\":\"[plugin soundloop.testgain] plugin crashed\",\"device\":\"\",\"plugin\":\"soundloop.testgain\"}")
     }

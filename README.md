@@ -10,15 +10,19 @@ written in [Blood](https://github.com/anomalyco/blood).
 
 ## Install
 
-Download `soundloop-<version>-linux-x64.tar.gz` from the
+Download `soundloop-<version>-linux-x64.tar.gz` or
+`soundloop-<version>-windows-x64.zip` from the
 [latest release](https://github.com/raufimusaddiq/soundloop/releases/latest).
-The native build requires **Linux x86-64**, an x86-64-v3 CPU and glibc at
-least as new as the build host's. For Windows or macOS, use
+The Linux native build requires **Linux x86-64**, an x86-64-v3 CPU and glibc
+at least as new as the build host's. The Windows native build requires
+**Windows 10/11 x86-64**. For macOS, use
 [v0.1.0](https://github.com/raufimusaddiq/soundloop/releases/tag/v0.1.0).
 
-Unpack the archive and keep `soundloop`, `clap-host` and `vst3-host`
-together. From the unpacked directory, run `export PATH="$PWD:$PATH"`.
-Install FFmpeg to encode AAC/MP3 or import SF3.
+On Linux, unpack the archive and keep `soundloop`, `clap-host` and `vst3-host`
+together. From the unpacked directory, run `export PATH="$PWD:$PATH"`. On
+Windows, unpack the zip and keep `soundloop.exe`, `clap-host.exe` and
+`vst3-host.exe` together; run `$env:Path = "$PWD;$env:Path"` from the unpacked
+directory. Install FFmpeg to encode AAC/MP3 or import SF3.
 
 To build from source, install Git, Clang 16+ and the Blood toolchain named in
 `blood/workspace.blood`, then run:
@@ -29,6 +33,12 @@ tools/build-blood
 export PATH="$PWD/artifacts:$PATH"
 alias soundloop=soundloop-blood
 ```
+
+On Windows, install Clang 16+, `lld-link` and the Visual Studio C++ Build
+Tools with a Windows 10/11 SDK, stage the dependencies once in Git Bash with
+`tools/blood-deps --fetch`, then run `pwsh -File tools/build-blood.ps1` and add
+`artifacts` to `PATH`; the binaries are `artifacts\soundloop-blood.exe`,
+`clap-host.exe` and `vst3-host.exe`.
 
 ## Quick start
 

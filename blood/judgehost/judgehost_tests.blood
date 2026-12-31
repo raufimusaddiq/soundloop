@@ -573,7 +573,7 @@ test "native-judgehost-mix-reports-faults-that-cannot-be-heard" {
         let first: str = ok(judgehost.call(home, "mix", asked)).encode()
         assert ok(judgehost.call(home, "mix", asked)).encode() == first
         let answers = std.path.join(std.path.join(home, "nodecache"), "answers")
-        if std.sys.Fs.exists("/proc/self/exe")? {
+        if std.sys.Fs.exists(std.sys.Process.self_path() ?? "")? {
             let kept = std.sys.Fs.list(answers)?
             assert kept.len() == 1
             std.sys.write_text(std.path.join(answers, kept[0].name), "{\"revision\":")?
@@ -605,7 +605,7 @@ priv fn write_origin_window(home: str, session: str, audio_id: str, rev: str, ta
     std.sys.write_text(std.path.join(faults, "${audio_id}.window.json"), window.finish().encode())?
 }
 
-priv fn review_audio(home: str, session: str, audio_id: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.test.Asserts, plugrun.Plugins, std.tasks.Tasks } {
+priv fn review_audio(home: str, session: str, audio_id: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.test.Asserts, plugrun.Plugins, std.tasks.Tasks } {
     let request: str = "{\"session\":\"${session}\",\"audio\":\"${audio_id}\",\"textOnly\":true}"
     ok(judgehost.call(home, "review", std.json.Value.parse(request) ?? .Null))
 }

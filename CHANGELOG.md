@@ -33,6 +33,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
   review and verification after bouncing again, even for identical audio.
 - Instrument search explains the source of each suggestion and identifies
   synthesized approximations. Velocity feedback allows deliberate repetition.
+- Native Windows x86-64 support: Windows CLAP and VST3 plugin host loading
+  (`LoadLibraryExW`, `GetProcAddress`, `FreeLibrary`, `InitDll`/`ExitDll`,
+  `x86_64-win` VST3 bundles, COM GUID byte order), portable path/lock/temp
+  handling, PowerShell build and release staging scripts (`tools/build-blood.ps1`,
+  `tools/release-stage.ps1`), and a Windows candidate workflow. The release workflow publishes
+  `soundloop-<version>-windows-x64.zip` alongside the Linux archive.
 
 ## [0.2.8] - 2026-12-30
 

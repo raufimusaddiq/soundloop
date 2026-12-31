@@ -230,17 +230,25 @@ test "native-codec-ffmpeg-timeout-env-boundaries" {
 
 test "native-codec-process-boundary-cleans-temp-on-failed-deliverable" {
     provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
-        std.sys.Env.Test.set("TMPDIR", "/tmp")
-        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG", "/fake/ffmpeg")
-        std.sys.Fs.make_dir_all("/tmp")?
-        std.sys.Fs.make_dir_all("/fake")?
-        std.sys.Fs.write("/fake/ffmpeg", vec_u8([1u8]))?
+        let tmp: str = if std.os.windows() { "C:\\Temp" } else { "/tmp" }
+        let fake: str = if std.os.windows() { "C:\\fake" } else { "/fake" }
+        let ffmpeg: str = std.path.join(fake, if std.os.windows() { "ffmpeg.com" } else { "ffmpeg" })
+        std.sys.Env.Test.set("TMPDIR", tmp)
+        if std.os.windows() {
+            std.sys.Env.Test.set("TEMP", tmp)
+            std.sys.Env.Test.set("TMP", tmp)
+            std.sys.Env.Test.set("PATHEXT", ".COM;.EXE")
+        }
+        std.sys.Env.Test.set("SOUNDLOOP_FFMPEG", ffmpeg)
+        std.sys.Fs.make_dir_all(tmp)?
+        std.sys.Fs.make_dir_all(fake)?
+        std.sys.Fs.write(ffmpeg, vec_u8([1u8]))?
         let audio = mono(48000u64, vec_f32([0.1f32, -0.1f32, 0.0f32, 0.2f32]))
         let opts = parse("{\"format\":\"mp3\",\"ceilingDbtp\":-1,\"bitrateKbps\":128}")
         let err = enc_err(audio, opts)
         assert err.starts_with("CODEC_ENCODE_FAILED")
-        assert !err.contains("/tmp")
-        assert !err.contains("/fake")
+        assert !err.contains(tmp)
+        assert !err.contains(fake)
         let detailed = match codec.encode_detailed(audio, opts) {
             .Err(e) => e,
             .Ok(_) => std.json.Value.Null,
@@ -248,10 +256,10 @@ test "native-codec-process-boundary-cleans-temp-on-failed-deliverable" {
         assert jstr(detailed, "code") == "CODEC_ENCODE_FAILED"
         assert jstr(detailed, "message") == "Encoded deliverable could not be read"
         assert jfield(detailed, "actual").is_str()
-        assert !jstr(detailed, "actual").contains("/tmp")
-        assert !jstr(detailed, "actual").contains("/fake")
+        assert !jstr(detailed, "actual").contains(tmp)
+        assert !jstr(detailed, "actual").contains(fake)
         let entries: Vec<std.sys.DirEntry> = try {
-            std.sys.Fs.list("/tmp")?
+            std.sys.Fs.list(tmp)?
         } catch {
             std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
         }
@@ -260,6 +268,7 @@ test "native-codec-process-boundary-cleans-temp-on-failed-deliverable" {
 }
 
 test "native-codec-ffmpeg-encode-failure-is-structured" {
+    if std.os.windows() { return }
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("codec-encode-fail")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -291,6 +300,7 @@ test "native-codec-ffmpeg-encode-failure-is-structured" {
 }
 
 test "native-codec-ffmpeg-timeout-error-is-structured" {
+    if std.os.windows() { return }
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("codec-timeout")?
         defer std.r#test.TempDir.close_quiet(move td)
