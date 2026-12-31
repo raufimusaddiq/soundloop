@@ -205,7 +205,56 @@ priv fn empty_readiness(state: str, clap: bool, vst3: bool) -> std.json.Value {
     o.finish()
 }
 
-priv fn usable_executable(path: str) -> bool needs { std.sys.Fs } {
+pub fn host_binary_name(base: str) -> str {
+    if std.os.windows() {
+        "${base}.exe"
+    } else {
+        base.clone()
+    }
+}
+
+pub fn usable_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if !(st.kind is std.sys.FileKind.File) { return false }
+    if st.len == 0u64 { return false }
+    true
+}
+
+priv fn executable_host_path_from(exe: str, base: str) -> Option<str> needs { std.sys.Fs } {
+    let dir: str = std.path.parent(exe) catch { std.NotFound { .. } => return .None }
+    if dir.len == 0u64 { return .None }
+    let candidate: str = std.path.join(dir, host_binary_name(base))
+    if usable_file(candidate) { .Some(candidate) } else { .None }
+}
+
+pub fn executable_host_path(base: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let exe: str = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    executable_host_path_from(exe, base)
+}
+
+pub fn clap_host_path(home: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    match executable_host_path(HOST_NAME.clone()) {
+        .Some(p) => p,
+        .None => std.path.join(std.path.join(home, "plugins-build"), host_binary_name(HOST_NAME)),
+    }
+}
+
+pub fn vst3_host_path(home: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    match executable_host_path(VST3_HOST_NAME.clone()) {
+        .Some(p) => p,
+        .None => std.path.join(std.path.join(home, "plugins-build"), host_binary_name(VST3_HOST_NAME)),
+    }
+}
+
+pub fn usable_executable(path: str) -> bool needs { std.sys.Fs } {
     let real: str = try {
         std.sys.Fs.resolve(path)?
     } catch {
@@ -218,7 +267,7 @@ priv fn usable_executable(path: str) -> bool needs { std.sys.Fs } {
     }
     if !(st.kind is std.sys.FileKind.File) { return false }
     if st.len < 64u64 { return false }
-    if (st.mode & 73u16) == 0u16 { return false }
+    if !std.os.windows() && (st.mode & 73u16) == 0u16 { return false }
     let fd: std.os.Fd = try {
         std.sys.Fs.open(real, std.sys.OpenHow.ReadNonBlock)?
     } catch {
@@ -240,6 +289,13 @@ priv fn usable_executable(path: str) -> bool needs { std.sys.Fs } {
     }
     if n != 4u64 || into.len() != 4u64 { return false }
     let b: [u8] = into.view_of()
+    if std.os.windows() {
+        return b[0] == 0x4du8 && b[1] == 0x5au8
+    }
+    if std.os.macos() {
+        let magic: u32 = (b[0].to_u32() << 24u32) | (b[1].to_u32() << 16u32) | (b[2].to_u32() << 8u32) | b[3].to_u32()
+        return magic == 0xfeedfaceu32 || magic == 0xcefaedfeu32 || magic == 0xfeedfacfu32 || magic == 0xcffaedfeu32 || magic == 0xcafebabeu32 || magic == 0xbebafecau32
+    }
     b[0] == 0x7fu8 && b[1] == 0x45u8 && b[2] == 0x4cu8 && b[3] == 0x46u8
 }
 
@@ -529,6 +585,38 @@ priv fn scanned_at(updated: std.json.Value) -> std.json.Value {
     }
 }
 
+priv fn host_flags(root: str) -> (bool, bool) needs { std.sys.Process, std.sys.Fs } {
+    let clap_ok: bool = usable_executable(clap_host_path(root))
+    let vst3_ok: bool = usable_executable(vst3_host_path(root))
+    (clap_ok, vst3_ok)
+}
+
+priv fn env_effective_roots(inv_roots: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    match std.sys.Env.var("SOUNDLOOP_PLUGIN_PATH") {
+        .Some(v) => {
+            let parts: Vec<str> = std.path.split_paths(v)
+            for i in 0..parts.len() {
+                let trimmed: str = parts[i].clone().trim()
+                if trimmed.len() == 0u64 { continue }
+                let resolved: str = try {
+                    std.sys.Fs.resolve(trimmed)?
+                } catch {
+                    std.sys.IoError { .. } => continue,
+                }
+                let st: std.sys.Stat = try {
+                    std.sys.Fs.stat(resolved)?
+                } catch {
+                    std.sys.IoError { .. } => continue,
+                }
+                if st.kind is std.sys.FileKind.Dir && !out.contains(resolved.clone()) { out.push(resolved) }
+            }
+        },
+        .None => (),
+    }
+    if out.len() > 0u64 { out } else { inv_roots.clone() }
+}
+
 priv fn home_secrets(root: str, inv_roots: Vec<str>) -> Vec<str> {
     let out: Vec<str> = Vec.new<str>()
     push_secret(mut out, root)
@@ -536,13 +624,13 @@ priv fn home_secrets(root: str, inv_roots: Vec<str>) -> Vec<str> {
     out
 }
 
-pub fn readiness(root: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+pub fn readiness(root: str) -> Result<std.json.Value, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     if !valid_root(root) {
         return .Ok(empty_readiness("unscanned", false, false))
     }
-    let build_dir: str = std.path.join(root, "plugins-build")
-    let clap_ok: bool = usable_executable(std.path.join(build_dir, HOST_NAME))
-    let vst3_ok: bool = usable_executable(std.path.join(build_dir, VST3_HOST_NAME))
+    let hosts: (bool, bool) = host_flags(root)
+    let clap_ok: bool = hosts.0
+    let vst3_ok: bool = hosts.1
     let inv: Inv = match read_inventory(root) {
         .Ok(v) => v,
         .Err(e) => {
@@ -552,7 +640,7 @@ pub fn readiness(root: str) -> Result<std.json.Value, str> needs { std.sys.Fs } 
             return .Ok(empty_readiness("invalid", clap_ok, vst3_ok))
         },
     }
-    let roots: Vec<str> = inv.trusted_roots.clone()
+    let roots: Vec<str> = env_effective_roots(inv.trusted_roots)
     let base: Vec<str> = home_secrets(root, inv.trusted_roots)
     let entries: Vec<std.json.Value> = Vec.new<std.json.Value>()
     let supported: u64 = 0u64
@@ -809,7 +897,7 @@ priv fn project_plugin_record(entry: std.json.Value, readiness_value: std.json.V
     o.finish()
 }
 
-pub fn list(root: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+pub fn list(root: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     let opts: ListOpts = match parse_list_args(args) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
@@ -828,10 +916,10 @@ pub fn list(root: str, args: std.json.Value) -> Result<std.json.Value, str> need
         all.push(e)
     }
     let total: u64 = all.len()
-    let build_dir: str = std.path.join(root, "plugins-build")
-    let clap_ok: bool = usable_executable(std.path.join(build_dir, HOST_NAME))
-    let vst3_ok: bool = usable_executable(std.path.join(build_dir, VST3_HOST_NAME))
-    let roots: Vec<str> = inv.trusted_roots.clone()
+    let hosts: (bool, bool) = host_flags(root)
+    let clap_ok: bool = hosts.0
+    let vst3_ok: bool = hosts.1
+    let roots: Vec<str> = env_effective_roots(inv.trusted_roots)
     let base: Vec<str> = home_secrets(root, inv.trusted_roots)
     let page: Vec<std.json.Value> = Vec.new<std.json.Value>()
     let start: u64 = opts.offset
@@ -852,7 +940,7 @@ pub fn list(root: str, args: std.json.Value) -> Result<std.json.Value, str> need
     .Ok(o.finish())
 }
 
-pub fn describe(root: str, id: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+pub fn describe(root: str, id: str) -> Result<std.json.Value, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     let inv: Inv = match read_inventory(root) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
@@ -866,10 +954,10 @@ pub fn describe(root: str, id: str) -> Result<std.json.Value, str> needs { std.s
         .Some(e) => e,
         .None => return .Err("NOT_FOUND: plugin not found in inventory: ${id}"),
     }
-    let build_dir: str = std.path.join(root, "plugins-build")
-    let clap_ok: bool = usable_executable(std.path.join(build_dir, HOST_NAME))
-    let vst3_ok: bool = usable_executable(std.path.join(build_dir, VST3_HOST_NAME))
-    let roots: Vec<str> = inv.trusted_roots.clone()
+    let hosts: (bool, bool) = host_flags(root)
+    let clap_ok: bool = hosts.0
+    let vst3_ok: bool = hosts.1
+    let roots: Vec<str> = env_effective_roots(inv.trusted_roots)
     let base: Vec<str> = home_secrets(root, inv.trusted_roots)
     let live: std.json.Value = readiness_entry(entry, base.view_of(), roots.view_of(), clap_ok, vst3_ok)
     .Ok(project_plugin_record(entry, live))

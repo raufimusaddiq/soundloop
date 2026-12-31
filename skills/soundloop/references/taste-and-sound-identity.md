@@ -18,7 +18,7 @@ before arranging the rest of the track.
 
 ## 2. Design sounds, don't select them
 
-- **Recordings or PsychoScript:** `guide acoustic` covers the choice; use `dsl` for synths, textures, effects and special colours.
+- **Recordings or PsychoScript:** `guide acoustic` covers the choice; use `dsl` for synths, textures, effects and special colours. If the brief already specifies synthesis and no external assets, proceed without asking again at every instrument.
 - **Signature sound:** give at least one sound, usually the hook, low end or drums, a
   brief-specific design and probe it across register and velocity. Build a `dsl` voice
   from synthesis choices (oscillators, modulation, filter movement, envelopes,
@@ -60,9 +60,11 @@ before arranging the rest of the track.
 - **Register:** follow the intended line through the texture; compare octave occupancy,
   sustained overlaps and contrast in `layers`. A written pitch and an instrument's spectral
   footprint differ, so check audibility in the passage rather than fixed frequency slots.
-- **Voicing:** use `music.chord` with close, open, drop2 or spread voicings. Prefer
-  inversions that keep common tones and move the top line by step. Don't double the bass
-  root in several octaves.
+- **Voicing:** use `music.chord` with close, open, drop2 or spread voicings. Major
+  has an empty suffix: `music.chord("C")` and `music.chord("Cm")` work, while
+  `"Cmajor"`, `"Cmaj"` and `"Cminor"` are invalid. Prefer inversions that keep
+  common tones and move the top line by step. Don't double the bass root in several
+  octaves.
 - **Melody:** a short motif with a clear contour and rests; state it, answer it (alter one
   note or the rhythm), fragment it later. Keep one element simple. Plan sparse
   phrases at bar level before writing: plan whole-bar rests across all lead and answer parts, then
@@ -76,7 +78,10 @@ before arranging the rest of the track.
   split the arrangement. Keep low-end pairs (kick/sub, bass/beat) aligned, count
   competing fills, and account for samples whose internal attacks are already late or
   early. Perfect quantization, deliberate swing and triplets are all valid.
-- Do not humanize notes to pass a timing check. If a part still sounds robotic, change
+- Do not humanize notes or add blanket velocity variation to pass a check.
+  Uniform velocity can be intentional or mechanical; report the observed
+  distribution, check the brief and preserve a deliberately uniform part. If a
+  part still sounds robotic, change
   articulation and phrasing: accents, ghost notes, note lengths, rests, velocity
   layers, vibrato, attack/release envelopes, legato overlap and filter or saturation
   movement. Let those choices shape the phrase. A rest and a tail differ: a tail
@@ -98,6 +103,8 @@ before arranging the rest of the track.
 - If two blocks have identical patterns, devices and automation, they are the same section.
 - Keep a contrast ledger before rendering (bar ranges, energy 1–5, active parts, the change
   at each boundary), then check it with `fingerprint` (bar-grid sections, per-section LUFS).
+  Preserve intentional repetition, contrast and whole-bar rests; a uniformity
+  warning is not a verdict, and a chart never certifies a whole track.
 
 ## 7. Transitions and ear candy
 
@@ -127,4 +134,5 @@ before arranging the rest of the track.
    `critique` on each, and listen to both rendered candidates (or state `unlistened`
    if audio cannot be consumed).
 4. Present both with musical descriptions and measured trade-offs. Never delete the
-   alternative or decide on one metric alone.
+   alternative or decide on one metric alone. State `unlistened` if nobody consumed the
+   audio and label device listening unknown until tested.

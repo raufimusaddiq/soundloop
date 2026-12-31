@@ -5,7 +5,34 @@ All notable changes to Soundloop are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.9] - Unreleased
+
+### Fixed
+
+- Named DSP effects now receive the same impulse as their inline source
+  during `probe`. Range tests explain when a track needs a full bounce.
+- `lab` and `capabilities` use the plugin inventory and report host readiness.
+- Restore structured repairs for overlapping notes, missing patterns and
+  invalid note ramps. Keep actionable errors in both CLI and MCP.
+- Keep package credits in the DAWproject returned by `deliver`, including
+  notices carried by imported bundles.
+- Restore multichannel FLAC playback and `generate` support for DSP voices
+  and effects using the native interpreter.
+- Reuse unchanged blocks of audio tracks with supported inserts across
+  edits in a persistent host. Report actual cache hits and state restores.
+- Validate transport loops against the loaded window. Distinguish the
+  score being reviewed from the revision that produced an audio file.
+
+### Added
+
+- `guide recovery`, `guide groove` and `guide phrasing`, plus CLI and MCP
+  instructions for safe retries, reversible edits and exact WAV handoff.
+- Optional `deliver.expectedLimits` checks the full set of agreed limits.
+  Pass the same object used in `verify` to catch changed delivery criteria.
+- Reports show changed verification limits and preflight rubrics. Repeat
+  review and verification after bouncing again, even for identical audio.
+- Instrument search explains the source of each suggestion and identifies
+  synthesized approximations. Velocity feedback allows deliberate repetition.
 
 ## [0.2.8] - 2026-12-30
 
@@ -214,6 +241,7 @@ First release of the Soundloop agent-native audio workstation.
   enforcing a studio-quality bar across sound design, effects, mixing,
   mastering and spatial/stereo spacing.
 
+[0.2.9]: https://github.com/raufimusaddiq/soundloop/compare/v0.2.8...HEAD
 [0.2.8]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.8
 [0.2.7]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.7
 [0.2.6]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.6

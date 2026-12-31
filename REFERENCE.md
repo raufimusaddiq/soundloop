@@ -24,6 +24,27 @@ is a stock placeholder (not authored material). Use `sfz.import` to save such
 text as a mapping in the current project. `#include` is unsupported. Inspect
 parser warnings.
 
+### Import a folder of recordings
+
+The local CLI can build an SFZ mapping without a hand-written file:
+
+```sh
+soundloop import-instrument SESSION ./sustains ./shorts --pattern '{note}_{layer}_{rr}'
+soundloop import-instrument SESSION ./takes --note 'takes/low*.wav=A2'
+```
+
+Use one or more folders and a filename pattern that matches the takes.
+Without `--pattern`, names are recognized automatically. Repeat `--note`
+to supply names or MIDI pitches for individual files, `FOLDER/FILE` or
+quoted wildcard matches. Inspect `recordingsUsed`, `leftOut`, `gaps` and
+`problems`. Check attacks, tuning, loops and velocity transitions before
+arranging. Use `guide acoustic` and `guide instruments` for the details.
+Folder import allows 1,024 recordings; local SFZ import allows 256 sample
+files. The limits include 128 MiB per recording, 1 GiB total input samples
+and 1 GiB converted samples. The session asset limit still applies.
+
+### SoundFont import
+
 SoundFont import selects one zero-based bank/program, translating sample
 zones into an SFZ asset and WAV files; local commands are
 `soundfont-list <bank.sf2|bank.sf3>` and
@@ -35,6 +56,9 @@ and output caps and 8,000,000 decoded frames. This is sample-zone conversion,
 not a complete SoundFont synthesizer. Inspect conversion warnings and test
 with `probe` before arranging. Bank files are limited to 256 MiB. Converted
 samples play through `stock.multisampler` without a SoundFont player.
+
+For `music.chord`, use `C` for C major and `Cm` for C minor. `Cmajor`,
+`Cmaj` and `Cminor` are also accepted.
 
 ## Start a project without rendering
 
@@ -95,6 +119,27 @@ Use the resulting revision as `base` for the next edit. A generator
 works the same way: `soundloop generate plate.js @request.json`, with
 `session`, `base`, `requestId`, `kind` and optionally `seconds` in the JSON.
 
+## Recover an edit
+
+`status` shows saved progress. Get the latest score and `revision` with
+`read {session}`. If a write response was lost, replay the authorized
+`edit` with its original `session`, `base`, `requestId` and payload. Read
+head again: the result can be an earlier revision if a collaborator edited
+afterward. Never guess a missing request ID or assume the last writer was you.
+
+`CONFLICT` means the request ID was reused with a different payload.
+`STALE_REVISION` means the base no longer matches head. Compare revisions
+with `diff {session,before,after}` and reconcile the changes first.
+Use a new ID for a new operation. An entity in `replace` is complete:
+copy it from `read` and change only the desired fields.
+
+Snapshot names can move. Use unique names, check `read {session,snapshot:"A"}`
+and save the current head before restoring. Call
+`restore {session,base:approvedHead,requestId:freshId,name:"A"}`. This creates
+a revision. Compare it with A using `diff`. If another writer advances
+head, stop and confirm the intended restore. `guide recovery` summarizes
+this sequence.
+
 ## Production guidance for any client
 
 Run `soundloop guide` for the current topic list and `soundloop guide TOPIC`
@@ -129,6 +174,14 @@ accepts score notes in ticks at session tempo. `params` vary controls;
 `chain` accepts up to 16 complete device objects after the optional source,
 including stock processors and scanned CLAP or VST3 instruments and effects.
 Use `bounce` for project assets, keys, sends and automation.
+
+For a range test, choose one of `source`, `chain` or a project `track`
+ID with explicit inserts. A device ID is different from a track ID. If
+the track uses a key from another track, render the passage with `bounce`
+to retain the key, or test the instrument alone and label the isolation.
+An effect-only probe sends an impulse. A processor that samples only every
+few frames may miss that impulse; try a known source followed by the effect.
+Check `stimulus` and `integrity` before interpreting the numbers.
 
 Impulse example:
 
@@ -330,8 +383,56 @@ checks, blockers and the next command. Evidence stays in the session, outside
 the score and portable bundle. A successful `master` creates a new revision.
 Run `preflight` on that revision before the full `bounce`, then `review`,
 `verify` and `deliver` on the same WAV ID. Repeat the audio checks for a new
-WAV. A custom preflight returning `false`, `{ok:false}` or `{pass:false}`
-blocks delivery.
+WAV, even if a new bounce has the same ID. Check `status.staleEvidence`
+for steps to repeat. A custom preflight returning `false`, `{ok:false}`
+or `{pass:false}` blocks delivery. Omitting its source on a later preflight
+of that revision also blocks delivery. Resubmit the rubric and inspect
+`preflightRubric` for changes to its identity or result.
+
+`reconsider:true` alone is advisory. Repeat the brief's rubric and the same
+`groove` and `phrasing` roles on each relevant call. See `guide groove`
+and `guide phrasing`. A comparison with `preflight` takes `fromBar`,
+`untilBar` and `againstBar` together. For a window without a comparison
+use `music.tickToFrame(music.barTick(bar,score),score)` in `source`.
+
+After an edit, pass the revision returned by the bounce when reviewing
+earlier audio. Check `scoreRevision`, `audioRevision`, `tap` and the frame
+range in `review` or `sheet`. If `match` is `mismatch` or `unknown`, use
+the WAV measurements on their own. Bounce a full master of the intended
+revision before relating those measurements to written parts.
+For a new master, render and review the new head. `status.ready` records
+previous checks; `deliver` reads and verifies the WAV again.
+
+Send the **complete** set of limits with every `verify`. A later check
+replaces the earlier set. Example for a −14 LUFS target with ±0.3 LU
+and a −1 dBTP ceiling:
+
+```sh
+soundloop verify '{"session":"ID","audio":"WAV_ID","limits":{"minLufs":-14.3,"maxLufs":-13.7,"maxTruePeakDbtp":-1,"maxEndPeakDbfs":-60}}'
+```
+
+Inspect `status.warnings` for checks added, changed or dropped.
+`verify.limitsId` identifies the saved limits; `creative.reviewRubricId`
+identifies a supplied review script. A review rubric is advisory.
+
+Use the ending limit for a requested quiet ending. `lufsTolerance` defaults
+to zero; avoid adding it again to bounds that already include the tolerance.
+Check `master.lraLu` separately for a loudness-range target. Sample peaks
+do not establish true-peak compliance. Confirm `deliver.verify.limits`
+against the brief and resolve `deliver.artifact.id` with
+`soundloop artifact-path SESSION WAV_ID --raw`. On MCP return the session,
+revision, artifact name and ID to the local host. An unheard file remains
+`unlistened` even when technically ready.
+
+To prevent a weaker check replacing the intended targets between calls,
+pass `expectedLimits` to `deliver`. Use the entire `limits` object from
+the intended request. Key order does not matter. A ready candidate with
+different limits returns `LIMITS_CHANGED` without an artifact. If any
+workflow step is missing, complete it first.
+
+```sh
+soundloop deliver '{"session":"ID","audio":"WAV_ID","expectedLimits":{"minLufs":-14.3,"maxLufs":-13.7,"maxTruePeakDbtp":-1,"maxEndPeakDbfs":-60}}'
+```
 
 `review` includes waveform, spectrogram, stereo scope, section energy, level
 and tone measurements, translation simulations and score critique. The
@@ -467,6 +568,11 @@ soundloop verify-file master.wav '{"maxTruePeakDbtp":-1,"maxEndPeakDbfs":-70}'
 soundloop compare-files take-a.wav take-b.wav
 ```
 
+`compare-files` and `compare` report the original levels under `raw` in
+A, B order. When `matched:true`, `delta` compares B after applying
+`applied.gainDb` against A. For example, a 3.8 LU drop can produce a
+matched delta of 0 LU. Use the raw pair to check an intentional gain edit.
+
 `inspect-file` and `inspect` report header facts in `file`: `encoding`
 (`pcm` or `float`), `format` (`pcm16`, `pcm24`, `float32`, ...), `bitDepth`,
 `channels`, `sampleRate`, `blockAlign`, exact `frames`, `dataBytes`,
@@ -532,8 +638,10 @@ Scan only trusted, authorized roots. `SOUNDLOOP_PLUGIN_PATH` overrides
 the usual search roots, which include `CLAP_PATH`, `VST3_PATH` and `LV2_PATH`.
 To select directories explicitly, use the local `scan-plugins` command.
 `plugins.scan` looks for hosts next to the executable first, then under
-`$SOUNDLOOP_HOME/plugins-build/`. `lab` checks only the latter. LV2 supports
-discovery only.
+`$SOUNDLOOP_HOME/plugins-build/`. Use `lab` and `capabilities` for readiness,
+`plugins.list` for the inventory and `plugins.describe` for individual IDs.
+An inventory match alone does not prove a device can process the intended
+notes; use an authorized `probe`. LV2 supports discovery only.
 
 - **Trust.** Each device runs in a separate process. This isolates crashes
   but imposes no network or resource sandbox. Root and digest failures
@@ -575,7 +683,13 @@ original chain.
   patches to read and adapt.
 - `generate` creates a 48 kHz float32 WAV asset up to 10 s long. Limits:
   64,000 UTF-16 code units after newline normalization, 5 s execution and
-  a 16 MiB script result. Use `dsl` for `voice` or `process` declarations.
+  a 16 MiB script result. `generate` also renders a DSL `function voice`
+  as a one-shot or `function process` as an impulse response in the native
+  interpreter. Use `dsl` to compile-check these first. A wavetable still
+  requires a sample-returning generator. Native DSL output reports
+  `meta.engine:"dspvm"`. Supply `params` for patch parameters. For a mono
+  voice, `pitch` defaults to MIDI 60, `velocity` to 100 and `gateS` to the
+  render length. For an effect choose `channels:1` to retain just the left channel.
   Generator scripts receive `sampleRate()` and `length()` and return a mono
   array, `[left, right]`, or flat or nested 2,048-sample wavetable frames.
   With top-level `await`, return the buffer explicitly (`return samples`).
@@ -639,6 +753,13 @@ original chain.
   `verification: {identical: true, warmId, coldId}`. A mismatch returns
   `RENDER_MISMATCH` and withholds the WAV. `blockCache` reports cumulative
   host counters; it does not establish that this bounce reused a block.
+  In a persistent MCP host, compare `hitFrames` and `stateRestores`
+  before and after editing a later clip. Unchanged leading PCM windows
+  can reuse the output and effect state of an audio-only track with static
+  gain, filter, minimum-phase EQ, gate or bitcrusher inserts. A change to
+  the input invalidates that window and the rest of the chain. Keyed and
+  automated chains skip this optimization. A whole-track hit can bypass
+  the block cache entirely.
 - See `help verify` for the accepted `limits`. `maxTailMs` is an alias for
   `maxTrailingSilenceMs`, the maximum trailing time at or
   below −60 dBFS across **all** channels; zero forbids trailing silence, and
@@ -658,6 +779,9 @@ original chain.
   with `AUDIO_UNAVAILABLE`. Use a persistent MCP connection for
   `transport.swap`, `transport.play`, `transport.seek`, `transport.loop` and
   `transport.status`; separate CLI invocations cannot share a transport.
+  Use `device:"offline"` for simulation. Keep `startBar` and exclusive
+  `endBar` inside the swap range, or pass `clear:true`. For a seek,
+  give exactly one of `tick`, `bar` and `frame`.
   `transport.status` reports `swapQuantum`: `bar` for uniform bars, `loop`
   for unequal bars.
 - `SOUNDLOOP_REGISTRY` points at a host-managed JSON catalog. Installation caches
@@ -722,7 +846,10 @@ The default grid is 4/4 at `bpm`, 960 ticks per quarter; use `tempoMap` and
 (`MIDI_TRACK_LIMIT`; channels never wrap); scores hold up to 128 tracks. MIDI
 approximates each linear tempo segment with up to 128 steps using mean tempo.
 Above 8192 tempo events exports fail with `MIDI_TEMPO_EVENTS`. Use
-`.dawproject` to preserve continuous ramps. Same-pitch overlaps need explicit
+`.dawproject` to preserve continuous ramps. For per-note bend or expression
+ramps that MIDI 1 cannot preserve, use `stripRamps:true` only if losing them
+is acceptable. Inspect `strippedRamps` and `warnings`. This leaves the
+editable score untouched. Same-pitch overlaps need explicit
 overlap or sustain handling. MIDI 1 controllers are channel-wide: use separate
 tracks for independently bent voices. For exact playback, export WAV and `pack`.
 
@@ -761,8 +888,9 @@ CC11, CC64 and pitch-bend lanes, plus gain, pan and send automation. Device-para
 have no portable target and are listed in `skippedLanes`. `includeStems: true` renders each
 track's post-fader tap from frame 0 (`maxSeconds` caps it; stems are capped at 1 GiB) and
 embeds aligned 32-bit float WAV stems on their own audio tracks. The archive is written
-without any zip tool, with fixed timestamps, so equal scores give byte-identical files;
-the artifact name is `exports/<sha256>.dawproject` (`soundloop artifact-path <session> <id>`
+without any zip tool, with fixed timestamps. The session-derived title and package
+notices can differ even for equal scores. The artifact name is
+`exports/<sha256>.dawproject` (`soundloop artifact-path <session> <id> --raw`
 resolves it). The result carries `bytes` (archive size in bytes), track/clip/note/marker
 counts and a verification that decompresses and parses every entry. `deliver` takes `includeDawproject: true` to
 add the same export.

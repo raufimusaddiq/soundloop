@@ -35,9 +35,17 @@ dual-mono, and patches that only ever return scalars compile exactly as before.
 `v.voiceId` (deterministic slot index 0..polyphony-1) supports true stereo panning,
 tremolo phase per voice and subtle analog drift:
 ```js
+const params = {
+  pan: { default: 0, min: -1, max: 1 },
+}
+const polyphony = 4
+const state = { phase: 0 }
 function voice(v, p, s, d) {
-  const x = ...
-  const g = panL(v.voiceId / 4 - 0.5), h = panR(v.voiceId / 4 - 0.5)
+  const dt = v.freq / v.sr
+  s.phase = fract(s.phase + dt)
+  const x = saw(s.phase, dt) * adsr(v, 0.005, 0.2, 0.6, 0.25) * v.vel
+  const pan = clamp(p.pan + (v.voiceId / 4 - 0.5) * 0.25, -1, 1)
+  const g = panL(pan), h = panR(pan)
   return [x * g, x * h]                  // stereo output
 }
 ```
@@ -61,18 +69,24 @@ helper functions.
 ## Wavetables (DSL v3: `tables`, `readTable`, `readTable2D`)
 
 Wavetables are read-only and count toward the same 16 MB memory budget. Declare them at top level
-and add `t` as the **last** parameter of `voice`/`process`:
+and add `t` as the **last** parameter of `voice`/`process`. The runnable
+example below uses a built-in table; the commented bindings show the other
+forms:
 ```js
+const params = {
+  morph: { default: 0.5, min: 0, max: 1 },
+}
+const state = { ph: 0 }
 const tables = {
   wt: "builtin:analog_morph",                       // built-in fixed-harmonic additive bank (16 frames x 2048)
-  bell: { builtin: "glass_bell" },                  // same, object form (8 frames)
-  scan: { asset: "asset:<sha256>", frames: 16 },    // imported WAV/FLAC asset, 16 equal frames
-  slot: { frames: 8 },                              // bound by the device: tables: { slot: "<sha256>" }
-  tiny: [0, 1, 0, -1],                              // literal samples (<= 8192)
+  // bell: { builtin: "glass_bell" },               // same, object form (8 frames)
+  // scan: { asset: "asset:<sha256>", frames: 16 }, // imported WAV/FLAC asset, 16 equal frames
+  // slot: { frames: 8 },                           // bound by the device: tables: { slot: "<sha256>" }
+  // tiny: [0, 1, 0, -1],                           // literal samples (<= 8192)
 }
 function voice(v, p, s, d, t) {
   s.ph = fract(s.ph + v.freq / v.sr)
-  return readTable2D(t.wt, p.morph + 0.3 * v.mod, s.ph)
+  return readTable2D(t.wt, p.morph + 0.3 * v.mod, s.ph) * adsr(v, 0.005, 0.2, 0.6, 0.25) * v.vel
 }
 ```
 - `readTable(t.name, phase)` reads frame 0 as one cycle; `readTable2D(t.name, morph, phase)` clamps

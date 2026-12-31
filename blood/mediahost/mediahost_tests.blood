@@ -686,3 +686,99 @@ test "native-mediahost-bars-past-the-wav-say-how-far-it-reaches" {
         assert field(e, "actual").encode() == "{\"fromFrame\":0,\"untilFrame\":16000}"
     }
 }
+
+priv fn sval_rev(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn write_json_file(path: str, body: std.json.Value) needs { std.sys.Fs, std.test.Asserts } {
+    try {
+        std.sys.Fs.write_atomic(path, body.encode())?
+    } catch {
+        std.sys.IoError { kind, .. } => std.test.fail_msg("write failed: ${kind.message()}"),
+    }
+}
+
+test "native-mediahost-provenance-known-stale-stem-partial-and-imported" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let rev_a: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let rev_b: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let dir: str = session_dir(home, "s1")
+        let audio_id: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        let fault_dir: str = std.path.join(dir, "faults")
+        let bounce_dir: str = std.path.join(std.path.join(std.path.join(std.path.join(dir, "production"), "v1"), rev_a), audio_id)
+        mkdir(fault_dir)
+        mkdir(bounce_dir)
+        let window = std.json.object()
+        window.push("revision", sval_rev(rev_a))
+        window.push("tap", sval_rev("master"))
+        window.push("fromFrame", std.json.Value.from_u64(0u64))
+        write_json_file(std.path.join(fault_dir, "${audio_id}.window.json"), window.finish())
+        write_json_file(std.path.join(bounce_dir, "bounce.json"), std.json.Value.parse("{}") ?? .Null)
+
+        let known: std.json.Value = mediahost.provenance(dir, rev_a, audio_id, 4800u64)
+        assert txt(known, "scoreRevision") == rev_a
+        assert txt(known, "audioRevision") == rev_a
+        assert txt(known, "tap") == "master"
+        assert u64_at(known, "fromFrame") == 0u64
+        assert u64_at(known, "untilFrame") == 4800u64
+        assert txt(known, "match") == "matched"
+        assert txt(known, "advice").contains("listening remains unknown")
+
+        let stale: std.json.Value = mediahost.provenance(dir, rev_b, audio_id, 4800u64)
+        assert txt(stale, "scoreRevision") == rev_b
+        assert txt(stale, "audioRevision") == rev_a
+        assert txt(stale, "match") == "mismatch"
+        assert txt(stale, "advice").contains("current score revision")
+
+        let imported: std.json.Value = mediahost.provenance(dir, rev_a, "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", 123u64)
+        assert field(imported, "audioRevision").is_null()
+        assert field(imported, "tap").is_null()
+        assert u64_at(imported, "fromFrame") == 0u64
+        assert u64_at(imported, "untilFrame") == 123u64
+        assert txt(imported, "match") == "unknown"
+        assert txt(imported, "advice").contains("unknown")
+
+        let audio2: str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        mkdir(fault_dir)
+        let stem_win = std.json.object()
+        stem_win.push("revision", sval_rev(rev_a))
+        stem_win.push("tap", sval_rev("lead"))
+        stem_win.push("fromFrame", std.json.Value.from_u64(0u64))
+        write_json_file(std.path.join(fault_dir, "${audio2}.window.json"), stem_win.finish())
+        let stem: std.json.Value = mediahost.provenance(dir, rev_a, audio2, 4800u64)
+        assert txt(stem, "tap") == "lead"
+        assert txt(stem, "match") == "mismatch"
+        assert txt(stem, "advice").contains("full master")
+
+        let partial_win = std.json.object()
+        partial_win.push("revision", sval_rev(rev_a))
+        partial_win.push("tap", sval_rev("master"))
+        partial_win.push("fromFrame", std.json.Value.from_u64(96000u64))
+        write_json_file(std.path.join(fault_dir, "${audio2}.window.json"), partial_win.finish())
+        let partial_dir: str = std.path.join(std.path.join(std.path.join(std.path.join(dir, "production"), "v1"), rev_a), "score")
+        mkdir(partial_dir)
+        let partial_marker = std.json.object()
+        partial_marker.push("audio", sval_rev(audio2))
+        partial_marker.push("frames", std.json.Value.from_u64(4800u64))
+        partial_marker.push("scoreEndFrame", std.json.Value.from_u64(9600u64))
+        write_json_file(std.path.join(partial_dir, "partialBounce.json"), partial_marker.finish())
+        let partial: std.json.Value = mediahost.provenance(dir, rev_a, audio2, 4800u64)
+        assert txt(partial, "tap") == "master"
+        assert u64_at(partial, "fromFrame") == 96000u64
+        assert u64_at(partial, "untilFrame") == 100800u64
+        assert txt(partial, "match") == "mismatch"
+        assert txt(partial, "advice").contains("frames")
+        let earlier = std.json.object()
+        earlier.push("revision", sval_rev(rev_a))
+        earlier.push("tap", sval_rev("master"))
+        earlier.push("fromFrame", std.json.Value.from_u64(0))
+        write_json_file(std.path.join(fault_dir, "${audio2}.window.json"), earlier.finish())
+        write_json_file(std.path.join(partial_dir, "partialBounce.json"), std.json.Value.parse("{\"audio\":\"${audio_id}\"}")?)
+        let older = mediahost.provenance(dir, rev_a, audio2, 4800)
+        assert txt(older, "match") == "mismatch"
+    }
+}

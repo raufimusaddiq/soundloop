@@ -458,6 +458,116 @@ pub fn project(reason: str, head: str) -> std.json.Value ensures { r => r.is_obj
     project_details(reason, head, .Null)
 }
 
+priv fn q(text: str) -> str {
+    std.json.encode<std.json.Value>(.Str { value: text.clone() })
+}
+
+priv fn hint_for(name: str, options: [str]) -> Option<str> {
+    if name.len() > 128 { return .None }
+    let a: str = name.lower()
+    let a_len = a.len()
+    let best: Option<str> = .None
+    let best_d: u64 = std.u64.MAX
+    for oi in 0..options.len() {
+        let original = options[oi]
+        if original.len() > 128 { continue }
+        let b: str = original.lower()
+        let b_len = b.len()
+        let dp: Vec<u64> = []
+        for j in 0..b_len + 1 { dp.push(j) }
+        for i in 1..a_len + 1 {
+            let prev: u64 = dp[0]
+            dp[0] = i
+            for j in 1..b_len + 1 {
+                let tmp: u64 = dp[j]
+                let del: u64 = dp[j] + 1
+                let ins: u64 = dp[j - 1] + 1
+                let sub: u64 = prev + if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+                let best12 = if del < ins { del } else { ins }
+                dp[j] = if sub < best12 { sub } else { best12 }
+                prev = tmp
+            }
+        }
+        let d = dp[b_len]
+        let max_len = if a_len > b_len { a_len } else { b_len }
+        let half = max_len / 2
+        let limit = if half > 1 { half } else { 1 }
+        if d < best_d && d <= limit {
+            best_d = d
+            best = .Some(original.clone())
+        }
+    }
+    best
+}
+
+priv fn quoted_end(text: str, start: u64) -> Option<u64> {
+    if start >= text.len() || text.byte(start) != '"' { return .None }
+    let i: u64 = start + 1
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\\' {
+            i += 2
+        } else if c == '"' {
+            return .Some(i)
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn unknown_field_details(message: str) -> Option<std.json.Value> {
+    let prefix: str = "unknown field "
+    if !message.starts_with(prefix) { return .None }
+    let rest: str = message[prefix.len()..message.len()].clone()
+    let end = match quoted_end(rest, 0) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let key_json = rest[0..end + 1].clone()
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(key_json)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let key = match parsed.as_str() {
+        .Some(s) => s.clone(),
+        .None => return .None,
+    }
+    let after: str = rest[end + 1..rest.len()].clone()
+    if !after.starts_with(" in ") { return .None }
+    let tail: str = after[4..after.len()].clone()
+    let marker: str = "; allowed: "
+    let at: u64 = tail.find(marker) ?? tail.len()
+    if at >= tail.len() { return .None }
+    let where: str = tail[0..at].clone()
+    let allowed_text: str = tail[at + marker.len()..tail.len()].clone()
+    let parts = allowed_text.split(", ")
+    let allowed: Vec<str> = []
+    for part in parts {
+        if part.len() > 0 { allowed.push(part.clone()) }
+    }
+    if allowed.len() == 0 { return .None }
+    let entity = std.json.object()
+    entity.push("kind", .Str { value: "field" })
+    entity.push("id", .Str { value: key.clone() })
+    entity.push("in", .Str { value: where })
+    let expected: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for name in allowed.view_of() { expected.push(.Str { value: name.clone() }) }
+    let hint = hint_for(key, allowed.view_of())
+    let advice = match hint {
+        .Some(name) => "Rename ${q(key)} to ${q(name)}.",
+        .None => "Remove ${q(key)}; run schema for the full score shape.",
+    }
+    let tips: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    tips.push(.Str { value: advice })
+    let out = std.json.object()
+    out.push("entity", entity.finish())
+    out.push("expected", .List { items: expected })
+    out.push("suggestions", .List { items: tips })
+    .Some(out.finish())
+}
+
 pub fn project_details(reason: str, head: str, details: std.json.Value) -> std.json.Value {
     let sep: str = "\u{1f}"
     let sep_at: u64 = reason.find(sep) ?? reason.len()
@@ -488,6 +598,11 @@ pub fn project_details(reason: str, head: str, details: std.json.Value) -> std.j
             }
         } else if code == "BAD_INTENT" {
             match bad_intent_details(message) {
+                .Some(d) => resolved = d,
+                .None => {},
+            }
+        } else if code == "UNKNOWN_FIELD" {
+            match unknown_field_details(message) {
                 .Some(d) => resolved = d,
                 .None => {},
             }

@@ -179,7 +179,7 @@ test "native-renderhost-matches-legacy-renderinputs-bounces" {
             let args = row.get("args")?
             let plan_req = with_session(args, name, true)
             let plan_host = publication.Host.new()
-            let plan_result = match call(mut plan_host, home, "plan", plan_req, cache.BlockCache.default()) {
+            let plan_result = match call(mut plan_host, home, "plan", plan_req) {
                 .Ok(v) => v,
                 .Err(e) => { errors.push("${name}: plan: ${e}"); continue },
             }
@@ -191,7 +191,7 @@ test "native-renderhost-matches-legacy-renderinputs-bounces" {
             }
             let bounce_req = with_session(args, name, false)
             let bounce_host = publication.Host.new()
-            let bounce_result = match call(mut bounce_host, home, "bounce", bounce_req, cache.BlockCache.default()) {
+            let bounce_result = match call(mut bounce_host, home, "bounce", bounce_req) {
                 .Ok(v) => v,
                 .Err(e) => { errors.push("${name}: bounce: ${e}"); continue },
             }
@@ -257,7 +257,7 @@ test "native-renderhost-phase-uses-renderinputs" {
         std.sys.Fs.write(std.path.join(assets, hash), bytes)?
         let args = std.json.Value.parse("{\"session\":\"${name}\",\"a\":\"a\",\"b\":\"b\",\"bar\":1}")?
         let host = publication.Host.new()
-        let result = match call(mut host, home, "phase", args, cache.BlockCache.default()) {
+        let result = match call(mut host, home, "phase", args) {
             .Ok(v) => v,
             .Err(e) => { std.test.fail_msg(e); return },
         }
@@ -300,7 +300,7 @@ test "native-renderhost-e2e-renderinputs-cases" {
             write_files(assets_dir, row.get("files") ?? .Null)
             let args = with_session(row.get("args")?, name, false)
             let host = publication.Host.new()
-            let bounce_result = match call(mut host, home, "bounce", args, cache.BlockCache.default()) {
+            let bounce_result = match call(mut host, home, "bounce", args) {
                 .Ok(v) => v,
                 .Err(e) => { errors.push("${name}: bounce: ${e}"); continue },
             }
@@ -338,7 +338,7 @@ priv fn bounced(mut host: publication.Host, home: str, session: str, verify_cach
     let args = std.json.object()
     args.push("session", .Str { value: session.clone() })
     if verify_cache { args.push("verifyCache", .Bool { value: true }) }
-    match call(mut host, home, "bounce", args.finish(), cache.BlockCache.default()) {
+    match call(mut host, home, "bounce", args.finish()) {
         .Ok(v) => (v.get("id") ?? .Null).as_str() ?? "",
         .Err(why) => {
             std.test.fail_msg(why)
@@ -396,7 +396,7 @@ test "native-renderhost-warm-bounce-after-a-preset-edit-matches-a-fresh-host" {
 priv fn refused(mut host: publication.Host, home: str) -> str needs { std.sys.Fs, plugrun.Plugins, std.tasks.Tasks } {
     let args = std.json.object()
     args.push("session", .Str { value: "clip" })
-    match call(mut host, home, "bounce", args.finish(), cache.BlockCache.default()) {
+    match call(mut host, home, "bounce", args.finish()) {
         .Ok(_) => "",
         .Err(why) => why,
     }
@@ -444,25 +444,25 @@ test "native-renderhost-phase-beat-measures-offbeat-cancellation" {
         let score = std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":480,\"duration\":1920,\"pitch\":36,\"velocity\":100}]}],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"b\",\"name\":\"B\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"sa\",\"type\":\"dsl\",\"params\":{},\"source\":\"const polyphony = 2\\nfunction voice(v,p,s,d){ return 0.4 * Math.sin(v.age * v.freq * 6.2831853) * v.gate }\"},{\"id\":\"sb\",\"type\":\"dsl\",\"params\":{},\"source\":\"const polyphony = 2\\nfunction voice(v,p,s,d){ return -0.4 * Math.sin(v.age * v.freq * 6.2831853) * v.gate }\"}],\"chains\":[{\"id\":\"ca\",\"owner\":\"a\",\"order\":[\"sa\"]},{\"id\":\"cb\",\"owner\":\"b\",\"order\":[\"sb\"]}]}")?
         if store.create(home, "ph", score) is .Err(why) { std.test.fail_msg(why); return }
         let host = publication.Host.new()
-        let downbeat = match call(mut host, home, "phase", std.json.Value.parse("{\"session\":\"ph\",\"a\":\"a\",\"b\":\"b\",\"bar\":1}")?, cache.BlockCache.default()) {
+        let downbeat = match call(mut host, home, "phase", std.json.Value.parse("{\"session\":\"ph\",\"a\":\"a\",\"b\":\"b\",\"bar\":1}")?) {
             .Ok(v) => v,
             .Err(e) => { std.test.fail_msg(e); return },
         }
         assert downbeat.get_view("beat").is_none()
         assert downbeat.get("onset")?.get("correlation")?.is_null() == true
-        let offbeat = match call(mut host, home, "phase", std.json.Value.parse("{\"session\":\"ph\",\"a\":\"a\",\"b\":\"b\",\"bar\":1,\"beat\":1.5}")?, cache.BlockCache.default()) {
+        let offbeat = match call(mut host, home, "phase", std.json.Value.parse("{\"session\":\"ph\",\"a\":\"a\",\"b\":\"b\",\"bar\":1,\"beat\":1.5}")?) {
             .Ok(v) => v,
             .Err(e) => { std.test.fail_msg(e); return },
         }
         assert offbeat.get("beat")?.as_f64() == .Some(1.5)
         let corr = offbeat.get("onset")?.get("correlation")?.as_f64() ?? 0.0
         assert corr < -0.9
-        let low_err = match call(mut host, home, "phase", std.json.Value.parse("{\"session\":\"ph\",\"a\":\"a\",\"b\":\"b\",\"bar\":1,\"beat\":0}")?, cache.BlockCache.default()) {
+        let low_err = match call(mut host, home, "phase", std.json.Value.parse("{\"session\":\"ph\",\"a\":\"a\",\"b\":\"b\",\"bar\":1,\"beat\":0}")?) {
             .Ok(_) => "",
             .Err(e) => e,
         }
         assert low_err.starts_with("BAD_BEAT:")
-        let high_err = match call(mut host, home, "phase", std.json.Value.parse("{\"session\":\"ph\",\"a\":\"a\",\"b\":\"b\",\"bar\":1,\"beat\":5}")?, cache.BlockCache.default()) {
+        let high_err = match call(mut host, home, "phase", std.json.Value.parse("{\"session\":\"ph\",\"a\":\"a\",\"b\":\"b\",\"bar\":1,\"beat\":5}")?) {
             .Ok(_) => "",
             .Err(e) => e,
         }
@@ -470,7 +470,7 @@ test "native-renderhost-phase-beat-measures-offbeat-cancellation" {
         let six_eight = std.json.Value.parse(score.encode().replace("\"version\":1", "\"version\":1,\"meterMap\":[{\"atTick\":0,\"numerator\":6,\"denominator\":8}]"))?
         if store.create(home, "six", six_eight) is .Err(why) { std.test.fail_msg(why); return }
         let args = std.json.Value.parse(r#"{"session":"six","a":"a","b":"b","bar":1,"beat":2}"#)?
-        let .Ok(second) = call(mut host, home, "phase", args, cache.BlockCache.default()) else { assert false; return }
+        let .Ok(second) = call(mut host, home, "phase", args) else { assert false; return }
         assert second.get("onset")?.encode() == offbeat.get("onset")?.encode()
     }
     }

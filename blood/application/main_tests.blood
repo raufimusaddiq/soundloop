@@ -60,18 +60,22 @@ test "native-application-attachments-match-published-files" {
         let session_args: std.json.Value = std.json.Value.parse("{\"session\":\"s\"}")?
         let runtime: Studio = new_runtime()
         let probe_val: std.json.Value = std.json.Value.parse("{\"name\":\"exports/a.wav\"}")?
-        attach_media("/home", "probe", session_args, probe_val, mut runtime)
+        assert attach_media("/home", "probe", session_args, probe_val, mut runtime)
         assert runtime.audio.len() == 4u64 && runtime.audio[0] == 1u8 && runtime.audio[3] == 4u8
         assert runtime.image.is_empty()
         let audition_val: std.json.Value = std.json.Value.parse("{\"name\":\"exports/a.wav\"}")?
-        attach_media("/home", "audition", session_args, audition_val, mut runtime)
+        assert attach_media("/home", "audition", session_args, audition_val, mut runtime)
         assert runtime.audio.len() == 4u64 && runtime.audio[0] == 1u8 && runtime.audio[3] == 4u8
         let contribution_val: std.json.Value = std.json.Value.parse("{\"name\":\"exports/a.wav\"}")?
-        attach_media("/home", "contribution", session_args, contribution_val, mut runtime)
+        assert attach_media("/home", "contribution", session_args, contribution_val, mut runtime)
         assert runtime.audio.len() == 4u64 && runtime.audio[1] == 2u8
         let review_val: std.json.Value = std.json.Value.parse("{\"sheet\":{\"png\":{\"name\":\"exports/a.png\"}}}")?
-        attach_media("/home", "review", session_args, review_val, mut runtime)
+        assert attach_media("/home", "review", session_args, review_val, mut runtime)
         assert runtime.image.len() == 4u64 && runtime.image[0] == 137u8 && runtime.image[3] == 71u8
+        let range = std.json.Value.parse(r#"{"test":{},"audio":{"name":"exports/a.wav"}}"#)?
+        assert attach_media("/home", "probe", session_args, range, mut runtime)
+        std.sys.Fs.remove("/home/sessions/s/exports/a.wav")?
+        assert !attach_media("/home", "probe", session_args, range, mut runtime)
     }
 }
 

@@ -11,6 +11,45 @@ the native `soundloop` host owns project history, jobs and measurements. CLI and
 the same operations. PsychoScript scripts see only bounded project operations
 and asset IDs: no shell, no plugin loading.
 
+## Start, resume, recover, hand off
+
+- Empty project: `capabilities {"query":"bass"}` (substitute the requested
+  role), `schema` for score/edit shape, `guide` then `guide instruments`
+  and `guide design`. Use `patches {query}` and `device {}` for actual
+  names. CLI: `soundloop describe`, `soundloop help TOOL`. MCP:
+  `tools/list`, then `tools/call`; `describe`, `help`, `new` and
+  `artifact-path` are local-only, so use `tools/list`, `guide`, `schema`,
+  `capabilities` and `create` there. Skip `status` and `probe` until a
+  session exists. For setup only, report inventoryState, inventoryEntries
+  and supportedEntries without running a plugin. Once authorized, probe
+  before relying on a device. A render cannot establish how it sounds.
+- Resume: `status {session}` and `read {session}`. `status` has
+  `revision`, not a head field or snapshot list. After a timeout on an
+  authorized `edit`, if the exact request is available, resend it unchanged
+  (same `session`, `base`, `requestId`, payload). Read head again: replay
+  returns the original result, which may no longer be head. For
+  `STALE_REVISION` or `CONFLICT`, inspect `diff` and coordinate; never
+  retry a restore against another writer's head automatically.
+  `read {session,snapshot:"A"}` resolves a named snapshot; `snapshot
+  {session,name}` can replace an existing name, so use a unique name.
+  `restore {session,base:approvedHead,requestId:freshId,name:"A"}` creates a
+  revision; diff it against A and restore only when head is still the expected
+  base.
+- Final: after the last committed change run `preflight` with the brief, full
+  `bounce`, `review` (`textOnly:true` for text clients), then `verify`
+  with the agreed true peak, LUFS interval,
+  duration and ending, then `deliver` on the same WAV ID. Require
+  `ready:true`. Pass all agreed limits as `deliver.expectedLimits` and
+  check that the score and audio revisions match. Repeat the same `groove`
+  and `phrasing` options across preflight, critique and review. Re-run after any edit or master.
+  CLI: `soundloop artifact-path SESSION WAV_ID --raw` using
+  `deliver.artifact.id`; without `--raw` it prints a `<home>` display path.
+  MCP-only: return the session, revision, ID and name; ask the host to resolve
+  the path. Mark unheard audio `unlistened`; a technical receipt is not
+  creative approval.
+
+## Project rules
+
 - Musical time: bars start at 1; ranges exclude the end. Integer ticks, 960
   per quarter note; a note's `at` is relative to its pattern. An empty session
   starts at 128 BPM in 4/4. With `tempoMap` or `meterMap`, use the score-aware
@@ -23,21 +62,26 @@ and asset IDs: no shell, no plugin loading.
   `{"changes":[{"kind":"pattern","id":"lead","path":"notes.l1.duration","op":"change","from":960,"to":480}]}`;
   `affected` lists the mixer nodes touched.
 - Errors: CLI stderr and MCP `structuredContent.error` give `code` and
-  `message`; some add `entity`/`entities`, `expected`, `actual` and
-  `suggestions`. `OVERLAPPING_NOTES` names the first same-pitch overlap
-  (pitch, track, tick, pattern and note IDs) and counts the rest; fix them in
-  one edit.
+  `message`; some add `entity`/`entities`, `expected`, `actual`,
+  `suggestions` and bounded records with `total` and `truncated` when long.
+  `OVERLAPPING_NOTES` identifies same-pitch overlaps; read every returned
+  record, expand repeated clips and check all same-pitch intervals on each
+  track, then fix them together in one edit. Failed edits leave head unchanged.
 - Measurements: keep project facts, measured features and estimates separate;
   `unknown` is never a pass. Warnings cite shared rules (metric, threshold,
   reason): run `rules`. Name section intent in `impact` or
   `review.sectionIntents` so deliberate quiet or steady sections are not
   judged as failed lifts.
-- Availability is not readiness: `inventoryEntries` is the current inventory
+- Availability is not readiness: `inventoryState` distinguishes unscanned,
+  invalid and scanned inventories; `inventoryEntries` is the current inventory
   count and `supportedEntries` counts digest-verified candidates. CLAP and
-  VST3 need their hosts; LV2 is discovery-only. `packages` searches only
-  `SOUNDLOOP_REGISTRY`; an empty list does not prove a library is absent.
-  Probe before relying on a device; `status.ready` and `deliver.ready` cover
-  technical checks, not taste.
+  VST3 need their hosts; LV2 is discovery-only. Readiness summaries in `lab`
+  and `capabilities` describe the same scanned inventory as `plugins.list`
+  and `plugins.describe`; an invalid or missing read is not a first scan.
+  `packages` searches only `SOUNDLOOP_REGISTRY`; an empty list does not
+  prove a library is absent. Probe an authorized device before relying on it;
+  `status.ready` and `deliver.ready` cover technical checks, not taste or
+  listening.
 - For recorded takes use `audioClips` (comp lanes, fades, warp) and
   `consolidate`. For SFZ instruments use `stock.multisampler` with exactly one
   of `preset`, inline `sfz`, locked `pack` or SFZ `asset`; see
@@ -58,10 +102,15 @@ has the tables.
 Only use external sample libraries, SFZ packs or assets, plugins, downloads or
 user-supplied material when the brief or user permits them. Do not scan
 plugins, install packages, download banks or ask for outside setup unrequested.
-Report a missing capability as a gap (IDs and versions).
+If the brief already specifies synthesis and no external assets, proceed
+without asking the same choice at every instrument. Report a missing capability
+as a gap (IDs and versions).
 
-Use `offline` or `null` for `transport.swap`. The default hardware device
-returns `AUDIO_UNAVAILABLE`. Judge audio from rendered files.
+Use `device:"offline"` (or `null`) for offline transport simulation; the
+default hardware device returns `AUDIO_UNAVAILABLE`. Keep a transport loop
+inside the rendered slot and judge audio from rendered files. No speaker
+playback is implied, and probe or meter readings never establish a listening
+verdict.
 
 ## Studio-quality bar (non-negotiable)
 
@@ -96,24 +145,30 @@ addressed before `deliver`:
    attack, sustain and release. Pick one change to test.
 2. One decision per change set: stage all edits against the same base,
    commit once. Stale or failed edits leave the project untouched.
-3. **Score first.** Before the first bounce, run `preflight` with a read-only
-   PsychoScript check for the brief. Compare intentional returns with
-   `arrangement`. Fix missing attacks, unintended repeats or competing roles
-   in the score first. For rhythm, inspect two bars of anchor tracks, count
-   competing fills, align bass with the beat and account for samples' internal
-   attacks; parallel writers share one `groove` map. Pass optional `groove`
-   to `preflight`/`critique` for written-timing evidence only: no automatic
-   edits and no blocking unless custom `source` requests it. Do not humanize
-   notes to pass a check; keep intentional swing, triplets or exact grid, and
-   assess the rendered percussion. Before writing a sparse score, reserve whole
-   bars for the beat. Count the lead and all replies together. Keep intentional
-   repeats and check whether a tail covers a written rest. Try removing a part
-   before adding one. Pass `phrasing` with explicit roles to `preflight`,
-   `critique` and `review`; repeat the same options on every call. Read the
-   bar map and check the WAV passage selected by `review.phraseAudio.audition`.
-   See [subtractive review](references/subtractive-review.md) and
-   [score and listening checks](references/score-first.md).
-4. After each authorized preview, inspect `sheet` (included in `review`).
+3. **Score first: written checks before bounce.** Before the first bounce, run
+   `preflight` with a read-only PsychoScript check for the brief. Compare
+   intentional returns with `arrangement`; pass all three section arguments
+   `fromBar`, `untilBar` and `againstBar` for that comparison. Fix missing
+   attacks, unintended repeats or competing roles in the score first. For
+   rhythm, inspect two bars of anchor tracks, count competing fills, align bass
+   with the beat and account for samples' internal attacks; parallel writers
+   share one `groove` map. Pass optional `groove` to
+   `preflight`/`critique`/`review` for written-timing evidence only: no
+   automatic edits and no blocking unless a custom preflight returns
+   `false`, `{"ok":false}` or `{"pass":false}`; `reconsider:true` is
+   advisory. Do not humanize notes to pass a check; keep intentional swing,
+   triplets, exact grid or deliberately uniform parts. Before writing a sparse
+   score, reserve whole bars for the beat and count the lead and all replies
+   together. Keep intentional repeats. Pass `phrasing` with explicit roles to
+   `preflight`, `critique` and `review`; repeat the same options on every
+   call. Read the bar map. `review.source` is advisory, including
+   `{pass:false}`. See [subtractive review](references/subtractive-review.md)
+   and [score and listening checks](references/score-first.md).
+4. **Rendered evidence after an authorized preview.** Inspect `sheet` (included
+   in `review`). Assess rendered percussion and check whether a tail covers a
+   written rest. Check the WAV passage selected by
+   `review.phraseAudio.audition`, and treat `phraseAudio` `unknown` as
+   unknown.
    Open the PNG or use the numeric peak/RMS bins. Look for level plateaus,
    gaps, missing attacks and unexpected tails; check the spectrogram against
    the intended register changes. Text-only MCP clients can request
@@ -123,9 +178,13 @@ addressed before `deliver`:
    review as `unlistened`.
 5. Test the intended entrance on a short preview: `impact`, `transients`,
    `masking`, `translation`, then `audition` where audio input is supported.
-   A loudness pass does not demonstrate musical impact.
+   A loudness pass does not demonstrate musical impact. A rendering tool is
+   not a listening judgment; linear playback profiles cannot reproduce a
+   specific device.
 6. Read `review.findings`. Follow `nextTools` to isolate the cause, then
-   change one thing and compare the same window. Keep intentional deviations
+   change one thing and compare the same window. For level changes, subtract
+   `raw` values (B minus A). When `matched:true`, `delta` includes
+   `applied.gainDb` on B. Keep intentional deviations
    and explain why. `review.source` can evaluate the brief against the
    measurements without blocking technical delivery. Verify the artifact ID
    before using a result. Never promote a partial render.
@@ -134,9 +193,23 @@ addressed before `deliver`:
 8. Two options that meet the technical brief but differ in taste: preserve
    both for audition rather than optimizing a proxy indefinitely.
 9. Final revision: `preflight` → full `bounce` → `review` → `verify` →
-   `deliver`. Use `status` for missing steps. If `master` or another edit
-   changes the revision, repeat on the new head. Deliver only the exact WAV
-   identified in a ready receipt; distinguish technical readiness from taste.
+   `deliver`. Use `status` for saved evidence and missing steps, then repeat
+   the brief's original checks after any change; a weaker later test does not
+   replace an earlier failure. If `master` or another edit changes the
+   revision, repeat on the new head. Deliver only the exact WAV identified in
+   a ready receipt; distinguish technical readiness from taste.
+
+## Migration notes
+
+- Legacy `generate` scripts using `function voice` or `function process`
+  must return a bounded sample array; alternatively render the voice/effect on
+  a track and adopt the WAV. `dsl` alone only checks a definition.
+- Clip and multisampler paths accept mono/stereo WAV/FLAC; check multichannel
+  FLAC early, choose an explicit channel mapping, preserve originals and verify
+  an audible-length excerpt.
+- Point `SOUNDLOOP_HOME` at a real directory, not a symlink. Preserve package
+  credit lists separately and inspect standalone DAWproject metadata before
+  sharing.
 
 For mixing and mastering, aim for one release across playback systems unless
 the user requests variants. Run `translation` with `detailed:true` on the

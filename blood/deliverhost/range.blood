@@ -191,29 +191,77 @@ priv fn sheet_of(plan: Plan, bpm: f64) -> Sheet {
     sheet
 }
 
-priv fn track_devices(score: std.json.Value, track: str) -> Result<Vec<std.json.Value>, str> {
+priv fn sidechain_target(key: std.json.Value) -> str {
+    if !(key is .Object { .. }) { return "" }
+    let track: str = text(key, "track")
+    if !track.is_empty() { return "track ${track}" }
+    let bus: str = text(key, "bus")
+    if !bus.is_empty() { return "bus ${bus}" }
+    let ret: str = text(key, "return")
+    if !ret.is_empty() { return "return ${ret}" }
+    ""
+}
+
+priv fn sidechain_key_error(scope: str, did: str, key: std.json.Value, hint: str) -> str {
+    let target: str = sidechain_target(key)
+    if target.is_empty() {
+        return "ERROR: ${scope} device ${did} has a malformed sidechain key; key must name one of track, bus or return. ${hint}"
+    }
+    "ERROR: ${scope} device ${did} uses an external sidechain key (${target}); probe test cannot render it in isolation without dropping the sidechain. ${hint}"
+}
+
+priv fn track_devices(score: std.json.Value, track: str, home: str) -> Result<Vec<std.json.Value>, str> needs { std.sys.Fs } {
     let tracks = items_of(value(score, "tracks"))
     if find_index(tracks, "id", track) is .None { return .Err("NOT_FOUND: the project has no track ${track}") }
     let chains = items_of(value(score, "chains"))
     let devices = items_of(value(score, "devices"))
     let out: Vec<std.json.Value> = []
+    let has_chain: bool = false
+    let hint: str = "Use bounce with tap \"${track}\" to render the track in context, or pass source or chain for an isolated instrument."
     for i in 0..chains.len() {
         if text(chains[i], "owner") != track { continue }
+        has_chain = true
         let order = items_of(value(chains[i], "order"))
         for j in 0..order.len() {
-            if find_index(devices, "id", order[j].as_str() ?? "") is .Some(k) { out.push(devices[k].clone()) }
+            let did: str = order[j].as_str() ?? ""
+            match find_index(devices, "id", did) {
+                .Some(k) => {
+                    let d: std.json.Value = devices[k].clone()
+                    let key: std.json.Value = value(d, "key")
+                    if !(key is .Null) {
+                        return .Err(sidechain_key_error("track ${track}", did, key, hint))
+                    }
+                    out.push(d)
+                }
+                .None => return .Err("ERROR: track ${track} device chain references missing device ${did}")
+            }
         }
     }
-    if out.is_empty() { return .Err("track $track has no devices to test") }
+    if !has_chain {
+        return .Err("ERROR: track ${track} has no explicit device chain; the renderer uses an implicit default instrument. ${hint}")
+    }
+    if out.is_empty() {
+        return .Err("ERROR: track ${track} has an empty device chain; the renderer uses an implicit default instrument. ${hint}")
+    }
+    let has_instrument: bool = false
+    for i in 0..out.len() {
+        match probe_device_kind(out[i].clone(), home) {
+            .Ok(kind) => if kind == "instrument" { has_instrument = true },
+            .Err(e) => return .Err(e),
+        }
+    }
+    if !has_instrument {
+        return .Err("ERROR: track ${track} has no instrument in its device chain; the renderer adds an implicit default instrument. Add an instrument device. ${hint}")
+    }
     .Ok(out)
 }
 
-priv fn instrument_devices(args: std.json.Value, head: std.json.Value) -> Result<(Vec<std.json.Value>, str), str> {
+priv fn instrument_devices(args: std.json.Value, head: std.json.Value, home: str) -> Result<(Vec<std.json.Value>, str), str> needs { std.sys.Fs } {
     let source = value(args, "source").as_str()
     let chain = items_of(value(args, "chain"))
     if value(args, "track").as_str() is .Some(track) {
         if source.is_some() || chain.len() > 0 { return .Err("test takes one instrument: track, source or chain") }
-        let found = track_devices(head, track)?
+        let found = track_devices(head, track, home)?
         return .Ok((found, "track $track"))
     }
     let devices: Vec<std.json.Value> = []
@@ -232,6 +280,10 @@ priv fn instrument_devices(args: std.json.Value, head: std.json.Value) -> Result
     }
     for i in 0..chain.len() {
         if value(chain[i], "id").as_str() is .None || value(chain[i], "type").as_str() is .None { return .Err("Each chain device needs id and type") }
+        let key: std.json.Value = value(chain[i], "key")
+        if !(key is .Null) {
+            return .Err(sidechain_key_error("test chain", text(chain[i], "id"), key, "Remove the key for an isolated test, or use bounce with tap to render the track in context."))
+        }
         devices.push(if value(chain[i], "params") is .Null { with_key(chain[i], "params", std.json.object().finish()) } else { chain[i].clone() })
     }
     if devices.is_empty() { return .Err("test needs an instrument: source (DSL or patch:name), chain (stock, plugin or stock.multisampler with asset) or track") }
@@ -279,7 +331,7 @@ priv fn instrument_test(home: str, args: std.json.Value) -> Result<std.json.Valu
     if args.get_view("notes").is_some() { return .Err("test builds its own notes; leave notes out") }
     let plan = plan_of(value(args, "test"))?
     let bpm = value(head, "bpm").as_f64() ?? 120.0
-    let (devices, label) = instrument_devices(args, head)?
+    let (devices, label) = instrument_devices(args, head, home)?
     let sheet = sheet_of(plan, bpm)
     let total = sheet.at.to_f64() / 960.0 * 60.0 / bpm
     if total > MOST_TEST_SECONDS { return .Err("the test would last ${fmt(std.f64.floor(total))} s; at most ${fmt(MOST_TEST_SECONDS)}: fewer notes, or shorter seconds or tail") }

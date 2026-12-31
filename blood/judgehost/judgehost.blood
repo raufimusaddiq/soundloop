@@ -284,9 +284,13 @@ priv fn run_preflight(home: str, revision: str, dir: str, score: std.json.Value,
         assessment = scripting.execute(jtext(args, "source"), score, review_value)?
     }
     let blocked: bool = if has_assessment { preflight.blocked(assessment) } else { false }
-    let pm = std.json.object()
-    pm.push("blocked", bval(blocked))
-    progress.record(dir, revision, .None, "preflight", pm.finish())?
+    let pm = preflight.marker(has_assessment, jtext(args, "source"), assessment)
+    progress.record(dir, revision, .None, "preflight", pm)?
+    let omitted = false
+    if !has_assessment {
+        let saved = progress.read(dir, revision, .None, "preflight")? ?? .Null
+        omitted = jget(saved, "history").len() > 0
+    }
     progress.record(dir, revision, .None, "layers", bval(true))?
     if compare { progress.record(dir, revision, .None, "arrangement", bval(true))? }
     let out = std.json.object()
@@ -296,8 +300,8 @@ priv fn run_preflight(home: str, revision: str, dir: str, score: std.json.Value,
     out.push("arrangement", arrangement)
     out.push("layers", layers)
     if has_assessment { out.push("assessment", assessment) }
-    out.push("blocked", bval(blocked))
-    out.push("next", sval(if blocked { "Revise the score and rerun preflight." } else { "Bounce the master, then run review for the waveform, spectrogram and musical checks." }))
+    out.push("blocked", bval(blocked || omitted))
+    out.push("next", sval(if omitted { "Repeat preflight with the source rubric used for this revision." } else if blocked { "Revise the score and rerun preflight." } else { "Bounce the master, then run review for the waveform, spectrogram and musical checks." }))
     .Ok(out.finish())
 }
 
@@ -1570,20 +1574,6 @@ priv fn rendered_window(dir: str, audio_id: str) -> RenderedWindow needs { std.s
     }
 }
 
-priv fn audio_revision(dir: str, audio_id: str, head: str, window: RenderedWindow) -> str needs { std.sys.Fs } {
-    let root: str = std.path.join(std.path.join(dir, "production"), "v1")
-    let found = if window.revision.is_empty() { head.clone() } else { window.revision.clone() }
-    try {
-        if std.sys.Fs.exists(std.path.join(std.path.join(std.path.join(root, head), audio_id), "bounce.json"))? { return head.clone() }
-        if window.revision.is_empty() && std.sys.Fs.exists(root)? {
-            for name in std.sys.Fs.list(root)? {
-                if std.sys.Fs.exists(std.path.join(std.path.join(std.path.join(root, name.name), audio_id), "bounce.json"))? { return name.name.clone() }
-            }
-        }
-    } catch { std.sys.IoError { .. } => return head.clone() }
-    found
-}
-
 priv fn track_named(score: std.json.Value, id: str) -> bool {
     let tracks: std.json.Value = jget(score, "tracks")
     for i in 0..tracks.len() {
@@ -1616,12 +1606,29 @@ priv fn fault_findings(hiss: [std.json.Value], windows: u64, voices: std.json.Va
     out
 }
 
+priv fn unknown_checks(checks: std.json.Value, advice: str) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for i in 0..checks.len() {
+        let c: std.json.Value = checks.at(i) ?? .Null
+        let o = std.json.object()
+        o.push("id", jget(c, "id"))
+        o.push("status", sval("unknown"))
+        o.push("evidence", sval(advice))
+        o.push("suggestion", sval("Bounce the full master for the current score revision, then review that WAV."))
+        items.push(o.finish())
+    }
+    push_value_list(items)
+}
+
 priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, args: std.json.Value, mut kept: rules.Kept) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, plugrun.Plugins } {
     let audio_id: str = jtext(args, "audio")
     let audio: wav.Audio = read_audio(dir, audio_id)?
     if audio.channels.len() == 0u64 || audio.channels[0].len() == 0u64 || audio.channels.len() > 2u64 {
         return .Err("ERROR: Review requires nonempty mono or stereo audio")
     }
+    let provenance: std.json.Value = mediahost.provenance(dir, revision, audio_id, audio.channels[0].len())
+    let matched: bool = jtext(provenance, "match") == "matched"
+    let window: RenderedWindow = rendered_window(dir, audio_id)
     let reported: std.json.Value = match jget(score, "bpm").as_f64() {
         .Some(bpm) => analysis.inspect_with_bpm(audio, bpm),
         .None => analysis.inspect(audio),
@@ -1654,6 +1661,7 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     let role_checks_fixed: Vec<std.json.Value> = normalize_section_checks(role_checks)
     for i in 0..role_checks_fixed.len() { checks.push(role_checks_fixed[i].clone()) }
     let checks_value: std.json.Value = push_value_list(checks)
+    let checks_for_report: std.json.Value = if matched { checks_value.clone() } else { unknown_checks(checks_value, jtext(provenance, "advice")) }
     let trans_args = std.json.object()
     if has(args, "detailed") { trans_args.push("detailed", jget(args, "detailed")) }
     let translation_raw: std.json.Value = reference.translation(audio, trans_args.finish())?
@@ -1687,7 +1695,7 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     sheet.push("spectrogram", jget(visual_report, "spectrogram"))
     sheet.push("revision", sval(revision))
     sheet.push("audio", sval(audio_id))
-    let sheet_value: std.json.Value = sheet.finish()
+    let sheet_value: std.json.Value = mediahost.with_provenance(sheet.finish(), provenance)
     let sheet_marker = std.json.object()
     sheet_marker.push("png", jget(image, "id"))
     progress.record(dir, revision, .Some(audio_id.clone()), "sheet", sheet_marker.finish())?
@@ -1711,14 +1719,16 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     signal_builder.push("warnings", push_value_list(sig_warnings))
     let signal_v: std.json.Value = signal_builder.finish()
     let hearing_v: std.json.Value = hearing.hearing(audio)?
-    let findings_v: std.json.Value = report_findings(reported, signal_v, translation, sections_value, checks_value, audio.rate, audio.channels.len())?
+    let findings_v: std.json.Value = report_findings(reported, signal_v, translation, sections_value, checks_for_report, audio.rate, audio.channels.len())?
     let warnings: Vec<str> = Vec.new()
-    for i in 0..checks.len() {
-        let c: std.json.Value = checks[i].clone()
-        if jtext(c, "id") == "phrasing" && jtext(c, "status") == "unknown" && !has(jget(c, "context"), "maxConsecutiveBars") { continue }
-        if jtext(c, "id") == "microTiming" && !has(args, "groove") { continue }
-        if jtext(c, "status") != "pass" {
-            warnings.push("${jtext(c, "id")}: ${jtext(c, "evidence")}")
+    if matched {
+        for i in 0..checks.len() {
+            let c: std.json.Value = checks[i].clone()
+            if jtext(c, "id") == "phrasing" && jtext(c, "status") == "unknown" && !has(jget(c, "context"), "maxConsecutiveBars") { continue }
+            if jtext(c, "id") == "microTiming" && !has(args, "groove") { continue }
+            if jtext(c, "status") != "pass" {
+                warnings.push("${jtext(c, "id")}: ${jtext(c, "evidence")}")
+            }
         }
     }
     let integrity_warnings: std.json.Value = jget(signal_v, "warnings")
@@ -1736,8 +1746,15 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
             .None => {},
         }
     }
-    let impacts_list: Vec<std.json.Value> = build_impacts(score, audio, revision, audio_id, args, tm, mut warnings)?
-    let layers_v: std.json.Value = structure.layers_with(score, std.json.object().finish(), layer_assets(dir, score)?)?
+    let impacts_list: Vec<std.json.Value> = if matched { build_impacts(score, audio, revision, audio_id, args, tm, mut warnings)? } else { Vec.new<std.json.Value>() }
+    let layers_v: std.json.Value = if matched {
+        structure.layers_with(score, std.json.object().finish(), layer_assets(dir, score)?)?
+    } else {
+        let lo = std.json.object()
+        lo.push("status", sval("unknown"))
+        lo.push("reason", jget(provenance, "advice"))
+        lo.finish()
+    }
     let mut_warnings: Vec<std.json.Value> = Vec.new()
     for i in 0..warnings.len() { mut_warnings.push(sval(warnings[i].clone())) }
     let warnings_value: std.json.Value = push_value_list(mut_warnings)
@@ -1750,7 +1767,6 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     let meter = faults.Hiss.new(audio.rate)
     faults.Hiss.push(mut meter, audio.channels[0].view_of(), audio.channels[audio.channels.len() - 1u64].view_of())
     let noise = faults.Hiss.finish(mut meter)
-    let window = rendered_window(dir, audio_id)
     let origin = window.origin
     let hiss = faults.hiss_findings(noise, [], tm, audio.rate, origin)
     let tapped = track_named(score, window.tap)
@@ -1759,8 +1775,8 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
         let .Some((from, until)) = faults.hiss_window(noise, i) else { continue }
         if tapped {
             hiss[i] = name_hiss(hiss[i], "loudestSource", window.tap)
-        } else {
-            hiss[i] = with_key(hiss[i].clone(), "nameSource", mix_call(asked, audio_revision(dir, audio_id, revision, window), origin + from, origin + std.num.min<u64>(until, audio.channels[0].len())))
+        } else if jget(provenance, "audioRevision").as_str() is .Some(source_revision) {
+            hiss[i] = with_key(hiss[i].clone(), "nameSource", mix_call(asked, source_revision, origin + from, origin + std.num.min<u64>(until, audio.channels[0].len())))
         }
     }
     let windows = faults.hiss_count(noise)
@@ -1845,7 +1861,7 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     base.push("tempo", jget(reported, "tempo"))
     base.push("key", jget(jget(reported, "chroma"), "key"))
     base.push("onsetCount", jget(jget(reported, "timing"), "onsetCount"))
-    base.push("boundaries", sval(if has(args, "sectionBars") || score_sections.len() > 0u64 { "provided" } else { "estimated" }))
+    base.push("boundaries", sval(if !matched { "unknown" } else if has(args, "sectionBars") || score_sections.len() > 0u64 { "provided" } else { "estimated" }))
     base.push("sections", sections_value)
     if has(args, "sectionIntents") {
         let intents_v: std.json.Value = rules.intents_map(jget(args, "sectionIntents"))?
@@ -1854,9 +1870,18 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     base.push("impacts", push_value_list(impacts_list))
     base.push("translation", translation)
     if has(args, "phrasing") {
-        base.push("phraseAudio", phrase_audio(checks_base, audio, tm, window, revision, audio_id, asked)?)
+        let phrase_v: std.json.Value = phrase_audio(checks_base, audio, tm, window, revision, audio_id, asked)?
+        if !matched && jtext(phrase_v, "status") != "unknown" {
+            let po = std.json.object()
+            po.push("audio", sval(audio_id))
+            po.push("listening", sval("unknown"))
+            po.push("status", sval("unknown"))
+            po.push("reason", jget(provenance, "advice"))
+            phrase_v = po.finish()
+        }
+        base.push("phraseAudio", phrase_v)
     }
-    base.push("checks", checks_value)
+    base.push("checks", checks_for_report)
     base.push("layers", layers_v)
     base.push("integrity", signal_v)
     base.push("warnings", warnings_value)
@@ -1869,7 +1894,7 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     if has_reference { base.push("reference", reference_v) }
     if has_vocal { base.push("vocal", vocal_v) }
     base.push("rules", review_rules)
-    let base_value: std.json.Value = base.finish()
+    let base_value: std.json.Value = mediahost.with_provenance(base.finish(), provenance)
     let assessment_v: std.json.Value = .Null
     if has_source {
         assessment_v = scripting.execute(jtext(args, "source"), score, base_value)?
@@ -1885,6 +1910,7 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     }
     marker.push("findingIds", .List { items: finding_ids })
     marker.push("rubricRun", bval(has_source))
+    if has_source { marker.push("rubricId", sval(preflight.rubric_id(jtext(args, "source")))) }
     progress.record(dir, revision, .Some(audio_id.clone()), "review", marker.finish())?
     let status_v: std.json.Value = progress.status(dir, revision, .Some(audio_id.clone()))?
     let next_v: std.json.Value = jget(status_v, "next")

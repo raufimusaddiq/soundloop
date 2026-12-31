@@ -30,6 +30,16 @@ priv fn err_code(home: str, code: str, message: str) -> std.json.Value needs { s
     err_value(home, "${code}: ${message}")
 }
 
+priv fn encode_failed_details(home: str, message: str, expected: str, actual: std.json.Value, suggestion: str) -> std.json.Value needs { std.sys.Fs } {
+    let details: std.json.ObjectBuilder = std.json.object()
+    details.push("expected", sval(expected))
+    details.push("actual", actual)
+    let suggestions: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    suggestions.push(sval(suggestion))
+    details.push("suggestions", .List { items: suggestions })
+    scrub(home, errors.public_error("CODEC_ENCODE_FAILED", message, "", details.finish()))
+}
+
 priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
     match v {
         .Object { keys, values } => {
@@ -165,7 +175,7 @@ priv fn tool_encode(home: str, args: std.json.Value) -> Result<std.json.Value, s
         .Err(e) => return .Err(scrub(home, e)),
     };
     if format != "aac" && format != "mp3" {
-        return .Err(err_code(home, "CODEC_ENCODE_FAILED", "Encoder returned unsupported format"));
+        return .Err(encode_failed_details(home, "Encoder returned unsupported format", "aac or mp3", sval(format), "Use format 'aac' or 'mp3'."));
     }
     let extension: str = match (report.get("extension") ?? std.json.Value.Null).as_str() {
         .Some(raw) => if raw.len() > 0u64 && raw.byte(0u64) == '.' {
@@ -177,17 +187,17 @@ priv fn tool_encode(home: str, args: std.json.Value) -> Result<std.json.Value, s
     };
     let expected_extension: str = if format == "aac" { "m4a" } else { "mp3" }
     if extension != expected_extension {
-        return .Err(err_code(home, "CODEC_ENCODE_FAILED", "encode: unexpected output extension ${std.json.encode<str>(extension)}"));
+        return .Err(encode_failed_details(home, "encode: unexpected output extension ${std.json.encode<str>(extension)}", expected_extension, sval(extension), "Check the codec encoder version and retry; no deliverable was published."));
     }
     let passed: bool = match (report.get("passed") ?? std.json.Value.Null).as_bool() {
         .Some(v) => v,
         .None => false,
     }
     if !passed {
-        return .Err(err_code(home, "CODEC_ENCODE_FAILED", "Encoder did not verify deliverable"));
+        return .Err(encode_failed_details(home, "Encoder did not verify deliverable", "report.passed true", .Bool { value: false }, "Inspect the codec report and retry; no deliverable was published."));
     }
     if bytes.len() == 0u64 {
-        return .Err(err_code(home, "CODEC_ENCODE_FAILED", "encode: encoder returned no audio"));
+        return .Err(encode_failed_details(home, "encode: encoder returned no audio", "non-empty encoded audio", std.json.Value.from_u64(0u64), "Check ffmpeg encoder output and retry."));
     }
     let published: std.json.Value = match libraries.publish(project_dir, bytes.view_of(), extension) {
         .Ok(v) => v,

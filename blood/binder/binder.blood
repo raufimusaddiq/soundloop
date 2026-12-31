@@ -12,6 +12,61 @@ priv fn bare_name(s: str) -> bool {
     true
 }
 
+priv fn join_allowed(allowed: [str]) -> str {
+    let out: str = ""
+    for i in 0..allowed.len() {
+        if i > 0 { out.push(", ") }
+        out.push(allowed[i])
+    }
+    out
+}
+
+priv fn json_q(text: str) -> str {
+    std.json.encode<std.json.Value>(.Str { value: text.clone() })
+}
+
+priv fn point_label(kind: str, p: std.json.Value) -> str {
+    match find_member(p, "id") {
+        .Some(v) => match v.as_str() {
+            .Some(id) => if id.len() > 0 { "${kind} ${json_q(id)}" } else { kind.clone() },
+            .None => kind.clone(),
+        },
+        .None => kind.clone(),
+    }
+}
+
+priv fn check_tempo_keys(value: std.json.Value) -> Result<(), str> {
+    let allowed: [str; 3] = ["atTick", "bpm", "curve"]
+    match find_member(value, "tempoMap") {
+        .Some(raw) => match raw {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item = items.get(i).clone()
+                    match item {
+                        .Object { keys, .. } => {
+                            let where = point_label("tempoMap", item)
+                            for ki in 0..keys.len() {
+                                let key = keys.get(ki)
+                                let ok = false
+                                for a in allowed {
+                                    if key == a { ok = true }
+                                }
+                                if !ok {
+                                    return .Err("UNKNOWN_FIELD: unknown field ${json_q(key)} in ${where}; allowed: ${join_allowed(allowed)}")
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    .Ok(())
+}
+
 priv fn find_member(v: std.json.Value, key: str) -> Option<std.json.Value> {
     match v {
         .Object { keys, values } => {
@@ -157,6 +212,7 @@ pub fn pin_edit(value: std.json.Value) -> Result<std.json.Value, str> {
         .Object { .. } => {}
         _ => return .Err("INVALID_EDIT: expected edit object"),
     }
+    check_tempo_keys(value)?
     let replace: std.json.Value = match find_member(value, "replace") {
         .Some(r) => r,
         .None => return .Ok(value.clone()),

@@ -135,34 +135,28 @@ priv fn valid_channels(left: Vec<f32>, right: Vec<f32>) -> bool {
     true
 }
 
-priv fn flac_channels(data: [u8]) -> u64 {
-    if data.len() >= 21u8.to_u64() && (data[4] & 0x7fu8) == 0u8 {
-        return ((data[20].to_u64() >> 1u64) & 7u64) + 1u64
-    }
-    2u64
-}
-
 priv fn decode_audio(name: str, bytes: [u8]) -> Result<DecodedAudio, str> {
     if bytes.len() < 4u64 {
         return .Err("sfzload: sample ${name}: unsupported audio container (expected WAV or FLAC)")
     }
     if bytes[0] == 102u8 && bytes[1] == 76u8 && bytes[2] == 97u8 && bytes[3] == 67u8 {
-        let source_rate: u64 = match flacdecode.sample_rate(bytes) {
+        let info = match flacdecode.info(bytes) {
             .Ok(v) => v,
             .Err(e) => return .Err("sfzload: sample ${name}: ${e}"),
+        }
+        let source_rate: u64 = info.rate
+        let ch: u64 = info.channels
+        if source_rate < 1u64 {
+            return .Err("sfzload: sample ${name}: invalid sample rate")
         }
         let block: signal.Block = match flacdecode.decode(bytes) {
             .Ok(v) => v,
             .Err(e) => return .Err("sfzload: sample ${name}: ${e}"),
         }
-        let ch: u64 = flac_channels(bytes)
         let left: Vec<f32> = block.left
         let right: Vec<f32> = if ch == 1u64 { Vec.new<f32>() } else { block.right }
         if !valid_channels(left, right) {
             return .Err("sfzload: sample ${name}: invalid audio channels")
-        }
-        if source_rate < 1u64 {
-            return .Err("sfzload: sample ${name}: invalid sample rate")
         }
         return .Ok(DecodedAudio { source_rate: source_rate, channels: if ch < 2u64 { 1u64 } else { 2u64 }, left: left, right: right })
     }

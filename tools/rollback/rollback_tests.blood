@@ -300,5 +300,16 @@ test "native-rollback-bidirectional-plugin-inventory" {
         let list_current = call_env(current, home, "plugins.list", "{}", extra)?
         assert list_current.get("total")?.as_u64() == .Some(1)
         assert text_field(list_current.get("plugins")?.at(0)?, "binaryDigest") == digest
+        for command in ["lab", "capabilities"] {
+            let summary = call_env(current, home, command, "{}", extra)?.get("plugins")?
+            assert text_field(summary, "inventoryState") == "scanned"
+            assert summary.get("inventoryEntries")?.as_u64() == .Some(1)
+            assert summary.get("supportedEntries")?.as_u64() == .Some(1)
+        }
+        std.sys.write_text(std.path.join(home, "plugins/inventory.json"), "broken")?
+        for command in ["lab", "capabilities"] {
+            let summary = call_env(current, home, command, "{}", extra)?.get("plugins")?
+            assert text_field(summary, "inventoryState") == "invalid"
+        }
     }
 }

@@ -20,6 +20,13 @@ priv fn err_of(r: Result<(), str>) -> str {
     }
 }
 
+priv fn detailed(text: str) -> (str, std.json.Value) {
+    match validate_detailed(parse(text)) {
+        .Ok(_) => ("", std.json.Value.Null),
+        .Err((m, d)) => (m, d),
+    }
+}
+
 test "native-valid-minimal-expands" {
     let s = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":2,\"transpose\":7}]}]}")
     assert validate(s).is_ok()
@@ -262,6 +269,61 @@ test "native-missing-pattern-display" {
     assert err_of(validate(arr)) == "MISSING_PATTERN: Missing pattern: 1,2"
     let obj = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":{\"a\":1},\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
     assert err_of(validate(obj)) == "MISSING_PATTERN: Missing pattern: [object Object]"
+}
+
+test "native-structured-overlap-multi-clip-and-track-details" {
+    let json = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n0\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t1\",\"name\":\"One\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":2,\"transpose\":0},{\"pattern\":\"p\",\"at\":300,\"repeats\":2,\"transpose\":0}]},{\"id\":\"t2\",\"name\":\"Two\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":2,\"transpose\":0},{\"pattern\":\"p\",\"at\":300,\"repeats\":2,\"transpose\":0}]}]}"
+    let (msg, details) = detailed(json)
+    assert msg == "OVERLAPPING_NOTES: Overlapping pitch 60 on track \"t1\" at tick 300: pattern \"p\" note \"n0\" and pattern \"p\" note \"n0\" (+3 more same-pitch overlaps; see overlaps)"
+    let rows = details.get("overlaps") ?? .Null
+    assert vlen(rows) == 4u64
+    let row0 = rows.at(0) ?? .Null
+    assert row0.encode() == r#"{"track":"t1","pitch":60,"tick":300,"bar":1,"beat":1,"tickInBeat":300,"overlapTicks":180,"earlier":{"pattern":"p","note":"n0","clip":0,"repeat":0,"startTick":0,"endTick":480},"later":{"pattern":"p","note":"n0","clip":1,"repeat":0,"startTick":300,"endTick":780},"fix":"Shorten pattern \"p\" note \"n0\" to duration <= 300 (it overlaps its own repeat), or move clip 1 later."}"#
+    let row1 = rows.at(1) ?? .Null
+    assert (row1.get("earlier") ?? .Null).get("repeat")?.as_u64() == .Some(1u64)
+    assert (row1.get("later") ?? .Null).get("clip")?.as_u64() == .Some(1u64)
+    assert (row1.get("later") ?? .Null).get("repeat")?.as_u64() == .Some(1u64)
+    let row2 = rows.at(2) ?? .Null
+    assert row2.get("track")?.as_str() == .Some("t2")
+    assert details.get("total")?.as_u64() == .Some(4u64)
+    assert details.get("truncated")?.as_bool() == .Some(false)
+    assert (details.get("tracks") ?? .Null).encode() == "[\"t1\",\"t2\"]"
+    assert details.get("expected")?.as_str() == .Some("no two notes of the same pitch sounding at once on one track (MIDI cannot address overlapping voices)")
+    assert vlen(details.get("suggestions") ?? .Null) == 3u64
+}
+
+test "native-structured-overlap-39-count-cap" {
+    let notes = ""
+    for i in 0..40u64 {
+        if i > 0 { notes.push(",") }
+        notes.push("{\"id\":\"n${i}\",\"at\":${i * 30u64},\"duration\":60,\"pitch\":60,\"velocity\":80}")
+    }
+    let json = "{\"version\":1,\"bpm\":100,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[${notes}]}],\"tracks\":[{\"id\":\"mel\",\"name\":\"Mel\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"
+    let (msg, details) = detailed(json)
+    assert msg == "OVERLAPPING_NOTES: Overlapping pitch 60 on track \"mel\" at tick 30: pattern \"p\" note \"n0\" and pattern \"p\" note \"n1\" (+38 more same-pitch overlaps; see overlaps)"
+    let rows = details.get("overlaps") ?? .Null
+    assert vlen(rows) == 25u64
+    let last = rows.at(24) ?? .Null
+    assert last.get("tick")?.as_u64() == .Some(750u64)
+    assert (last.get("later") ?? .Null).get("note")?.as_str() == .Some("n25")
+    assert details.get("total")?.as_u64() == .Some(39u64)
+    assert details.get("truncated")?.as_bool() == .Some(true)
+    assert (details.get("tracks") ?? .Null).encode() == "[\"mel\"]"
+}
+
+test "native-structured-missing-pattern-and-bend-details" {
+    let missing = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[]}],\"tracks\":[{\"id\":\"mel\",\"name\":\"Mel\",\"clips\":[{\"pattern\":\"absent\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"
+    let (msg, details) = detailed(missing)
+    assert msg == "MISSING_PATTERN: Missing pattern: absent"
+    assert details.encode() == r#"{"entity":{"kind":"clip","track":"mel","index":0,"pattern":"absent"},"expected":["p"],"total":1,"truncated":false,"suggestions":["Add the pattern in the same edit (replace kind pattern) or point the clip at an existing pattern."]}"#
+    let hint = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[]}],\"tracks\":[{\"id\":\"mel\",\"name\":\"Mel\",\"clips\":[{\"pattern\":\"q\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"
+    let (hmsg, hd) = detailed(hint)
+    assert hmsg == "MISSING_PATTERN: Missing pattern: q"
+    assert (hd.get("suggestions") ?? .Null).encode() == "[\"Use pattern \\\"p\\\".\"]"
+    let bend = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n0\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":80,\"bendCents\":{\"from\":6000,\"to\":0,\"ticks\":120}}]}],\"tracks\":[{\"id\":\"mel\",\"name\":\"Mel\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"
+    let (bmsg, bd) = detailed(bend)
+    assert bmsg == "NOTE_RANGE: pattern \"p\" note \"n0\": bendCents endpoints must be within -4800..4800"
+    assert bd.encode() == r#"{"entity":{"kind":"note","id":"n0","pattern":"p","at":0,"duration":240},"expected":{"from":[-4800,4800],"to":[-4800,4800]},"actual":6000}"#
 }
 
 test "native-expand-ordering-and-defaults" {

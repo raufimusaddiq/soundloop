@@ -10,6 +10,10 @@ masking; return before/after measurements and the changed IDs.
 
 ## Tool calls
 
+0. Mark which tools initiate renders: `phase`, `masking`, `mix`,
+   `contribution`, `translation`, `audition`, `inspect` and `review` need or
+   render audio. A score-only request should not trigger `phase`, `mix` or
+   `contribution`; answer from written parts and `layers` instead.
 1. Read routing first: input → trim → ordered inserts → fader → pan → bus.
    A `postInsert` send taps after inserts and before fader and pan; a
    `postFader` send follows level and pan; mute silences both. Solo must
@@ -52,9 +56,11 @@ masking; return before/after measurements and the changed IDs.
    selection start and master peak `clusters`; use `triggerMs` to find what
    demanded reduction, fix the source or gain staging rather than raising the
    ceiling, and treat a window list as evidence of where, not audibility.
-   True-peak figures use a 4x meter matching FFmpeg `ebur128=peak=true`. Scores
-   take up to 128 tracks; `masking` compares at most 16 (pass `tracks` or
-   narrow the bars) and `midi` exports at most 16.
+   True-peak figures use a 4x meter matching FFmpeg `ebur128=peak=true`.
+   Scores take up to 128 tracks; `masking` compares at most 16 (pass
+   `tracks` or narrow the bars) and `midi` exports at most 16. `blockCache`
+   counters report cumulative host-lifetime cache stats; a zero or unchanged
+   counter is not proof that rendering was cold or that all reuse is absent.
 7. Re-render the affected range with `bounce` (use `fromFrame`/`untilFrame`
    or `maxSeconds` to bound it) and re-measure with `inspect`/`compare`.
    A `tap` is quick, but it reports faults only in that part and what feeds
@@ -79,7 +85,9 @@ discomfort.
    offset on excerpts. Confirm candidates with `contribution` or a muted A/B;
    a printed stereo mix cannot expose its original instruments.
 3. Check source level, register, doubling and sends before changing the master;
-   compare at matched loudness against the unmodified version.
+   compare at matched loudness against the unmodified version. These linear
+   profiles are not a listening verdict or a specific device; no speaker
+   playback is implied.
 4. Check `master.mastering.monoTones` before and after the master rack, then
    run `review` with `detailed:true` on the actual bounce. Compare the decoded
    delivery copy and audition on available speakers and headphones. Report
@@ -99,3 +107,5 @@ discomfort.
 - Before/after measurements per requested feature (LUFS, true peak,
   correlation, band energy, gain reduction where exposed).
 - Which tap was measured; no inference of internal plugin state from master.
+- Whether the evidence is a listening judgment; if nobody consumed the audio,
+  mark it `unlistened`.

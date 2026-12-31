@@ -1,0 +1,122 @@
+namespace deliverhost.credits_tests
+
+priv fn ok_of(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg(e)
+            .Null
+        },
+    }
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    (v.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn sha_text(text: str) -> str {
+    let b: Vec<u8> = std.bytes.of_str(text)
+    std.enc.hex_32(std.crypto.sha256(b.view_of()))
+}
+
+priv fn write_text(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?;
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("write failed"),
+    }
+}
+
+priv fn metadata_xml(bytes: Vec<u8>) -> str needs { std.test.Asserts } {
+    match nativezip.decode(bytes.view_of()) {
+        .Ok(entries) => {
+            for i in 0..entries.len() {
+                if entries[i].name == "metadata.xml" {
+                    return std.text.from_utf8_lossy(entries[i].data.view_of())
+                }
+            }
+            std.test.fail_msg("metadata.xml missing")
+            ""
+        },
+        .Err(e) => {
+            std.test.fail_msg(e)
+            ""
+        },
+    }
+}
+
+test "native-credits-deliver-dawproject-includes-notices-online-and-offline" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        let h: str = sha_text("pack")
+        let hash: str = "sha256-$h"
+        let score: std.json.Value = std.json.Value.parse(r#"{"version":1,"bpm":120,"packages":[{"id":"audit","version":"1.0.0","hash":"INTEGRITY"}],"patterns":[{"id":"p","length":480,"notes":[{"id":"n","at":0,"pitch":60,"duration":240,"velocity":100}]}],"tracks":[{"id":"lead","name":"Lead","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}]}"#.replace("INTEGRITY", hash))?
+        let head: str = match store.create(home, "test", score) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); "" },
+        }
+        let dir: str = "${home}/sessions/test"
+        let samples: Vec<f32> = Vec.with_capacity<f32>(480)
+        for _ in 0..480u64 { samples.push(0.25f32) }
+        let chans: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+        chans.push(samples.clone())
+        chans.push(samples.clone())
+        let encoded: Vec<u8> = match wav.encode(wav.Audio { rate: 48000, channels: chans }, "float32") {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); Vec.new<u8>() },
+        }
+        let art: std.json.Value = ok_of(libraries.publish(dir, encoded.view_of(), "wav"))
+        let audio_id: str = text_of(art, "id")
+        let png_bytes: Vec<u8> = std.bytes.of_str("png")
+        let png: std.json.Value = ok_of(libraries.publish(dir, png_bytes.view_of(), "png"))
+        let png_id: str = text_of(png, "id")
+        let pre: std.json.Value = std.json.Value.parse("{\"blocked\":false}")?
+        assert progress.record(dir, head, .None, "preflight", pre).is_ok()
+        assert progress.master(dir, head, audio_id, 480u64, "float32", true).is_ok()
+        let review_args: std.json.Value = std.json.Value.parse("{\"png\":\"${png_id}\",\"railWindows\":0}")?
+        assert progress.record(dir, head, .Some(audio_id.clone()), "review", review_args).is_ok()
+        let verify_args: std.json.Value = std.json.Value.parse("{\"limits\":{\"maxTruePeakDbtp\":0},\"verdicts\":[{\"check\":\"truePeakDbtp\",\"status\":\"pass\"}],\"truePeakVersion\":2}")?
+        assert progress.record(dir, head, .Some(audio_id.clone()), "verify", verify_args).is_ok()
+        let registry_path: str = std.path.join(home, "registry.json")
+        let registry_text: str = r#"{"audit":[{"version":"1.0.0","integrity":"INTEGRITY","kind":"sample-pack","license":"CC-BY-4.0","attribution":"AUDIT CREDIT 028","platform":"any","url":"https://example.invalid/pack"}]}"#.replace("INTEGRITY", hash)
+        assert write_text(registry_path, registry_text).is_ok()
+        let credits_text: str = r#"[{"id":"audit","version":"1.0.0","kind":"sample-pack","license":"CC-BY-4.0","attribution":"AUDIT CREDIT 028"}]"#
+        assert write_text(std.path.join(dir, "attributions.json"), credits_text).is_ok()
+        std.sys.Env.Test.set("SOUNDLOOP_REGISTRY", registry_path)
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"audio\":\"${audio_id}\",\"includeDawproject\":true}")?
+        let online: std.json.Value = ok_of(deliverhost.call(mut host, home, "deliver", args))
+        assert (online.get("ready") ?? .Null).as_bool() == .Some(true)
+        let online_attr: std.json.Value = online.get("attributions") ?? .Null
+        assert online_attr.len() == 1u64
+        assert text_of(online_attr.at(0)?, "attribution") == "AUDIT CREDIT 028"
+        let daw: std.json.Value = online.get("dawproject") ?? .Null
+        let online_bytes: Vec<u8> = std.sys.Fs.read(std.path.join(dir, text_of(daw, "name")))?
+        let online_xml: str = metadata_xml(online_bytes)
+        assert online_xml.contains("<Title>test</Title>")
+        assert online_xml.contains("AUDIT CREDIT 028")
+        assert std.text.count(online_xml, "AUDIT CREDIT 028") == 1u64
+        std.sys.Env.Test.set("SOUNDLOOP_REGISTRY", "")
+        let offline: std.json.Value = ok_of(deliverhost.call(mut host, home, "deliver", args))
+        assert (offline.get("ready") ?? .Null).as_bool() == .Some(true)
+        let offline_attr: std.json.Value = offline.get("attributions") ?? .Null
+        assert offline_attr.len() == 1u64
+        assert text_of(offline_attr.at(0)?, "attribution") == "AUDIT CREDIT 028"
+        let daw_offline: std.json.Value = offline.get("dawproject") ?? .Null
+        let offline_bytes: Vec<u8> = std.sys.Fs.read(std.path.join(dir, text_of(daw_offline, "name")))?
+        let offline_xml: str = metadata_xml(offline_bytes)
+        assert offline_xml.contains("AUDIT CREDIT 028")
+        std.sys.Env.Test.set("SOUNDLOOP_REGISTRY", std.path.join(home, "missing-registry.json"))
+        let fallback: std.json.Value = ok_of(deliverhost.call(mut host, home, "deliver", args))
+        assert (fallback.get("ready") ?? .Null).as_bool() == .Some(true)
+        let fallback_attr: std.json.Value = fallback.get("attributions") ?? .Null
+        assert fallback_attr.len() == 1u64
+    }
+    }
+    }
+}

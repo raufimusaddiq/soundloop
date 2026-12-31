@@ -1,7 +1,63 @@
 namespace cataloghost
 
+priv fn test_mkdir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir(path)? }
+}
+
+priv fn test_executable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    bytes[0] = 0x7fu8
+    bytes[1] = 0x45u8
+    bytes[2] = 0x4cu8
+    bytes[3] = 0x46u8
+    std.sys.Fs.write(path, bytes)?
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 493u32)?
+}
+
+test "native-cataloghost-real-readiness" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.sys.Process.Test } {
+        let dir = std.r#test.TempDir.with_prefix("cataloghost")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.r#test.TempDir.path(dir)
+        let plugins = std.path.join(home, "plugins")
+        let build = std.path.join(home, "plugins-build")
+        test_mkdir(plugins)?
+        test_mkdir(build)?
+        test_executable(std.path.join(build, "clap-host"))?
+        let bin = std.path.join(plugins, "good.clap")
+        let body = "plugin-good"
+        std.sys.write_text(bin, body)?
+        let digest = identity.digest(body)
+        let entry = "{\"id\":\"clap:good\",\"format\":\"clap\",\"status\":\"ok\",\"name\":\"Good\",\"vendor\":\"Acme\",\"path\":\"${bin}\",\"kind\":\"effect\",\"binaryDigest\":\"${digest}\"}"
+        let inventory = std.path.join(plugins, "inventory.json")
+        std.sys.write_text(inventory, "{\"version\":1,\"trustedRoots\":[\"${plugins}\"],\"updatedAt\":\"2026-12-19T00:00:00.000Z\",\"plugins\":[${entry}]}")?
+        let args = std.json.object().finish()
+        let blocks = cache.BlockCache.default()
+        let .Ok(lab) = call(home, "lab", args, .Null, blocks) else { assert false; return }
+        assert lab.get("plugins")?.get("inventoryState")?.as_str() == .Some("scanned")
+        assert lab.get("plugins")?.get("nativeHostInstalled")?.as_bool() == .Some(true)
+        assert lab.get("plugins")?.get("supportedEntries")?.as_u64() == .Some(1)
+        assert lab.get("plugins")?.get("inventoryEntries")?.as_u64() == .Some(1)
+        let .Ok(caps) = call(home, "capabilities", args, .Null, blocks) else { assert false; return }
+        assert caps.get("plugins")?.get("inventoryState")?.as_str() == .Some("scanned")
+        assert caps.get("plugins")?.get("matches")?.as_u64() == .Some(1)
+        assert caps.get("plugins")?.get("entries")?.len() == 1
+        assert caps.get("plugins")?.get("entries")?.at(0)?.get("status")?.as_str() == .Some("verified")
+        std.sys.Fs.remove(bin)?
+        let .Ok(missing) = call(home, "capabilities", args, .Null, blocks) else { assert false; return }
+        assert missing.get("plugins")?.get("entries")?.at(0)?.get("status")?.as_str() == .Some("binary-missing")
+        std.sys.write_text(inventory, "{not json")?
+        let .Ok(broken) = call(home, "lab", args, .Null, blocks) else { assert false; return }
+        assert broken.get("plugins")?.get("inventoryState")?.as_str() == .Some("invalid")
+        assert broken.get("plugins")?.get("scanned")?.as_bool() == .Some(false)
+        assert broken.get("plugins")?.get("nativeHostInstalled")?.as_bool() == .Some(true)
+    }
+}
+
 test "native-cataloghost-offline-and-corrupt-registry" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
         let empty = std.json.object().finish()
         let blocks = cache.BlockCache.default()
         let .Ok(lab) = call("/h", "lab", empty, .Null, blocks) else { assert false; return }
@@ -40,7 +96,7 @@ test "native-cataloghost-sfz-checks-digest-and-rejects-links" {
 }
 
 test "native-cataloghost-engine-missing-and-present-on-path" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
         let args = std.json.object().finish()
         let blocks = cache.BlockCache.default()
         std.sys.Env.Test.set("PATH", "/bin")

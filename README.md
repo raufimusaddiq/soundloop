@@ -32,6 +32,12 @@ alias soundloop=soundloop-blood
 
 ## Quick start
 
+Using the older v0.1.0 archive? Its `bun run soundloop` examples assume a
+source checkout. Use the extracted `soundloop` executable instead. For
+v0.2.x, replace `monitor` and `--play` with a rendered WAV or `audition`.
+On Linux check `ldd --version` if startup fails; the v0.2.8 release binary
+requires glibc symbols through 2.38.
+
 From the unpacked directory or source checkout, start the 16-bar example:
 
 ```sh
@@ -52,9 +58,14 @@ you set `SOUNDLOOP_HOME`. `artifact-path` normally hides that directory
 behind `<home>`; `--raw` prints a path you can open. Use `soundloop read SESSION`
 to see the score and current revision. `new` starts a separate project.
 
-For MCP, run `soundloop mcp` over stdio. Pass IDs and JSON objects. Local
-paths are handled by the CLI. `soundloop describe` lists commands, schemas
-and music helpers; `soundloop help COMMAND` gives one command's inputs.
+For MCP, run `soundloop mcp` over stdio. Use `tools/list` to discover
+schemas and `tools/call` to invoke `create`, `read` and the other tools.
+Pass IDs and JSON objects. The CLI provides `describe`, `help COMMAND`,
+`new` and `artifact-path`; an MCP-only client hands the session and
+artifact ID to the local host for path resolution.
+
+For an existing session, start with `status` and `read`. If an edit
+response goes missing, use [the recovery steps](REFERENCE.md#recover-an-edit).
 
 ## Design-first workflow
 
@@ -81,8 +92,10 @@ Produce one finished original track in Soundloop.
 Brief: [duration, style, mood, intended use, and any delivery constraints]
 
 Use Soundloop's MCP tools or the `soundloop` command. Start with capabilities,
-guide design and guide instruments. Check names and parameters with describe,
-help and lab. Decide what should stand out in each passage.
+schema, guide design and guide instruments. Check the available tools with
+MCP tools/list or CLI describe and help. Decide what should stand out in
+each passage. Keep the pulse intentional. For a sparse arrangement, count
+the lead and replies together and leave whole bars clear.
 
 For realistic acoustic parts, prefer recordings when I allow them.
 Use external libraries, samples or plugins only

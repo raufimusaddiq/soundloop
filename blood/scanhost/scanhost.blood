@@ -9,8 +9,6 @@ const MAX_LISTED_ROWS: u64 = 4096
 const PROBE_TIMEOUT_MS: u64 = 4000
 const SCAN_RATE: u64 = 48000
 const SCAN_FRAMES: u64 = 256
-const CLAP_HOST_NAME: str = "clap-host"
-const VST3_HOST_NAME: str = "vst3-host"
 
 @derive(Copy, Eq)
 pub enum ErrorKind {
@@ -284,37 +282,19 @@ pub struct Reject {
 }
 
 pub fn host_binary_name(base: str) -> str {
-    if std.os.windows() {
-        "${base}.exe"
-    } else {
-        base.clone()
-    }
+    inventory.host_binary_name(base)
 }
 
 pub fn executable_host_path(base: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
-    let exe: str = try {
-        std.sys.Process.self_path()?
-    } catch {
-        std.sys.IoError { .. } => return .None,
-    }
-    let dir: str = std.path.parent(exe) catch { std.NotFound { .. } => return .None }
-    if dir.len == 0u64 { return .None }
-    let candidate: str = std.path.join(dir, host_binary_name(base))
-    if usable_file(candidate) { .Some(candidate) } else { .None }
+    inventory.executable_host_path(base)
 }
 
 pub fn clap_host_path(home: str) -> str needs { std.sys.Process, std.sys.Fs } {
-    match executable_host_path(CLAP_HOST_NAME.clone()) {
-        .Some(p) => p,
-        .None => std.path.join(std.path.join(home, "plugins-build"), host_binary_name(CLAP_HOST_NAME)),
-    }
+    inventory.clap_host_path(home)
 }
 
 pub fn vst3_host_path(home: str) -> str needs { std.sys.Process, std.sys.Fs } {
-    match executable_host_path(VST3_HOST_NAME.clone()) {
-        .Some(p) => p,
-        .None => std.path.join(std.path.join(home, "plugins-build"), host_binary_name(VST3_HOST_NAME)),
-    }
+    inventory.vst3_host_path(home)
 }
 
 pub fn inventory_path(home: str) -> str {
@@ -322,14 +302,7 @@ pub fn inventory_path(home: str) -> str {
 }
 
 pub fn usable_file(path: str) -> bool needs { std.sys.Fs } {
-    let st: std.sys.Stat = try {
-        std.sys.Fs.lstat(path)?
-    } catch {
-        std.sys.IoError { .. } => return false,
-    }
-    if !(st.kind is std.sys.FileKind.File) { return false }
-    if st.len == 0u64 { return false }
-    true
+    inventory.usable_file(path)
 }
 
 priv fn push_reject(mut out: Vec<Reject>, path: str, reason: str) {

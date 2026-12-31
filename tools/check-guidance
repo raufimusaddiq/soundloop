@@ -4,9 +4,10 @@ cd "$(dirname "$0")/.."
 
 skill=skills/soundloop
 required=(README.md REFERENCE.md CHANGELOG.md LICENSE THIRD_PARTY.md docs/dsp.md examples/drop.js "$skill/SKILL.md")
-for topic in start-and-compose score-first genre-and-arrangement sound-design mix master-and-deliver taste-and-sound-identity; do
+for topic in start-and-compose score-first subtractive-review genre-and-arrangement sound-design mix master-and-deliver taste-and-sound-identity; do
   required+=("$skill/references/$topic.md")
 done
+required+=("$skill/references/subtract.js")
 for path in "${required[@]}"; do
   if [[ ! -s $path ]]; then
     printf 'Missing Soundloop guidance or notice: %s\n' "$path" >&2
@@ -39,6 +40,10 @@ done < <(awk '
   inside && /^```$/ { print text; inside = 0; next }
   inside { gsub(/"/, "\\\""); text = text $0 "\\n" }
 ' docs/dsp.md)
+if grep -nE '^ *const [A-Za-z_][A-Za-z0-9_]* *= *\.\.\.' docs/dsp.md; then
+  printf 'Replace placeholder fragments in docs/dsp.md with runnable examples\n' >&2
+  exit 1
+fi
 listed=$(grep -c '^ *"source": ' "$guide")
 if [[ $shown -ne $listed ]]; then
   printf 'docs/dsp.md shows %s guide examples, %s has %s\n' "$shown" "$guide" "$listed" >&2

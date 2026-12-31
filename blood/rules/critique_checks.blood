@@ -44,6 +44,116 @@ priv fn push_check(mut checks: buf<std.json.Value>, move msg: CheckMessage) {
     checks.push(o.finish())
 }
 
+priv fn list_has_explicit_role(value: std.json.Value) -> bool {
+    match value {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item: std.json.Value = items.get(i).clone()
+                if item.is_object() {
+                    match jget(item, "role").as_str() {
+                        .Some(role) => if role.len() > 0 { return true },
+                        .None => {}
+                    }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn list_has_peak_role(value: std.json.Value) -> bool {
+    match value {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item: std.json.Value = items.get(i).clone()
+                if item.is_object() {
+                    match jget(item, "role").as_str() {
+                        .Some(role) => if role == "chorus" || role == "drop" { return true },
+                        .None => {}
+                    }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn has_voice_or_track_role(score: std.json.Value) -> bool {
+    match jget(score, "tracks") {
+        .List { items } => {
+            for i in 0..items.len() {
+                let t: std.json.Value = items.get(i).clone()
+                if !t.is_object() { continue }
+                match jget(t, "role").as_str() {
+                    .Some(role) => if role.len() > 0 { return true },
+                    .None => {}
+                }
+                let id: str = std.text.lower(jget(t, "id").as_str() ?? "")
+                let name: str = std.text.lower(jget(t, "name").as_str() ?? "")
+                let text: str = "${id} ${name}"
+                if text.contains("voice") || text.contains("vocal") || text.contains("choir") || text.contains("singer") {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn intents_dynamic_reason(intents: std.json.Value) -> str {
+    match intents {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                match values.get(i).clone().as_str() {
+                    .Some(intent) => if intent == "lift" || intent == "contrast" { return intent.clone() },
+                    .None => {}
+                }
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
+priv fn velocity_distribution(ids: Vec<str>, vels: Vec<Vec<i64>>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..ids.len() {
+        let n: u64 = vels[i].len()
+        if n < 2 { continue }
+        let lo: i64 = vels[i][0]
+        let hi: i64 = vels[i][0]
+        for k in 0..n {
+            let v: i64 = vels[i][k]
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+        let levels: u64 = unique_count(vels[i].clone())
+        if levels == 1 {
+            parts.push("${ids[i]}: ${n} notes, flat ${lo} (1 level)")
+        } else {
+            parts.push("${ids[i]}: ${n} notes, ${levels} levels ${lo}..${hi}")
+        }
+    }
+    join_strings(parts, "; ")
+}
+
+priv fn flat_track_names(flat: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for k in 0..flat.len() {
+        let s: str = flat[k].clone()
+        let cut: u64 = match std.text.find_sub_in(s.clone(), 0u64, s.len(), "(") {
+            .Some(p) => p,
+            .None => s.len(),
+        }
+        names.push(s[0..cut].clone())
+    }
+    names
+}
+
 priv fn mod12(p: i64) -> i64 {
     let r: i64 = p - (p / 12) * 12
     if r < 0 { r + 12 } else { r }
@@ -626,21 +736,34 @@ pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept
         let measured: u64 = flat.len() + varied.len()
         if measured == 0 {
             push_check(mut checks, CheckMessage { id: "velocityVariation", status: .Warn, evidence: "no track has two or more notes", suggestion: "Write a real part with at least a phrase of notes and shape it dynamically." })
-        } else if flat.len() == measured {
-            push_check(mut checks, CheckMessage { id: "velocityVariation", status: .Fail, evidence: "every track has a single velocity: ${join_strings(flat, ", ")}", suggestion: "Accent downbeats, soften ghost notes and let offbeats sit back: vary velocities by 15–25% instead of a flat line." })
-        } else if flat.len() > 0 {
-            let names: Vec<str> = Vec.new()
-            for k in 0..flat.len() {
-                let s: str = flat[k].clone()
-                let cut: u64 = match std.text.find_sub_in(s.clone(), 0u64, s.len(), "(") {
-                    .Some(p) => p,
-                    .None => s.len(),
-                }
-                names.push(s[0..cut].clone())
-            }
-            push_check(mut checks, CheckMessage { id: "velocityVariation", status: .Warn, evidence: "flat velocity on ${join_strings(flat, ", ")}; varied on ${join_strings(varied, ", ")}", suggestion: "Give ${join_strings(names, ", ")} its own dynamics — push the main hits and pull back the in-between notes." })
         } else {
-            push_check(mut checks, CheckMessage { id: "velocityVariation", status: .Pass, evidence: "velocity varies on every track: ${join_strings(varied, ", ")}", suggestion: "Keep shaping phrases dynamically; velocity is your cheapest humanizing tool." })
+            let has_phrasing: bool = opts.get_view("phrasing").is_some()
+            let score_roles: bool = list_has_explicit_role(jget(score, "sections"))
+            let dynamic_intent: str = intents_dynamic_reason(intents)
+            let all_flat: bool = flat.len() == measured
+            let any_flat: bool = flat.len() > 0
+            let advisory: bool = all_flat || has_phrasing || (any_flat && (score_roles || has_voice_or_track_role(score)))
+            if advisory {
+                let evidence: str = "observed velocity distribution: ${velocity_distribution(ids, vels)}"
+                if !any_flat {
+                    push_check(mut checks, CheckMessage { id: "velocityVariation", status: .Pass, evidence: evidence.clone(), suggestion: "Velocity varies as written; keep it if it supports the intended contour. No change is required by this measurement." })
+                } else {
+                    let flat_names: Vec<str> = flat_track_names(flat)
+                    let peak_role: bool = list_has_peak_role(jget(score, "sections")) || list_has_peak_role(jget(opts, "sectionBars"))
+                    let justified: bool = dynamic_intent.len() > 0 || peak_role
+                    if justified {
+                        let why: str = if dynamic_intent.len() > 0 { "section intent ${dynamic_intent}" } else { "peak section role" }
+                        push_check(mut checks, CheckMessage { id: "velocityVariation", status: .Warn, evidence: evidence.clone(), suggestion: "Observed flat velocity on ${join_strings(flat_names, ", ")}; the declared ${why} can justify a dynamic contour, but shape it only where it supports the brief. Keep uniform velocity for mechanical or programmed parts." })
+                    } else {
+                        push_check(mut checks, CheckMessage { id: "velocityVariation", status: .Unknown, evidence: evidence.clone(), suggestion: "Observed flat velocity on ${join_strings(flat_names, ", ")}. Confirm whether a dynamic contour was specified; uniform velocity can be intentional for mechanical, sustained or programmed parts, so vary it only for a musical reason." })
+                    }
+                }
+            } else if flat.len() > 0 {
+                let names: Vec<str> = flat_track_names(flat)
+                push_check(mut checks, CheckMessage { id: "velocityVariation", status: .Warn, evidence: "flat velocity on ${join_strings(flat, ", ")}; varied on ${join_strings(varied, ", ")}", suggestion: "Give ${join_strings(names, ", ")} its own dynamics — push the main hits and pull back the in-between notes." })
+            } else {
+                push_check(mut checks, CheckMessage { id: "velocityVariation", status: .Pass, evidence: "velocity varies on every track: ${join_strings(varied, ", ")}", suggestion: "Keep shaping phrases dynamically; velocity is your cheapest humanizing tool." })
+            }
         }
     }
     if groove is .Some(config) {

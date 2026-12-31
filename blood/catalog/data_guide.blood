@@ -9,8 +9,8 @@ priv const GUIDE_TOPICS_JSON: str = r####"{
       "Read built-in patches with patches/patch as technique references, then adapt their character into your own dsl voice rather than choosing a default. Use stock FX (stock.eq, stock.compressor, stock.saturation, stock.reverb, stock.delay) for mix and master; dsl compile-checks source, lab lists modeling primitives and generate makes original one-shots, wavetables and impulses.",
       "For authorized samples, import a local SFZ with its WAV/FLAC files or use a verified instrument-pack lock. Local SF2/SF3 conversion selects a bank and program; inspect warnings.",
       "Use external plugins only when allowed. No scan means unknown availability. Verify a selected instrument with probe before composing.",
-      "Judge an instrument over its whole range with probe test, in one call: {\"session\":\"ID\",\"source\":\"patch:rhodes_tine\",\"test\":{\"from\":\"C2\",\"to\":\"C6\",\"step\":6,\"velocities\":[40,80,120]}}. Use chain for a stock device or an SFZ asset, or track for a project track. Read findings first (each gives rule, value, threshold, the notes and what to check), then the table. Test short notes with seconds 0.1, struck sounds with tail 3, short articulations with test.articulation. The values are measurements, not grades: evenness, steadiness and tuning need a floor as well as a ceiling, and players of one section should not measure identical.",
-      "Turn a folder of WAV/FLAC recordings into an instrument with the local command import-instrument SESSION FOLDER [SHORT-FOLDER] [--pattern \"{note}_{layer}_{rr}\"]. It confirms pitches by measurement, trims, levels the velocity layers so notes grow smoothly from soft to loud, corrects tuning only where two measurements agree, loops sustained sounds and writes one SFZ in one revision, without changing the originals. A recording whose note is not certain is left out and listed in needsNote with measured candidates; give its note with --note FILE=NOTE (repeatable, * allowed). Read tuningLeftAlone (tuning it was not sure of, or a recording more than 100 cents from the note given), leftQuiet, gaps, problems, leftOut and needsNote in the report, then run probe test on the returned device."
+      "Judge an instrument over its whole range with probe test, in one call: {\"session\":\"ID\",\"source\":\"patch:rhodes_tine\",\"test\":{\"from\":\"C2\",\"to\":\"C6\",\"step\":6,\"velocities\":[40,80,120]}}. Use chain for a stock device or an SFZ asset, or track for an explicit instrument chain. For keyed inserts use a project bounce with the key present. Read findings first (each gives rule, value, threshold, the notes and what to check), then the table. Test short notes with seconds 0.1, struck sounds with tail 3, short articulations with test.articulation. The values are measurements, not grades: evenness, steadiness and tuning need a floor as well as a ceiling, and players of one section should not measure identical.",
+      "Turn a folder of WAV/FLAC recordings into an instrument with the local command import-instrument SESSION FOLDER [FOLDER...] [--pattern \"{note}_{layer}_{rr}\"] [--note FILE=NOTE].... It confirms pitches by measurement, trims, levels the velocity layers so notes grow smoothly from soft to loud, corrects tuning only where two measurements agree, loops sustained sounds and writes one SFZ in one revision, without changing the originals. A recording whose note is not certain is left out and listed in needsNote with measured candidates; give its note with --note FILE=NOTE (repeatable, * allowed). Read tuningLeftAlone (tuning it was not sure of, or a recording more than 100 cents from the note given), leftQuiet, gaps, problems, leftOut and needsNote in the report, then run probe test on the returned device."
     ],
     "evidence": "A catalog match is a candidate. Look for note triggers, non-silent levels, expected range and warnings in probe.",
     "tools": [
@@ -70,7 +70,7 @@ priv const GUIDE_TOPICS_JSON: str = r####"{
     "actions": [
       "Start with schema. Set tempoMap, meterMap and sections on the score. Place meter changes on bar lines of the preceding meter with music.barTick(bar,score); music.bar assumes 4/4.",
       "In audioClips, anchor.tick follows musical time and anchor.frame stays at a fixed audio frame. Check comping, crossfades and warp before consolidate bakes a frame-anchored clip.",
-      "Use transport.swap in a persistent MCP session for live preview. Check transport.status and compare the same bars in a bounce. Offline rendering needs no playback device."
+      "Use transport.swap with device:\"offline\" or device:\"null\" for transport simulation in one persistent MCP session. There is no speaker output. Inspect transport.status; use bounce then audition for a listenable file."
     ],
     "evidence": "Check bar boundaries, clip extents and release tails in plan, fingerprint and review. Use exact frame limits for timed deliveries.",
     "tools": [
@@ -85,7 +85,7 @@ priv const GUIDE_TOPICS_JSON: str = r####"{
   "plugins": {
     "question": "Which devices can this host actually run?",
     "actions": [
-      "Check lab.plugins.inventoryState and installed before use. An invalid inventory must be rebuilt. A verified digest does not guarantee playback. CLAP and VST3 run in separate native workers. LV2 is discovery only. Only use external devices when permitted.",
+      "Check lab.plugins.inventoryState and installed. An invalid inventory needs an authorized rescan. Compare plugins.list with capabilities. A verified digest does not prove playback. CLAP and VST3 run in separate native hosts. LV2 is discovery only.",
       "Check plugins.list first. Use plugins.scan only when authorized. Select a supported ID and inspect parameter IDs with plugins.describe. Pin binaryDigest; plugin paths stay on the host.",
       "Capture settings with plugins.state. For repeatable handoff, freeze the track and compare the result before packing. A scan does not prove deterministic playback."
     ],
@@ -266,9 +266,9 @@ priv const GUIDE_TOPICS_JSON: str = r####"{
     "question": "Is this exact file technically ready, and what remains a listening judgment?",
     "actions": [
       "Master only when the mix serves the brief. If the revision changes, preflight and render the whole final master again.",
-      "Review the returned WAV ID. Verify the agreed peak ceiling, duration, loudness and ending. Inspect unknown limits, don't silently relax them.",
+      "Review the exact WAV. Supply the full agreed limits on each verify: a true-peak ceiling, LUFS bounds, duration and ending. Empty limits, unknown values or a failed check cannot establish compliance. Check LRA separately.",
       "Mastering quality bar: hit the brief's loudness target (LUFS) and loudness range (LRA), obey the true-peak ceiling with margin, keep tonal balance translating across playback systems, and verify the exact delivered WAV.",
-      "Use status and deliver with the same ID. Report the file, intentional tradeoffs and whether anyone heard it.",
+      "Use status for saved progress. Require deliver.ready and compare verify.limits with the brief. In the CLI use soundloop artifact-path SESSION ID --raw for artifact.id. On MCP return the session, revision, ID and name. If you cannot hear the audio, report unlistened.",
       "For a compressed copy, run encode on that WAV ID with local FFmpeg (SOUNDLOOP_FFMPEG or PATH). It verifies up to 4 primary attempts plus up to 2 alternate gains after a loudness boost overshoots. Check decoded peaks and the optional loudness target (±0.5 LU).",
       "For editable Soundloop recall use pack. For transfer to another DAW use dawproject with includeStems when audio clips or non-portable device processing matter. Report skipped lanes.",
       "For picture or timeline handoff use film for aligned WAV stems plus cues.json timeline metadata, filenames and content digests."
@@ -496,5 +496,55 @@ priv const GUIDE_TOPICS_JSON: str = r####"{
       "bounce"
     ],
     "score": "// Soundloop starter score. Save as starter.js, then: soundloop new starter.js\n// Time is in ticks: 960 ticks = one quarter note, so one 4/4 bar = 3840.\n// A note's \"at\" is its start inside the pattern and \"duration\" its length, both in ticks.\n// A chain's \"owner\" is the track, bus or return it processes, or \"master\".\n// \"order\" runs first to last: an instrument first on its track, then its effects.\n// A section's energyTarget is its intended energy from 0 to 1, relative to the other sections.\nconst bar = 3840\nconst note = (id, beat, beats, pitch, velocity) => ({ id, at: beat * 960, duration: beats * 960, pitch, velocity })\nreturn {\n  version: 1,\n  bpm: 96,\n  sections: [{ id: \"a\", name: \"A\", role: \"verse\", startBar: 1, energyTarget: 0.5 }],\n  patterns: [\n    { id: \"lead\", length: 2 * bar, notes: [note(\"l1\", 0, 2, 69, 96), note(\"l2\", 2, 2, 72, 78), note(\"l3\", 4, 4, 76, 88)] },\n    { id: \"bass\", length: 2 * bar, notes: [note(\"b1\", 0, 4, 45, 84), note(\"b2\", 4, 4, 40, 72)] },\n  ],\n  tracks: [\n    { id: \"keys\", name: \"Keys\", clips: [{ pattern: \"lead\", at: 0, repeats: 2, transpose: 0 }] },\n    { id: \"low\", name: \"Low\", gainDb: -9, clips: [{ pattern: \"bass\", at: 0, repeats: 2, transpose: 0 }] },\n  ],\n  devices: [\n    { id: \"pluck\", type: \"dsl\", params: {}, source: `\nconst polyphony = 8\nconst state = { ph: 0 }\nfunction voice(v, p, s, d) {\n  s.ph = fract(s.ph + v.freq / v.sr)\n  return 0.2 * saw(s.ph, v.freq / v.sr) * adsr(v, 0.005, 0.3, 0.4, 0.15) * v.vel\n}\n` },\n    { id: \"sub\", type: \"stock.synth\", params: {} },\n    { id: \"tone\", type: \"stock.eq\", params: {} },\n    { id: \"room\", type: \"stock.reverb\", params: { mix: 1 } },\n    { id: \"ceiling\", type: \"stock.limiter\", params: {} },\n  ],\n  chains: [\n    { id: \"c-keys\", owner: \"keys\", order: [\"pluck\", \"tone\"] },\n    { id: \"c-low\", owner: \"low\", order: [\"sub\"] },\n    { id: \"c-space\", owner: \"space\", order: [\"room\"] },\n    { id: \"c-master\", owner: \"master\", order: [\"ceiling\"] },\n  ],\n  returns: [{ id: \"space\", output: \"master\" }],\n  sends: [{ id: \"s-keys\", from: \"keys\", to: \"space\", tap: \"postFader\", gainDb: -12 }],\n}\n"
+  },
+  "groove": {
+    "question": "Do written attacks match the intended grid and each other?",
+    "actions": [
+      "Read the score and identify anchor track IDs. Keep deliberate straight timing, swing and triplets. Without a timing target the result is unknown.",
+      "Use the same groove on preflight, critique and review. Example: {\"grid\":\"1/16\",\"anchorTracks\":[\"kick\",\"bass\"],\"lockedPairs\":[[\"kick\",\"bass\"]],\"maxTimingDeviationMs\":5}. Pair only tracks meant to coincide.",
+      "Read microTiming.context.tracks and pairs. Check noOnsets and wideTolerance. For real attacks after an authorized bounce, inspect transients; a recording may start late."
+    ],
+    "evidence": "An onset offset is a written time difference, not proof of feel. Never add jitter just to pass.",
+    "tools": [
+      "read",
+      "preflight",
+      "critique",
+      "review",
+      "transients"
+    ]
+  },
+  "phrasing": {
+    "question": "Where do the foreground and its answers leave room?",
+    "actions": [
+      "Read the actual track IDs. Pass the same phrasing to preflight, critique and review. Example: {\"foreground\":[\"lead\"],\"answers\":[\"reply\"],\"anchors\":[\"kick\",\"bass\"],\"fromBar\":1,\"untilBar\":9,\"maxConsecutiveBars\":2}. Set the limit for the brief.",
+      "Read the phrasing check context.barMap: C foreground, A answer, + both, - neither. Sustained notes occupy every bar touched. Use restBars, simultaneous.overlapTicks, unansweredEndBars and motifs.examples. Check what is muted.",
+      "For an authorized preview, review the matching master. Use review.phraseAudio.audition.arguments when present. Try removing the foreground and replies in a disposable copy; protect the beat. See skills/soundloop/references/subtractive-review.md and its subtract.js example."
+    ],
+    "evidence": "A clear written bar can contain drums, room and release tails. Whole-mix RMS cannot isolate a part or establish taste.",
+    "tools": [
+      "read",
+      "preflight",
+      "critique",
+      "review",
+      "audition",
+      "compare"
+    ]
+  },
+  "recovery": {
+    "question": "How do I recover a lost edit response or restore a snapshot safely?",
+    "actions": [
+      "Start with status and read for this session. For a timed-out edit with a known payload, resend the same session, base, requestId and payload. Read head again: a replay returns the original result even after another edit.",
+      "On STALE_REVISION or CONFLICT inspect diff. Do not apply a restore to a different writer’s head automatically. Confirm the desired revision and choose a new requestId for a different operation.",
+      "Resolve A with read {session,snapshot:\"A\"}. Snapshot the current head under a unique name before changing it. Use restore {session,base,requestId,name:\"A\"} then diff the result against A."
+    ],
+    "evidence": "A successful restore creates a new revision. Empty changes means the scores agree. A snapshot name can be reused and moved.",
+    "tools": [
+      "status",
+      "read",
+      "diff",
+      "snapshot",
+      "edit",
+      "restore"
+    ]
   }
 }"####

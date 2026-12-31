@@ -9,6 +9,8 @@ priv const MAX_TICK: i64 = 268435455
 priv const MAX_SAFE: i64 = 9007199254740991
 priv const MAX_TRACKS: i64 = 128
 priv const MAX_NOTES: i64 = 100000
+priv const MAX_OVERLAPS: u64 = 25
+priv const MAX_LISTED: u64 = 20
 
 @derive(Copy)
 priv struct MeterP { at_tick: i64, numerator: i64, denominator: i64 }
@@ -79,6 +81,8 @@ priv struct Limits {
     notes: i64,
     overlaps: i64,
     first: Option<str>,
+    listed: Vec<std.json.Value>,
+    tracks: Vec<str>,
 }
 
 priv struct ExpandedNoteVal {
@@ -1021,7 +1025,33 @@ priv fn check_expressive(n: std.json.Value, at: str, duration: i64) fails { Bad 
     }
 }
 
-priv fn parse_ramp(ramp: std.json.Value, field: str, lo: f64, hi: f64) fails { Bad } {
+priv fn ramp_endpoint_details(pattern_id: str, n: std.json.Value, lo: f64, hi: f64, actual: Option<std.json.Value>) -> std.json.Value {
+    let entity = std.json.object()
+    entity.push("kind", .Str { value: "note" })
+    entity.push("id", n.get("id") ?? .Null)
+    entity.push("pattern", .Str { value: pattern_id.clone() })
+    entity.push("at", n.get("at") ?? .Null)
+    entity.push("duration", n.get("duration") ?? .Null)
+    let from_range: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    from_range.push(jval_f64(lo))
+    from_range.push(jval_f64(hi))
+    let to_range: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    to_range.push(jval_f64(lo))
+    to_range.push(jval_f64(hi))
+    let expected = std.json.object()
+    expected.push("from", .List { items: from_range })
+    expected.push("to", .List { items: to_range })
+    let out = std.json.object()
+    out.push("entity", entity.finish())
+    out.push("expected", expected.finish())
+    match actual {
+        .Some(v) => out.push("actual", v),
+        .None => {},
+    }
+    out.finish()
+}
+
+priv fn parse_ramp(ramp: std.json.Value, field: str, lo: f64, hi: f64, pattern_id: str, n: std.json.Value) fails { Bad } {
     require_obj(ramp, field)?
     check_keys(ramp, ["from", "to", "at", "ticks"], field)?
     let at: i64 = match ramp.get_view("at") {
@@ -1042,11 +1072,11 @@ priv fn parse_ramp(ramp: std.json.Value, field: str, lo: f64, hi: f64) fails { B
         match ramp.get_view(key) {
             .Some(v) => match num_opt(v) {
                 .Some(x) => if x < lo || x > hi {
-                    fail Bad { msg: "NOTE_RANGE: ${field} endpoints must be within ${fnum(lo)}..${fnum(hi)}" }
+                    fail Bad { msg: "NOTE_RANGE: ${field} endpoints must be within ${fnum(lo)}..${fnum(hi)}", details: ramp_endpoint_details(pattern_id, n, lo, hi, .Some(v.to_owned())) }
                 },
-                .None => fail Bad { msg: "NOTE_RANGE: ${field} endpoints must be within ${fnum(lo)}..${fnum(hi)}" },
+                .None => fail Bad { msg: "NOTE_RANGE: ${field} endpoints must be within ${fnum(lo)}..${fnum(hi)}", details: ramp_endpoint_details(pattern_id, n, lo, hi, .Some(v.to_owned())) },
             },
-            .None => fail Bad { msg: "NOTE_RANGE: ${field} endpoints must be within ${fnum(lo)}..${fnum(hi)}" },
+            .None => fail Bad { msg: "NOTE_RANGE: ${field} endpoints must be within ${fnum(lo)}..${fnum(hi)}", details: ramp_endpoint_details(pattern_id, n, lo, hi, .None) },
         }
         j += 1
     }
@@ -1129,13 +1159,13 @@ priv fn parse_patterns(rows: Vec<view std.json.Value>) -> Vec<PatternData> fails
             let velocity = field_int(n, "velocity", 1, 127) ?? 1
             if expressive(n) { check_expressive(n, note_label(where, n), dur)? }
             match n.get_view("bendCents") {
-                .Some(ramp) => parse_ramp(ramp, "${note_label(where, n)}: bendCents", -4800.0, 4800.0)?,
+                .Some(ramp) => parse_ramp(ramp, "${note_label(where, n)}: bendCents", -4800.0, 4800.0, id, n)?,
                 .None => {},
             }
             match n.get_view("expression") {
                 .Some(ramp) => {
                     if is_note_ramp(ramp) {
-                        parse_ramp(ramp, "${note_label(where, n)}: expression", 0.0, 1.0)?
+                        parse_ramp(ramp, "${note_label(where, n)}: expression", 0.0, 1.0, id, n)?
                     }
                 },
                 .None => {},
@@ -1411,6 +1441,67 @@ priv fn track_allows_overlap(track: std.json.Value, tid: str, automation: Vec<vi
     false
 }
 
+priv fn overlap_row(tid: str, prev: view Expanded, n: view Expanded) -> std.json.Value {
+    let earlier = std.json.object()
+    earlier.push("pattern", .Str { value: prev.pattern.clone() })
+    earlier.push("note", .Str { value: prev.note.clone() })
+    earlier.push("clip", std.json.Value.from_i64(prev.clip))
+    earlier.push("repeat", std.json.Value.from_i64(prev.repeat))
+    earlier.push("startTick", std.json.Value.from_i64(prev.at))
+    earlier.push("endTick", std.json.Value.from_i64(prev.end))
+    let later = std.json.object()
+    later.push("pattern", .Str { value: n.pattern.clone() })
+    later.push("note", .Str { value: n.note.clone() })
+    later.push("clip", std.json.Value.from_i64(n.clip))
+    later.push("repeat", std.json.Value.from_i64(n.repeat))
+    later.push("startTick", std.json.Value.from_i64(n.at))
+    later.push("endTick", std.json.Value.from_i64(n.end))
+    let overlap_end = if prev.end < n.end { prev.end } else { n.end }
+    let overlap_ticks = overlap_end - n.at
+    let room = n.at - prev.at
+    let same_note = prev.pattern == n.pattern && prev.note == n.note
+    let fix = if room > 0 {
+        if same_note {
+            "Shorten pattern ${quote(prev.pattern)} note ${quote(prev.note)} to duration <= ${room} (it overlaps its own repeat), or move clip ${n.clip} later."
+        } else {
+            "Shorten pattern ${quote(prev.pattern)} note ${quote(prev.note)} to duration <= ${room}, or move pattern ${quote(n.pattern)} note ${quote(n.note)} to start at or after tick ${prev.end} on the timeline."
+        }
+    } else {
+        "Remove one of the notes starting together, or change one pitch."
+    }
+    let out = std.json.object()
+    out.push("track", .Str { value: tid.clone() })
+    out.push("pitch", std.json.Value.from_i64(n.pitch))
+    out.push("tick", std.json.Value.from_i64(n.at))
+    out.push("bar", std.json.Value.from_i64(n.at / 3840 + 1))
+    out.push("beat", std.json.Value.from_i64((n.at % 3840) / 960 + 1))
+    out.push("tickInBeat", std.json.Value.from_i64(n.at % 960))
+    out.push("overlapTicks", std.json.Value.from_i64(overlap_ticks))
+    out.push("earlier", earlier.finish())
+    out.push("later", later.finish())
+    out.push("fix", .Str { value: fix })
+    out.finish()
+}
+
+priv fn overlap_details(lim: Limits) -> std.json.Value {
+    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..lim.listed.len() { rows.push(lim.listed[i].clone()) }
+    let track_rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..lim.tracks.len() { track_rows.push(.Str { value: lim.tracks[i].clone() }) }
+    let tips: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    tips.push(.Str { value: "Apply each fix in one edit; the commit is all-or-nothing, so the head did not move." })
+    tips.push(.Str { value: "Shorten the earlier note so it ends at or before the next start of the same pitch." })
+    tips.push(.Str { value: "For deliberate unisons or layered repeats, put the second part on its own track." })
+    let out = std.json.object()
+    out.push("overlaps", .List { items: rows })
+    out.push("total", std.json.Value.from_i64(lim.overlaps))
+    out.push("truncated", .Bool { value: lim.overlaps > lim.listed.len().to_i64() })
+    out.push("tracks", .List { items: track_rows })
+    out.push("expected", .Str { value: "no two notes of the same pitch sounding at once on one track (MIDI cannot address overlapping voices)" })
+    out.push("suggestions", .List { items: tips })
+    out.finish()
+}
+
 priv fn collect_overlaps(tid: str, mut expanded: Vec<Expanded>, mut lim: Limits) {
     expanded.sort_by(|a: Expanded, b: Expanded| -> Ordering {
         let k = a.at.cmp(b.at)
@@ -1434,6 +1525,8 @@ priv fn collect_overlaps(tid: str, mut expanded: Vec<Expanded>, mut lim: Limits)
                                 if lim.first is .None {
                                     lim.first = .Some("Overlapping pitch ${n.pitch} on track ${quote(tid)} at tick ${n.at}: pattern ${quote(prev.pattern)} note ${quote(prev.note)} and pattern ${quote(n.pattern)} note ${quote(n.note)}")
                                 }
+                                if !lim.tracks.contains(tid) && lim.tracks.len() < MAX_LISTED { lim.tracks.push(tid.clone()) }
+                                if lim.listed.len() < MAX_OVERLAPS { lim.listed.push(overlap_row(tid, prev, n)) }
                             }
                             if n.end > prev.end {
                                 sounding[pitch] = i
@@ -1448,6 +1541,39 @@ priv fn collect_overlaps(tid: str, mut expanded: Vec<Expanded>, mut lim: Limits)
             .None => {},
         }
     }
+}
+
+priv fn missing_pattern_details(tid: str, index: u64, clip: view std.json.Value, patterns: Vec<PatternData>) -> std.json.Value {
+    let entity = std.json.object()
+    entity.push("kind", .Str { value: "clip" })
+    entity.push("track", .Str { value: tid.clone() })
+    entity.push("index", std.json.Value.from_u64(index))
+    match clip.get_view("pattern") {
+        .Some(x) => entity.push("pattern", x.to_owned()),
+        .None => {},
+    }
+    let ids: Vec<str> = []
+    for i in 0..patterns.len() { ids.push(patterns[i].id.clone()) }
+    let expected_rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let n = std.num.min<u64>(ids.len(), MAX_LISTED)
+    for i in 0..n { expected_rows.push(.Str { value: ids[i].clone() }) }
+    let hint: Option<str> = match field_str(clip, "pattern") {
+        .Some(name) => field_hint(name, ids.view_of()),
+        .None => Option.None,
+    }
+    let advice = match hint {
+        .Some(name) => "Use pattern ${quote(name)}.",
+        .None => "Add the pattern in the same edit (replace kind pattern) or point the clip at an existing pattern.",
+    }
+    let tips: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    tips.push(.Str { value: advice })
+    let out = std.json.object()
+    out.push("entity", entity.finish())
+    out.push("expected", .List { items: expected_rows })
+    out.push("total", std.json.Value.from_u64(ids.len()))
+    out.push("truncated", .Bool { value: ids.len() > MAX_LISTED })
+    out.push("suggestions", .List { items: tips })
+    out.finish()
 }
 
 priv fn validate_track(
@@ -1485,12 +1611,12 @@ priv fn validate_track(
         }
         let pid_opt = field_str(clip, "pattern")
         if pid_opt is .None {
-            fail Bad { msg: "MISSING_PATTERN: Missing pattern: ${pdisp}" }
+            fail Bad { msg: "MISSING_PATTERN: Missing pattern: ${pdisp}", details: missing_pattern_details(tid, i, clip, patterns) }
         }
         let pid = pid_opt ?? ""
         let found = pmap.lookup_str(pid)
         if found is .None {
-            fail Bad { msg: "MISSING_PATTERN: Missing pattern: ${pid}" }
+            fail Bad { msg: "MISSING_PATTERN: Missing pattern: ${pid}", details: missing_pattern_details(tid, i, clip, patterns) }
         }
         let pi = found ?? 0
         integer_field(clip, "at", 0, MAX_TICK, "${where}: clip start")?
@@ -1764,7 +1890,7 @@ priv fn inspect(score: std.json.Value) -> ScoreData fails { Bad } {
         pmap.insert(patterns[i].id.clone(), i)
     }
 
-    let lim = Limits { notes: 0, overlaps: 0, first: .None }
+    let lim = Limits { notes: 0, overlaps: 0, first: .None, listed: [], tracks: [] }
     let tracks: Vec<TrackData> = []
     for i in 0..track_rows.len() {
         let td = validate_track(track_rows[i], patterns, pmap, automation_rows, mut lim)?
@@ -1778,7 +1904,7 @@ priv fn inspect(score: std.json.Value) -> ScoreData fails { Bad } {
         } else {
             ""
         }
-        fail Bad { msg: "OVERLAPPING_NOTES: ${first}${more}" }
+        fail Bad { msg: "OVERLAPPING_NOTES: ${first}${more}", details: overlap_details(lim) }
     }
     ScoreData { patterns: patterns, tracks: tracks }
 }

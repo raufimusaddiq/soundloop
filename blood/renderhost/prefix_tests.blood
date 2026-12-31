@@ -1,0 +1,51 @@
+namespace renderhost
+
+test "native-audio-clip-edit-reuses-only-unchanged-effect-prefixes" {
+    provide { std.tasks.PoolTasks, plugrun.Unavailable, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let samples: Vec<f32> = Vec.with_capacity(48000)
+        for i in 0..48000u64 {
+            samples.push((0.25 * std.f64.sin(i.to_f64() * 0.06)).to_f32())
+        }
+        let .Ok(bytes) = wav.encode(wav.Audio { rate: 48000, channels: [samples] }, "float32") else { assert false; return }
+        let hash = identity.digest(bytes.view_of())
+        let src = r#"{"version":1,"bpm":120,"patterns":[],"assets":[{"id":"HASH","hash":"HASH"}],"tracks":[{"id":"audio","name":"Audio","clips":[],"audioClips":[{"id":"first","asset":"HASH","anchor":{"frame":0}},{"id":"second","asset":"HASH","anchor":{"frame":48000},"gainDb":-3}]}],"devices":[{"id":"g","type":"stock.gain","params":{"trimDb":1}},{"id":"filter","type":"stock.filter","params":{"cutoffHz":1200}},{"id":"eq","type":"stock.eq","params":{"hpHz":80}},{"id":"gate","type":"stock.gate","params":{"thresholdDbfs":-50}},{"id":"crush","type":"stock.bitcrusher","params":{"downsample":3}}],"chains":[{"id":"fx","owner":"audio","order":["g","filter","eq","gate","crush"]}]}"#.replace("HASH", hash)
+        let score = std.json.Value.parse(src)?
+        if store.create(home, "blocks", score) is .Err(why) { std.test.fail_msg(why) }
+        let dir = std.path.join(home, "sessions/blocks")
+        std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+        std.sys.Fs.write_atomic(std.path.join(std.path.join(dir, "assets"), hash), bytes.view_of())?
+        let host = publication.Host.new()
+        let args = std.json.Value.parse(r#"{"session":"blocks","untilFrame":96000,"verifyCache":true}"#)?
+        let original = match call_parallel(mut host, home, "bounce", args) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let prior = host.stems.blocks.stats()
+        assert prior.cached_blocks > 0 && prior.block_hits == 0
+        let first = std.sys.Fs.read(std.path.join(dir, original.get("name")?.as_str() ?? ""))?
+        let changed = std.json.Value.parse(src.replace("-3}", "-9}"))?
+        let head = original.get("revision")?.as_str() ?? ""
+        if store.commit(home, "blocks", store.WriteRequest { base: head, request_id: "later" }, .Null, changed) is .Err(e) { std.test.fail_msg(e) }
+        let second = match call_parallel(mut host, home, "bounce", args) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let after = host.stems.blocks.stats()
+        assert after.block_hits > 0 && after.hit_frames > 0 && after.hit_frames <= 48000
+        assert after.state_restores > 0 && after.block_misses > prior.block_misses
+        assert second.get("blockCache")?.get("hitFrames")?.as_u64() == .Some(after.hit_frames)
+        let next = std.sys.Fs.read(std.path.join(dir, second.get("name")?.as_str() ?? ""))?
+        let .Ok(a) = wav.decode(first) else { assert false; return }
+        let .Ok(b) = wav.decode(next) else { assert false; return }
+        assert a.channels[0].items.slice(0, 48000) == b.channels[0].items.slice(0, 48000)
+        assert a.channels[0] != b.channels[0]
+        let third = std.json.Value.parse(src.replace("1200", "900").replace("-3}", "-9}"))?
+        let base = second.get("revision")?.as_str() ?? ""
+        if store.commit(home, "blocks", store.WriteRequest { base, request_id: "filter" }, .Null, third) is .Err(e) { std.test.fail_msg(e) }
+        if call_parallel(mut host, home, "bounce", args) is .Err(e) { std.test.fail_msg(e) }
+        assert host.stems.blocks.stats().block_hits == after.block_hits
+    }
+}

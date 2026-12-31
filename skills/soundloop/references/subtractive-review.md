@@ -7,9 +7,10 @@ A sustained solo and a repeated hook can both be deliberate.
 ## Pick the passage
 
 1. Identify the foreground, its answers and the tracks that must remain.
-   Pass the same `phrasing` object to `preflight` and `review` on each call.
-   Look for a long `C`/`A`/`+` run in `context.barMap`, overlapping tracks
-   in `simultaneous`, or the loudest written rest in `review.phraseAudio`.
+   Pass the same `phrasing` object (explicit roles and range) to
+   `preflight`, `critique` and `review` on each call. Look for a long
+   `C`/`A`/`+` run in `context.barMap`, overlapping tracks in
+   `simultaneous`, or the loudest written rest in `review.phraseAudio`.
 2. Choose 2–4 bars `[fromBar, untilBar)` around that point, no longer than
    12 seconds. Include the preceding phrase in the render so its releases
    and reverb feed the comparison. Start at frame zero for exact context.
@@ -28,26 +29,33 @@ the score’s tempo and meter maps.
 
 ```sh
 soundloop snapshot '{"session":"SID","name":"before-removal"}'
-soundloop preflight '{"session":"SID","revision":"REV","source":"return {end:music.tickToFrame(music.barTick(4,score),score)}"}'
+soundloop preflight '{"session":"SID","revision":"REV","phrasing":{"foreground":["lead"],"answers":["reply"],"accompaniment":["bow"],"atmosphere":["air"],"anchors":["kick"],"fromBar":2,"untilBar":4},"source":"return {end:music.tickToFrame(music.barTick(4,score),score)}"}'
 soundloop bounce '{"session":"SID","revision":"REV","fromFrame":0,"untilFrame":END}'
 ```
 
-Keep the bounce ID `FULL_A`. Copy [subtract.js](subtract.js) into a temporary
-directory and set `ids` to the combined foreground and answer tracks, `keep`
-to the approved anchors. To test a single player instead, change only `ids`.
-The script changes the selected tracks' mute state. It leaves the written
-notes, held durations and repeated clips intact.
+Substitute the real roles; use the same `phrasing` object on `preflight`,
+`critique` and `review`. Keep the bounce ID `FULL_A`. Copy
+[subtract.js](subtract.js) into a temporary directory and set `ids` to the
+combined foreground and answer tracks, `keep` to the approved anchors. To
+test a single player instead, change only `ids`. The script changes the
+selected tracks' mute state. It leaves the written notes, held durations and
+repeated clips intact. Make sure each target is not frozen and not already
+muted; the script rejects protected, unknown, duplicate or frozen targets.
 
 ```sh
 soundloop script ./subtract.js '{"session":"SID","base":"REV","requestId":"remove-1"}'
-soundloop preflight '{"session":"SID","revision":"MUTE_REV"}'
+soundloop preflight '{"session":"SID","revision":"MUTE_REV","phrasing":{"foreground":["lead"],"answers":["reply"],"accompaniment":["bow"],"atmosphere":["air"],"anchors":["kick"],"fromBar":2,"untilBar":4}}'
 soundloop bounce '{"session":"SID","revision":"MUTE_REV","fromFrame":0,"untilFrame":END}'
 ```
 
 Keep the second bounce ID `FULL_B`. Restore the sandbox as soon as the
 second render completes, including after a failed preview. Only restore if
-the current head is still `MUTE_REV`. On a conflict, stop and preserve the
-newer edit. Never retry a restore with another writer's revision as the base.
+the current head is still `MUTE_REV`. On `STALE_REVISION` or `CONFLICT`,
+inspect `diff`, stop and preserve the newer edit; never retry a restore with
+another writer's head as the base. If a timeout leaves the exact authorized
+request available, resend it unchanged (same session, base, request ID and
+payload) and read head again; the replayed result may no longer be head.
+`snapshot` can replace an existing name, so keep unique names.
 
 ```sh
 soundloop restore '{"session":"SID","base":"MUTE_REV","requestId":"restore-1","name":"before-removal"}'
@@ -82,8 +90,10 @@ observations before disclosing the removed parts:
 > keep and one uncertainty. Say “unlistened” if you cannot consume both.
 
 Record the WAV IDs, bars and the time-specific evidence. If the client has
-only JSON, keep listening `unknown`. A change in RMS, masking or stereo
-width does not prove better phrasing. For one isolated source, `contribution`
-can measure a full-minus-omitted residual over up to eight seconds; a shared
-effect return can still be fed by other parts. Keep the final choice separate
-from the disposable test.
+only JSON, keep listening `unknown` and report `unlistened`. A change in RMS,
+masking or stereo width does not prove better phrasing. For one isolated
+source, `contribution` can measure a full-minus-omitted residual over up to
+eight seconds; a shared effect return can still be fed by other parts. Check
+that the compared bounces share the same revision and score origin; if an edit
+changed the score, earlier phrase measurements are `unknown`. Keep the final
+choice separate from the disposable test.

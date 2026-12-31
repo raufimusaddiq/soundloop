@@ -8,7 +8,6 @@ priv fn builtin(name: str) -> bool {
 }
 
 priv struct Studio {
-    blocks: cache.BlockCache
     jobs: publication.Host
     kept: rules.Kept
     image: Vec<u8>
@@ -17,7 +16,7 @@ priv struct Studio {
 }
 
 priv fn new_runtime() -> Studio {
-    Studio { blocks: cache.BlockCache.default(), jobs: publication.Host.new(), kept: rules.Kept.new(), image: [], audio: [], transport: transporthost.Session.new() }
+    Studio { jobs: publication.Host.new(), kept: rules.Kept.new(), image: [], audio: [], transport: transporthost.Session.new() }
 }
 
 priv fn renders(name: str) -> bool {
@@ -67,7 +66,7 @@ priv fn dispatch(home: str, name: str, args: std.json.Value, mut runtime: Studio
         }
     }
     if renders(name) {
-        return match renderhost.call_parallel(mut runtime.jobs, home, name, args, runtime.blocks) {
+        return match renderhost.call_parallel(mut runtime.jobs, home, name, args) {
             .Ok(value) => .Ok(value),
             .Err(reason) => .Err(errors.project(reason, "")),
         }
@@ -115,7 +114,13 @@ priv fn dispatch(home: str, name: str, args: std.json.Value, mut runtime: Studio
         }
     }
     if cataloghost.handles(name) {
-        return match cataloghost.call(home, name, args, .Null, runtime.blocks) {
+        let readiness = if name == "lab" || name == "capabilities" {
+            match inventory.readiness(home) {
+                .Ok(info) => info,
+                .Err(reason) => return .Err(errors.project(reason, "")),
+            }
+        } else { std.json.Value.Null }
+        return match cataloghost.call(home, name, args, readiness, runtime.jobs.stems.blocks) {
             .Ok(value) => .Ok(value),
             .Err(reason) => .Err(errors.project(reason, "")),
         }
@@ -182,49 +187,39 @@ priv fn typed_path(name: str, args: std.json.Value) -> bool {
     name == "artifact-path" && ((args.get("raw") ?? .Null).as_bool() ?? false)
 }
 
-priv fn media_path(home: str, args: std.json.Value, rel: str) -> Option<str> {
-    let session: str = (args.get("session") ?? .Null).as_str() ?? ""
-    if session.len() == 0u64 || rel.len() == 0u64 || rel.contains("..") { return .None }
-    let dir: str = std.path.join(std.path.join(std.path.join(home, "sessions"), session), rel)
-    .Some(dir)
+priv fn media_name(value: view std.json.Value) -> str {
+    if value.get_view("name") is .Some(n) { return n.as_str() ?? "" }
+    ""
 }
 
-priv fn attach_media(home: str, name: str, args: std.json.Value, value: view std.json.Value, mut runtime: Studio) needs { std.sys.Fs } {
+priv fn attachment_name(name: str, value: view std.json.Value) -> str {
     if name == "review" {
-        let rel: str = ""
-        match value.get_view("sheet") {
-            .Some(sheet) => match sheet.get_view("png") {
-                .Some(png) => match png.get_view("name") {
-                    .Some(n) => match n.as_str() { .Some(t) => rel = t, .None => {} },
-                    .None => {},
-                },
-                .None => {},
-            },
-            .None => {},
+        if value.get_view("sheet") is .Some(sheet) {
+            if sheet.get_view("png") is .Some(png) { return media_name(png) }
         }
-        match media_path(home, args, rel) {
-            .Some(path) => try {
-                let bytes: Vec<u8> = std.sys.Fs.read(path)?
-                runtime.image.clear()
-                runtime.image.push_bytes(bytes.view_of())
-            } catch { std.sys.IoError { .. } => { runtime.image.clear(); runtime.audio.clear() } },
-            .None => {},
-        }
-    } else if name == "audition" || name == "probe" || name == "contribution" {
-        let rel: str = ""
-        match value.get_view("name") {
-            .Some(n) => match n.as_str() { .Some(t) => rel = t, .None => {} },
-            .None => {},
-        }
-        match media_path(home, args, rel) {
-            .Some(path) => try {
-                let bytes: Vec<u8> = std.sys.Fs.read(path)?
-                runtime.audio.clear()
-                runtime.audio.push_bytes(bytes.view_of())
-            } catch { std.sys.IoError { .. } => { runtime.audio.clear(); runtime.image.clear() } },
-            .None => {},
-        }
+        return ""
     }
+    if name == "probe" && value.get_view("test").is_some() {
+        if value.get_view("audio") is .Some(audio) { return media_name(audio) }
+        return ""
+    }
+    media_name(value)
+}
+
+priv fn attach_media(home: str, name: str, args: std.json.Value, value: view std.json.Value, mut runtime: Studio) -> bool needs { std.sys.Fs } {
+    if name != "review" && name != "probe" && name != "audition" && name != "contribution" { return true }
+    let rel = attachment_name(name, value)
+    if !rel.starts_with("exports/") || rel.contains("..") { return false }
+    let session = (args.get("session") ?? .Null).as_str() ?? ""
+    if !paths.valid_id(session) { return false }
+    let dir = std.path.join(std.path.join(home, "sessions"), session)
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, rel), 192 * 1024 * 1024)?
+    } catch { std.sys.IoError { .. } => return false }
+    if bytes.len() == 0 { return false }
+    if name == "review" { runtime.image = bytes.into_vec() }
+    else { runtime.audio = bytes.into_vec() }
+    true
 }
 
 priv fn root(cwd: str, configured: str) -> str {
@@ -256,7 +251,10 @@ priv layer Operations: entry.Operations needs { std.sys.Process, std.sys.Fs, std
             if !serving { current.jobs.stems = cache.StemCache.new(0) }
             match dispatch(home, name, args.clone(), mut current) {
                 .Ok(result) => {
-                    attach_media(home, name, args.clone(), result, mut current)
+                    let attach = if serving { (args.get("textOnly") ?? .Null).as_bool() != .Some(true) } else { argv.contains("--stdout") }
+                    if attach && !attach_media(home, name, args, result, mut current) {
+                        return .Err(errors.public_error("ATTACHMENT_UNAVAILABLE", "Cannot read the $name attachment. Retry with textOnly:true to get the artifact ID.", "", .Null))
+                    }
                     .Ok(result)
                 },
                 .Err(error) => .Err(error),

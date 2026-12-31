@@ -212,6 +212,27 @@ pub fn blocked(assessment: std.json.Value) -> bool {
     }
 }
 
+pub fn rubric_id(source: str) -> str {
+    identity.hash(.Str { value: source.clone() })
+}
+
+pub fn marker(has_source: bool, source: str, assessment: std.json.Value) -> std.json.Value {
+    let blocked_now: bool = if has_source { blocked(assessment) } else { false }
+    let identity: str = if has_source { rubric_id(source) } else { "" }
+    let out = std.json.object()
+    out.push("blocked", .Bool { value: blocked_now })
+    let rubric = std.json.object()
+    rubric.push("run", .Bool { value: has_source })
+    rubric.push("status", .Str { value: if !has_source { "not_run" } else if blocked_now { "blocked" } else { "pass" } })
+    if has_source {
+        rubric.push("identity", .Str { value: identity.clone() })
+    }
+    out.push("rubric", rubric.finish())
+    out.push("sourceScored", .Bool { value: has_source })
+    out.push("sourceHash", .Str { value: identity })
+    out.finish()
+}
+
 priv fn member_opt(value: std.json.Value, key: str) -> Option<std.json.Value> {
     match value {
         .Object { keys, values } => {

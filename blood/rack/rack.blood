@@ -1192,3 +1192,26 @@ pub fn plan_triggers(mut d: Device, notes: Vec<PlanNote>) -> Result<Vec<GroupTri
     }
     .Ok(out)
 }
+
+
+pub fn block_state(d: Device) -> Option<Vec<f64>> {
+    if d.fx is .Some(fx) { return effects.block_state(fx) }
+    if d.dy is .Some(dy) { return dynamics.gate_state(dy) }
+    .None
+}
+
+pub fn restore_block_state(mut d: Device, state: [f64]) -> bool {
+    if d.tag == FX {
+        let .Some(fx) = std.mem.replace<Option<effects.Device>>(mut d.fx, .None) else { return false }
+        let ok = effects.restore_block_state(mut fx, state)
+        d.fx = .Some(fx)
+        return ok
+    }
+    if d.tag == DY {
+        let .Some(dy) = std.mem.replace<Option<dynamics.Device>>(mut d.dy, .None) else { return false }
+        let ok = dynamics.restore_gate_state(mut dy, state)
+        d.dy = .Some(dy)
+        return ok
+    }
+    false
+}

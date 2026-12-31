@@ -263,6 +263,17 @@ test "native-errors-bad-bar-range-details" {
     assert e.encode() == "{\"code\":\"BAD_BAR_RANGE\",\"message\":\"Requested bars must fit the WAV; use a full, timeline-aligned bounce\",\"expected\":{\"untilFrame\":\"<= 9600\"},\"actual\":{\"fromFrame\":60800,\"untilFrame\":64000},\"suggestions\":[\"Choose earlier bars, set audioStartBar for an excerpt, or bounce the full master.\"]}"
 }
 
+test "native-errors-unknown-field-projection-matches-bun" {
+    let e = errors.project("UNKNOWN_FIELD: unknown field \"tick\" in tempoMap; allowed: atTick, bpm, curve", "")
+    assert e.get("code")?.as_str() == .Some("UNKNOWN_FIELD")
+    assert e.get("message")?.as_str() == .Some("unknown field \"tick\" in tempoMap; allowed: atTick, bpm, curve")
+    assert (e.get("entity") ?? .Null).encode() == r#"{"kind":"field","id":"tick","in":"tempoMap"}"#
+    assert (e.get("expected") ?? .Null).encode() == "[\"atTick\",\"bpm\",\"curve\"]"
+    assert (e.get("suggestions") ?? .Null).encode() == r#"["Rename \"tick\" to \"atTick\"."]"#
+    let quoted = errors.project("UNKNOWN_FIELD: unknown field \"a\\\"b\" in score; allowed: bpm, tempoMap", "")
+    assert quoted.get("entity")?.get("id")?.as_str() == .Some("a\"b")
+}
+
 test "native-errors-midi-track-limit-says-what-to-change" {
     let out = errors.project("MIDI_TRACK_LIMIT: MIDI export supports at most 16 tracks (one channel each); the score has 26", "")
     assert (out.get("actual") ?? .Null).encode() == "26"

@@ -1,0 +1,79 @@
+namespace samplesets.credits_tests
+
+priv fn ok_val(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg(e)
+            .Null
+        },
+    }
+}
+
+priv fn err_val(r: Result<std.json.Value, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => "",
+    }
+}
+
+priv fn notice(v: std.json.Value, i: u64) -> str {
+    match v {
+        .List { items } => {
+            if i >= items.len() { return "" }
+            let item: std.json.Value = items.get(i).clone()
+            (item.get("attribution") ?? .Null).as_str() ?? ""
+        },
+        _ => "",
+    }
+}
+
+priv fn sha_text(text: str) -> str {
+    let b: Vec<u8> = std.bytes.of_str(text)
+    std.enc.hex_32(std.crypto.sha256(b.view_of()))
+}
+
+priv fn write_text(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?;
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("write failed"),
+    }
+}
+
+test "native-credits-resolve-offline-and-dedup" {
+    provide { std.sys.MemFs } {
+        let h: str = sha_text("pack")
+        let hash: str = "sha256-$h"
+        let registry: std.json.Value = std.json.Value.parse(r#"{"audit":[{"version":"1.0.0","integrity":"INTEGRITY","kind":"sample-pack","license":"CC-BY-4.0","attribution":"AUDIT CREDIT 028","platform":"any","url":"https://example.invalid/pack"}]}"#.replace("INTEGRITY", hash))?
+        let locks: std.json.Value = std.json.Value.parse(r#"[{"id":"audit","version":"1.0.0","hash":"INTEGRITY"}]"#.replace("INTEGRITY", hash))?
+        let empty: std.json.Value = std.json.object().finish()
+        let none: std.json.Value = ok_val(samplesets.resolve_credits("/missing", .Ok(empty.clone()), locks))
+        assert none.len() == 0u64
+        let with_registry: std.json.Value = ok_val(samplesets.resolve_credits("/missing", .Ok(registry.clone()), locks))
+        assert with_registry.len() == 1u64
+        assert notice(with_registry, 0u64) == "AUDIT CREDIT 028"
+        std.sys.Fs.make_dir_all("/session")?
+        let stored_text: str = r#"[{"attribution":"AUDIT CREDIT 028","id":"audit","kind":"sample-pack","license":"CC-BY-4.0","version":"1.0.0"},{"attribution":"Second credit","id":"other","kind":"sample-pack","license":"CC-BY-4.0","version":"1.0.0"}]"#
+        assert write_text("/session/attributions.json", stored_text).is_ok()
+        let offline: std.json.Value = ok_val(samplesets.resolve_credits("/session", .Ok(empty.clone()), locks))
+        assert offline.len() == 2u64
+        assert notice(offline, 0u64) == "AUDIT CREDIT 028"
+        assert notice(offline, 1u64) == "Second credit"
+        let merged: std.json.Value = ok_val(samplesets.resolve_credits("/session", .Ok(registry.clone()), locks))
+        assert merged.len() == 2u64
+        assert notice(merged, 0u64) == "AUDIT CREDIT 028"
+        assert notice(merged, 1u64) == "Second credit"
+        let fallback: std.json.Value = ok_val(samplesets.resolve_credits("/session", .Err("INVALID_REGISTRY: Cannot read registry"), locks))
+        assert fallback.len() == 2u64
+        assert notice(fallback, 0u64) == "AUDIT CREDIT 028"
+        assert err_val(samplesets.resolve_credits("/missing", .Err("INVALID_REGISTRY: Cannot read registry"), locks)) == "INVALID_REGISTRY: Cannot read registry"
+        assert write_text("/session/attributions.json", "{bad").is_ok()
+        assert err_val(samplesets.resolve_credits("/session", .Ok(empty.clone()), locks)) == "CORRUPT: project credits are invalid"
+        assert write_text("/session/attributions.json", "{}").is_ok()
+        assert err_val(samplesets.resolve_credits("/session", .Ok(empty.clone()), locks)) == "Expected attributions array"
+        assert write_text("/session/attributions.json", "[1]").is_ok()
+        assert err_val(samplesets.resolve_credits("/session", .Ok(empty.clone()), locks)) == "Expected attributions array of objects"
+    }
+}

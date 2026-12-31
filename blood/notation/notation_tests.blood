@@ -362,6 +362,48 @@ test "native-notation-midi-track-limit" {
         let e: std.json.Value = err(call(home, "midi", args1("session", "many")))
         assert txt(e, "code") == "MIDI_TRACK_LIMIT"
         assert txt(e, "message").contains("at most 16 tracks")
+        assert (field(e, "expected").get("tracks") ?? .Null).as_str() == .Some("1–16")
+        assert (field(e, "actual").as_u64() ?? 0u64) == 17u64
+        assert field(e, "suggestions").len() == 1u64
+        assert !e.encode().contains(home)
+    }
+}
+
+test "native-notation-midi-tempo-limit-details" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = td.path()
+        let map: str = ""
+        for i in 0..66u64 {
+            if i > 0u64 { map.push(",") }
+            let tick = i * 15360u64
+            let bpm: u64 = if i % 2u64 == 0u64 { 60 } else { 180 }
+            map.push("{\"atTick\":")
+            map.push_u64(tick)
+            map.push(",\"bpm\":")
+            map.push_u64(bpm)
+            map.push(",\"curve\":\"linear\"}")
+        }
+        let score_val: std.json.Value = jparse("{\"version\":1,\"bpm\":60,\"tempoMap\":[${map}],\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")
+        match store.create(home, "tempo", score_val) {
+            .Ok(_) => {},
+            .Err(e) => {
+                std.test.fail_msg("store.create failed: ${e}")
+                return
+            },
+        }
+        let e: std.json.Value = err(call(home, "midi", args1("session", "tempo")))
+        assert txt(e, "code") == "MIDI_TEMPO_EVENTS"
+        assert txt(e, "message") == "MIDI export would need 8321 tempo events to approximate the linear tempo ramps (limit 8192)"
+        let entity = field(e, "entity")
+        assert txt(entity, "kind") == "argument"
+        assert txt(entity, "id") == "tempoMap"
+        assert (field(field(e, "expected"), "tempoEvents").as_str() ?? "") == "<= 8192"
+        assert (field(e, "actual").as_u64() ?? 0u64) == 8321u64
+        let sug = field(e, "suggestions")
+        assert sug.len() == 1u64
+        assert (at(sug, 0u64).as_str() ?? "") == "Use fewer linear tempoMap segments (step points are exported exactly), or export .dawproject, which keeps linear tempo automation."
         assert !e.encode().contains(home)
     }
 }

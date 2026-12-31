@@ -215,10 +215,14 @@ test "native-generation-invalid-results" {
 test "native-generation-args-and-dsp-entry-errors" {
     provide { std.sys.Clock.Live } {
         let a = "{\"kind\":\"oneshot\",\"seconds\":0.001}"
-        let dsp = "generateAsset: unsupported engine dsp-wasm for source declaring function voice/process; the DSP interpreter host is separate"
-        assert err_gen("function voice(v, p, s, d) { return 0 }", a) == dsp
-        assert err_gen("function\tprocess(inL, inR, p, s, d, ctx) { return [0, 0] }", a) == dsp
-        assert err_gen("const x = function voice(v, p, s, d) { return 0 }; return [1]", a) == dsp
+        let (_, m0) = ok_gen("function voice(v, p, s, d) { return 0 }", a)
+        assert meta_str(m0, "engine") == "dspvm"
+        assert meta_u64(m0, "frames") == 48u64
+        assert meta_u64(m0, "channels") == 1u64
+        let (_, mp) = ok_gen("function\tprocess(inL, inR, p, s, d, ctx) { return [0, 0] }", a)
+        assert meta_str(mp, "engine") == "dspvm"
+        assert meta_u64(mp, "channels") == 2u64
+        assert err_gen("const x = function voice(v, p, s, d) { return 0 }; return [1]", a).starts_with("generateAsset dsl:")
         let (_, m1) = ok_gen("function voicex() { return [1] } return voicex()", a)
         assert meta_u64(m1, "frames") == 1u64
         let (_, m2) = ok_gen("const myfunction = 1; const obj = { function: 2 }; return [1]", a)
@@ -240,6 +244,111 @@ test "native-generation-args-and-dsp-entry-errors" {
         assert script_err.contains("boom")
         let syntax_err = err_gen("return (", a)
         assert syntax_err.starts_with("generateAsset psychoscript: ")
+    }
+}
+
+test "native-generation-dsp-voice-oneshot-audible" {
+    provide { std.sys.Clock.Live } {
+        let source = "const state = { ph: 0 }\nfunction voice(v, p, s, d) {\n  s.ph = fract(s.ph + v.freq / v.sr)\n  return 0.2 * Math.sin(6.283185307179586 * s.ph) * adsr(v, 0.005, 0.02, 0.8, 0.05)\n}"
+        let args = "{\"kind\":\"oneshot\",\"seconds\":0.2}"
+        let (bytes, meta) = ok_gen(source, args)
+        assert meta_str(meta, "source") == "generated"
+        assert meta_str(meta, "engine") == "dspvm"
+        assert meta_str(meta, "sourceDigest") == identity.digest(source)
+        assert meta_str(meta, "kind") == "oneshot"
+        assert meta_str(meta, "role") == "oneshot"
+        assert meta_u64(meta, "sampleRate") == 48000u64
+        assert meta_u64(meta, "channels") == 1u64
+        assert meta_u64(meta, "frames") == 9600u64
+        assert (meta.get("tags") ?? std.json.Value.Null).encode() == "[\"generated\",\"oneshot\"]"
+        let dec: wav.Audio = decode_ok(bytes)
+        assert dec.rate == 48000u64
+        assert dec.channels.len() == 1u64
+        assert dec.channels[0].len() == 9600u64
+        let peak: f32 = 0.0f32
+        let nonsilent: u64 = 0u64
+        for x in dec.channels[0] {
+            assert std.f32.is_finite(x)
+            let a = std.f32.abs(x)
+            if a > peak { peak = a }
+            if a > 0.001f32 { nonsilent += 1u64 }
+        }
+        assert peak > 0.1f32
+        assert peak < 0.25f32
+        assert nonsilent > 8000u64
+        let (bytes2, meta2) = ok_gen(source, args)
+        assert meta.encode() == meta2.encode()
+        assert bytes == bytes2
+    }
+}
+
+test "native-generation-dsp-effect-ir-audible" {
+    provide { std.sys.Clock.Live } {
+        let identity_src = "function process(l, r, p, s, d, ctx) {\n  return [l, r]\n}"
+        let (id_bytes, id_meta) = ok_gen(identity_src, "{\"kind\":\"ir\",\"seconds\":0.2}")
+        assert meta_str(id_meta, "engine") == "dspvm"
+        assert meta_str(id_meta, "kind") == "ir"
+        assert meta_str(id_meta, "role") == "ir"
+        assert meta_u64(id_meta, "channels") == 2u64
+        assert meta_u64(id_meta, "frames") == 9600u64
+        let id_dec: wav.Audio = decode_ok(id_bytes)
+        assert id_dec.channels.len() == 2u64
+        assert id_dec.channels[0][0] == 1.0f32 && id_dec.channels[1][0] == 1.0f32
+        assert id_dec.channels[0][1] == 0.0f32 && id_dec.channels[1][1] == 0.0f32
+        let decay_src = "const state = { last: 0 }\nfunction process(l, r, p, s, d, ctx) {\n  s.last = s.last * 0.5 + l\n  return [s.last, r * 0.5]\n}"
+        let (bytes, meta) = ok_gen(decay_src, "{\"kind\":\"ir\",\"seconds\":0.001}")
+        assert meta_str(meta, "sourceDigest") == identity.digest(decay_src)
+        assert meta_u64(meta, "frames") == 48u64
+        assert meta_u64(meta, "channels") == 2u64
+        let dec: wav.Audio = decode_ok(bytes)
+        assert dec.channels[0][0] == 1.0f32
+        assert dec.channels[0][1] == 0.5f32
+        assert dec.channels[0][2] == 0.25f32
+        assert dec.channels[1][0] == 0.5f32
+        assert dec.channels[1][1] == 0.0f32
+        for x in dec.channels[0] { assert std.f32.is_finite(x) }
+        for x in dec.channels[1] { assert std.f32.is_finite(x) }
+        let (mono_bytes, mono_meta) = ok_gen("function process(l, r, p, s, d, ctx) {\n  return [l, r]\n}", "{\"kind\":\"ir\",\"seconds\":0.001,\"channels\":1}")
+        assert meta_u64(mono_meta, "channels") == 1u64
+        assert decode_ok(mono_bytes).channels[0][0] == 1.0f32
+    }
+}
+
+test "native-generation-dsp-parameters-pitch-velocity-gate" {
+    provide { std.sys.Clock.Live } {
+        let src = "const params = { gain: { default: 0.5, min: 0, max: 1 } }\nfunction voice(v, p, s, d) {\n  return p.gain * v.gate * v.vel * (v.pitch / 100)\n}"
+        let (bytes, meta) = ok_gen(src, "{\"kind\":\"oneshot\",\"seconds\":0.001,\"params\":{\"gain\":2},\"pitch\":69,\"velocity\":127,\"gateS\":0.0005}")
+        assert meta_u64(meta, "frames") == 48u64
+        let dec: wav.Audio = decode_ok(bytes)
+        assert std.f32.is_finite(dec.channels[0][0])
+        assert std.f64.abs(dec.channels[0][0].to_f64() - 0.69) < 1e-5
+        assert dec.channels[0][23] > 0.6f32
+        assert dec.channels[0][30] == 0.0f32
+        assert dec.channels[0][47] == 0.0f32
+        let (def_bytes, _) = ok_gen(src, "{\"kind\":\"oneshot\",\"seconds\":0.001,\"pitch\":69,\"velocity\":127}")
+        let def_dec: wav.Audio = decode_ok(def_bytes)
+        assert std.f64.abs(def_dec.channels[0][0].to_f64() - 0.345) < 1e-5
+    }
+}
+
+test "native-generation-dsp-errors-finite-and-bounds" {
+    provide { std.sys.Clock.Live } {
+        let a = "{\"kind\":\"oneshot\",\"seconds\":0.001}"
+        assert err_gen("function voice(v, p, s, d) { return 0 }", "{\"kind\":\"wavetable\"}") == "generateAsset: dsl voice/process cannot build wavetables; use a script returning 2048-sample frames"
+        assert err_gen("function voice(v, p, s, d) { return 0 }", "{\"kind\":\"ir\",\"seconds\":0.001}") == "generateAsset: impulse responses need an effect patch (function process)"
+        assert err_gen("function voice(v, p, s, d) { return ( }", a).starts_with("generateAsset dsl:")
+        let bad_param = err_gen("const params = { gain: { default: 0.5, min: 0, max: 1 } }\nfunction voice(v, p, s, d) { return p.gain }", "{\"kind\":\"oneshot\",\"seconds\":0.001,\"params\":{\"nope\":1}}")
+        assert bad_param.starts_with("generateAsset dsl:")
+        assert bad_param.contains("unknown param nope")
+        let str_param = err_gen("const params = { gain: { default: 0.5, min: 0, max: 1 } }\nfunction voice(v, p, s, d) { return p.gain }", "{\"kind\":\"oneshot\",\"seconds\":0.001,\"params\":{\"gain\":\"x\"}}")
+        assert str_param.starts_with("generateAsset dsl:")
+        assert str_param.contains("gain must be a finite number")
+        assert err_gen("function voice(v, p, s, d) { return Math.sqrt(0 - 1 - v.age) }", a) == "samples element 0 is not a finite number"
+        assert err_gen("function process(l, r, p, s, d, ctx) { return [l, Math.sqrt(0 - 1 - ctx.sr * 0)] }", "{\"kind\":\"ir\",\"seconds\":0.001}") == "channel 1 element 0 is not a finite number"
+        assert err_gen("function voice(v, p, s, d) { return 0 }", "{\"kind\":\"oneshot\",\"seconds\":0}") == "generateAsset: lengthS must be > 0 and <= 10"
+        assert err_gen("function voice(v, p, s, d) { return 0 }", "{\"kind\":\"oneshot\",\"seconds\":10.0001}") == "generateAsset: lengthS must be > 0 and <= 10"
+        assert err_gen("function voice(v, p, s, d) { return 0 }", "{\"kind\":\"bogus\"}") == "generateAsset: unknown kind bogus"
+        assert err_gen("function voice(v, p, s, d) { return 0 }", "{\"kind\":\"oneshot\",\"sampleRate\":0}") == "generateAsset: bad sampleRate 0"
     }
 }
 
@@ -289,5 +398,16 @@ test "native-generation-sparse-array-over-65536" {
         assert f32_dec.channels[0][0] == 0.25f32
         assert f32_dec.channels[0][239999] == 0.75f32
         assert f32_dec.channels[1][239999] == -0.5f32
+    }
+}
+
+test "native-generation-dsp-legacy-voice-and-ir-assets" {
+    provide { std.sys.Clock.Live } {
+        let (b1, m1) = ok_gen("function voice(v,p,s,d){return 0.2*Math.sin(2*Math.PI*v.freq*v.age)*v.gate}", "{\"kind\":\"oneshot\",\"seconds\":0.2}")
+        assert meta_str(m1, "sourceDigest") == "606edd9a766d6f08306eba0bf9bed963b7267389f9043dead838e9623ec1cb7d"
+        assert identity.digest(b1.view_of()) == "9fff23d57711d1c6c063c9c1b049b4cc2af67c3434b427d5ee35fbb43acd0d87"
+        let (b2, m2) = ok_gen("function process(l,r,p,s,d,ctx){return [l,r]}", "{\"kind\":\"ir\",\"seconds\":0.2}")
+        assert meta_str(m2, "sourceDigest") == "6907cab8d1f1b7dc9fda594417c4c4d82022eafbce2ba2f329be965b00ed472e"
+        assert identity.digest(b2.view_of()) == "d5845aac8f009d23354e35ce63f0d9ed43bc889699fbc5864f1a5d71d3d8f118"
     }
 }

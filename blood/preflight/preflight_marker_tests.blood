@@ -1,0 +1,32 @@
+namespace preflight.marker_tests
+
+priv fn mj(text: str) -> std.json.Value {
+    let out: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => .Null,
+    }
+    out
+}
+
+test "native-preflight-marker-records-rubric-and-identity" {
+    let denied: std.json.Value = preflight.marker(true, "return {ok:false}", mj("{\"ok\":false}"))
+    assert (denied.get("blocked") ?? .Null).as_bool() == .Some(true)
+    let rubric: std.json.Value = denied.get("rubric") ?? .Null
+    assert (rubric.get("run") ?? .Null).as_bool() == .Some(true)
+    assert (rubric.get("status") ?? .Null).as_str() == .Some("blocked")
+    assert (rubric.get("identity") ?? .Null).as_str() == .Some(preflight.rubric_id("return {ok:false}"))
+    assert (denied.get("sourceScored") ?? .Null).as_bool() == .Some(true)
+    assert (denied.get("sourceHash") ?? .Null).as_str() == .Some(preflight.rubric_id("return {ok:false}"))
+    let allowed: std.json.Value = preflight.marker(true, "return {ok:true}", mj("{\"ok\":true}"))
+    assert (allowed.get("blocked") ?? .Null).as_bool() == .Some(false)
+    assert ((allowed.get("rubric") ?? .Null).get("status") ?? .Null).as_str() == .Some("pass")
+    let plain: std.json.Value = preflight.marker(false, "", .Null)
+    assert (plain.get("blocked") ?? .Null).as_bool() == .Some(false)
+    let plain_rubric: std.json.Value = plain.get("rubric") ?? .Null
+    assert (plain_rubric.get("run") ?? .Null).as_bool() == .Some(false)
+    assert (plain_rubric.get("status") ?? .Null).as_str() == .Some("not_run")
+    assert (plain.get("sourceHash") ?? .Null).as_str() == .Some("")
+    assert preflight.rubric_id("a").len() == 64u64
+    assert preflight.rubric_id("a") != preflight.rubric_id("b")
+}

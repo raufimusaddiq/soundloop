@@ -273,6 +273,41 @@ priv const DESCRIBE_JSON: str = r####"{
           "preflight",
           "bounce"
         ]
+      },
+      {
+        "topic": "groove",
+        "question": "Do written attacks match the intended grid and each other?",
+        "tools": [
+          "read",
+          "preflight",
+          "critique",
+          "review",
+          "transients"
+        ]
+      },
+      {
+        "topic": "phrasing",
+        "question": "Where do the foreground and its answers leave room?",
+        "tools": [
+          "read",
+          "preflight",
+          "critique",
+          "review",
+          "audition",
+          "compare"
+        ]
+      },
+      {
+        "topic": "recovery",
+        "question": "How do I recover a lost edit response or restore a snapshot safely?",
+        "tools": [
+          "status",
+          "read",
+          "diff",
+          "snapshot",
+          "edit",
+          "restore"
+        ]
       }
     ],
     "use": "guide <topic> or guide {topic}. Follow the evidence back to any stage. Set textOnly:true to omit MCP attachments without losing numeric results.",
@@ -361,7 +396,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "guide": {
-      "description": "Start here for production decisions. Omit topic to discover all topics, including sound design, timeline, plugins, vocals and delivery. Use textOnly:true on media tools to omit MCP attachments.",
+      "description": "Start here for production decisions. Omit topic to discover all topics, including groove, phrasing, recovery, timeline, plugins and delivery. Use textOnly:true on media tools to omit MCP attachments.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -383,7 +418,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "probe": {
-      "description": "Read-only device test at the session base BPM. Command line with a DSL file: soundloop probe voice.js '{\"session\":\"s-…\",\"notes\":[…]}' takes source from the file. Use capabilities for SFZ and modeled instrument examples. PsychoScript source + params or ordered stock/DSL/CLAP/VST3 chain. Compare isolated notes (ticks) or default A4. Effects alone get an impulse with arrival, C80 clarity, D50 and decay estimates. Returns audio, timbre, partials and DC. With test it instead returns a per-note table and findings over pitches and levels for one instrument; use it to judge an instrument. Also reports stolenVoices (audible voices cut off at the polyphony limit) and, for notes, hiss (steady noise between tones; a measurement, not a verdict) when present.",
+      "description": "Render a device test without editing the score at the session base BPM. Command line with a DSL file: soundloop probe voice.js '{\"session\":\"s-…\",\"notes\":[…]}' takes source from the file. Use capabilities for SFZ and modeled instrument examples. PsychoScript source + params or ordered stock/DSL/CLAP/VST3 chain. Compare isolated notes (ticks) or default A4. Effects alone get an impulse with arrival, C80 clarity, D50 and decay estimates. Returns audio, timbre, partials and DC. Supply source or chain. With test choose one of source, chain or a track with explicit inserts. Use bounce for external sidechains. A test returns a per-note table and findings over pitches and levels for one instrument; use it to judge an instrument. Also reports stolenVoices (audible voices cut off at the polyphony limit) and, for notes, hiss (steady noise between tones; a measurement, not a verdict) when present.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -463,23 +498,110 @@ priv const DESCRIBE_JSON: str = r####"{
           },
           "track": {
             "type": "string",
-            "description": "with test: test this project track's own instrument and effects"
+            "description": "With test, select a track ID with an explicit instrument chain. Use bounce for a chain keyed by another track."
           },
           "test": {
             "type": "object",
             "additionalProperties": false,
             "description": "instrument test over a range in one render: tuning, level, attack, partials, noise, movement, decay, release and clicks per note, then evenness, a chord, a fast phrase, slurs and cost. Instrument from source (DSL or patch:name), chain (stock, plugin, or stock.multisampler with asset) or track",
             "properties": {
-              "pitches": { "type": "array", "minItems": 1, "maxItems": 96, "description": "note names such as E1 or F#4, or MIDI numbers", "items": {} },
-              "from": { "description": "lowest note when pitches is left out" },
-              "to": { "description": "highest note" },
-              "step": { "type": "integer", "minimum": 1, "maximum": 24, "description": "semitones between tested notes, default 6" },
-              "velocities": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "type": "integer", "minimum": 1, "maximum": 127 }, "description": "default 40, 80, 120" },
-              "expression": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "type": "number", "minimum": 0, "maximum": 1 }, "description": "CC11 levels 0..1, default 1" },
-              "seconds": { "type": "number", "minimum": 0.03, "maximum": 8, "description": "length of each note, default 1.5" },
-              "tail": { "type": "number", "minimum": 0.2, "maximum": 8, "description": "time after note-off, default 1; use 2.5 or more for struck sounds" },
-              "articulation": { "type": "string", "description": "articulation on every note, for example staccato" },
-              "chordVoices": { "type": "integer", "minimum": 0, "maximum": 6, "description": "number of voices in the chord test, 0 to skip (default 6)" }
+              "pitches": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 96,
+                "description": "note names such as E1 or F#4, or MIDI numbers",
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 127
+                    }
+                  ]
+                }
+              },
+              "from": {
+                "description": "lowest note when pitches is left out",
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 127
+                  }
+                ]
+              },
+              "to": {
+                "description": "highest note",
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 127
+                  }
+                ]
+              },
+              "step": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 24,
+                "description": "semitones between tested notes, default 6"
+              },
+              "velocities": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "items": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 127
+                },
+                "description": "default 40, 80, 120"
+              },
+              "expression": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "items": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "description": "CC11 levels 0..1, default 1"
+              },
+              "seconds": {
+                "type": "number",
+                "minimum": 0.03,
+                "maximum": 8,
+                "description": "length of each note, default 1.5"
+              },
+              "tail": {
+                "type": "number",
+                "minimum": 0.2,
+                "maximum": 8,
+                "description": "time after note-off, default 1; use 2.5 or more for struck sounds"
+              },
+              "articulation": {
+                "type": "string",
+                "description": "articulation on every note, for example staccato"
+              },
+              "chordVoices": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 6,
+                "description": "number of voices in the chord test, 0 to skip (default 6)"
+              }
             }
           },
           "textOnly": {
@@ -1181,7 +1303,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "status": {
-      "description": "Progress for the current revision and WAV (default: latest full master). Includes next tool and missing checks.",
+      "description": "Saved progress on the current revision and WAV (default: latest full master). Includes next tool and missing checks. This is not a fresh file check or a listening judgment. Use deliver for final verification. Inspect warnings, staleEvidence, preflightRubric and verify.limitsId before handoff.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1199,7 +1321,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "review": {
-      "description": "After bounce: prioritized findings with evidence and next tools, numeric and PNG log spectra, dynamics, translation, score critique and section-role checks (explicit sectionIntents, expectLift and energyTarget override role defaults; setup sections judged on headroom with the ending described, lift sections on level, brightness or width, prechorus/bridge on preparation before a lift; findings carry rule ids, thresholds and measured values). Set detailed:true for per-profile peaks and stereo-channel tone analysis. Optional sectionBars starts with 1. Optional sectionIntents maps a bar to lift|contrast|reduction|sustain|release|breakdown, e.g. {\"21\":\"breakdown\"}, so deliberate quiet sections are judged against their intent. Optional reference (WAV/asset ID) adds mix-vs-reference findings; optional vocal (vocal stem WAV ID) with bed adds vocal findings. Optional PsychoScript source assesses score and review against the brief; advisory. Also reports stolenVoices recorded by the bounce of this audio and hiss measured on it, when present. Optional groove measures written attacks against a grid or paired tracks. Without a target, timing stays ungraded. Optional phrasing measures whole-bar rests across foreground and answers, and locates motif returns. phraseAudio compares levels in the supplied WAV by written activity.",
+      "description": "After bounce: prioritized findings with evidence and next tools, numeric and PNG log spectra, dynamics, translation, score critique and section-role checks (explicit sectionIntents, expectLift and energyTarget override role defaults; setup sections judged on headroom with the ending described, lift sections on level, brightness or width, prechorus/bridge on preparation before a lift; findings carry rule ids, thresholds and measured values). Set detailed:true for per-profile peaks and stereo-channel tone analysis. Optional sectionBars starts with 1. Optional sectionIntents maps a bar to lift|contrast|reduction|sustain|release|breakdown, e.g. {\"21\":\"breakdown\"}, so deliberate quiet sections are judged against their intent. Optional reference (WAV/asset ID) adds mix-vs-reference findings; optional vocal (vocal stem WAV ID) with bed adds vocal findings. Optional PsychoScript source assesses score and review against the brief; advisory. Also reports stolenVoices recorded by the bounce of this audio and hiss measured on it, when present. Optional groove measures written attacks against a grid or paired tracks. Without a target, timing stays ungraded. Optional phrasing measures whole-bar rests across foreground and answers, and locates motif returns. phraseAudio compares levels in the supplied WAV by written activity. Supply the bounce revision when reviewing an earlier WAV. Keep groove and phrasing consistent across calls.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1396,7 +1518,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "deliver": {
-      "description": "Check current revision and exact master ID. Returns an artifact only after preflight, full bounce, review and successful peak-inclusive verify. includeDawproject also exports the revision as an open .dawproject. Does not score taste.",
+      "description": "Recheck the current revision and exact WAV. Requires preflight, full master bounce, review and a successful peak-inclusive verify. Check verify.limits against the brief; readiness is technical. includeDawproject adds a project. Return artifact.id and name; the local CLI resolves a path with soundloop artifact-path SESSION ID --raw. Pass the complete agreed verify.limits as expectedLimits to reject weaker checks.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1408,6 +1530,46 @@ priv const DESCRIBE_JSON: str = r####"{
           },
           "includeDawproject": {
             "type": "boolean"
+          },
+          "expectedLimits": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Optional exact copy of the agreed verify.limits. If the last saved limits differ, delivery fails with LIMITS_CHANGED. Order of keys is irrelevant.",
+            "properties": {
+              "minLufs": {
+                "type": "number"
+              },
+              "maxLufs": {
+                "type": "number"
+              },
+              "maxTruePeakDbtp": {
+                "type": "number"
+              },
+              "maxSamplePeakDbfs": {
+                "type": "number"
+              },
+              "minDurationMs": {
+                "type": "number"
+              },
+              "maxDurationMs": {
+                "type": "number"
+              },
+              "maxTailMs": {
+                "type": "number",
+                "description": "Legacy name for maxTrailingSilenceMs. Zero disallows any trailing silence."
+              },
+              "maxTrailingSilenceMs": {
+                "type": "number",
+                "description": "Maximum consecutive time at or below -60 dBFS on all channels at EOF"
+              },
+              "maxEndPeakDbfs": {
+                "type": "number",
+                "description": "Maximum sample peak over the last 20 ms. Use this to check a quiet ending."
+              },
+              "lufsTolerance": {
+                "type": "number"
+              }
+            }
           }
         },
         "required": [
@@ -1513,7 +1675,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "transport.play": {
-      "description": "Play or pause the native monitor (start it with transport.swap first).",
+      "description": "Start or pause transport simulation after transport.swap in the same MCP session. There is no speaker output.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1532,7 +1694,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "transport.seek": {
-      "description": "Seek the native monitor to one of: bar, tick or audio frame (frame 0 = swap fromBar).",
+      "description": "After transport.swap supply exactly one of bar, tick or frame. Frame zero is the swap start. Keep the same MCP session.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1556,7 +1718,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "transport.loop": {
-      "description": "Loop bars [startBar,endBar) on the native monitor, or clear:true.",
+      "description": "Set startBar and exclusive endBar inside the current swap window, or clear:true to disable looping. Use one persistent MCP session.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1580,7 +1742,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "transport.swap": {
-      "description": "Render [fromBar,untilBar) of a revision and hot-swap it into the native monitor: click-free crossfade, on the next bar boundary unless atBar:false. Bars, ticks and frames follow tempoMap/meterMap. When bars in the window differ in length (tempo or meter change) a quantized swap waits for the loop wrap (swapQuantum \"loop\"); without a loop it is rejected (TRANSPORT_SWAP_UNQUANTIZABLE). A new tempo/meter map restarts the transport. Starts the transport (device default|null|offline) on first use; offline bounce stays hardware-free.",
+      "description": "Simulate [fromBar,untilBar) in a persistent MCP session. Set device to \"offline\" or \"null\" (a string); the hardware default returns AUDIO_UNAVAILABLE. No speaker playback. Swap on the next bar unless atBar:false. Unequal bars require a loop for quantized swaps. A new tempo or meter map restarts transport. Use bounce and audition for audio.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1656,7 +1818,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "edit": {
-      "description": "Apply entities and timeline in one commit. Supplied tempoMap, meterMap and sections replace those arrays; [] clears. Track gainDb is absolute. Booleans require true/false.",
+      "description": "Apply full replacement entities or removals to base, with a unique requestId. After an uncertain response retry that exact request unchanged, then read the actual head. New payloads require a fresh ID. Track gainDb is absolute. Supplied tempoMap, meterMap and sections replace those arrays; [] clears. Booleans require true/false.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -3030,7 +3192,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "snapshot": {
-      "description": "Name the current revision",
+      "description": "Name the current head. Reusing a name moves it; use a unique name to preserve both versions.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3049,7 +3211,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "restore": {
-      "description": "Restore a named snapshot",
+      "description": "Restore name as a new revision, with the approved base and a fresh requestId. Resolve a snapshot via read {session,snapshot}. On a concurrent change inspect diff and confirm before restoring.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3301,7 +3463,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "preflight": {
-      "description": "Score first, without rendering or editing. Optional PsychoScript source assesses score, music, review.checks and review.layers.density. The signature-sound check counts authored dsl, custom sampled/SFZ material (stock.sampler asset, custom stock.multisampler sfz referencing project/imported samples/pack/asset), adapted library patches, or plugin state/non-default params; stock presets, inline gen/ SFZ placeholders and stock parameter tweaks only warn. review.arrangement requires all three: fromBar, untilBar (exclusive), againstBar. Optional sectionIntents {\"bar\":\"lift|contrast|reduction|sustain|release|breakdown\"} informs transition and arrangement checks. Optional groove measures written attacks against a grid or paired tracks. Without a target, timing stays ungraded. Optional phrasing measures whole-bar rests across foreground and answers, and locates motif returns.",
+      "description": "Score first, without rendering or editing. Optional PsychoScript source assesses score, music, review.checks and review.layers.density. The signature-sound check counts authored dsl, custom sampled/SFZ material (stock.sampler asset, custom stock.multisampler sfz referencing project/imported samples/pack/asset), adapted library patches, or plugin state/non-default params; stock presets, inline gen/ SFZ placeholders and stock parameter tweaks only warn. review.arrangement requires all three: fromBar, untilBar (exclusive), againstBar. Optional sectionIntents {\"bar\":\"lift|contrast|reduction|sustain|release|breakdown\"} informs transition and arrangement checks. Optional groove measures written attacks against a grid or paired tracks. Without a target, timing stays ungraded. Optional phrasing measures whole-bar rests across foreground and answers, and locates motif returns. Only false, {ok:false} or {pass:false} from source blocks delivery. Repeat the same rubric on recheck.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3856,7 +4018,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "phase": {
-      "description": "Render two aligned tracks directly from the score. Pass track IDs a and b plus one 1-based bar (no WAV). Check sub-120 Hz cancellation and tails 100 ms before/after that downbeat.",
+      "description": "Render two aligned tracks from the score. Pass track IDs a and b, a 1-based bar and optionally a 1-based beat in meter-denominator units. Check sub-120 Hz cancellation and tails around the selected beat.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4103,7 +4265,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "verify": {
-      "description": "Check WAV duration and level limits. limits keys: minLufs, maxLufs, maxTruePeakDbtp, maxSamplePeakDbfs, minDurationMs, maxDurationMs, maxTailMs, maxTrailingSilenceMs, maxEndPeakDbfs, lufsTolerance (LUFS, dBTP, dBFS, ms, LU tolerance); every checked limit is reported pass/fail/unknown",
+      "description": "Check WAV duration and level limits. limits keys: minLufs, maxLufs, maxTruePeakDbtp, maxSamplePeakDbfs, minDurationMs, maxDurationMs, maxTailMs, maxTrailingSilenceMs, maxEndPeakDbfs, lufsTolerance (LUFS, dBTP, dBFS, ms, LU tolerance); every checked limit is reported pass/fail/unknown. Supply the full set each time: later checks replace earlier limits. Use maxTruePeakDbtp for dBTP; lufsTolerance defaults to zero. LRA is separate.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -4343,7 +4505,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "generate": {
-      "description": "Run confined generator code to a WAV and import it as a project asset with provenance metadata. Use for custom source material when built-in samples or patches do not fit the brief. kind: oneshot (default, pitched/percussive hit), wavetable (frames for readTable), or ir (impulse response for stock.convolver).",
+      "description": "Create a 48 kHz WAV asset from a bounded script returning samples, or from a DSL voice (oneshot) or process (ir). Wavetables require a script returning 2048-sample frames. Use a unique requestId and current base. DSL output reports meta.engine=dspvm.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4364,6 +4526,38 @@ priv const DESCRIBE_JSON: str = r####"{
           },
           "seconds": {
             "type": "number"
+          },
+          "params": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            },
+            "description": "Named DSL parameter values."
+          },
+          "pitch": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 127,
+            "description": "Voice MIDI pitch, default 60."
+          },
+          "velocity": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 127,
+            "description": "Voice MIDI velocity, default 100."
+          },
+          "gateS": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Voice gate in seconds, default render duration."
+          },
+          "channels": {
+            "type": "integer",
+            "enum": [
+              1,
+              2
+            ],
+            "description": "Effect output: 1 for left only, 2 for stereo (default). Voices are mono."
           }
         },
         "required": [
@@ -5369,6 +5563,7 @@ priv const DESCRIBE_JSON: str = r####"{
     "sheet <json> [--stdout]",
     "review <json> [--stdout]",
     "probe <json> [--stdout]",
+    "probe <voice.js> <json|@request.json|--file request.json|-> [--stdout]",
     "contribution <json> [--stdout]",
     "inspect-file <file.wav>",
     "verify-file <file.wav> <limits-json>",

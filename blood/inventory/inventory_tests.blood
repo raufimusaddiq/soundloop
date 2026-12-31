@@ -1,5 +1,10 @@
 namespace inventory.tests
 
+priv layer ExePathProcess(exe: str): std.sys.Process needs { std.sys.Process } {
+    fn self_path() -> str fails { std.sys.IoError } { exe.clone() }
+    ..
+}
+
 priv fn json(text: str) -> std.json.Value {
     try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => assert false }
 }
@@ -245,8 +250,38 @@ priv fn with_digest(e: std.json.Value, digest: str) -> std.json.Value {
     o.finish()
 }
 
+test "native-inventory-adjacent-host-resolution" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("inventory")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.r#test.TempDir.path(dir)
+        let home = std.path.join(base, "home")
+        let bindir = std.path.join(base, "bin")
+        mkdir(home)?
+        mkdir(bindir)?
+        let exe = std.path.join(bindir, "soundloop")
+        write_text(exe, "exe")?
+        let clap_host = std.path.join(bindir, "clap-host")
+        let vst3_host = std.path.join(bindir, "vst3-host")
+        executable(clap_host)?
+        executable(vst3_host)?
+        let home_build = std.path.join(home, "plugins-build")
+        mkdir(home_build)?
+        let home_clap = std.path.join(home_build, "clap-host")
+        write_bytes(home_clap, "short")?
+        provide { ExePathProcess(exe) } {
+            assert inventory.clap_host_path(home) == clap_host
+            assert inventory.vst3_host_path(home) == vst3_host
+            let r = okv(inventory.readiness(home))
+            assert nested(r, "installed", "clap").as_bool() == .Some(true)
+            assert nested(r, "installed", "vst3").as_bool() == .Some(true)
+            assert fs(r, "inventoryState") == "unscanned"
+        }
+    }
+}
+
 test "native-inventory-unscanned-and-invalid-state" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("inventory")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = std.r#test.TempDir.path(dir)
@@ -276,7 +311,7 @@ test "native-inventory-unscanned-and-invalid-state" {
 }
 
 test "native-inventory-usable-hosts-and-readiness-states" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("inventory")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = std.r#test.TempDir.path(dir)
@@ -341,7 +376,7 @@ test "native-inventory-usable-hosts-and-readiness-states" {
 }
 
 test "native-inventory-digest-binary-and-trust-distinctions" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("inventory")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = std.r#test.TempDir.path(dir)
@@ -393,7 +428,7 @@ test "native-inventory-digest-binary-and-trust-distinctions" {
 }
 
 test "native-inventory-list-pages-filters-and-projects" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("inventory")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = std.r#test.TempDir.path(dir)
@@ -472,7 +507,7 @@ test "native-inventory-list-pages-filters-and-projects" {
 }
 
 test "native-inventory-list-missing-and-invalid-inventory" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("inventory")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = std.r#test.TempDir.path(dir)
@@ -488,7 +523,7 @@ test "native-inventory-list-missing-and-invalid-inventory" {
 }
 
 test "native-inventory-describe-and-state-objects" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("inventory")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = std.r#test.TempDir.path(dir)
@@ -523,7 +558,7 @@ test "native-inventory-describe-and-state-objects" {
 }
 
 test "native-inventory-pinned-plugin-digest-must-match" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home = temp.path()

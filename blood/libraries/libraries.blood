@@ -796,20 +796,29 @@ pub fn read_asset(project_dir: str, id: str, limit: u64) -> Result<std.bytes.Byt
     .Ok(data)
 }
 
+pub fn check_decoded_size(channels: u64, frames: u64) -> Result<(), str> {
+    let ch: u64 = if channels < 1u64 { 1u64 } else { channels }
+    let max_frames: u64 = if ch > MAX_MEDIA_BYTES / 4u64 { 0u64 } else { MAX_MEDIA_BYTES / (ch * 4u64) }
+    if frames > max_frames {
+        return .Err("TOO_LARGE: decoded audio has ${ch} channels and ${frames} frames, exceeding the ${MAX_MEDIA_BYTES}-byte PCM limit (max ${max_frames} frames at ${ch} channels); convert to mono or stereo, or shorten the audio")
+    }
+    .Ok(())
+}
+
 pub fn decode_audio(bytes: [u8]) -> Result<wav.Audio, str> {
     if bytes.len() > MAX_MEDIA_BYTES { return .Err("TOO_LARGE: encoded media exceeds the size limit") }
     if bytes.len() < 4 || bytes[0] != 'f' || bytes[1] != 'L' || bytes[2] != 'a' || bytes[3] != 'C' {
         return wav.decode(bytes)
     }
     let header = parse_flac(bytes)?
-    if header.channels > 2 { return .Err("UNSUPPORTED: FLAC requires mono or stereo audio") }
-    if header.frames > MAX_MEDIA_BYTES / 8 { return .Err("TOO_LARGE: decoded FLAC exceeds the size limit") }
-    let block = flacdecode.decode(bytes)?
-    if block.left.len() != header.frames || block.right.len() != header.frames {
-        return .Err("CORRUPT: FLAC frame count does not match STREAMINFO")
+    check_decoded_size(header.channels, header.frames)?
+    let channels: Vec<Vec<f32>> = flacdecode.decode_channels(bytes)?
+    if channels.len() != header.channels { return .Err("CORRUPT: FLAC channel count does not match STREAMINFO") }
+    for ch in 0..channels.len() {
+        if channels[ch].len() != header.frames {
+            return .Err("CORRUPT: FLAC frame count does not match STREAMINFO")
+        }
     }
-    let channels: Vec<Vec<f32>> = [block.left]
-    if header.channels == 2 { channels.push(block.right) }
     .Ok(wav.Audio { rate: header.sample_rate, channels })
 }
 

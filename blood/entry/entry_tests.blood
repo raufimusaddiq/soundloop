@@ -303,9 +303,12 @@ test "native-cli-bom-requests-sources-and-stdin" {
         std.sys.Fs.write("/dt16.js", utf16_test_bytes("return score", true))?
         let dsl_ok: (u8, str, str) = run_cli(["dsl", "@/dt16.js"], "")
         assert dsl_ok.0 == 0u8 && dsl_ok.2 == ""
-        let probe_src: (u8, str, str) = run_cli(["probe", "/score.js", req, "--stdout"], "")
+        let probe_src: (u8, str, str) = run_cli(["probe", "/score.js", req.clone()], "")
         assert probe_src.0 == 0u8 && probe_src.2 == ""
         assert parse_raw(probe_src.1.trim()).encode().contains("\"source\":\"function voice() { return 0 }\"")
+        let missing = run_cli(["probe", "/score.js", req, "--stdout"], "")
+        assert missing.0 == 1 && missing.1.is_empty()
+        assert sfield(parse_raw(missing.2.trim()), "code") == "ATTACHMENT_UNAVAILABLE"
         let bad_odd: (u8, str, str) = run_cli(["read", "@/bad-odd.json"], "")
         assert bad_odd.0 == 1u8 && bad_odd.1 == ""
         assert sfield(parse_raw(bad_odd.2.trim()), "code") == "USAGE"
@@ -412,6 +415,7 @@ test "native-cli-local-operations-and-inputs" {
         assert artifact_bad.2.contains("USAGE")
         let monitor: (u8, str, str) = run_cli(["monitor", "s1", "1", "5"], "")
         assert monitor.0 == 1u8 && monitor.2.contains("Unknown command monitor")
+        assert monitor.2.contains("transport.swap")
         let scan: (u8, str, str) = run_cli(["scan-plugins", "/p1", "/p2"], "")
         assert scan.0 == 0u8 && scan.1 == "{\"dirs\":[\"/p1\",\"/p2\"]}\n"
         let new_inline: (u8, str, str) = run_cli(["new", "function voice() { return 0 }"], "")
@@ -452,10 +456,11 @@ test "native-cli-media-stdout-play-and-modes" {
         assert normal.0 == 0u8 && normal.1 == "{\"session\":\"s1\"}\n" && normal.2 == ""
         let played: (u8, str, str) = run_cli(["probe", REQ_S1.clone(), "--play"], "")
         assert played.0 == 1u8 && played.1 == ""
-        assert played.2 == "{\"code\":\"USAGE\",\"message\":\"Unexpected argument --play\"}\n"
+        assert sfield(parse_raw(played.2.trim()), "code") == "USAGE"
+        assert played.2.contains("Unexpected argument --play") && played.2.contains("--stdout")
         let bad_mode: (u8, str, str) = run_cli(["sheet", REQ_S1.clone(), "--play"], "")
         assert bad_mode.0 == 1u8
-        assert bad_mode.2 == "{\"code\":\"USAGE\",\"message\":\"Unexpected argument --play\"}\n"
+        assert bad_mode.2 == played.2
         std.sys.write_text("/req.json", REQ_S1.clone())?
         std.sys.Env.Test.clear_args()
         std.sys.Env.Test.push_arg("probe")
