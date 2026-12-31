@@ -69,14 +69,18 @@ jobs:
           $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Install pinned Blood compiler
-        shell: bash
         run: |
-          version="$(tools/release-versions blood)"
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 -o blood.zip "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-windows-x86_64.zip"
-          echo "$("$GITHUB_WORKSPACE"/tools/release-versions blood-sha256-windows)  blood.zip" | sha256sum -c -
-          mkdir -p blood && unzip -q blood.zip -d blood
-          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+          $version = (& bash tools/release-versions blood).Trim()
+          $expected = (& bash tools/release-versions blood-sha256-windows).Trim()
+          $zip = Join-Path $env:RUNNER_TEMP 'blood.zip'
+          $root = Join-Path $env:RUNNER_TEMP 'blood'
+          curl.exe -fsSL --retry 3 -o $zip "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-windows-x86_64.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Blood $version" }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash -ne $expected) { throw 'Blood SHA-256 mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $root
+          $bin = Join-Path $root 'bin'
+          if (-not (Test-Path -LiteralPath (Join-Path $bin 'blood.exe'))) { throw 'Missing blood.exe' }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Stage pinned Blood dependencies
         shell: bash
@@ -89,7 +93,7 @@ jobs:
       - name: Check and lint first-party Blood packages
         run: |
           cd blood
-          $targets = Get-ChildItem -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'package.blood') } | ForEach-Object { $_.Name }
+          $targets = Get-ChildItem -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'package.blood') } | ForEach-Object { $_.Name + '/' }
           & blood check @targets
           if ($LASTEXITCODE -ne 0) { throw 'blood check failed' }
           & blood lint @targets
@@ -98,7 +102,7 @@ jobs:
       - name: Test first-party Blood packages
         run: |
           cd blood
-          $targets = Get-ChildItem -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'package.blood') } | ForEach-Object { $_.Name }
+          $targets = Get-ChildItem -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'package.blood') } | ForEach-Object { $_.Name + '/' }
           $env:BLOOD_NO_VERDICT_CACHE = '1'
           $env:BLOOD_TEST_ALL_REACHING = '1'
           & blood test @targets
