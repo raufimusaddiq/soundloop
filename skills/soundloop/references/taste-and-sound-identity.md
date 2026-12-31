@@ -18,8 +18,7 @@ before arranging the rest of the track.
 
 ## 2. Design sounds, don't select them
 
-- **Recordings or PsychoScript:** `guide acoustic` covers the choice, licences and
-  approvals; use `dsl` for synths, textures, effects and special colours.
+- **Recordings or PsychoScript:** `guide acoustic` covers the choice; use `dsl` for synths, textures, effects and special colours.
 - **Signature sound:** give at least one sound, usually the hook, low end or drums, a
   brief-specific design and probe it across register and velocity. Build a `dsl` voice
   from synthesis choices (oscillators, modulation, filter movement, envelopes,

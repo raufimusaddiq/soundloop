@@ -48,7 +48,7 @@ and asset IDs: no shell, no plugin loading.
 
 Design sound before writing parts (`guide design`, `guide instruments`). For
 realistic acoustic instruments prefer recordings when the user allows external
-material: check the licence and ask before large downloads. Otherwise use
+material. Otherwise use
 `dsl` for synths, textures, effects and special colours. Offer the user the
 choice; `guide acoustic` has the details. Every project needs a brief-specific
 signature sound (usually the hook, low end or drums): an authored or adapted

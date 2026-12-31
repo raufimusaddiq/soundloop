@@ -13,8 +13,7 @@ patch, vary exactly one control, and compare level-matched previews.
 
 1. Start from `capabilities`, `guide design`, `guide instruments`, `lab`,
    `patches`/`patch` and `device {type}`. For realistic acoustic instruments
-   prefer recordings when allowed: check the licence and ask before large
-   downloads; `guide acoustic` has details. Use `dsl` for synths, textures,
+   prefer recordings when allowed; `guide acoustic` has details. Use `dsl` for synths, textures,
    effects and special colours, or when recordings are not allowed; offer the
    user the choice and never ship an untouched default preset.
 2. Built-in `patches` are reading references for synthesis techniques, not
@@ -105,7 +104,7 @@ patch, vary exactly one control, and compare level-matched previews.
 ## Outputs
 
 - Chosen instrument or device, which `dsl` voice was authored or adapted or
-  which recordings were used (with licence), and whether any preset was a
+  which recordings were used, and whether any preset was a
   brief-requested placeholder or authorized external; availability vs
   probed/tested behavior stated plainly.
 - Changed parameter ID with old → new value and unit.

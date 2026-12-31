@@ -84,8 +84,8 @@ Use Soundloop's MCP tools or the `soundloop` command. Start with capabilities,
 guide design and guide instruments. Check names and parameters with describe,
 help and lab. Decide what should stand out in each passage.
 
-For realistic acoustic parts, prefer licensed recordings when I allow them.
-Ask before large downloads. Use external libraries, samples or plugins only
+For realistic acoustic parts, prefer recordings when I allow them.
+Use external libraries, samples or plugins only
 with permission, including scans and installs. Report missing capabilities.
 For synths and effects, write or adapt a PsychoScript voice or processor.
 Adapt patches to the brief. Use generated SFZ presets only as placeholders
