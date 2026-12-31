@@ -99,14 +99,21 @@ jobs:
           & blood lint @targets
           if ($LASTEXITCODE -ne 0) { throw 'blood lint failed' }
 
+      - name: Build shared synthetic plugin fixtures before timed tests
+        run: |
+          $assets = Join-Path ([IO.Path]::GetTempPath()) 'soundloop-pluginhost-test-assets'
+          & ./blood/pluginhost/prepare-assets.ps1 $assets
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to build synthetic plugins' }
+
       - name: Test first-party Blood packages
         run: |
           cd blood
           $targets = Get-ChildItem -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'package.blood') } | ForEach-Object { $_.Name + '/' }
           $env:BLOOD_NO_VERDICT_CACHE = '1'
           $env:BLOOD_TEST_ALL_REACHING = '1'
-          # This comparison launches fresh native hosts for multiple edit sequences.
-          & blood test @targets '--timeout=plugrun.native-plugin-reuse-equals-a-fresh-render-after-any-edit=120'
+          # Windows test processes may also need to start PowerShell and native hosts.
+          $env:BLOOD_TEST_TIMEOUT_MS = '120000'
+          & blood test @targets
           if ($LASTEXITCODE -ne 0) { throw 'blood test failed' }
 
       - name: Build the executable and plugin hosts
