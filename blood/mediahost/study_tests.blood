@@ -1,0 +1,37 @@
+namespace mediahost
+
+test "native-loop-check-reports-seam-and-interleaved-channels" {
+    let pcm = audio.Buffer.silent(48000, 960)
+    for i in 0..960 {
+        let a = std.f64.sin(2.0 * std.f64.PI * 100.0 * i.to_f64() / 48000.0).to_f32()
+        pcm.samples[2 * i] = a
+        pcm.samples[2 * i + 1] = a
+    }
+    let args = std.json.object().finish()
+    let .Ok(clean) = check_loop(pcm, args) else { assert false; return }
+    assert clean.get("seamOk")?.as_bool() == .Some(true)
+    pcm.samples[1919] = 0.9f32
+    let .Ok(step) = check_loop(pcm, args) else { assert false; return }
+    assert step.get("seamOk")?.as_bool() == .Some(false)
+    assert (step.get("rightStep")?.as_f64() ?? 0.0) > 0.8
+    assert (step.get("leftStep")?.as_f64() ?? 1.0) < 0.02
+    assert (step.get("wrapClicks")?.as_u64() ?? 0) > 0
+    assert check_loop(audio.Buffer.silent(48000, 3), args).is_err()
+    assert check_loop(pcm, std.json.Value.parse(r#"{"maxStep":-1}"#)?).is_err()
+}
+
+test "native-audio-study-rejects-invalid-takes-before-analysis" {
+    let args = std.json.object().finish()
+    let none = wav.Audio { rate: 48000, channels: [] }
+    let short = wav.Audio { rate: 8000, channels: [Vec.filled(128, 0.0f32)] }
+    let missing = wav.Audio { rate: 48000, channels: [Vec.filled(128, 0.0f32), []] }
+    let bad = wav.Audio { rate: 48000, channels: [Vec.filled(64, std.f32.NAN)] }
+    let huge = wav.Audio { rate: 16000, channels: [Vec.filled(160001, 0.0f32)] }
+    for name in ["transcribe", "prosody", "match-modes", "perceptual", "loop-check"] {
+        assert study_audio(name, none, args, .Null).is_err()
+        assert study_audio(name, short, args, .Null).is_err()
+        assert study_audio(name, missing, args, .Null).is_err()
+        assert study_audio(name, bad, args, .Null).is_err()
+    }
+    assert study_audio("match-modes", huge, args, .Null).is_err()
+}

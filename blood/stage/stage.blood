@@ -1,0 +1,287 @@
+namespace stage
+
+priv const RATE_HZ: u64 = 48000u64
+priv const MAX_TAPS: u64 = 8u64
+priv const MAX_FRAMES: u64 = 1_440_000u64
+priv const MAX_TAIL_SECONDS: f64 = 6.0
+priv const DEFAULT_TAIL_SECONDS: f64 = 1.5
+
+pub fn room_dimensions(room: str) -> Result<(f32, f32, f32), str> {
+    if room == "studio" { .Ok((29.0f32, 17.5f32, 14.5f32)) }
+    else if room == "club" { .Ok((11.5f32, 7.8f32, 2.95f32)) }
+    else if room == "booth" { .Ok((4.0f32, 3.5f32, 2.6f32)) }
+    else { .Err("room must be \"studio\", \"club\" or \"booth\", got \"${room}\"") }
+}
+
+priv fn room_spec(room: str) -> sounds.Room3dSpec {
+    if room == "club" { sounds.Room3dSpec.vanguard_club() }
+    else if room == "booth" { sounds.Room3dSpec.dry_booth() }
+    else { sounds.Room3dSpec.studio_30th() }
+}
+
+priv fn require_object(args: std.json.Value) -> Result<(), str> {
+    if args.is_object() { .Ok(()) } else { .Err("args must be a JSON object") }
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn number_field(v: std.json.Value, key: str, label: str) -> Result<f64, str> {
+    let raw = field(v, key)
+    match raw.as_f64() {
+        .Some(x) => if std.f64.is_finite(x) {
+            .Ok(x)
+        } else {
+            .Err("${label}.${key} must be a finite number in metres, got ${raw.encode()}")
+        },
+        .None => .Err("${label}.${key} must be a finite number in metres, got ${raw.encode()}"),
+    }
+}
+
+priv fn opt_room(args: std.json.Value) -> Result<str, str> {
+    match args.get_view("room") {
+        .None => .Ok("studio"),
+        .Some(_) => {
+            let raw = field(args, "room")
+            match raw.as_str() {
+                .Some(s) => {
+                    if s == "studio" || s == "club" || s == "booth" {
+                        .Ok(s.clone())
+                    } else {
+                        .Err("room must be \"studio\", \"club\" or \"booth\", got \"${s}\"")
+                    }
+                },
+                .None => .Err("room must be a string \"studio\", \"club\" or \"booth\", got ${raw.encode()}"),
+            }
+        },
+    }
+}
+
+priv fn opt_tail_seconds(args: std.json.Value) -> Result<f64, str> {
+    match args.get_view("tailSeconds") {
+        .None => .Ok(DEFAULT_TAIL_SECONDS),
+        .Some(_) => {
+            let raw = field(args, "tailSeconds")
+            match raw.as_f64() {
+                .Some(x) => if std.f64.is_finite(x) && x >= 0.0 && x <= MAX_TAIL_SECONDS {
+                    .Ok(x)
+                } else {
+                    .Err("tailSeconds must be a finite number in 0..6 seconds, got ${raw.encode()}")
+                },
+                .None => .Err("tailSeconds must be a finite number in 0..6 seconds, got ${raw.encode()}"),
+            }
+        },
+    }
+}
+
+priv fn parse_position(v: std.json.Value, label: str, room: str, w: f64, d: f64, h: f64) -> Result<sounds.Vec3, str> {
+    if !v.is_object() {
+        return .Err("${label} must be an object with x, y, z in metres, got ${v.encode()}")
+    }
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if key != "x" && key != "y" && key != "z" && !(key == "track" && label.starts_with("sources[")) {
+                return .Err("${label} has unknown field ${key}")
+            }
+        }
+    }
+    let x = number_field(v, "x", label)?
+    let y = number_field(v, "y", label)?
+    let z = number_field(v, "z", label)?
+    let hw = w * 0.5
+    let hd = d * 0.5
+    let xmin = -hw
+    let ymin = -hd
+    if x < xmin || x > hw || y < ymin || y > hd || z < 0.0 || z > h {
+        return .Err("${label} position (${x}, ${y}, ${z}) m is outside the ${room} room; x in [${xmin}, ${hw}], y in [${ymin}, ${hd}], z in [0, ${h}] m")
+    }
+    .Ok(sounds.Vec3.new(x.to_f32(), y.to_f32(), z.to_f32()))
+}
+
+priv fn parse_sources(args: std.json.Value, count: u64, room: str, w: f64, d: f64, h: f64) -> Result<Vec<sounds.StageSource>, str> {
+    match args.get_view("sources") {
+        .None => .Err("missing sources: expected an array with one {track,x,y,z} entry per tap"),
+        .Some(view) => match view {
+            .List { items } => {
+                let n = items.len()
+                if n != count {
+                    return .Err("sources must have one entry per tap (${count}), got ${n}")
+                }
+                let out: Vec<sounds.StageSource> = Vec.with_capacity(n)
+                for i in 0..n {
+                    let item = items.get(i).clone()
+                    if !item.is_object() {
+                        return .Err("sources[${i}] must be an object with track, x, y, z in metres, got ${item.encode()}")
+                    }
+                    let tr = field(item, "track")
+                    match tr {
+                        .Str { value } => if value.len() == 0 {
+                            return .Err("sources[${i}].track must not be empty")
+                        },
+                        .Number { .. } => {},
+                        _ => return .Err("sources[${i}].track must be a non-empty string or number, got ${tr.encode()}"),
+                    }
+                    let pos = parse_position(item, "sources[${i}]", room, w, d, h)?
+                    out.push(sounds.StageSource {
+                        name: "source-${i}",
+                        pos,
+                        aim: sounds.Vec3.new(0.0, -1.0, 0.0),
+                        directivity: 0.0,
+                        hf_beam: 0.0,
+                    })
+                }
+                .Ok(out)
+            },
+            _ => {
+                let raw = field(args, "sources")
+                .Err("sources must be an array of {track,x,y,z} objects, got ${raw.encode()}")
+            },
+        },
+    }
+}
+
+priv fn parse_mics(args: std.json.Value, room: str, w: f64, d: f64, h: f64) -> Result<Vec<sounds.StageMic>, str> {
+    match args.get_view("mics") {
+        .None => .Err("missing mics: expected exactly 2 {x,y,z} objects in metres (left, right)"),
+        .Some(view) => match view {
+            .List { items } => {
+                let n = items.len()
+                if n != 2u64 {
+                    return .Err("mics must contain exactly 2 objects [{x,y,z},{x,y,z}] (left, right), got ${n}")
+                }
+                let left = parse_position(items.get(0).clone(), "mics[0] (left)", room, w, d, h)?
+                let right = parse_position(items.get(1).clone(), "mics[1] (right)", room, w, d, h)?
+                let out: Vec<sounds.StageMic> = Vec.with_capacity(2)
+                out.push(sounds.StageMic {
+                    name: "left",
+                    pos: left,
+                    aim: sounds.Vec3.new(0.0, 1.0, 0.0),
+                    model: .Flat,
+                    pattern: .Omni,
+                    track: .Left,
+                    room_pickup: 1.0,
+                    is_room: true,
+                })
+                out.push(sounds.StageMic {
+                    name: "right",
+                    pos: right,
+                    aim: sounds.Vec3.new(0.0, 1.0, 0.0),
+                    model: .Flat,
+                    pattern: .Omni,
+                    track: .Right,
+                    room_pickup: 1.0,
+                    is_room: true,
+                })
+                .Ok(out)
+            },
+            _ => {
+                let raw = field(args, "mics")
+                .Err("mics must be an array of exactly 2 objects, got ${raw.encode()}")
+            },
+        },
+    }
+}
+
+priv fn validate_taps(taps: [wav.Audio]) -> Result<u64, str> {
+    let n = taps.len()
+    if n < 1u64 || n > MAX_TAPS {
+        return .Err("taps must contain 1..8 aligned 48 kHz tracks, got ${n}")
+    }
+    if taps[0].rate != RATE_HZ {
+        return .Err("taps must be 48 kHz; taps[0] is ${taps[0].rate} Hz")
+    }
+    let nc = taps[0].channels.len()
+    if nc < 1u64 || nc > 2u64 {
+        return .Err("taps[0] must have 1 or 2 channels, got ${nc}")
+    }
+    let frames = taps[0].channels[0].len()
+    if frames == 0u64 {
+        return .Err("taps must contain at least one frame")
+    }
+    if frames > MAX_FRAMES {
+        return .Err("taps are longer than 30 s at 48 kHz; trim them to at most 30 s")
+    }
+    for c in 0..nc {
+        if taps[0].channels[c].len() != frames {
+            return .Err("taps[0] channels are not aligned: channel ${c} has ${taps[0].channels[c].len()} frames, expected ${frames}")
+        }
+    }
+    for i in 1..n {
+        if taps[i].rate != RATE_HZ {
+            return .Err("taps must be 48 kHz; taps[${i}] is ${taps[i].rate} Hz")
+        }
+        let nci = taps[i].channels.len()
+        if nci < 1u64 || nci > 2u64 {
+            return .Err("taps[${i}] must have 1 or 2 channels, got ${nci}")
+        }
+        for c in 0..nci {
+            if taps[i].channels[c].len() != frames {
+                return .Err("taps are not aligned: taps[${i}] channel ${c} has ${taps[i].channels[c].len()} frames, expected ${frames}")
+            }
+        }
+    }
+    .Ok(frames)
+}
+
+pub fn render(taps: [wav.Audio], args: std.json.Value) -> Result<wav.Audio, str> {
+    require_object(args)?
+    let frames = validate_taps(taps)?
+    let room_name = opt_room(args)?
+    let (w, d, h) = room_dimensions(room_name)?
+    let wf = std.f64.round(w.to_f64() * 100.0) / 100.0
+    let df = std.f64.round(d.to_f64() * 100.0) / 100.0
+    let hf = std.f64.round(h.to_f64() * 100.0) / 100.0
+    let sources = parse_sources(args, taps.len(), room_name, wf, df, hf)?
+    let mics = parse_mics(args, room_name, wf, df, hf)?
+    let tail_seconds = opt_tail_seconds(args)?
+    let rate = sounds.SampleRate.studio()
+    let tail_frames = rate.frames(tail_seconds)
+    let total = frames + tail_frames
+    let room = sounds.Room3d.new(room_spec(room_name))
+    room.prepare(rate, sources.view_of(), mics.view_of())
+    let out_l: Vec<f32> = Vec.filled(total, 0.0f32)
+    let out_r: Vec<f32> = Vec.filled(total, 0.0f32)
+    let ns = taps.len()
+    let inp: Vec<f32> = Vec.filled(ns, 0.0f32)
+    for i in 0..frames {
+        for si in 0..ns {
+            let l = taps[si].channels[0][i]
+            if !std.f32.is_finite(l) {
+                return .Err("NON_FINITE: taps[${si}] sample ${i} is not finite")
+            }
+            let v = if taps[si].channels.len() == 2u64 {
+                let r = taps[si].channels[1][i]
+                if !std.f32.is_finite(r) {
+                    return .Err("NON_FINITE: taps[${si}] sample ${i} right channel is not finite")
+                }
+                0.5f32 * l + 0.5f32 * r
+            } else {
+                l
+            }
+            inp[si] = v
+        }
+        let (l, r) = room.process_frame(inp.view_of())
+        if !std.f32.is_finite(l) || !std.f32.is_finite(r) {
+            return .Err("NON_FINITE_OUTPUT: stage render produced a non-finite sample at frame ${i}")
+        }
+        out_l[i] = l
+        out_r[i] = r
+    }
+    for si in 0..ns {
+        inp[si] = 0.0f32
+    }
+    for i in frames..total {
+        let (l, r) = room.process_frame(inp.view_of())
+        if !std.f32.is_finite(l) || !std.f32.is_finite(r) {
+            return .Err("NON_FINITE_OUTPUT: stage render produced a non-finite sample at frame ${i}")
+        }
+        out_l[i] = l
+        out_r[i] = r
+    }
+    let channels: Vec<Vec<f32>> = Vec.with_capacity(2)
+    channels.push(out_l)
+    channels.push(out_r)
+    .Ok(wav.Audio { rate: RATE_HZ, channels })
+}

@@ -118,7 +118,17 @@ test "native-scripting-boundaries-script-surfaces" {
             let result = execute(code, .Null, .Null)
             if !expected_value.is_null() {
                 let got = ok_value(result)
-                assert got.encode() == expected_value.encode()
+                if code == "return [Object.keys(music),typeof music.missing]" {
+                    let previous = expected_value.at(0)?
+                    let names = got.at(0)?
+                    assert got.len() == expected_value.len()
+                    assert got.at(1)? == expected_value.at(1)?
+                    assert names.len() == previous.len() + 1
+                    for n in 0..previous.len() { assert names.at(n)? == previous.at(n)? }
+                    assert names.at(previous.len())?.as_str() == .Some("motif")
+                } else {
+                    assert got.encode() == expected_value.encode()
+                }
             } else {
                 let text = err_text(result)
                 let got_error = jparse(text)
@@ -161,7 +171,7 @@ test "native-scripting-music-and-timing-helpers-through-global-object" {
         assert replayed == 23
 
         let key_count: u64 = (run_ok("return Object.keys(music).length")).as_u64() ?? 0u64
-        assert key_count == 18u64
+        assert key_count == 19u64
         let missing_type: str = (run_ok("return typeof music.missing")).as_str() ?? ""
         assert missing_type == "undefined"
         assert (run_ok("return [typeof music.note, typeof music.barTick]")).encode() == "[\"function\",\"function\"]"
@@ -261,5 +271,17 @@ test "native-scripting-generate-length-rate-and-limits" {
         let parsed_timeout = jparse(timeout)
         let timeout_kind: str = jget(parsed_timeout, "kind").as_str() ?? ""
         assert timeout_kind == "TimeoutExceeded"
+    }
+}
+
+test "native-scripting-motif-helper" {
+    provide { std.sys.Clock.Live } {
+        let notes = "[{\"id\":\"a\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100,\"pan\":-0.25},{\"id\":\"b\",\"at\":240,\"duration\":240,\"pitch\":64,\"velocity\":90}]"
+        let inv = run_ok("return music.motif(${notes}, {op:'invert', pivot:60})")
+        assert json_eq(inv, jparse("[{\"id\":\"a\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100,\"pan\":-0.25},{\"id\":\"b\",\"at\":240,\"duration\":240,\"pitch\":56,\"velocity\":90}]"))
+        let arp = run_ok("return music.motif(${notes}, {op:'arpeggiate', step:120, duration:120})")
+        assert json_eq(arp, jparse("[{\"id\":\"a\",\"at\":0,\"duration\":120,\"pitch\":60,\"velocity\":100,\"pan\":-0.25},{\"id\":\"b\",\"at\":120,\"duration\":120,\"pitch\":64,\"velocity\":90}]"))
+        let bad = err_text(execute("return music.motif(${notes}, {op:'scale', factor:0.01})", .Null, .Null))
+        assert bad.contains("factor must be a number in 0.0625..16")
     }
 }

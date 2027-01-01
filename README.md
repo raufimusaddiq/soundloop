@@ -8,6 +8,13 @@ measurements, images and files. There is no live playback.
 The app, audio engine, PsychoScript runtime and CLAP and VST3 hosts are
 written in [Blood](https://github.com/anomalyco/blood).
 
+In 0.3.0, run `soundloop guide studio` to [turn a take into editable notes](REFERENCE.md#from-a-performance-to-a-score),
+[check a part's playability](REFERENCE.md#score-variation-and-playability),
+[place modeled instruments in a room](REFERENCE.md#physical-instruments-and-rooms)
+or [compare written and rendered attacks](REFERENCE.md#check-the-rendered-attacks-and-timbre).
+The new audio tools use the pinned native libraries from
+[Blood Sound](https://github.com/anomalyco/blood-sound).
+
 ## Install
 
 Download `soundloop-<version>-linux-x64.tar.gz` or
@@ -24,7 +31,8 @@ Windows, unpack the zip and keep `soundloop.exe`, `clap-host.exe` and
 `vst3-host.exe` together; run `$env:Path = "$PWD;$env:Path"` from the unpacked
 directory. Install FFmpeg to encode AAC/MP3 or import SF3.
 
-To build from source, install Git, Clang 16+ and the Blood toolchain named in
+To build from source, install Git, Clang 16+ (Clang 18+ or Apple Clang 17+
+on non-Windows ARM64) and the Blood toolchain named in
 `blood/workspace.blood`, then run:
 
 ```sh
@@ -44,7 +52,7 @@ Tools with a Windows 10/11 SDK, stage the dependencies once in Git Bash with
 
 Using the older v0.1.0 archive? Its `bun run soundloop` examples assume a
 source checkout. Use the extracted `soundloop` executable instead. For
-v0.2.x, replace `monitor` and `--play` with a rendered WAV or `audition`.
+v0.2.0 and later, replace `monitor` and `--play` with a rendered WAV or `audition`.
 On Linux check `ldd --version` if startup fails; the v0.2.8 release binary
 requires glibc symbols through 2.38.
 

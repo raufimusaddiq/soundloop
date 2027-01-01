@@ -1,0 +1,66 @@
+namespace perceptionhost
+
+priv fn performance(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, plugrun.Plugins, std.tasks.Tasks } {
+    let (song, revision, dir) = open_session(home, args)?
+    if name == "playability" {
+        let report = playability.check(song, args)?
+        return .Ok(merge_revision(revision, report))
+    }
+    let room = name == "room"
+    let from = int_req(args, "fromBar")?
+    let until = int_req(args, "untilBar")?
+    if from < 1 || until <= from { return .Err("BAD_BAR_RANGE: Use 1-based bars and an exclusive untilBar") }
+    let bounds = timing.bar_frames(timing.parse(song)?, from.to_u64(), until.to_u64(), SAMPLE_RATE)?
+    let frames = bounds.until_frame - bounds.from_frame
+    if frames == 0 || frames > 30 * SAMPLE_RATE { return .Err("BAD_BAR_RANGE: Select a nonempty passage up to 30 seconds") }
+    let key = if room { "sources" } else { "tracks" }
+    let items = args.get(key) ?? .Null
+    if !items.is_array() || (if room { items.len() < 1 || items.len() > 8 } else { items.len() != 2 }) {
+        return .Err(if room { "BAD_TRACKS: Supply 1–8 sources with track IDs and positions" } else { "BAD_TRACKS: Supply two track IDs" })
+    }
+    let ids: Vec<str> = []
+    let tracks = track_ids(song)
+    for i in 0..items.len() {
+        let item = items.at(i) ?? .Null
+        let id = if room { str_arg(item, "track") ?? "" } else { item.as_str() ?? "" }
+        if id.is_empty() || !tracks.contains(id) || ids.contains(id) {
+            return .Err("BAD_TRACKS: ${key}[${i}] must identify a distinct score track")
+        }
+        if !room && track_frozen(song, id) {
+            return .Err("BAD_TRACKS: Thaw ${id} before comparing written and rendered attacks")
+        }
+        ids.push(id)
+    }
+    let window = open_window(home, dir, song, ids[0], .Some(bounds.from_frame), .Some(bounds.until_frame))?
+    let taps = renderer.collect_stored(song, window.plan, ids.view_of(), window.inputs, renderer.Disk.open(home))?
+    if taps.len() != ids.len() { return .Err("ERROR: Missing requested track output") }
+    let range = (bounds.from_frame.to_i64(), bounds.until_frame.to_i64())
+    if !room {
+        let report = pocket.analyze(song, ids.view_of(), taps.view_of(), bounds.from_frame, args)?
+        if bool_arg(args, "pairCheck") {
+            let pair = pair_check(dir, song, ids.view_of(), taps.view_of(), bounds.from_frame)?
+            let obj = std.json.object()
+            if report is .Object { keys, values } {
+                for i in 0..keys.len() { obj.push(keys.get(i).clone(), values.get(i).clone()) }
+            }
+            obj.push("pairCheck", pair)
+            return .Ok(merge_revision(revision, obj.finish(), .Some(range)))
+        }
+        return .Ok(merge_revision(revision, report, .Some(range)))
+    }
+    let rendered = stage.render(taps.view_of(), args)?
+    let bytes = wav.encode(rendered, "float32")?
+    let artifact = libraries.publish(dir, bytes.view_of(), "wav")?
+    let .Some(id) = artifact.get_view("id") else { return .Err("ERROR: Missing room WAV id") }
+    let .Some(filename) = artifact.get_view("name") else { return .Err("ERROR: Missing room WAV name") }
+    let out = std.json.object()
+    out.push("id", id.to_owned())
+    out.push("name", filename.to_owned())
+    out.push("sampleRate", uv(rendered.rate))
+    out.push("frames", uv(rendered.channels[0].len()))
+    out.push("room", sv(str_arg(args, "room") ?? "studio"))
+    out.push("sources", items)
+    out.push("mics", args.get("mics") ?? .Null)
+    out.push("method", sv("Post-fader track taps, each folded to one point source. Stereo microphones, including reflections and tail. Separate WAV; the session mix is unchanged."))
+    .Ok(merge_revision(revision, out.finish(), .Some(range)))
+}

@@ -1,0 +1,129 @@
+namespace mediahost
+
+priv fn check_loop(buf: audio.Buffer, args: std.json.Value) -> Result<std.json.Value, str> {
+    if buf.frames() < 8 { return .Err("Select a loop with at least eight frames") }
+    let limit = 0.02
+    if args.get_view("maxStep") is .Some(v) {
+        let .Some(x) = v.as_f64() else { return .Err("maxStep must be numeric") }
+        if !std.f64.is_finite(x) || x < 0.0 || x > 2.0 { return .Err("maxStep must be in 0..2") }
+        limit = x
+    }
+    let clicks = buf.stitched_wrap_clicks()
+    let end = buf.samples.len() - 2
+    let l = std.f64.abs(buf.samples[end].to_f64() - buf.samples[0].to_f64())
+    let r = std.f64.abs(buf.samples[end + 1].to_f64() - buf.samples[1].to_f64())
+    let ok = clicks == 0 && std.f64.max(l, r) <= limit
+    let o = std.json.object()
+    o.push("seamOk", .Bool { value: ok })
+    o.push("leftStep", std.json.Value.from_f64(l))
+    o.push("rightStep", std.json.Value.from_f64(r))
+    o.push("maxStep", std.json.Value.from_f64(limit))
+    o.push("wrapClicks", std.json.Value.from_u64(clicks))
+    o.push("method", sval("Absolute end-to-start amplitude steps and local click candidates within four frames of the wrap. Check the intended loop by ear."))
+    if !ok { o.push("suggestion", sval("Try trimming to matching phase or crossfading the tail into the start. Recheck the exported loop.")) }
+    .Ok(o.finish())
+}
+
+priv fn study_audio(name: str, a: wav.Audio, args: std.json.Value, song: std.json.Value) -> Result<std.json.Value, str> {
+    if a.channels.is_empty() || a.channels.len() > 2 || a.rate < 16000 || a.rate > 96000 {
+        return .Err("Use a mono or stereo WAV at 16–96 kHz")
+    }
+    let n = a.channels[0].len()
+    let seconds: u64 = if name == "match-modes" { 10 } else { 30 }
+    if n == 0 || n > seconds * a.rate { return .Err("Supply nonempty audio up to ${seconds} seconds") }
+    let right = a.channels.len() - 1
+    if a.channels[right].len() != n { return .Err("Unequal audio channel lengths") }
+    let take = name == "transcribe" || name == "prosody"
+    let folded: Vec<f32> = []
+    if take {
+        if right == 1 {
+            folded = Vec.with_capacity<f32>(n)
+            for i in 0..n { folded.push(0.5f32 * a.channels[0][i] + 0.5f32 * a.channels[1][i]) }
+        }
+        let mono = if right == 0 { a.channels[0].view_of() } else { folded.view_of() }
+        let grid = timing.parse(song)?
+        let rate = sounds.SampleRate.from_hz(a.rate.to_u32()) catch {
+            sounds.RateError { .. } => return .Err("Invalid take rate")
+        }
+        if name == "prosody" { return takes.prosody(mono, rate, grid, args) }
+        return takes.transcribe(mono, rate, grid, args)
+    }
+    let buf = sounds.buf_from_lr(a.rate.to_u32(), a.channels[0].view_of(), a.channels[right].view_of())
+    if name == "loop-check" {
+        let clip = audio.Buffer { sample_rate: a.rate.to_u32(), samples: move buf.samples }
+        if !clip.all_finite() { return .Err("Non-finite sample in loop") }
+        return check_loop(clip, args)
+    }
+    if name == "match-modes" { return modalfit.fit(buf, args) }
+    acoustics.measure(buf, args)
+}
+
+priv fn study(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    match name {
+        "transcribe" => check_keys(home, args, ["session", "audio", "mode", "minNoteMs", "startTick"])?,
+        "prosody" => check_keys(home, args, ["session", "audio", "transcript", "startTick"])?,
+        "match-modes" => check_keys(home, args, ["session", "audio", "maxModes"])?,
+        "loop-check" => check_keys(home, args, ["session", "audio", "maxStep"])?,
+        _ => check_keys(home, args, ["session", "audio", "mode", "hitsMs", "windowMs"])?,
+    }
+    let session = need_str(home, args, "session")?
+    let id = need_str(home, args, "audio")?
+    check_digest(home, id, "audio")?
+    let (dir, revision) = session_project(home, session)?
+    let song = if name == "transcribe" || name == "prosody" {
+        match store.read(home, session, revision) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(err_value(home, e)),
+        }
+    } else { std.json.Value.Null }
+    let bytes = project_wave_bytes(home, dir, id, 24 * MIB)?
+    let info = match wav.whole_frame_info(bytes.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_code(home, "BAD_AUDIO", e)),
+    }
+    let max_seconds: u64 = if name == "match-modes" { 10 } else { 30 }
+    if json_u64(info, "channels") > 2 || json_u64(info, "frames") > max_seconds * json_u64(info, "sampleRate") {
+        return .Err(err_code(home, "INVALID_ARGUMENT", "Use a mono or stereo WAV of up to ${max_seconds} seconds"))
+    }
+    let a = match wav.decode(bytes.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_code(home, "BAD_AUDIO", e)),
+    }
+    let result = match study_audio(name, a, args, song) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_code(home, "INVALID_ARGUMENT", e)),
+    }
+    let out = std.json.object()
+    out.push("audio", sval(id))
+    out.push("revision", sval(revision))
+    out.push("sampleRate", std.json.Value.from_u64(a.rate))
+    out.push("frames", std.json.Value.from_u64(a.channels[0].len()))
+    if result is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i).clone()
+            if k != "audio" && k != "revision" && k != "sampleRate" && k != "frames" {
+                out.push(k, values.get(i).clone())
+            }
+        }
+    } else { return .Err(err_code(home, "ERROR", "Invalid analysis result")) }
+    .Ok(out.finish())
+}
+
+priv fn transform_motif(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    check_keys(home, args, ["notes", "options"])?
+    let .Some(notes) = member(args, "notes") else { return .Err(err_code(home, "MISSING_ARGUMENT", "Missing notes")) }
+    let .Some(options) = member(args, "options") else { return .Err(err_code(home, "MISSING_ARGUMENT", "Missing options")) }
+    if !notes.is_array() || notes.len() > 4096 || !options.is_object() {
+        return .Err(err_code(home, "INVALID_ARGUMENT", "Pass up to 4096 notes and an options object"))
+    }
+    let values = std.buf.new<std.json.Value>()
+    values.push(notes)
+    values.push(options)
+    let transformed = match music.call("motif", .List { items: values }) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_code(home, "INVALID_ARGUMENT", e)),
+    }
+    let out = std.json.object()
+    out.push("notes", transformed)
+    .Ok(out.finish())
+}

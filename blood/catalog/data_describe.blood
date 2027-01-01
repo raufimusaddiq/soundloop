@@ -308,6 +308,23 @@ priv const DESCRIBE_JSON: str = r####"{
           "edit",
           "restore"
         ]
+      },
+      {
+        "topic": "studio",
+        "question": "How do I turn a performance into a part and check it against the render?",
+        "tools": [
+          "transcribe",
+          "prosody",
+          "motif",
+          "playability",
+          "device",
+          "match-modes",
+          "probe",
+          "groove-audio",
+          "room",
+          "perceptual",
+          "loop-check"
+        ]
       }
     ],
     "use": "guide <topic> or guide {topic}. Follow the evidence back to any stage. Set textOnly:true to omit MCP attachments without losing numeric results.",
@@ -5434,6 +5451,500 @@ priv const DESCRIBE_JSON: str = r####"{
           "targetLufs"
         ]
       }
+    },
+    "groove-audio": {
+      "description": "Compare written attacks with two isolated post-fader track renders in one pass. Positive offsets are late. Choose up to 30 s; untilBar is exclusive. Reports uncertainty without moving notes.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "pairCheck": {
+            "type": "boolean",
+            "description": "Also export a 24-bit preview of the pair with level and masking diagnostics around written attacks (512 onsets per track)."
+          },
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "fromBar": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 268435454
+          },
+          "untilBar": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 268435455
+          },
+          "tracks": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "string"
+            }
+          },
+          "toleranceMs": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "windowMs": {
+            "type": "number",
+            "minimum": 5,
+            "maximum": 120
+          }
+        },
+        "required": [
+          "session",
+          "fromBar",
+          "untilBar",
+          "tracks"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "playability": {
+      "description": "Check labelled solo parts before rendering. Use separate tracks for left and right hands. Optional fingers maps note IDs to 1–5. Breath and stretch limits are advisory.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "parts": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "properties": {
+                "track": {
+                  "type": "string"
+                },
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "left",
+                    "right",
+                    "wind",
+                    "mono"
+                  ]
+                },
+                "fingers": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5
+                  }
+                }
+              },
+              "required": [
+                "track",
+                "role"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "spanSemitones": {
+            "type": "integer",
+            "minimum": 5,
+            "maximum": 24
+          },
+          "breathSeconds": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 60
+          }
+        },
+        "required": [
+          "session",
+          "parts"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "motif": {
+      "description": "Create a variation of score notes without editing a session. Same operations as music.motif(notes, options). Times in ticks. Set length to reverse within a phrase including trailing rests.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "notes": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 4096,
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "at": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 268435455
+                },
+                "duration": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 268435455
+                },
+                "pitch": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 127
+                },
+                "velocity": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 127
+                },
+                "articulation": {
+                  "type": "string"
+                },
+                "legato": {
+                  "type": "boolean"
+                },
+                "pan": {
+                  "type": "number",
+                  "minimum": -1,
+                  "maximum": 1
+                },
+                "detuneCents": {
+                  "type": "number",
+                  "minimum": -1200,
+                  "maximum": 1200
+                },
+                "expression": {
+                  "type": "object"
+                },
+                "bendCents": {
+                  "type": "object"
+                }
+              },
+              "required": [
+                "at",
+                "duration",
+                "pitch",
+                "velocity"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "options": {
+            "type": "object",
+            "properties": {
+              "op": {
+                "type": "string",
+                "enum": [
+                  "invert",
+                  "retrograde",
+                  "scale",
+                  "arpeggiate"
+                ]
+              },
+              "pivot": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 127
+              },
+              "length": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 268435455
+              },
+              "factor": {
+                "type": "number",
+                "minimum": 0.0625,
+                "maximum": 16
+              },
+              "step": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 268435455
+              },
+              "duration": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 268435455
+              }
+            },
+            "required": [
+              "op"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "notes",
+          "options"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "transcribe": {
+      "description": "Turn an isolated melody, beatbox or taps into an editable score draft on the current tempo map. Up to 30 s. Inspect the estimates before adding notes. Default melody; minNoteMs is melody-only.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string",
+            "description": "Session WAV asset or export ID. Mono or stereo at 16–96 kHz."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "melody",
+              "beatbox",
+              "taps"
+            ]
+          },
+          "minNoteMs": {
+            "type": "number",
+            "minimum": 10,
+            "maximum": 1000
+          },
+          "startTick": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 268435455
+          }
+        },
+        "required": [
+          "session",
+          "audio"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "match-modes": {
+      "description": "Fit a single resonant strike up to 10 s to frequencies, decay times and relative gains. Returns editable PsychoScript voice source for dsl and probe.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string",
+            "description": "Session WAV asset or export ID. Mono or stereo at 16–96 kHz."
+          },
+          "maxModes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 12
+          }
+        },
+        "required": [
+          "session",
+          "audio"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "perceptual": {
+      "description": "Measure sustain texture, repeated-hit variation, stereo timing or the decay of an impulse response. For hits supply increasing hit starts in milliseconds. Up to 30 s.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string",
+            "description": "Session WAV asset or export ID. Mono or stereo at 16–96 kHz."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "texture",
+              "hits",
+              "space",
+              "ir"
+            ]
+          },
+          "hitsMs": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 24,
+            "items": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 30000
+            }
+          },
+          "windowMs": {
+            "type": "number",
+            "minimum": 40,
+            "maximum": 1000
+          }
+        },
+        "required": [
+          "session",
+          "audio"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "prosody": {
+      "description": "Estimate syllables, stresses, pauses and cue timing in an isolated voice up to 30 s. Optional English transcript aligns supplied words; no speech recognition. Uses the current session tempo map.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string",
+            "description": "Session WAV asset or export ID. Mono or stereo at 16–96 kHz."
+          },
+          "transcript": {
+            "type": "string"
+          },
+          "startTick": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 268435455
+          }
+        },
+        "required": [
+          "session",
+          "audio"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "room": {
+      "description": "Render 1–8 tracks into a shared acoustic space as a separate stereo float WAV. Position point sources and two microphones (left, right) in metres. Up to 30 s, exclusive untilBar. Returns an artifact ID.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "fromBar": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 268435454
+          },
+          "untilBar": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 268435455
+          },
+          "room": {
+            "type": "string",
+            "enum": [
+              "studio",
+              "club",
+              "booth"
+            ]
+          },
+          "sources": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "properties": {
+                "track": {
+                  "type": "string"
+                },
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "z": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "track",
+                "x",
+                "y",
+                "z"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "mics": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "object",
+              "properties": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "z": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x",
+                "y",
+                "z"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "tailSeconds": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 6
+          }
+        },
+        "required": [
+          "session",
+          "fromBar",
+          "untilBar",
+          "sources",
+          "mics"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "loop-check": {
+      "description": "Test a WAV loop up to 30 s for clicks at the join. maxStep is the allowed absolute end-to-start sample step (default 0.02). Advisory only.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string",
+            "description": "Session WAV asset or export ID. Mono or stereo at 16–96 kHz."
+          },
+          "maxStep": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 2
+          }
+        },
+        "required": [
+          "session",
+          "audio"
+        ],
+        "additionalProperties": false
+      }
     }
   },
   "music": [
@@ -5545,6 +6056,12 @@ priv const DESCRIBE_JSON: str = r####"{
       "signature": "music.humanize(notes, seed, bounds?)",
       "options": "seed integer 0..4294967295; bounds {atTicks?: 0..960 (default 12), velocity?: 0..126 (default 6)}",
       "returns": "new Note[] deterministic per seed; timing clamped >= 0, velocity clamped 1..127"
+    },
+    {
+      "name": "motif",
+      "signature": "music.motif(notes, options)",
+      "options": "op: invert (pivot, default 60), retrograde (length in ticks), scale (factor), arpeggiate (step and optional duration in ticks).",
+      "returns": "New Note[] in chronological order. Reassign IDs when adding a second copy to a pattern."
     }
   ],
   "local": [

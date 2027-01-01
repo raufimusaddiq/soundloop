@@ -1,0 +1,243 @@
+namespace acoustics.tests
+
+priv fn ac_args(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn ac_err(r: Result<std.json.Value, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => "no error",
+    }
+}
+
+priv fn ac_tone(sr: u32, n: u64, freq: f64, amp: f64) -> sounds.AudioBuffer {
+    let b = sounds.AudioBuffer.silent(sr, n)
+    for i in 0..n {
+        let t = i.to_f64() / sr.to_f64()
+        let s = (amp * std.f64.sin(std.f64.TAU * freq * t)).to_f32()
+        b.samples[i * 2] = s
+        b.samples[i * 2 + 1] = s
+    }
+    b
+}
+
+priv fn ac_modulated(sr: u32, n: u64) -> sounds.AudioBuffer {
+    let b = sounds.AudioBuffer.silent(sr, n)
+    let ph: f64 = 0.0
+    for i in 0..n {
+        let t = i.to_f64() / sr.to_f64()
+        let am = 1.0 + 0.4 * std.f64.sin(std.f64.TAU * 4.0 * t) + 0.35 * std.f64.sin(std.f64.TAU * 32.0 * t) + 0.12 * std.f64.sin(std.f64.TAU * 64.0 * t)
+        let inst = 440.0 + 18.0 * std.f64.sin(std.f64.TAU * 5.5 * t)
+        ph += std.f64.TAU * inst / sr.to_f64()
+        let s = (0.22 * am * std.f64.sin(ph)).to_f32()
+        b.samples[i * 2] = s
+        b.samples[i * 2 + 1] = s
+    }
+    b
+}
+
+priv fn ac_noise(n: u64, seed: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let state = seed
+    for i in 0..n {
+        out.push(sounds.rng_bipolar(mut state) * 0.2)
+    }
+    out
+}
+
+priv fn ac_gauss(mut rng: u64) -> f64 {
+    let u1 = std.num.max(1.0e-12, sounds.rng_u01(mut rng).to_f64())
+    let u2 = sounds.rng_u01(mut rng).to_f64()
+    std.f64.sqrt(-2.0 * std.f64.ln(u1)) * std.f64.cos(std.f64.TAU * u2)
+}
+
+priv fn ac_add_hit(mut buf: sounds.AudioBuffer, start_ms: f64, f0: f64, amp: f64, atk_ms: f64, seed: u64) {
+    let sr = buf.sample_rate
+    let start = std.f64.round(start_ms * sr.to_f64() / 1000.0).to_u64()
+    let frames = buf.frames()
+    if start >= frames { return }
+    let len = std.num.min(frames - start, std.f64.round(0.12 * sr.to_f64()).to_u64())
+    let rng = seed
+    let atk_s = atk_ms / 1000.0
+    for k in 0..len {
+        let t = k.to_f64() / sr.to_f64()
+        let env = if t < atk_s {
+            let u = t / atk_s
+            u * u * (3.0 - 2.0 * u)
+        } else {
+            std.f64.exp(-(t - atk_s) / 0.03)
+        }
+        let noise = ac_gauss(mut rng) * 0.06
+        let tone = 0.5 * std.f64.sin(std.f64.TAU * f0 * t) + 0.25 * std.f64.sin(std.f64.TAU * 2.0 * f0 * t)
+        let s = (amp * env * (tone + noise)).to_f32()
+        let idx = (start + k) * 2
+        buf.samples[idx] = buf.samples[idx] + s
+        buf.samples[idx + 1] = buf.samples[idx + 1] + s
+    }
+}
+
+test "native-acoustics-texture-separates-held-and-modulated" {
+    let held = ac_tone(48000u32, 48000, 440.0, 0.25)
+    let modulated = ac_modulated(48000u32, 48000)
+    let .Ok(h) = acoustics.measure(held, ac_args("{}")) else { assert false; return }
+    let .Ok(m) = acoustics.measure(modulated, ac_args("{\"mode\":\"texture\"}")) else { assert false; return }
+    assert h.get("mode")?.as_str() == .Some("texture")
+    assert h.get("valid")?.as_bool() == .Some(true)
+    assert h.get("sustain")?.get("nearStatic")?.as_bool() == .Some(true)
+    assert m.get("sustain")?.get("nearStatic")?.as_bool() == .Some(false)
+    let hv = h.get("vibrato")?.get("depth")?.as_f64() ?? 1.0
+    let mv = m.get("vibrato")?.get("depth")?.as_f64() ?? 0.0
+    assert mv > hv + 0.02
+    let hr = h.get("roughness")?.as_f64() ?? 1.0
+    let mr = m.get("roughness")?.as_f64() ?? 0.0
+    assert mr > hr + 0.02
+    assert (h.get("modulation")?.len()) == 8
+    assert (h.get("observations")?.len()) > 0
+    assert (m.get("observations")?.len()) > 0
+    assert (h.get("sustain")?.get("maxBandHz")?.as_f64() ?? 0.0) > 0.0
+    let .Ok(short) = acoustics.measure(ac_tone(48000u32, 4800, 440.0, 0.25), ac_args("{\"mode\":\"texture\"}")) else { assert false; return }
+    assert short.get("vibrato")?.get("depth")?.is_null()
+    assert short.get("sustain")?.get("nearStatic")?.is_null()
+}
+
+test "native-acoustics-space-measures-stereo-delay-and-width" {
+    let sr = 48000u32
+    let n = 24000u64
+    let noise = ac_noise(n, 12345)
+    let delayed = sounds.AudioBuffer.silent(sr, n)
+    let mono = sounds.AudioBuffer.silent(sr, n)
+    let wide = sounds.AudioBuffer.silent(sr, n)
+    let noise_r = ac_noise(n, 999)
+    for i in 0..n {
+        let v = noise[i]
+        delayed.samples[i * 2] = v
+        if i >= 24 { delayed.samples[i * 2 + 1] = noise[i - 24] } else { delayed.samples[i * 2 + 1] = 0.0 }
+        mono.samples[i * 2] = v
+        mono.samples[i * 2 + 1] = v
+        wide.samples[i * 2] = v
+        wide.samples[i * 2 + 1] = noise_r[i]
+    }
+    let .Ok(d) = acoustics.measure(delayed, ac_args("{\"mode\":\"space\"}")) else { assert false; return }
+    let .Ok(m) = acoustics.measure(mono, ac_args("{\"mode\":\"space\"}")) else { assert false; return }
+    let .Ok(w) = acoustics.measure(wide, ac_args("{\"mode\":\"space\"}")) else { assert false; return }
+    assert d.get("valid")?.as_bool() == .Some(true)
+    assert d.get("isMono")?.as_bool() == .Some(false)
+    let itd = d.get("itdMs")?.as_f64() ?? 99.0
+    assert (itd - 0.5).abs() < 0.08
+    assert (d.get("bands")?.len()) > 0
+    assert !(d.get("sideMidDb")?.is_null())
+    assert (d.get("observations")?.len()) > 0
+    assert (d.get("iacc")?.as_f64() ?? 0.0) > 0.8
+    assert m.get("isMono")?.as_bool() == .Some(true)
+    assert m.get("sideMidDb")?.is_null()
+    assert (m.get("bands")?.len()) == 0
+    let mobs = m.get("observations")?.at(0)?.as_str() ?? ""
+    assert mobs.contains("mono")
+    assert (w.get("iacc")?.as_f64() ?? 1.0) < 0.5
+    assert (w.get("coherence")?.as_f64() ?? 1.0).abs() < 0.5
+    let wobs = w.get("observations")?.at(1)?.as_str() ?? ""
+    assert wobs.contains("side/mid")
+}
+
+test "native-acoustics-ir-measures-decay-and-echo-density" {
+    let sr = 48000u32
+    let n = 72000u64
+    let pk = 240u64
+    let ir = sounds.AudioBuffer.silent(sr, n)
+    ir.samples[pk * 2] = 0.8
+    ir.samples[pk * 2 + 1] = 0.8
+    let decay = std.f64.ln(1000.0)
+    let rng: u64 = 42
+    for i in (pk + 1)..n {
+        let t = (i - pk).to_f64() / sr.to_f64()
+        let env = 0.08 * std.f64.exp(-decay * t)
+        ir.samples[i * 2] = (env * ac_gauss(mut rng)).to_f32()
+        ir.samples[i * 2 + 1] = (env * ac_gauss(mut rng)).to_f32()
+    }
+    let .Ok(m) = acoustics.measure(ir, ac_args("{\"mode\":\"ir\"}")) else { assert false; return }
+    assert m.get("valid")?.as_bool() == .Some(true)
+    let t20 = m.get("decay")?.get("t20S")?.as_f64() ?? 0.0
+    let t30 = m.get("decay")?.get("t30S")?.as_f64() ?? 0.0
+    assert (t20 - 1.0).abs() < 0.15
+    assert (t30 - 1.0).abs() < 0.15
+    let ned50 = m.get("echoDensity")?.get("ned50Ms")?.as_f64() ?? 0.0
+    assert ned50 > 0.7 && ned50 < 1.3
+    let mix = m.get("echoDensity")?.get("mixingTimeMs")?.as_f64() ?? -1.0
+    assert mix > 0.0 && mix < 100.0
+    assert (m.get("bands")?.len()) == 7
+    assert (m.get("observations")?.len()) > 0
+    let comb = sounds.AudioBuffer.silent(sr, 24000)
+    for k in 0..8 {
+        let idx = 240 + k * 2400
+        let a = (0.8 * std.f64.pow(0.75, k.to_f64())).to_f32()
+        comb.samples[idx * 2] = a
+        comb.samples[idx * 2 + 1] = a
+    }
+    let .Ok(cm) = acoustics.measure(comb, ac_args("{\"mode\":\"ir\"}")) else { assert false; return }
+    let cned = cm.get("echoDensity")?.get("ned50Ms")?.as_f64() ?? 1.0
+    assert cned < 0.6
+    assert cm.get("echoDensity")?.get("mixingTimeMs")?.is_null()
+    let cobs = cm.get("observations")?.at(0)?.as_str() ?? ""
+    assert cobs.len() > 0
+}
+
+test "native-acoustics-hits-detects-copies-vs-varied-hits" {
+    let sr = 48000u32
+    let n = 57600u64
+    let copied = sounds.AudioBuffer.silent(sr, n)
+    let varied = sounds.AudioBuffer.silent(sr, n)
+    for h in 0..4 {
+        let at = 100.0 + h.to_f64() * 300.0
+        ac_add_hit(mut copied, at, 330.0, 0.3, 4.0, 77)
+    }
+    ac_add_hit(mut varied, 100.0, 220.0, 0.20, 2.0, 77)
+    ac_add_hit(mut varied, 400.0, 330.0, 0.35, 8.0, 78)
+    ac_add_hit(mut varied, 700.0, 440.0, 0.25, 20.0, 79)
+    ac_add_hit(mut varied, 1000.0, 550.0, 0.40, 4.0, 80)
+    let .Ok(c) = acoustics.measure(copied, ac_args("{\"mode\":\"hits\",\"hitsMs\":[100,400,700,1000]}")) else { assert false; return }
+    let .Ok(v) = acoustics.measure(varied, ac_args("{\"mode\":\"hits\",\"hitsMs\":[100,400,700,1000],\"windowMs\":160}")) else { assert false; return }
+    assert c.get("valid")?.as_bool() == .Some(true)
+    assert c.get("windowMs")?.as_f64() == .Some(160.0)
+    assert (c.get("pairs")?.as_u64() ?? 0) == 6
+    assert (c.get("hits")?.len()) == 4
+    assert (c.get("texture")?.get("max")?.as_f64() ?? 1.0) <= 0.001
+    assert (c.get("attack")?.get("max")?.as_f64() ?? 1.0) <= 0.001
+    assert (c.get("observations")?.at(0)?.as_str() ?? "").contains("near-identical")
+    assert (v.get("texture")?.get("max")?.as_f64() ?? 0.0) > 0.05
+    assert (v.get("attack")?.get("max")?.as_f64() ?? 0.0) > 0.01
+    assert (v.get("texture")?.get("worstPair")?.get("value")?.as_f64() ?? 0.0) > 0.05
+    assert (v.get("observations")?.len()) > 0
+    let wp = v.get("texture")?.get("worstPair")?.get("aMs")?.as_f64() ?? 0.0
+    assert wp >= 100.0 && wp <= 1000.0
+}
+
+test "native-acoustics-validation-rejects-bad-input" {
+    let good = ac_tone(48000u32, 48000, 440.0, 0.25)
+    assert ac_err(acoustics.measure(good, ac_args("[]"))).contains("JSON object")
+    assert ac_err(acoustics.measure(good, ac_args("{\"mode\":\"bogus\"}"))).contains("mode")
+    assert ac_err(acoustics.measure(good, ac_args("{\"mode\":7}"))).contains("mode")
+    assert ac_err(acoustics.measure(good, ac_args("{\"mode\":\"hits\"}"))).contains("hitsMs")
+    assert ac_err(acoustics.measure(good, ac_args("{\"mode\":\"hits\",\"hitsMs\":[100,400]}"))).contains("3..24")
+    assert ac_err(acoustics.measure(good, ac_args("{\"mode\":\"hits\",\"hitsMs\":[100,400,400]}"))).contains("strictly increasing")
+    assert ac_err(acoustics.measure(good, ac_args("{\"mode\":\"hits\",\"hitsMs\":[100,\"400\",700]}"))).contains("hitsMs[1]")
+    assert ac_err(acoustics.measure(good, ac_args("{\"mode\":\"hits\",\"hitsMs\":[100,400,30000]}"))).contains("past")
+    assert ac_err(acoustics.measure(good, ac_args("{\"mode\":\"hits\",\"hitsMs\":[100,400,950],\"windowMs\":160}"))).contains("extends past")
+    assert ac_err(acoustics.measure(good, ac_args("{\"mode\":\"hits\",\"hitsMs\":[100,400,700],\"windowMs\":39}"))).contains("windowMs")
+    assert ac_err(acoustics.measure(good, ac_args("{\"mode\":\"hits\",\"hitsMs\":[100,400,700],\"windowMs\":\"160\"}"))).contains("windowMs")
+    let bad_rate = sounds.AudioBuffer.silent(8000u32, 1000)
+    assert ac_err(acoustics.measure(bad_rate, ac_args("{}"))).contains("sample rate")
+    let bad_rate_hi = sounds.AudioBuffer.silent(96001u32, 1000)
+    assert ac_err(acoustics.measure(bad_rate_hi, ac_args("{}"))).contains("sample rate")
+    let odd = sounds.AudioBuffer { sample_rate: 48000u32, samples: Vec.filled(33, 0.0f32) }
+    assert ac_err(acoustics.measure(odd, ac_args("{}"))).contains("interleaved")
+    let nan_buf = ac_tone(48000u32, 480, 440.0, 0.25)
+    nan_buf.samples[10] = std.f32.NAN
+    assert ac_err(acoustics.measure(nan_buf, ac_args("{}"))).contains("non-finite")
+    let huge = sounds.AudioBuffer.silent(16000u32, 480001u64)
+    assert ac_err(acoustics.measure(huge, ac_args("{}"))).contains("30000 ms")
+    let silent = sounds.AudioBuffer.silent(48000u32, 48000)
+    assert ac_err(acoustics.measure(silent, ac_args("{\"mode\":\"texture\"}"))).contains("TEXTURE_UNMEASURABLE")
+    assert ac_err(acoustics.measure(silent, ac_args("{\"mode\":\"space\"}"))).contains("SPACE_UNMEASURABLE")
+    assert ac_err(acoustics.measure(silent, ac_args("{\"mode\":\"ir\"}"))).contains("IR_UNMEASURABLE")
+}

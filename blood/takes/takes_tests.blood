@@ -1,0 +1,408 @@
+namespace takes
+
+priv fn jparse(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    (field(v, key)).as_str() ?? ""
+}
+
+priv fn num_of(v: std.json.Value, key: str) -> f64 {
+    (field(v, key)).as_f64() ?? -1.0
+}
+
+priv fn int_of(v: std.json.Value, key: str) -> u64 {
+    (field(v, key)).as_u64() ?? 999999u64
+}
+
+priv fn list_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => match x {
+            .List { items } => {
+                let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                for i in 0..items.len() { out.push(items.get(i).clone()) }
+                out
+            },
+            _ => [],
+        },
+        .None => [],
+    }
+}
+
+priv fn grid_120() -> timing.Timing {
+    timing.Timing.constant(120u64)
+}
+
+priv fn melody_audio(rate: sounds.SampleRate, freqs: [f64], note_s: f64, gap_s: f64) -> Vec<f32> {
+    let hz = rate.hz()
+    let total = gap_s + freqs.len().to_f64() * (note_s + gap_s)
+    let n = rate.frames(total)
+    let x: Vec<f32> = Vec.filled(n, 0.0f32)
+    for k in 0..freqs.len() {
+        let t0 = gap_s + k.to_f64() * (note_s + gap_s)
+        let s0 = rate.frames(t0)
+        let len = rate.frames(note_s)
+        let ph: f64 = 0.0
+        for j in 0..len {
+            let t = j.to_f64() / hz
+            let env = if t < 0.012 { t / 0.012 } else if t > note_s - 0.02 { (note_s - t) / 0.02 } else { 1.0 }
+            ph += std.f64.TAU * freqs[k] / hz
+            let v = 0.55 * std.f64.sin(ph) + 0.3 * std.f64.sin(2.0 * ph) + 0.15 * std.f64.sin(3.0 * ph)
+            if s0 + j < n { x[s0 + j] += (0.5 * env * v).to_f32() }
+        }
+    }
+    x
+}
+
+@overflow(wrap)
+priv fn beatbox_audio(rate: sounds.SampleRate) -> Vec<f32> {
+    let hz = rate.hz()
+    let period = 0.5
+    let n = rate.frames(0.2 + 8.0 * period + 0.3)
+    let x: Vec<f32> = Vec.filled(n, 0.0f32)
+    let rng: u64 = 0x1234_5678_9ABC_DEF0u64
+    for b in 0..8 {
+        let tb = 0.2 + b.to_f64() * period
+        let s0 = rate.frames(tb)
+        if b % 2 == 0 {
+            let ph: f64 = 0.0
+            for k in 0..rate.frames_ms(120.0) {
+                let t = k.to_f64() / hz
+                ph += std.f64.TAU * (58.0 + 150.0 * std.f64.exp(-t / 0.018)) / hz
+                let v = (std.f64.sin(ph) + 0.3 * std.f64.sin(2.0 * ph)) * std.f64.exp(-t / 0.05) * 0.75
+                if s0 + k < n { x[s0 + k] += v.to_f32() }
+            }
+        } else {
+            let lp: f64 = 0.0
+            let prev: f64 = 0.0
+            let hp: f64 = 0.0
+            for k in 0..rate.frames_ms(110.0) {
+                let t = k.to_f64() / hz
+                rng = (rng * 1103515245u64 + 12345u64) & 0x7FFF_FFFFu64
+                let w = rng.to_f64() / 1073741824.0 - 1.0
+                lp += 0.38 * (w - lp)
+                hp = 0.86 * (hp + lp - prev)
+                prev = lp
+                let v = (0.35 * std.f64.sin(std.f64.TAU * 240.0 * t) * std.f64.exp(-t / 0.025) + 0.85 * hp * std.f64.exp(-t / 0.045)) * 0.7
+                if s0 + k < n { x[s0 + k] += v.to_f32() }
+            }
+        }
+        let th = tb + 0.5 * period
+        let sh = rate.frames(th)
+        let pn: f64 = 0.0
+        for k in 0..rate.frames_ms(40.0) {
+            rng = (rng * 1103515245u64 + 12345u64) & 0x7FFF_FFFFu64
+            let w = rng.to_f64() / 1073741824.0 - 1.0
+            let hi = w - pn
+            pn = w
+            if sh + k < n { x[sh + k] += (hi * std.f64.exp(-(k.to_f64() / hz) / 0.012) * 0.28).to_f32() }
+        }
+    }
+    x
+}
+
+priv fn taps_audio(rate: sounds.SampleRate) -> Vec<f32> {
+    let hz = rate.hz()
+    let n = rate.frames(2.2)
+    let x: Vec<f32> = Vec.filled(n, 0.0f32)
+    for i in 0..5 {
+        let s0 = rate.frames(0.2 + i.to_f64() * 0.35)
+        for k in 0..rate.frames_ms(30.0) {
+            let t = k.to_f64() / hz
+            x[s0 + k] += (std.f64.sin(std.f64.TAU * 700.0 * t) * std.f64.exp(-t / 0.008) * 0.6).to_f32()
+        }
+    }
+    x
+}
+
+@overflow(wrap)
+priv fn speech_audio(rate: sounds.SampleRate) -> Vec<f32> {
+    let hz = rate.hz()
+    let base_on: [f64; 8] = [0.15, 0.37, 0.60, 0.84, 1.48, 1.72, 1.96, 2.22]
+    let durs: [f64; 8] = [0.14, 0.13, 0.15, 0.16, 0.14, 0.13, 0.14, 0.20]
+    let amps: [f64; 8] = [0.42, 0.16, 0.45, 0.20, 0.44, 0.16, 0.22, 0.48]
+    let f0s: [f64; 8] = [145.0, 132.0, 155.0, 128.0, 150.0, 135.0, 140.0, 130.0]
+    let n = rate.frames(2.65)
+    let x: Vec<f32> = Vec.filled(n, 0.0f32)
+    let rng: u64 = 123456789u64
+    for k in 0..8 {
+        let t0 = base_on[k]
+        let dur = durs[k]
+        if k == 0 || k == 4 {
+            let bs0 = rate.frames(t0 - 0.022)
+            let bs1 = rate.frames(t0 - 0.012)
+            for i in bs0..bs1 {
+                rng = (rng * 1103515245u64 + 12345u64) & 0x7FFF_FFFFu64
+                let w = rng.to_f64() / 1073741824.0 - 1.0
+                let u = (i - bs0).to_f64() / (bs1 - bs0).to_f64()
+                x[i] += (w * 0.45 * std.f64.exp(-u * 4.5)).to_f32()
+            }
+        }
+        let s0 = rate.frames(t0)
+        let s1 = rate.frames(t0 + dur)
+        let ph: f64 = 0.0
+        for i in s0..s1 {
+            let u = (i - s0).to_f64() / (s1 - s0).to_f64()
+            let tr = (i - s0).to_f64() / hz
+            let env = if tr < 0.024 { tr / 0.024 } else if tr > dur - 0.030 { (dur - tr) / 0.030 } else { 1.0 }
+            let fi = if k == 7 { f0s[k] * std.f64.pow(2.0, 7.0 * u / 12.0) } else { f0s[k] }
+            ph += std.f64.TAU * fi / hz
+            let v = 0.55 * std.f64.sin(ph) + 0.45 * std.f64.sin(2.0 * ph) + 0.35 * std.f64.sin(3.0 * ph) + 0.25 * std.f64.sin(5.0 * ph) + 0.15 * std.f64.sin(8.0 * ph)
+            x[i] += (amps[k] * env * v * 0.55).to_f32()
+        }
+    }
+    x
+}
+
+priv fn expect_ok(r: Result<std.json.Value, str>) -> std.json.Value {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            assert false
+            let o = std.json.object()
+            o.push("error", .Str { value: e.clone() })
+            o.finish()
+        },
+    }
+}
+
+priv fn expect_err(r: Result<std.json.Value, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            assert false
+            ""
+        },
+    }
+}
+
+test "native-takes-melody-pattern-and-tempo-map" {
+    let rate = sounds.SampleRate.studio()
+    let audio = melody_audio(rate, [220.0, 277.1826, 329.6276], 0.32, 0.06)
+    let v = expect_ok(transcribe(audio.view_of(), rate, grid_120(), jparse("{\"startTick\":960}")))
+    assert text_of(v, "mode") == "melody"
+    assert int_of(v, "startTick") == 960u64
+    let pat = field(v, "pattern")
+    let notes = list_of(pat, "notes")
+    assert notes.len() == 3
+    let length = int_of(pat, "length")
+    let prev_at: u64 = 0
+    for i in 0..notes.len() {
+        let n = notes[i]
+        let at = int_of(n, "at")
+        let dur = int_of(n, "duration")
+        assert at >= prev_at && dur >= 1u64 && at + dur <= length
+        assert int_of(n, "pitch") >= 48u64 && int_of(n, "pitch") <= 72u64
+        assert int_of(n, "velocity") >= 1u64 && int_of(n, "velocity") <= 127u64
+        assert (num_of(n, "detuneCents")).abs() <= 50.0
+        assert text_of(n, "id") == "n${i + 1}"
+        prev_at = at
+    }
+    let rows = list_of(v, "notes")
+    assert rows.len() == 3
+    let expected: [f64; 3] = [220.0, 277.1826, 329.6276]
+    for i in 0..3 {
+        let pitch = int_of(rows[i], "pitch")
+        let midi = 69.0 + 12.0 * std.f64.log2(expected[i] / 440.0)
+        assert (pitch.to_f64() - std.f64.round(midi)).abs() <= 1.0
+        assert (num_of(rows[i], "midi") - midi).abs() <= 0.6
+    }
+    let n0 = notes[0]
+    let at0 = int_of(n0, "at")
+    let origin = int_of(v, "originTick")
+    assert origin == 960u64
+    assert int_of(rows[0], "tick") >= 960u64
+    assert int_of(rows[0], "tick") - 960u64 == at0
+    assert field(v, "tempo") is .Null
+    assert list_of(v, "phrases").len() >= 1
+}
+
+test "native-takes-melody-start-tick-and-tempo-change" {
+    let rate = sounds.SampleRate.studio()
+    let grid = match timing.parse(jparse("{\"bpm\":120,\"tempoMap\":[{\"atTick\":0,\"bpm\":120},{\"atTick\":960,\"bpm\":60}]}")) {
+        .Ok(g) => g,
+        .Err(_) => grid_120(),
+    }
+    let audio = melody_audio(rate, [261.6256, 329.6276], 0.35, 0.05)
+    let v = expect_ok(transcribe(audio.view_of(), rate, grid, jparse("{\"startTick\":480,\"minNoteMs\":50}")))
+    assert int_of(v, "originTick") == 480u64
+    let notes = list_of(field(v, "pattern"), "notes")
+    assert notes.len() == 2
+    let n0 = notes[0]
+    let at0 = int_of(n0, "at")
+    let row0 = list_of(v, "notes")[0]
+    let t0 = num_of(row0, "startS")
+    let expect_tick = timing.tick_at(grid, timing.frame_at(grid, 480u64, 48000u64) + rate.frames(t0), 48000u64)
+    assert int_of(row0, "tick") == expect_tick
+    assert int_of(row0, "at") == at0
+    assert expect_tick >= 480u64
+    let bad = expect_err(transcribe(audio.view_of(), rate, grid, jparse("{\"startTick\":1.5}")))
+    assert bad.contains("startTick")
+}
+
+test "native-takes-beatbox-and-taps" {
+    let rate = sounds.SampleRate.studio()
+    let audio = beatbox_audio(rate)
+    let v = expect_ok(transcribe(audio.view_of(), rate, grid_120(), jparse("{\"mode\":\"beatbox\"}")))
+    assert text_of(v, "mode") == "beatbox"
+    let hits = list_of(v, "hits")
+    assert hits.len() >= 12
+    let pat = field(v, "pattern")
+    let notes = list_of(pat, "notes")
+    assert notes.len() == hits.len()
+    let ids: Set<str> = Set.new()
+    let length = int_of(pat, "length")
+    let has_kick = false
+    let has_hat = false
+    for i in 0..hits.len() {
+        let h = hits[i]
+        let role = text_of(h, "role")
+        assert role == "kick" || role == "snare" || role == "closed_hat" || role == "open_hat" || role == "rim" || role == "clap" || role == "perc"
+        if role == "kick" { has_kick = true }
+        if role == "closed_hat" { has_hat = true }
+        let gm = int_of(h, "gmPitch")
+        assert gm == 36u64 || gm == 38u64 || gm == 42u64 || gm == 46u64 || gm == 37u64 || gm == 39u64 || gm == 54u64
+        let n = notes[i]
+        assert int_of(n, "pitch") == gm
+        assert ids.insert(text_of(n, "id"))
+        assert int_of(n, "at") + int_of(n, "duration") <= length
+    }
+    assert has_kick && has_hat
+    let tempo = field(v, "tempo")
+    assert tempo is .Object
+    assert (num_of(tempo, "bpm") - 120.0).abs() <= 1.5
+    assert num_of(tempo, "confidence") > 0.0
+    assert field(v, "swingPct") is .Number
+    assert expect_err(transcribe(audio.view_of(), rate, grid_120(), jparse("{\"mode\":\"beatbox\",\"minNoteMs\":100}"))).contains("minNoteMs")
+
+    let taps = taps_audio(rate)
+    let tv = expect_ok(transcribe(taps.view_of(), rate, grid_120(), jparse("{\"mode\":\"taps\",\"startTick\":1920}")))
+    assert text_of(tv, "mode") == "taps"
+    let th = list_of(tv, "hits")
+    assert th.len() == 5
+    for i in 0..th.len() {
+        assert text_of(th[i], "role") == "perc"
+        assert int_of(th[i], "gmPitch") == 54u64
+    }
+    let tn = list_of(field(tv, "pattern"), "notes")
+    assert tn.len() == 5
+    assert int_of(tn[0], "at") + 1920u64 == int_of(th[0], "tick")
+}
+
+test "native-takes-prosody-with-transcript" {
+    let rate = sounds.SampleRate.studio()
+    let audio = speech_audio(rate)
+    let text = "salt lands here, salt lands now and then."
+    let v = expect_ok(prosody(audio.view_of(), rate, grid_120(), jparse("{\"transcript\":\"${text}\",\"startTick\":480}")))
+    let syls = list_of(v, "syllables")
+    assert syls.len() == 8
+    for i in 0..syls.len() {
+        let s = syls[i]
+        assert num_of(s, "pCenterS") >= 0.0
+        assert num_of(s, "onsetS") <= num_of(s, "pCenterS")
+        assert num_of(s, "pCenterS") <= num_of(s, "endS")
+        assert num_of(s, "stress") >= 0.0 && num_of(s, "stress") <= 1.0
+        assert int_of(s, "stressTier") <= 3u64
+        assert int_of(s, "tick") >= 480u64
+    }
+    let words = list_of(v, "words")
+    assert words.len() == 8
+    assert text_of(v, "wordsSource") == "user"
+    assert text_of(v, "transcript") == text
+    let first_word = text_of(words[0], "word")
+    assert first_word == "salt"
+    let phrases = list_of(v, "phrases")
+    assert phrases.len() == 2
+    let pauses = list_of(v, "pauses")
+    assert pauses.len() == 1
+    assert num_of(pauses[0], "durationS") > 0.3 && num_of(pauses[0], "durationS") < 0.7
+    assert num_of(pauses[0], "startTick") > 0.0 && num_of(pauses[0], "endTick") > num_of(pauses[0], "startTick")
+    let accents = list_of(v, "suggestedAccents")
+    assert accents.len() >= 1 && accents.len() <= 8
+    for i in 0..accents.len() {
+        assert int_of(accents[i], "stressTier") >= 2u64
+        assert int_of(accents[i], "suggestedVelocity") >= 64u64
+    }
+    let cues = list_of(field(v, "cuePattern"), "notes")
+    assert cues.len() == accents.len()
+    let cue_len = int_of(field(v, "cuePattern"), "length")
+    for i in 0..cues.len() {
+        assert int_of(cues[i], "pitch") == 60u64
+        assert int_of(cues[i], "at") + int_of(cues[i], "duration") <= cue_len
+    }
+    let plain = expect_ok(prosody(audio.view_of(), rate, grid_120(), jparse("{}")))
+    assert field(plain, "transcript") is .Null
+    assert list_of(plain, "words").len() == 0
+    assert list_of(plain, "syllables").len() == 8
+    assert field(plain, "tempo") is .Object || field(plain, "tempo") is .Null
+}
+
+test "native-takes-rejections-and-silence" {
+    let rate = sounds.SampleRate.studio()
+    let silent: Vec<f32> = Vec.filled(4800, 0.0f32)
+    assert expect_err(transcribe(silent.view_of(), rate, grid_120(), jparse("{}"))).contains("SILENT_TAKE")
+    assert expect_err(prosody(silent.view_of(), rate, grid_120(), jparse("{}"))).contains("SILENT_TAKE")
+    assert expect_err(transcribe([], rate, grid_120(), jparse("{}"))).contains("EMPTY_AUDIO")
+    assert expect_err(prosody([], rate, grid_120(), jparse("{}"))).contains("EMPTY_AUDIO")
+    let audio = melody_audio(rate, [220.0], 0.2, 0.05)
+    assert expect_err(transcribe(audio.view_of(), rate, grid_120(), .Null)).contains("options must be a JSON object")
+    assert expect_err(transcribe(audio.view_of(), rate, grid_120(), jparse("{\"mode\":\"drums\"}"))).contains("mode")
+    assert expect_err(transcribe(audio.view_of(), rate, grid_120(), jparse("{\"minNoteMs\":5}"))).contains("minNoteMs")
+    assert expect_err(transcribe(audio.view_of(), rate, grid_120(), jparse("{\"minNoteMs\":2000}"))).contains("minNoteMs")
+    assert expect_err(transcribe(audio.view_of(), rate, grid_120(), jparse("{\"startTick\":-1}"))).contains("startTick")
+    assert expect_err(transcribe(audio.view_of(), rate, grid_120(), jparse("{\"startTick\":268435456}"))).contains("startTick")
+    assert expect_err(prosody(audio.view_of(), rate, grid_120(), jparse("{\"transcript\":\"\"}"))).contains("transcript")
+    assert expect_err(prosody(audio.view_of(), rate, grid_120(), jparse("{\"transcript\":\"   \"}"))).contains("transcript")
+    let long_text = "word ".repeat(300u64)
+    assert expect_err(prosody(audio.view_of(), rate, grid_120(), jparse("{\"transcript\":\"${long_text}\"}"))).contains("transcript")
+    let bad_rate = try { sounds.SampleRate.from_hz(8000u32)? } catch { sounds.RateError { .. } => rate }
+    assert expect_err(transcribe(audio.view_of(), bad_rate, grid_120(), jparse("{}"))).contains("sample rate")
+    let mut_audio = audio.clone()
+    mut_audio[10] = std.f32.NAN
+    assert expect_err(transcribe(mut_audio.view_of(), rate, grid_120(), jparse("{}"))).contains("NON_FINITE")
+    let too_long: Vec<f32> = Vec.filled(rate.frames(30.5), 0.0f32)
+    assert expect_err(transcribe(too_long.view_of(), rate, grid_120(), jparse("{}"))).contains("30 s")
+}
+
+test "native-takes-property-pattern-invariants" {
+    verify.property(name: "takes_pattern_invariants", seed: 3301u64, trials: 8u64) { mut t =>
+        let rate = sounds.SampleRate.studio()
+        let audio = melody_audio(rate, [220.0, 329.6276], 0.30, 0.06)
+        let bpm: u64 = 60u64 + std.Draw.draw<u64>(mut t) % 121u64
+        let start: u64 = std.Draw.draw<u64>(mut t) % 20000u64
+        let grid = timing.Timing.constant(bpm)
+        let args = jparse("{\"startTick\":${start},\"minNoteMs\":60}")
+        match transcribe(audio.view_of(), rate, grid, args) {
+            .Err(_) => false,
+            .Ok(v) => {
+                let pat = field(v, "pattern")
+                let notes = list_of(pat, "notes")
+                if notes.len() == 0 { return false }
+                let len = int_of(pat, "length")
+                let ids: Set<str> = Set.new()
+                let prev: u64 = 0
+                for i in 0..notes.len() {
+                    let n = notes[i]
+                    let at = int_of(n, "at")
+                    let dur = int_of(n, "duration")
+                    if at < prev || dur < 1u64 || at + dur > len { return false }
+                    if !ids.insert(text_of(n, "id")) { return false }
+                    prev = at
+                }
+                int_of(v, "originTick") == start
+            },
+        }
+    }
+}
+test "native-takes-reject-a-take-past-the-end-of-the-timeline" {
+    let rate = sounds.SampleRate.studio()
+    let mono = melody_audio(rate, [440.0f64], 0.4, 0.01)
+    let opts = jparse(r#"{"startTick":268435455}"#)
+    assert transcribe(mono.view_of(), rate, grid_120(), opts).is_err()
+    assert prosody(mono.view_of(), rate, grid_120(), opts).is_err()
+}

@@ -3,7 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ps=aebf7d674d4c1467d543d125d1b00e3827797ac8
-bl=e81cbcb1b714fe58b5f7105029795fb684385674
+bl=c28f09053cb2fdabfd3bd6ee6aa8222ad3614309
+bs=3b5b9b32494c6929ca154880a3291ee4499c14fa
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/soundloop/sources
 export GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1
 
@@ -13,11 +14,12 @@ mode=stage
 case ${1:-} in
   --check) mode=check; shift ;;
   --fetch) mode=fetch; shift ;;
-  --help|-h) echo 'Usage: tools/blood-deps [--fetch | --check] [PSYCHOSCRIPT_REPO BLOOD_REPO]'; exit 0 ;;
+  --help|-h) echo 'Usage: tools/blood-deps [--fetch | --check] [PSYCHOSCRIPT_REPO BLOOD_REPO [BLOOD_SOUND_REPO]]'; exit 0 ;;
 esac
-[[ $# == 0 || $# == 2 ]] || die 'supply both Git repositories, or use --fetch to populate the cache'
+[[ $# == 0 || $# == 2 || $# == 3 ]] || die 'supply Git repositories, or use --fetch to populate the cache'
 ps_repo=${1:-${BLOOD_DEPS_PSYCHOSCRIPT_REPO:-$cache/psychoscript.git}}
 bl_repo=${2:-${BLOOD_DEPS_BLOOD_REPO:-$cache/blood.git}}
+bs_repo=${3:-${BLOOD_DEPS_SOUND_REPO:-$cache/blood-sound.git}}
 
 source_repo() {
   local name=$1 repo=$2 commit=$3
@@ -32,6 +34,7 @@ source_repo() {
 
 source_repo psychoscript "$ps_repo" "$ps"
 source_repo blood "$bl_repo" "$bl"
+source_repo blood-sound "$bs_repo" "$bs"
 
 vendor=blood/pkg
 [[ -d blood && ! -L blood && ! -L $vendor ]] || die 'expected a real blood/ directory'
@@ -54,16 +57,45 @@ stage_packages() {
   done
 }
 
+stage_sound() {
+  local out=$1 rev=$2 notice
+  mkdir "$out/sounds"
+  git -C "$bs_repo" archive "$rev:pkg/sounds" package.blood core dsp phys synth voice score tests verify |
+    tar -xf - -C "$out/sounds"
+  for notice in LICENSE THIRD-PARTY-NOTICES.md; do
+    git -C "$bs_repo" show "$rev:$notice" > "$out/sounds/$notice"
+  done
+}
+
 stage_packages "$stage/out" "$bl" "$bl" regex verify audio flac
+stage_sound "$stage/out" "$bs"
+diff -q "$stage/out/sounds/LICENSE" tools/notices/blood-LICENSE.txt || die 'Blood Sound license differs from the shipped notice'
+diff -q "$stage/out/sounds/THIRD-PARTY-NOTICES.md" tools/notices/blood-sound-THIRD-PARTY-NOTICES.md || die 'update the shipped Blood Sound notices'
+diff -q "$stage/out/psychoscript/LICENSE" tools/notices/psychoscript-LICENSE.txt || die 'update the shipped PsychoScript license'
+for notice in LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
+  target=$notice
+  if [[ $notice == LICENSE ]]; then target=LICENSE.txt; fi
+  git -C "$bl_repo" show "$bl:$notice" | diff -q - "tools/notices/blood-$target" || die "update the shipped Blood $notice"
+done
 if [[ -e $vendor ]]; then
   [[ -d $vendor ]] || die 'unexpected vendor path'
   [[ -z $(find "$vendor" ! -type f ! -type d -print -quit) ]] || die 'non-regular file in vendor tree'
   if ! diff -qr "$stage/out" "$vendor" >/dev/null; then
     [[ $mode == fetch ]] || die 'staged dependencies differ from the pins; run tools/blood-deps --fetch to upgrade a pristine checkout'
-    stage_packages "$stage/previous" "$bl" "$bl" regex verify audio
+    stage_packages "$stage/previous" "$bl" "$bl" regex verify audio flac
     if ! diff -qr "$stage/previous" "$vendor" >/dev/null; then
-      stage_packages "$stage/old-release" c3b7430d145ebedb7248e0b92a86780d14c8c211 1d74852ad7c01e6fd5e5c6adcb3b91ec65122101 regex verify audio
-      diff -qr "$stage/old-release" "$vendor" || die 'vendor differs from pinned upstream; refusing to overwrite'
+      previous_sound=2993f167034e32c7a5d48a8c47873e92d911e1bf
+      if [[ -e "$vendor/sounds" ]]; then
+        source_repo blood-sound "$bs_repo" "$previous_sound"
+        stage_sound "$stage/previous" "$previous_sound"
+        diff -qr "$stage/previous" "$vendor" || die 'staged sources differ from the previous pins; refusing to overwrite'
+      else
+        stage_packages "$stage/early" "$bl" "$bl" regex verify audio
+        if ! diff -qr "$stage/early" "$vendor" >/dev/null; then
+          stage_packages "$stage/old-release" c3b7430d145ebedb7248e0b92a86780d14c8c211 1d74852ad7c01e6fd5e5c6adcb3b91ec65122101 regex verify audio
+          diff -qr "$stage/old-release" "$vendor" || die 'vendor differs from pinned upstream; refusing to overwrite'
+        fi
+      fi
     fi
     mv "$vendor" "$stage/old"
     mv "$stage/out" "$vendor" || { mv "$stage/old" "$vendor"; exit 1; }
@@ -73,4 +105,4 @@ elif [[ $mode == check ]]; then
 else
   mv "$stage/out" "$vendor"
 fi
-printf 'Verified PsychoScript %.12s and Blood %.12s (audio, flac, regex, verify)\n' "$ps" "$bl"
+printf 'Verified PsychoScript %.12s, Blood %.12s (audio, flac, regex, verify) and Blood Sound %.12s (sounds, sounds.verify)\n' "$ps" "$bl" "$bs"

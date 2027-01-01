@@ -336,7 +336,7 @@ priv fn decode_wav_bytes(home: str, bytes: std.bytes.Bytes) -> Result<(wav.Audio
     .Ok((audio, info))
 }
 
-priv fn load_project_audio(home: str, project_dir: str, id: str, max_bytes: u64) -> Result<(wav.Audio, std.json.Value), std.json.Value> needs { std.sys.Fs } {
+priv fn project_wave_bytes(home: str, project_dir: str, id: str, max_bytes: u64) -> Result<std.bytes.Bytes, std.json.Value> needs { std.sys.Fs } {
     let path: str = project_audio_path(home, project_dir, id)?
     let st: std.sys.Stat = match lstat_opt(home, path)? {
         .Some(s) => s,
@@ -353,6 +353,11 @@ priv fn load_project_audio(home: str, project_dir: str, id: str, max_bytes: u64)
         std.sys.IoError { kind, .. } => return .Err(err_value(home, "IO_ERROR: audio could not be read: ${kind.message()}")),
     }
     if identity.digest(bytes.view_of()) != id { return .Err(err_value(home, "Audio digest mismatch")) }
+    .Ok(move bytes)
+}
+
+priv fn load_project_audio(home: str, project_dir: str, id: str, max_bytes: u64) -> Result<(wav.Audio, std.json.Value), std.json.Value> needs { std.sys.Fs } {
+    let bytes = project_wave_bytes(home, project_dir, id, max_bytes)?
     decode_wav_bytes(home, bytes)
 }
 
@@ -984,6 +989,7 @@ priv fn tool_artifact_path(home: str, args: std.json.Value) -> Result<std.json.V
 }
 
 pub fn handles(name: str) -> bool {
+    name == "transcribe" || name == "prosody" || name == "match-modes" || name == "perceptual" || name == "loop-check" || name == "motif" ||
     name == "translation" || name == "vocalSpace" || name == "inspect" || name == "verify" || name == "compare" || name == "samples" || name == "status" ||
         name == "artifact-path" || name == "inspect-file" || name == "compare-files" || name == "verify-file" ||
         name == "reference" || name == "vocal" || name == "diagnose" || name == "denoise" ||
@@ -995,6 +1001,8 @@ pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value
         return .Err(err_code(home, "UNKNOWN_COMMAND", "Unknown command ${name}"))
     }
     let result: Result<std.json.Value, std.json.Value> = match name {
+        "transcribe" | "prosody" | "match-modes" | "perceptual" | "loop-check" => study(home, name, args),
+        "motif" => transform_motif(home, args),
         "translation" | "vocalSpace" => tool_listen(home, name, args),
         "inspect" => tool_inspect(home, args),
         "verify" => tool_verify(home, args),

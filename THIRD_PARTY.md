@@ -46,9 +46,9 @@ SOFTWARE.
 
 ## Blood compiler runtime and standard library
 
-The native `soundloop` binary embeds the Blood 0.0.29 compiler runtime and standard
-library from [anomalyco/blood](https://github.com/anomalyco/blood/tree/v0.0.29)
-(commit `e81cbcb1b714fe58b5f7105029795fb684385674`, MIT License, Copyright (c)
+The native `soundloop` binary embeds the Blood 0.0.30 compiler runtime and standard
+library from [anomalyco/blood](https://github.com/anomalyco/blood/tree/v0.0.30)
+(commit `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`, MIT License, Copyright (c)
 2026 Anomaly). Its notices are kept unmodified in `tools/notices/` and staged under
 `notices/` in the archive: `blood-LICENSE.txt`,
 `blood-THIRD-PARTY-NOTICES.md` and `blood-UNICODE-LICENSE.txt`. The vendored
@@ -61,10 +61,10 @@ PsychoScript package is covered by the PsychoScript MIT notice in
 the ignored `blood/pkg/` directory with `git archive`; no npm or Rust build
 is involved. Use `tools/blood-deps --fetch` once, then `tools/blood-deps --check` offline.
 Local Git repositories can also be supplied as positional arguments in the
-order PsychoScript, Blood. The script compares staged files to the pinned
+order PsychoScript, Blood, Blood Sound. The script compares staged files to the pinned
 commits and refuses to overwrite changed or extra files.
-On the first upgrade from Soundloop 0.2.9, `--fetch` also recognizes the
-unmodified previous package set before replacing it. Audio now comes from
+On upgrade from Soundloop 0.2.9 or 0.2.10, `--fetch` also recognizes the
+unmodified previous package sets before replacing them. Audio comes from
 the same release as the compiler. The two previous Blood commits in the
 upgrade check are used only to verify the old files.
 
@@ -72,16 +72,30 @@ upgrade check are used only to verify the old files.
 | --- | --- | --- | --- |
 | `blood/pkg/psychoscript/src` | [anomalyco/psychoscript `aebf7d674d4c1467d543d125d1b00e3827797ac8`](https://github.com/anomalyco/psychoscript/tree/aebf7d674d4c1467d543d125d1b00e3827797ac8) | `blood/psychoscript/src` | tree `a549fefc89f3396514dd1fc735b355b427b5e8f5` |
 | `blood/pkg/psychoscript/package.blood` | same | `blood/psychoscript/package.blood` | blob `a5d2cca25e09b9a5eef96c026e5274cb234bc488` |
-| `blood/pkg/regex` | [anomalyco/blood `e81cbcb1b714fe58b5f7105029795fb684385674`](https://github.com/anomalyco/blood/tree/e81cbcb1b714fe58b5f7105029795fb684385674) | `pkg/regex` | tree `d243d663725fcb42894ab23b0a7767c1ff0af51e` |
+| `blood/pkg/regex` | [anomalyco/blood `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`](https://github.com/anomalyco/blood/tree/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309) | `pkg/regex` | tree `d243d663725fcb42894ab23b0a7767c1ff0af51e` |
 | `blood/pkg/verify` | same | `pkg/verify` | tree `888f16e463dab6e97eba01cd9bc8b7d87884149c` |
 | `blood/pkg/audio` | same | `pkg/audio` | tree `cb97eba896f8bd5b3125ebe30111ee965336b358` |
 | `blood/pkg/flac` | same | `pkg/flac` | tree `061ae7181c355f040ae8c01c816fe6c6a17c5430` |
 
-Both upstream repositories license these files under MIT (Copyright (c) 2026
+The upstream repositories license their code under MIT (Copyright (c) 2026
 Anomaly) via the same `LICENSE` blob
 `66aed1269d38e8aa2c090fbe20c52775e0fa9b32`. The script copies that unmodified
 `LICENSE` into each staged directory. Only the pure sources are staged; FFI,
-host, and CLI packages are excluded.
+host, and CLI packages are excluded. The old Blood Sound pin in the upgrade
+check only identifies a pristine checkout from early 0.3.0 development.
+
+### Blood Sound
+
+`blood/pkg/sounds` uses [anomalyco/blood-sound main, 1 January 2027](https://github.com/anomalyco/blood-sound/tree/3b5b9b32494c6929ca154880a3291ee4499c14fa)
+at `3b5b9b32494c6929ca154880a3291ee4499c14fa`. From `pkg/sounds` (tree
+`8d8cf9f3bf470edd361dff429d56c4205251ca6b`) we stage the package manifest,
+`core`, `dsp`, `phys`, `synth`, `voice`, `score`, `tests` and `verify`
+(tree `eb93e64e275a22654f4879fc9d517e9cd53fce85`). Its MIT license is
+identical to the included `blood-LICENSE.txt`. Credits and license links
+for the fitted acoustic models and impulse responses are preserved in
+[`blood-sound-THIRD-PARTY-NOTICES.md`](tools/notices/blood-sound-THIRD-PARTY-NOTICES.md),
+shipped under `notices/`. The Studio front end, live hosts, charts and fonts
+are excluded.
 
 MIT License
 

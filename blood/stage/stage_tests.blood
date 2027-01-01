@@ -1,0 +1,319 @@
+namespace stage
+
+priv fn jparse(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn mono(rate: u64, move samples: Vec<f32>) -> wav.Audio {
+    let channels: Vec<Vec<f32>> = Vec.with_capacity(1)
+    channels.push(samples)
+    wav.Audio { rate, channels }
+}
+
+priv fn impulse(frames: u64) -> wav.Audio {
+    let x: Vec<f32> = Vec.filled(frames, 0.0f32)
+    x[0] = 1.0f32
+    mono(48000u64, move x)
+}
+
+priv fn stereo_impulse(frames: u64, left: f32, right: f32) -> wav.Audio {
+    let l: Vec<f32> = Vec.filled(frames, 0.0f32)
+    let r: Vec<f32> = Vec.filled(frames, 0.0f32)
+    l[0] = left
+    r[0] = right
+    let channels: Vec<Vec<f32>> = Vec.with_capacity(2)
+    channels.push(l)
+    channels.push(r)
+    wav.Audio { rate: 48000u64, channels }
+}
+
+priv fn expect_ok(r: Result<wav.Audio, str>) -> wav.Audio {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            assert false
+            let channels: Vec<Vec<f32>> = Vec.with_capacity(0)
+            wav.Audio { rate: 48000u64, channels }
+        },
+    }
+}
+
+priv fn expect_err(r: Result<wav.Audio, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn expect_err_f64(r: Result<f64, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn expect_err_dims(r: Result<(f32, f32, f32), str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn peak(a: wav.Audio, c: u64, limit: u64) -> (u64, f32) {
+    let n = a.channels[c].len()
+    let end = if limit < n { limit } else { n }
+    let bi: u64 = 0
+    let bv: f32 = 0.0f32
+    for i in 0..end {
+        let v = a.channels[c][i].abs()
+        if v > bv {
+            bv = v
+            bi = i
+        }
+    }
+    (bi, bv)
+}
+
+priv fn ch_energy(a: wav.Audio, c: u64, start: u64, end: u64) -> f64 {
+    let n = a.channels[c].len()
+    let s = if start < n { start } else { n }
+    let e = if end < n { end } else { n }
+    if s >= e { return 0.0 }
+    let acc: f64 = 0.0
+    for i in s..e {
+        let v = a.channels[c][i].to_f64()
+        acc += v * v
+    }
+    acc
+}
+
+priv fn tail_energy(a: wav.Audio, start: u64, end: u64) -> f64 {
+    ch_energy(a, 0u64, start, end) + ch_energy(a, 1u64, start, end)
+}
+
+priv fn valid_args() -> std.json.Value {
+    jparse("{\"session\":\"s1\",\"sources\":[{\"track\":\"a\",\"x\":0.0,\"y\":0.0,\"z\":1.3}],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}],\"room\":\"booth\",\"tailSeconds\":0.02}")
+}
+
+test "native-stage-geometry-stereo-causal" {
+    let taps: Vec<wav.Audio> = Vec.with_capacity(1)
+    taps.push(impulse(1024u64))
+    let args = jparse("{\"sources\":[{\"track\":\"lead\",\"x\":-2.0,\"y\":1.93,\"z\":1.5}],\"mics\":[{\"x\":-2.0,\"y\":-1.5,\"z\":1.5},{\"x\":2.0,\"y\":-1.5,\"z\":1.5}],\"room\":\"studio\",\"tailSeconds\":0.02}")
+    let out = expect_ok(render(taps.view_of(), args))
+    assert out.rate == 48000u64
+    assert out.channels.len() == 2u64
+    assert out.channels[0].len() == 1984u64
+    for i in 0..478u64 { assert out.channels[0][i] == 0.0f32 }
+    let (li, lv) = peak(out, 0u64, 700u64)
+    let (ri, rv) = peak(out, 1u64, 900u64)
+    let want_l_f: f64 = 3.43 / 343.0 * 48000.0 + 0.5
+    let want_r_f: f64 = std.f64.sqrt(16.0 + 3.43 * 3.43) / 343.0 * 48000.0 + 0.5
+    let want_l = want_l_f.to_u64()
+    let want_r = want_r_f.to_u64()
+    assert (li.to_i64() - want_l.to_i64()).abs() <= 1
+    assert (ri.to_i64() - want_r.to_i64()).abs() <= 2
+    assert lv > 0.05f32 && rv > 0.03f32
+    assert lv > rv * 1.2f32
+    assert ri > li + 200u64
+    let swapped = jparse("{\"sources\":[{\"track\":\"lead\",\"x\":-2.0,\"y\":1.93,\"z\":1.5}],\"mics\":[{\"x\":2.0,\"y\":-1.5,\"z\":1.5},{\"x\":-2.0,\"y\":-1.5,\"z\":1.5}],\"room\":\"studio\",\"tailSeconds\":0.02}")
+    let rev = expect_ok(render(taps.view_of(), swapped))
+    let (rli, rlv) = peak(rev, 0u64, 900u64)
+    let (rri, rrv) = peak(rev, 1u64, 700u64)
+    assert (rri.to_i64() - want_l.to_i64()).abs() <= 1
+    assert (rli.to_i64() - want_r.to_i64()).abs() <= 2
+    assert rrv > rlv * 1.2f32
+}
+
+test "native-stage-multi-tap-alignment" {
+    let taps: Vec<wav.Audio> = Vec.with_capacity(2)
+    taps.push(stereo_impulse(512u64, 1.0f32, 0.0f32))
+    let second: Vec<f32> = Vec.filled(512u64, 0.0f32)
+    second[240] = 1.0f32
+    taps.push(mono(48000u64, second))
+    let args = jparse("{\"sources\":[{\"track\":\"a\",\"x\":-1.0,\"y\":-0.2,\"z\":1.3},{\"track\":\"b\",\"x\":1.0,\"y\":-0.2,\"z\":1.3}],\"mics\":[{\"x\":-1.2,\"y\":-1.0,\"z\":1.3},{\"x\":1.2,\"y\":-1.0,\"z\":1.3}],\"room\":\"booth\",\"tailSeconds\":0.01}")
+    let out = expect_ok(render(taps.view_of(), args))
+    assert out.channels.len() == 2u64
+    assert out.channels[0].len() == 992u64
+    assert out.channels[1].len() == 992u64
+    let (li, lv) = peak(out, 0u64, 512u64)
+    let (ri, rv) = peak(out, 1u64, 512u64)
+    let near_f: f64 = std.f64.sqrt(0.2 * 0.2 + 0.8 * 0.8) / 343.0 * 48000.0 + 0.5
+    let near = near_f.to_u64()
+    assert (li.to_i64() - near.to_i64()).abs() <= 2
+    assert (ri.to_i64() - (near + 240u64).to_i64()).abs() <= 2
+    assert lv > 0.05f32 && rv > 0.05f32
+}
+
+test "native-stage-tail-decay-and-rooms" {
+    match room_dimensions("studio") {
+        .Ok(v) => assert v.0 == 29.0f32 && v.1 == 17.5f32 && v.2 == 14.5f32,
+        .Err(_) => assert false,
+    }
+    match room_dimensions("club") {
+        .Ok(v) => assert v.0 == 11.5f32 && v.1 == 7.8f32 && v.2 == 2.95f32,
+        .Err(_) => assert false,
+    }
+    match room_dimensions("booth") {
+        .Ok(v) => assert v.0 == 4.0f32 && v.1 == 3.5f32 && v.2 == 2.6f32,
+        .Err(_) => assert false,
+    }
+    assert expect_err_dims(room_dimensions("hall")).contains("room")
+    match opt_tail_seconds(jparse("{}")) {
+        .Ok(v) => assert v == 1.5,
+        .Err(_) => assert false,
+    }
+    match opt_tail_seconds(jparse("{\"tailSeconds\":0}")) {
+        .Ok(v) => assert v == 0.0,
+        .Err(_) => assert false,
+    }
+    match opt_tail_seconds(jparse("{\"tailSeconds\":6}")) {
+        .Ok(v) => assert v == 6.0,
+        .Err(_) => assert false,
+    }
+    assert expect_err_f64(opt_tail_seconds(jparse("{\"tailSeconds\":-0.1}"))).contains("tailSeconds")
+    assert expect_err_f64(opt_tail_seconds(jparse("{\"tailSeconds\":6.1}"))).contains("tailSeconds")
+    assert expect_err_f64(opt_tail_seconds(jparse("{\"tailSeconds\":\"1\"}"))).contains("tailSeconds")
+    assert expect_err_f64(opt_tail_seconds(jparse("{\"tailSeconds\":null}"))).contains("tailSeconds")
+
+    let taps: Vec<wav.Audio> = Vec.with_capacity(1)
+    taps.push(impulse(1024u64))
+    let studio_args = jparse("{\"sources\":[{\"track\":\"a\",\"x\":0.0,\"y\":0.0,\"z\":1.3}],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}],\"room\":\"studio\",\"tailSeconds\":0.6}")
+    let studio = expect_ok(render(taps.view_of(), studio_args))
+    assert studio.channels.len() == 2u64
+    assert studio.channels[0].len() == 29824u64
+    assert studio.channels[1].len() == 29824u64
+    let studio_early = tail_energy(studio, 1024u64, 5824u64)
+    let studio_late = tail_energy(studio, 25024u64, 29824u64)
+    assert studio_early > 0.0 && studio_late > 0.0
+    assert studio_early > studio_late * 4.0
+    let booth_args = jparse("{\"sources\":[{\"track\":\"a\",\"x\":0.0,\"y\":0.0,\"z\":1.3}],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}],\"room\":\"booth\",\"tailSeconds\":0.6}")
+    let booth = expect_ok(render(taps.view_of(), booth_args))
+    let booth_late = tail_energy(booth, 25024u64, 29824u64)
+    assert studio_late > booth_late * 4.0
+
+    let dry_args = jparse("{\"sources\":[{\"track\":\"a\",\"x\":0.0,\"y\":0.0,\"z\":1.3}],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}],\"room\":\"booth\",\"tailSeconds\":0}")
+    let short_taps: Vec<wav.Audio> = Vec.with_capacity(1)
+    short_taps.push(impulse(256u64))
+    let dry = expect_ok(render(short_taps.view_of(), dry_args))
+    assert dry.channels[0].len() == 256u64
+    assert tail_energy(dry, 0u64, 256u64) > 0.0
+}
+
+test "native-stage-invalid-inputs" {
+    let taps: Vec<wav.Audio> = Vec.with_capacity(1)
+    taps.push(impulse(256u64))
+    let args = valid_args()
+    assert expect_err(render(taps.view_of(), .Null)).contains("object")
+    assert expect_err(render(taps.view_of(), jparse("[]"))).contains("object")
+    assert expect_err(render(taps.view_of(), jparse("{\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}]}"))).contains("sources")
+    assert expect_err(render(taps.view_of(), jparse("{\"sources\":{},\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}]}"))).contains("sources")
+    assert expect_err(render(taps.view_of(), jparse("{\"sources\":[1],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}]}"))).contains("sources[0]")
+    assert expect_err(render(taps.view_of(), jparse("{\"sources\":[{\"track\":\"a\",\"y\":0.0,\"z\":1.3}],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}]}"))).contains("x")
+    assert expect_err(render(taps.view_of(), jparse("{\"sources\":[{\"track\":\"a\",\"x\":\"0\",\"y\":0.0,\"z\":1.3}],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}]}"))).contains("x")
+    assert expect_err(render(taps.view_of(), jparse("{\"sources\":[{\"x\":0.0,\"y\":0.0,\"z\":1.3}],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}]}"))).contains("track")
+    assert expect_err(render(taps.view_of(), jparse("{\"sources\":[{\"track\":\"\",\"x\":0.0,\"y\":0.0,\"z\":1.3}],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}]}"))).contains("track")
+    assert expect_err(render(taps.view_of(), jparse("{\"sources\":[{\"track\":\"a\",\"x\":20.0,\"y\":0.0,\"z\":1.3}],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}]}"))).contains("outside")
+    assert expect_err(render(taps.view_of(), jparse("{\"sources\":[{\"track\":\"a\",\"x\":0.0,\"y\":0.0,\"z\":-0.1}],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}]}"))).contains("outside")
+    assert expect_err(render(taps.view_of(), jparse("{\"sources\":[{\"track\":\"a\",\"x\":0.0,\"y\":0.0,\"z\":1.3}],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3}]}"))).contains("exactly 2")
+    assert expect_err(render(taps.view_of(), jparse("{\"sources\":[{\"track\":\"a\",\"x\":0.0,\"y\":0.0,\"z\":1.3}],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":10.0,\"z\":1.3}]}"))).contains("outside")
+    assert expect_err(render(taps.view_of(), jparse("{\"sources\":[{\"track\":\"a\",\"x\":0.0,\"y\":0.0,\"z\":1.3}],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}],\"room\":\"hall\"}"))).contains("room")
+    assert expect_err(render(taps.view_of(), jparse("{\"sources\":[{\"track\":\"a\",\"x\":0.0,\"y\":0.0,\"z\":1.3}],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}],\"room\":3}"))).contains("room")
+    assert expect_err(render(taps.view_of(), jparse("{\"sources\":[{\"track\":\"a\",\"x\":0.0,\"y\":0.0,\"z\":1.3}],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}],\"tailSeconds\":-0.1}"))).contains("tailSeconds")
+    assert expect_err(render(taps.view_of(), jparse("{\"sources\":[{\"track\":\"a\",\"x\":0.0,\"y\":0.0,\"z\":1.3}],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}],\"tailSeconds\":6.5}"))).contains("tailSeconds")
+    assert expect_err(render(taps.view_of(), jparse("{\"sources\":[{\"track\":\"a\",\"x\":0.0,\"y\":0.0,\"z\":1.3}],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}],\"tailSeconds\":\"1\"}"))).contains("tailSeconds")
+    let none: Vec<wav.Audio> = Vec.with_capacity(0)
+    assert expect_err(render(none.view_of(), args)).contains("1..8")
+    let nine: Vec<wav.Audio> = Vec.with_capacity(9)
+    for _ in 0..9 { nine.push(impulse(16u64)) }
+    assert expect_err(render(nine.view_of(), args)).contains("1..8")
+    let two: Vec<wav.Audio> = Vec.with_capacity(2)
+    two.push(impulse(64u64))
+    two.push(impulse(64u64))
+    assert expect_err(render(two.view_of(), args)).contains("one entry per tap")
+    let bad_rate: Vec<wav.Audio> = Vec.with_capacity(1)
+    bad_rate.push(mono(44100u64, Vec.filled(64u64, 0.0f32)))
+    assert expect_err(render(bad_rate.view_of(), args)).contains("48 kHz")
+    let unaligned: Vec<wav.Audio> = Vec.with_capacity(1)
+    let a: Vec<f32> = Vec.filled(64u64, 0.0f32)
+    let b: Vec<f32> = Vec.filled(32u64, 0.0f32)
+    let chans: Vec<Vec<f32>> = Vec.with_capacity(2)
+    chans.push(a)
+    chans.push(b)
+    unaligned.push(wav.Audio { rate: 48000u64, channels: chans })
+    assert expect_err(render(unaligned.view_of(), args)).contains("aligned")
+    let three_ch: Vec<Vec<f32>> = Vec.with_capacity(3)
+    three_ch.push(Vec.filled(16u64, 0.0f32))
+    three_ch.push(Vec.filled(16u64, 0.0f32))
+    three_ch.push(Vec.filled(16u64, 0.0f32))
+    let ch_taps: Vec<wav.Audio> = Vec.with_capacity(1)
+    ch_taps.push(wav.Audio { rate: 48000u64, channels: three_ch })
+    assert expect_err(render(ch_taps.view_of(), args)).contains("1 or 2 channels")
+    let empty_taps: Vec<wav.Audio> = Vec.with_capacity(1)
+    empty_taps.push(mono(48000u64, Vec.with_capacity(0)))
+    assert expect_err(render(empty_taps.view_of(), args)).contains("at least one frame")
+    let nf: Vec<wav.Audio> = Vec.with_capacity(1)
+    let bad: Vec<f32> = Vec.filled(256u64, 0.0f32)
+    bad[10] = std.f32.NAN
+    nf.push(mono(48000u64, bad))
+    assert expect_err(render(nf.view_of(), args)).contains("NON_FINITE")
+    let stereo: Vec<wav.Audio> = Vec.with_capacity(1)
+    stereo.push(stereo_impulse(64u64, 1.0f32, 0.0f32))
+    let st_args = jparse("{\"sources\":[{\"track\":\"a\",\"x\":0.0,\"y\":0.0,\"z\":1.3}],\"mics\":[{\"x\":-0.8,\"y\":-1.0,\"z\":1.3},{\"x\":0.8,\"y\":-1.0,\"z\":1.3}],\"room\":\"booth\",\"tailSeconds\":0}")
+    let st_out = expect_ok(render(stereo.view_of(), st_args))
+    assert st_out.channels.len() == 2u64 && st_out.channels[0].len() == 64u64
+}
+
+test "generated-stage-outside-positions-rejected" {
+    verify.property(seed: 3030u64, trials: 16u64) { mut t =>
+        let raw = t.draw<u64>()
+        let x = 2.05 + (raw % 1000u64).to_f64() * 0.01
+        let y = -1.0 + ((raw >> 10u64) % 200u64).to_f64() * 0.01
+        let z = 0.2 + ((raw >> 20u64) % 200u64).to_f64() * 0.01
+        let sources: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let s = std.json.object()
+        s.push("track", .Str { value: "s" })
+        s.push("x", std.json.Value.from_f64(x))
+        s.push("y", std.json.Value.from_f64(y))
+        s.push("z", std.json.Value.from_f64(z))
+        sources.push(s.finish())
+        let mics: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let l = std.json.object()
+        l.push("x", std.json.Value.from_f64(-0.8))
+        l.push("y", std.json.Value.from_f64(-1.0))
+        l.push("z", std.json.Value.from_f64(1.3))
+        mics.push(l.finish())
+        let r = std.json.object()
+        r.push("x", std.json.Value.from_f64(0.8))
+        r.push("y", std.json.Value.from_f64(-1.0))
+        r.push("z", std.json.Value.from_f64(1.3))
+        mics.push(r.finish())
+        let args = std.json.object()
+        args.push("sources", .List { items: sources })
+        args.push("mics", .List { items: mics })
+        args.push("room", .Str { value: "booth" })
+        args.push("tailSeconds", std.json.Value.from_f64(0.0))
+        let taps: Vec<wav.Audio> = Vec.with_capacity(1)
+        taps.push(impulse(16u64))
+        match render(taps.view_of(), args.finish()) {
+            .Err(e) => e.contains("outside"),
+            .Ok(_) => false,
+        }
+    }
+}
+
+test "native-stage-rejects-extra-position-keys-and-accepts-the-ceiling" {
+    let a = impulse(480)
+    let taps: [wav.Audio] = [a]
+    let args = r#"{"room":"booth","sources":[{"track":"a","x":-2,"y":1,"z":2.6}],"mics":[{"x":0,"y":-1,"z":1.2},{"x":1,"y":-1,"z":1.2}],"tailSeconds":0}"#
+    assert render(taps,jparse(args)).is_ok()
+    assert render(taps,jparse(args.replace("\"x\":0", "\"x\":0,\"gain\":1"))).is_err()
+}

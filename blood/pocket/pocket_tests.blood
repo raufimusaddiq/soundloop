@@ -1,0 +1,174 @@
+namespace pocket
+
+priv fn parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn score_two() -> std.json.Value {
+    parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pa\",\"length\":3840,\"notes\":[{\"id\":\"a0\",\"at\":240,\"duration\":120,\"pitch\":60,\"velocity\":100},{\"id\":\"a1\",\"at\":1200,\"duration\":120,\"pitch\":62,\"velocity\":100},{\"id\":\"a2\",\"at\":2160,\"duration\":120,\"pitch\":64,\"velocity\":100}]},{\"id\":\"pb\",\"length\":3840,\"notes\":[{\"id\":\"b0\",\"at\":240,\"duration\":120,\"pitch\":60,\"velocity\":100},{\"id\":\"b1\",\"at\":1200,\"duration\":120,\"pitch\":62,\"velocity\":100},{\"id\":\"b2\",\"at\":2160,\"duration\":120,\"pitch\":64,\"velocity\":100}]}],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[{\"pattern\":\"pa\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"b\",\"name\":\"B\",\"clips\":[{\"pattern\":\"pb\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+}
+
+priv fn args_two(extra: str) -> std.json.Value {
+    parse("{\"session\":\"s1\",\"tracks\":[\"a\",\"b\"],\"fromBar\":1,\"untilBar\":2${extra}}")
+}
+
+priv fn tap_of(rate: u64, n: u64, starts: [u64], extra_start: i64) -> wav.Audio {
+    let xs: Vec<f32> = Vec.filled(n, 0.0f32)
+    for s in starts {
+        let s0: u64 = if extra_start >= 0 {
+            s + extra_start.to_u64()
+        } else {
+            let d = (-extra_start).to_u64()
+            if s < d { continue }
+            s - d
+        }
+        if s0 >= n { continue }
+        let len = std.num.min(n - s0, rate / 25)
+        for k in 0..len {
+            let t = k.to_f64() / rate.to_f64()
+            let env = std.f64.exp(-t / 0.004)
+            let x = (0.8 * env * std.f64.cos(std.f64.TAU * 180.0 * t)).to_f32()
+            xs[s0 + k] += x
+        }
+    }
+    let chans: Vec<Vec<f32>> = [xs]
+    wav.Audio { rate: rate, channels: chans }
+}
+
+priv fn hit_of(v: std.json.Value, ti: u64, hi: u64) -> std.json.Value {
+    let tracks = (v.get("tracks") ?? .Null).at(ti) ?? .Null
+    let hits = tracks.get("hits") ?? .Null
+    hits.at(hi) ?? .Null
+}
+
+priv fn num(v: std.json.Value, key: str) -> f64 {
+    (v.get(key) ?? .Null).as_f64() ?? 999999.0
+}
+
+priv fn uint(v: std.json.Value, key: str) -> u64 {
+    (v.get(key) ?? .Null).as_u64() ?? 999999u64
+}
+
+test "native-pocket-576-frame-delay-12ms-and-reverse" {
+    let song = score_two()
+    let n: u64 = 72000
+    let origin: u64 = 0
+    let a = tap_of(48000, n, [6000u64, 30000, 54000], 0)
+    let b = tap_of(48000, n, [6000u64, 30000, 54000], 576)
+    let taps: [wav.Audio] = [a.clone(), b]
+    let ids: [str] = ["a", "b"]
+    let out = match analyze(song, ids, taps, origin, args_two("")) {
+        .Ok(v) => v,
+        .Err(e) => { assert false; return },
+    }
+    let s = out.get("summary") ?? .Null
+    assert uint(s, "writtenAttacks") == 6
+    assert uint(s, "measured") == 6
+    assert uint(s, "pairsMeasured") == 3
+    assert uint(s, "pairOutsideTolerance") == 3
+    let ta = out.get("tracks") ?? .Null
+    let ha = ta.at(0) ?? .Null
+    assert (num(ha, "meanOffsetMs") - 0.0).abs() < 0.05
+    let hb = ta.at(1) ?? .Null
+    assert (num(hb, "meanOffsetMs") - 12.0).abs() < 0.05
+    let pairs = (out.get("pairs") ?? .Null).at(0) ?? .Null
+    assert (num(pairs, "meanGapMs") - 12.0).abs() < 0.05
+    assert uint(pairs, "simultaneous") == 3
+    let h0 = hit_of(out, 1, 0)
+    assert uint(h0, "offsetFrames") == 576
+    let rev = tap_of(48000, n, [6000u64, 30000, 54000], -576)
+    let taps_rev: [wav.Audio] = [a.clone(), rev]
+    let out_rev = match analyze(song, ids, taps_rev, origin, args_two("")) {
+        .Ok(v) => v,
+        .Err(e) => { assert false; return },
+    }
+    let srev = out_rev.get("summary") ?? .Null
+    assert (num(srev, "meanGapMs") + 12.0).abs() < 0.05
+    assert uint(srev, "pairOutsideTolerance") == 3
+}
+
+test "native-pocket-shifted-origin-and-truncated" {
+    let song = score_two()
+    let origin: u64 = 4800
+    let n: u64 = 67200
+    let starts = [6000u64, 30000, 54000]
+    let a = tap_of(48000, n, starts, -4800)
+    let b = tap_of(48000, n, starts, -4800 + 576)
+    let taps: [wav.Audio] = [a.clone(), b]
+    let ids: [str] = ["a", "b"]
+    let out = match analyze(song, ids, taps, origin, args_two("")) {
+        .Ok(v) => v,
+        .Err(e) => { assert false; return },
+    }
+    let s = out.get("summary") ?? .Null
+    assert uint(s, "writtenAttacks") == 6
+    assert uint(s, "measured") == 6
+    assert uint(s, "truncated") == 0
+    let ha = (out.get("tracks") ?? .Null).at(0) ?? .Null
+    assert (num(ha, "meanOffsetMs") - 0.0).abs() < 0.05
+    let h0 = hit_of(out, 0, 0)
+    assert uint(h0, "frame") == 6000
+    assert uint(h0, "onsetFrame") == 6000
+    let shifted = tap_of(48000, n, starts, -24000)
+    let taps_trunc: [wav.Audio] = [shifted.clone(), shifted]
+    let out_tr = match analyze(song, ids, taps_trunc, 24000, args_two("")) {
+        .Ok(v) => v,
+        .Err(e) => { assert false; return },
+    }
+    let str_ = out_tr.get("summary") ?? .Null
+    assert uint(str_, "truncated") > 0
+    assert uint(str_, "measured") < 6
+}
+
+test "native-pocket-silence-and-overlap" {
+    let song = score_two()
+    let n: u64 = 72000
+    let silent = tap_of(48000, n, [], 0)
+    let silent2 = tap_of(48000, n, [], 0)
+    let taps: [wav.Audio] = [silent, silent2]
+    let ids: [str] = ["a", "b"]
+    let out = match analyze(song, ids, taps, 0, args_two("")) {
+        .Ok(v) => v,
+        .Err(e) => { assert false; return },
+    }
+    let s = out.get("summary") ?? .Null
+    assert uint(s, "measured") == 0
+    assert uint(s, "missing") == 6
+    assert (s.get("status") ?? .Null).as_str() == .Some("unknown")
+    let overlap = tap_of(48000, n, [6000u64, 30000, 54000], 0)
+    let xs: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { xs.push(overlap.channels[0][i]) }
+    for s0 in [6720u64, 30720, 54720] {
+        for k in 0..960u64 {
+            let t = k.to_f64() / 48000.0
+            xs[s0 + k] += (0.8 * std.f64.exp(-t / 0.004) * std.f64.cos(std.f64.TAU * 180.0 * t)).to_f32()
+        }
+    }
+    let chans: Vec<Vec<f32>> = [xs]
+    let ov = wav.Audio { rate: 48000, channels: chans }
+    let taps_ov: [wav.Audio] = [ov.clone(), ov]
+    let out_ov = match analyze(song, ids, taps_ov, 0, args_two("")) {
+        .Ok(v) => v,
+        .Err(e) => { assert false; return },
+    }
+    let sov = out_ov.get("summary") ?? .Null
+    assert uint(sov, "ambiguous") > 0
+    assert uint(sov, "measured") == 0
+}
+
+test "native-pocket-rejects-bad-options" {
+    let song = score_two()
+    let n: u64 = 72000
+    let a = tap_of(48000, n, [6000u64], 0)
+    let b = tap_of(48000, n, [6000u64], 0)
+    let taps: [wav.Audio] = [a, b]
+    let ids: [str] = ["a", "b"]
+    let bad = parse("{\"session\":\"s1\",\"tracks\":[\"a\",\"b\"],\"fromBar\":1,\"untilBar\":2,\"toleranceMs\":101}")
+    assert analyze(song, ids, taps, 0, bad).is_err()
+    let bad2 = parse("{\"session\":\"s1\",\"tracks\":[\"a\",\"a\"],\"fromBar\":1,\"untilBar\":2}")
+    assert analyze(song, ids, taps, 0, bad2).is_err()
+    let bad3 = parse("{\"session\":\"s1\",\"tracks\":[\"a\",\"b\"],\"fromBar\":2,\"untilBar\":2}")
+    assert analyze(song, ids, taps, 0, bad3).is_err()
+    let bad4 = parse("{\"session\":\"s1\",\"tracks\":[\"a\",\"b\"],\"fromBar\":1,\"untilBar\":2,\"windowMs\":4}")
+    assert analyze(song, ids, taps, 0, bad4).is_err()
+}

@@ -7,7 +7,7 @@ if ($args.Count -gt 0) {
   elseif ($args[0] -in @('-h', '--help')) { 'Usage: tools/build-blood.ps1 [--dev]'; exit 0 }
   else { Write-Error 'Usage: tools/build-blood.ps1 [--dev]'; exit 1 }
 }
-if (-not (Test-Path 'blood/pkg/audio')) { Write-Error 'run tools/blood-deps --fetch first'; exit 1 }
+if (-not (Test-Path 'blood/pkg/audio') -or -not (Test-Path 'blood/pkg/sounds/verify/package.blood')) { Write-Error 'run tools/blood-deps --fetch first'; exit 1 }
 $out = Join-Path $PWD 'artifacts'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 $stage = Join-Path $out ("build." + [guid]::NewGuid().ToString('N').Substring(0, 8))

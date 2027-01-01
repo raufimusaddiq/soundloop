@@ -21,6 +21,11 @@ jobs:
           persist-credentials: false
       - name: Install pinned Blood compiler
         run: |
+          major="$(xcrun clang --version | awk '/Apple clang version/{split($4,v,/\./); print v[1]}')"
+          if [[ ! "$major" =~ ^[0-9]+$ || "$major" -lt 17 ]]; then
+            echo "Blood on macOS ARM64 requires Apple Clang 17+; select Xcode 16.3 or later." >&2
+            exit 1
+          fi
           version="$(tools/release-versions blood)"
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-macos-arm64.tar.gz"

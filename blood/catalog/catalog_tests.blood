@@ -133,7 +133,7 @@ test "native-describe-shape-tools-guide-workflow-music-local" {
     assert keys_joined(d, ",") == "guide,workflow,tools,music,local"
     let guide = member_or(d, "guide")
     assert keys_joined(guide, ",") == "topics,use,capabilities"
-    assert list_len(member_or(guide, "topics")) == 26
+    assert list_len(member_or(guide, "topics")) == 27
     assert text_of(member_or(guide, "use")) == "guide <topic> or guide {topic}. Follow the evidence back to any stage. Set textOnly:true to omit MCP attachments without losing numeric results."
     let caps = member_or(guide, "capabilities")
     assert text_of(member_or(caps, "text")) == "Measurements, time windows, rules and next tools"
@@ -145,7 +145,7 @@ test "native-describe-shape-tools-guide-workflow-music-local" {
     assert names_joined(stages, "tool") == "preflight,bounce,review,verify,deliver"
     let tools = member_or(d, "tools")
     assert list_len(member_or(tools, "doesnotexist")) == 0
-    assert keys_of(tools).len() == 82
+    assert keys_of(tools).len() == 91
     assert text_of(member_or(member_or(tools, "guide"), "description")).contains("production decisions")
     let device_tool = member_or(tools, "device")
     assert keys_joined(member_or(device_tool, "inputSchema"), ",") == "type,properties,required,additionalProperties"
@@ -161,7 +161,7 @@ test "native-describe-shape-tools-guide-workflow-music-local" {
     let dsl_example = member_or(at(member_or(member_or(member_or(tools, "dsl"), "inputSchema"), "examples"), 0), "source")
     assert text_of(dsl_example) == "function voice(v,p,s,d){ return 0.2 * Math.sin(2 * Math.PI * v.freq * v.age) * v.gate }"
     let music = member_or(d, "music")
-    assert list_len(music) == 18
+    assert list_len(music) == 19
     assert text_of(member_or(at(music, 0), "name")) == "players"
     assert text_of(member_or(at(music, 17), "signature")) == "music.humanize(notes, seed, bounds?)"
     let local = member_or(d, "local")
@@ -200,7 +200,7 @@ test "native-guide-topics-filtering-alias-and-errors" {
         assert member_or(page, "tools").encode() == member_or(at(topics, i), "tools").encode()
     }
     let unknown = err_text(catalog.query("guide", args("{\"topic\":\"nope\"}")))
-    assert unknown == "UNKNOWN_TOPIC: Choose a guide topic: instruments, design, restoration, timeline, plugins, brief, synthesis, performance, drums, vocals, layering, spatial, mixing, evaluation, delivery, film, metrics, acoustic, resonance, envelopes, budget, sections, starter, groove, phrasing, recovery"
+    assert unknown == "UNKNOWN_TOPIC: Choose a guide topic: instruments, design, restoration, timeline, plugins, brief, synthesis, performance, drums, vocals, layering, spatial, mixing, evaluation, delivery, film, metrics, acoustic, resonance, envelopes, budget, sections, starter, groove, phrasing, recovery, studio"
     assert err_text(catalog.query("guide", args("{\"topic\":5}"))) == "INVALID_ARGUMENT: Invalid argument topic"
     assert err_text(catalog.query("guide", args("{\"bogus\":\"x\"}"))) == "UNKNOWN_ARGUMENT: Invalid argument bogus"
     assert err_text(catalog.query("guide", .Null)) == "BAD_ARGUMENTS: Expected a JSON object"
@@ -254,11 +254,11 @@ test "native-workflow-contract" {
 
 test "native-device-catalog-details-defaults-and-errors" {
     let catalog_list = ok_value(catalog.query("device", args("{}")))
-    assert list_len(catalog_list) == 24
+    assert list_len(catalog_list) == 25
     assert keys_joined(at(catalog_list, 0), ",") == "type,kind,summary,params"
     assert text_of(member_or(at(catalog_list, 0), "type")) == "stock.gain"
     assert text_of(member_or(at(catalog_list, 0), "summary")) == "trim, fadeDb attenuation (automate it for a fade), stereo width, mono fold and polarity"
-    assert names_joined(catalog_list, "type") == "stock.gain,stock.eq,stock.convolver,stock.compressor,stock.delay,stock.reverb,stock.saturation,stock.limiter,stock.synth,stock.drum,stock.sampler,stock.multisampler,stock.gate,stock.filter,stock.chorus,stock.tape,stock.bitcrusher,stock.flanger,stock.phaser,stock.multiband,stock.deesser,stock.transient,dsl,plugin"
+    assert names_joined(catalog_list, "type") == "stock.gain,stock.eq,stock.convolver,stock.compressor,stock.delay,stock.reverb,stock.saturation,stock.limiter,stock.synth,stock.drum,stock.sampler,stock.multisampler,stock.gate,stock.filter,stock.chorus,stock.tape,stock.bitcrusher,stock.flanger,stock.phaser,stock.multiband,stock.deesser,stock.transient,dsl,plugin,stock.physical"
     let gain = ok_value(catalog.query("device", args("{\"type\":\"stock.gain\"}")))
     assert text_of(member_or(gain, "id")) == "stock.gain"
     assert bool_of(member_or(gain, "sidechain")) == false
@@ -304,7 +304,7 @@ test "native-device-catalog-details-defaults-and-errors" {
     assert bool_of(member_or(plugin, "sidechain")) == false
     assert keys_joined(plugin, ",") == "id,kind,channels,latencyMs,tailMs,sidechain,meters,params,summary"
     let unknown = err_text(catalog.query("device", args("{\"type\":\"stock.nope\"}")))
-    assert unknown == "UNKNOWN_DEVICE: unknown device type stock.nope; valid types: stock.gain, stock.eq, stock.convolver, stock.compressor, stock.delay, stock.reverb, stock.saturation, stock.limiter, stock.synth, stock.drum, stock.sampler, stock.multisampler, stock.gate, stock.filter, stock.chorus, stock.tape, stock.bitcrusher, stock.flanger, stock.phaser, stock.multiband, stock.deesser, stock.transient, dsl, plugin"
+    assert unknown == "UNKNOWN_DEVICE: unknown device type stock.nope; valid types: stock.gain, stock.eq, stock.convolver, stock.compressor, stock.delay, stock.reverb, stock.saturation, stock.limiter, stock.synth, stock.drum, stock.sampler, stock.multisampler, stock.gate, stock.filter, stock.chorus, stock.tape, stock.bitcrusher, stock.flanger, stock.phaser, stock.multiband, stock.deesser, stock.transient, dsl, plugin, stock.physical"
     assert err_text(catalog.query("device", args("{\"type\":true}"))) == "INVALID_ARGUMENT: Invalid argument type"
     assert err_text(catalog.query("device", args("{\"nope\":\"x\"}"))) == "UNKNOWN_ARGUMENT: Invalid argument nope"
 }

@@ -494,11 +494,13 @@ test "native-conformance-contracts-catalog" {
         let desc = catalog.describe()
         let tools = jget(desc, "tools")
         let fixture_tools = jget(discovery, "tools")
-        assert tools.len() == 82
+        let list = fixture("contract_changes")?
+        let additions = jget(list, "additions")
+        assert tools.len() == 91
         let tool_keys = obj_keys(tools)
         let fixture_keys = obj_keys(fixture_tools)
-        assert tool_keys.len() == fixture_keys.len()
-        for i in 0..tool_keys.len() {
+        assert fixture_keys.len() == 82
+        for i in 0..fixture_keys.len() {
             check_eq("tool key order ${i}", str_at(tool_keys, i), str_at(fixture_keys, i))
         }
         let descriptors = jlist(discovery, "descriptors")
@@ -508,7 +510,10 @@ test "native-conformance-contracts-catalog" {
             let id = jstr(item_at(descriptors, i), "id")
             shipped.push(ok_val(catalog.query("device", json_text("{\"type\":\"${id}\"}")), "device ${id}"))
         }
-        let expected = contractlist.check(discovery, fixture("contract_changes")?, tools, shipped)
+        for id in obj_keys(jget(additions, "descriptors")) {
+            shipped.push(ok_val(catalog.query("device", json_text("{\"type\":\"${id}\"}")), "device ${id}"))
+        }
+        let expected = contractlist.check(discovery, list, tools, shipped)
         check_eq("contract changes", std.text.join(expected.problems, "\n"), "")
         check_eq("discovery tools bytes", tools.encode(), expected.tools.encode())
         let schemas = jlist(contracts, "schemas")
@@ -523,12 +528,12 @@ test "native-conformance-contracts-catalog" {
         }
         let device_list = ok_val(catalog.query("device", parse_ok("{}")), "device list")
         let devices = list_items(device_list)
-        assert devices.len() == 24
+        assert devices.len() == 25
         let stock = list_items(jget(contracts, "stock"))
         assert stock.len() == 22
         let device_rows = jlist(contracts, "devices")
         assert device_rows.len() == 24
-        for i in 0..devices.len() {
+        for i in 0..device_rows.len() {
             let d = item_at(devices, i)
             let row = item_at(device_rows, i)
             check_eq("device order ${i}", jstr(d, "type"), jstr(row, "name"))
@@ -540,7 +545,9 @@ test "native-conformance-contracts-catalog" {
         let music_rows = list_items(jget(contracts, "music"))
         let desc_music = list_items(jget(desc, "music"))
         assert music_rows.len() == 18
-        assert desc_music.len() == 18
+        assert desc_music.len() == 19
+        check_eq("physical instrument listing", contractlist.value_hash(item_at(devices, 24)), jstr(additions, "deviceListing"))
+        check_eq("motif helper", contractlist.value_hash(item_at(desc_music, 18)), jstr(additions, "musicHelper"))
         for i in 0..18 {
             check_eq("music order ${i}", jstr(item_at(desc_music, i), "name"), item_at(music_rows, i).as_str() ?? "")
         }
@@ -961,4 +968,18 @@ test "native-conformance-contract-list-guards-local-commands" {
         refused("unlisted command", contractlist.check_local(change_list(""), 20, forms), "neither recorded nor listed")
         refused("command not in the app", contractlist.check_local(list, 20, json_text("[]")), "the listed change is not in the app")
     }
+}
+
+test "native-conformance-tool-additions-are-explicit-and-checked" {
+    let original = std.json.Value.parse(r#"{"tools":{},"descriptors":[]}"#)?
+    let old = std.json.Value.parse("{}")?
+    let added = std.json.Value.parse(r#"{"example":{"description":"A test tool","inputSchema":{"type":"object"}}}"#)?
+    let hash = contractlist.value_hash(added.get("example")?)
+    let change = std.json.Value.parse("{\"changes\":[],\"additions\":{\"tools\":{\"example\":\"${hash}\"}}}")?
+    assert contractlist.check(original, change, added, []).problems.is_empty()
+    refused("missing tool", contractlist.check(original, change, old, []).problems, "example: missing addition")
+    let altered = std.json.Value.parse(r#"{"example":{"description":"Different","inputSchema":{"type":"object"}}}"#)?
+    refused("changed tool", contractlist.check(original, change, altered, []).problems, "example: changed or duplicate addition")
+    let more = std.json.Value.parse(r#"{"example":{"description":"A test tool","inputSchema":{"type":"object"}},"unlisted":{}}"#)?
+    refused("unexpected tool", contractlist.check(original, change, more, []).problems, "tools: the app has other names")
 }

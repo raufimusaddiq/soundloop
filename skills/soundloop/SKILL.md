@@ -48,6 +48,24 @@ and asset IDs: no shell, no plugin loading.
   the path. Mark unheard audio `unlistened`; a technical receipt is not
   creative approval.
 
+## Performance tools (0.3.0)
+
+Check `help TOOL` or the MCP schema for each operation.
+
+- `transcribe` drafts a pattern from an isolated melody, taps or beatboxing.
+  Inspect pitches and timing before editing. `prosody` locates stresses and
+  pauses; supply an English transcript for estimated word timing.
+- Vary a phrase with `music.motif(notes, options)` or `motif`. Label hand,
+  wind and mono tracks for `playability`. Check `groove-audio` on two
+  rendered tracks alongside the written groove. Use `pairCheck:true` for
+  a preview and possible frequency conflicts.
+- `device stock.physical` lists modeled strings, trumpet, piano and drums.
+  `match-modes` fits a voice from a single ringing hit. Always `probe`
+  before arranging. `room` creates a separate stereo WAV from track taps.
+- Use `perceptual` on sustained sounds, repeated hits, stereo or impulse
+  responses. Use `loop-check` on the exact loop export. A measurement
+  cannot establish whether a performance feels right.
+
 ## Project rules
 
 - Musical time: bars start at 1; ranges exclude the end. Integer ticks, 960

@@ -1,0 +1,551 @@
+namespace physical
+
+@derive(Copy)
+priv struct Pending {
+    due: u64
+    pitch: u8
+}
+
+@derive(Copy)
+priv struct EvItem {
+    frame: u64
+    rank: u8
+    seq: u64
+    what: sounds.Gesture
+}
+
+priv struct Core {
+    stream: sounds.Stream<AnyPlayable>
+    iname: str
+    seed: u64
+    pos: u64
+    pending: Vec<Pending>
+    queue: Vec<EvItem> = []
+    events: Vec<sounds.Event> = []
+}
+
+pub struct Device {
+    priv core: Box<Core>
+    priv lat: u64
+}
+
+priv struct Kit {
+    dk: sounds.DrumKit
+}
+
+priv struct AnyPlayable {
+    tag: u8
+    engines: Vec<sounds.Engine>
+    pianos: Vec<sounds.Resampled<sounds.LegacyKeyed<sounds.JazzGrand>>>
+    kits: Vec<Kit>
+}
+
+priv fn any_engine(move e: sounds.Engine) -> AnyPlayable {
+    let engines = Vec.with_capacity(1)
+    engines.push(move e)
+    AnyPlayable { tag: 0u8, engines, pianos: [], kits: [] }
+}
+
+priv fn any_piano(move p: sounds.Resampled<sounds.LegacyKeyed<sounds.JazzGrand>>) -> AnyPlayable {
+    let pianos = Vec.with_capacity(1)
+    pianos.push(move p)
+    AnyPlayable { tag: 1u8, engines: [], pianos, kits: [] }
+}
+
+priv fn any_kit(move k: Kit) -> AnyPlayable {
+    let kits = Vec.with_capacity(1)
+    kits.push(move k)
+    AnyPlayable { tag: 2u8, engines: [], pianos: [], kits }
+}
+
+priv const MAX_PENDING: u64 = 65536
+priv const MAX_DURATION: u64 = 1000000000000000
+priv const PIANO_SCALE: f32 = 0.6
+
+priv fn dry_chain(mut c: sounds.ChainSpec) {
+    let out: Vec<sounds.StageSpec> = Vec.with_capacity(c.stages.len())
+    let sv = c.stages.view_of()
+    for i in 0..sv.len() {
+        let fx = sv[i].fx
+        if fx is .Room(_) { continue }
+        if fx is .Hall(_) { continue }
+        out.push(sounds.StageSpec {
+            name: sv[i].name.clone()
+            fx
+            mix: sv[i].mix
+            law: sv[i].law
+            bypass: sv[i].bypass
+        })
+    }
+    c.stages = out
+}
+
+priv fn gm_piece(pitch: u8) -> Option<sounds.DrumPiece> {
+    match pitch {
+        35u8 => .Some(.KickSub)
+        36u8 => .Some(.Kick)
+        37u8 => .Some(.CrossStick)
+        38u8 => .Some(.Snare)
+        39u8 => .Some(.Clap)
+        40u8 => .Some(.Snare)
+        41u8 => .Some(.TomLow)
+        42u8 => .Some(.HatClosed)
+        43u8 => .Some(.TomLow)
+        44u8 => .Some(.HatPedal)
+        45u8 => .Some(.TomMid)
+        46u8 => .Some(.HatOpen)
+        47u8 => .Some(.TomMid)
+        48u8 => .Some(.TomHigh)
+        49u8 => .Some(.Crash)
+        50u8 => .Some(.TomHigh)
+        51u8 => .Some(.Ride)
+        52u8 => .Some(.Splash)
+        53u8 => .Some(.RideBell)
+        54u8 => .Some(.Tambourine)
+        55u8 => .Some(.Splash)
+        56u8 => .Some(.Cowbell)
+        57u8 => .Some(.Crash)
+        59u8 => .Some(.Ride)
+        60u8 => .Some(.Bongo)
+        61u8 => .Some(.Bongo)
+        62u8 => .Some(.Conga)
+        63u8 => .Some(.Conga)
+        64u8 => .Some(.Darbuka)
+        69u8 => .Some(.Shaker)
+        70u8 => .Some(.Shaker)
+        75u8 => .Some(.Claves)
+        76u8 => .Some(.Woodblock)
+        77u8 => .Some(.Woodblock)
+        80u8 => .Some(.TriangleMuted)
+        81u8 => .Some(.TriangleOpen)
+        82u8 => .Some(.Shaker)
+        83u8 => .Some(.SleighBells)
+        84u8 => .Some(.BellTree)
+        _ => .None
+    }
+}
+
+priv fn gm_pitch_supported(pitch: u8) -> bool {
+    match gm_piece(pitch) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+impl sounds.Playable for AnyPlayable {
+    fn prepare(mut p: AnyPlayable, spec: sounds.StreamSpec) {
+        if p.tag == 0u8 {
+            sounds.Playable.prepare(mut p.engines[0], spec)
+        } else if p.tag == 1u8 {
+            sounds.Playable.prepare(mut p.pianos[0], spec)
+        } else {
+            p.kits[0].dk.prepare(spec.rate)
+        }
+    }
+
+    fn reset(mut p: AnyPlayable, seed: u64) {
+        if p.tag == 0u8 {
+            sounds.Playable.reset(mut p.engines[0], seed)
+        } else if p.tag == 1u8 {
+            sounds.Playable.reset(mut p.pianos[0], seed)
+        } else {
+            p.kits[0].dk.reset(seed)
+        }
+    }
+
+    fn send(mut p: AnyPlayable, g: sounds.Gesture, frame: u64) {
+        if p.tag == 0u8 {
+            sounds.Playable.send(mut p.engines[0], g, frame)
+        } else if p.tag == 1u8 {
+            sounds.Playable.send(mut p.pianos[0], g, frame)
+        } else {
+            match g {
+                .NoteOn { note, vel } => {
+                    if gm_piece(note.key) is .Some(piece) {
+                        p.kits[0].dk.trigger(sounds.DrumHit {
+                            at_s: 0.0
+                            piece: piece
+                            vel: vel.raw()
+                        })
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn run(mut p: AnyPlayable, ctx: sounds.ProcessContext, mut out: sounds.StereoBlock) {
+        if p.tag == 0u8 {
+            sounds.Playable.run(mut p.engines[0], ctx, mut out)
+        } else if p.tag == 1u8 {
+            sounds.Playable.run(mut p.pianos[0], ctx, mut out)
+        } else {
+            p.kits[0].dk.render_block(ctx, mut out)
+        }
+    }
+
+    fn latency(p: AnyPlayable) -> u32 {
+        if p.tag == 0u8 {
+            sounds.Playable.latency(p.engines[0])
+        } else if p.tag == 1u8 {
+            sounds.Playable.latency(p.pianos[0])
+        } else {
+            0u32
+        }
+    }
+}
+
+priv fn parse_seed(params: std.json.Value) -> Result<u64, str> {
+    let .Some(v) = params.get_view("seed") else { return .Ok(1u64) }
+    let .Some(x) = v.as_f64() else {
+        return .Err("physical.open: seed must be an integer in 0..2147483647")
+    }
+    if !std.f64.is_finite(x) || x != std.f64.floor(x) || x < 0.0 || x > 2147483647.0 {
+        return .Err("physical.open: seed must be an integer in 0..2147483647")
+    }
+    .Ok(x.to_u64())
+}
+
+priv fn parse_instrument(params: std.json.Value) -> Result<str, str> {
+    let .Some(v) = params.get_view("instrument") else { return .Ok("bowed_cello") }
+    let .Some(name) = v.as_str() else {
+        return .Err("physical.open: instrument must be a string: bowed_cello, solo_violin, viola, trumpet, jazz_grand or jazz_kit")
+    }
+    if name == "bowed_cello" || name == "solo_violin" || name == "viola" || name == "trumpet"
+        || name == "jazz_grand" || name == "jazz_kit" {
+        return .Ok(name)
+    }
+    .Err("physical.open: unknown instrument '${name}'; use bowed_cello, solo_violin, viola, trumpet, jazz_grand or jazz_kit")
+}
+
+pub fn open(params: std.json.Value, rate: u64) -> Result<Device, str> {
+    if !params.is_object() {
+        return .Err("physical.open: params must be a JSON object")
+    }
+    if rate < 8000u64 || rate > 768000u64 {
+        return .Err("physical.open: sample rate must be in 8000..768000 Hz")
+    }
+    let sr = sounds.SampleRate.from_hz(rate.to_u32()) catch {
+        sounds.RateError { hz } => return .Err("physical.open: sample rate ${hz} Hz is unsupported; use 8000..768000 Hz")
+    }
+    let seed = parse_seed(params)?
+    let iname = parse_instrument(params)?
+    let spec = sounds.StreamSpec { rate: sr, seed, trace_s: 0.0 }
+    let playable = if iname == "jazz_grand" {
+        let inst = sounds.JazzGrand.new()
+        let k = sounds.PhysKnobs.jazz_club()
+        k.room_mix = 0.0
+        sounds.KeyedInstrument.set_knobs(mut inst, k)
+        let keyed = sounds.LegacyKeyed.with_knobs(move inst, k)
+        sounds.LegacyKeyed.set_dry(mut keyed, true)
+        any_piano(sounds.Resampled.from_studio(move keyed))
+    } else if iname == "jazz_kit" {
+        let dk = sounds.DrumKit.new(sounds.DrumKitSpec {
+            style: .JazzStick
+            room: 0.0
+            seed: seed
+        })
+        any_kit(Kit { dk: dk })
+    } else {
+        let patch = sounds.catalog_patch(iname) catch {
+            sounds.SoundError { detail } => return .Err("physical.open: cannot load instrument ${iname}: ${detail}")
+        }
+        dry_chain(mut patch.chain)
+        let eng = sounds.Engine.try_new(move patch) catch {
+            sounds.SoundError { detail } => return .Err("physical.open: cannot build instrument ${iname}: ${detail}")
+        }
+        any_engine(eng)
+    }
+    let stream = sounds.Stream.open(move playable, spec) catch {
+        sounds.RateError { hz } => return .Err("physical.open: sample rate ${hz} Hz is unsupported; use 8000..768000 Hz")
+    }
+    let lat = sounds.Stream.latency(stream).to_u64()
+    .Ok(Device {
+        core: Box.new(Core {
+            stream
+            iname
+            seed
+            pos: 0u64
+            pending: []
+        })
+        lat
+    })
+}
+
+priv fn check_block_notes(core: Core, ctx: signal.Context, n: u64) -> Result<(), str> {
+    if core.iname == "jazz_kit" && ctx.notes.len() > MAX_PENDING {
+        return .Err("physical.process: too many notes in one block for jazz_kit")
+    }
+    for i in 0..ctx.notes.len() {
+        let note = ctx.notes[i]
+        if note.offset >= n {
+            return .Err("physical.process: note ${i} offset ${note.offset} is outside block of ${n} frames")
+        }
+        if note.pitch > 127u8 {
+            return .Err("physical.process: note ${i} pitch ${note.pitch} is outside MIDI 0..127")
+        }
+        if note.velocity < 1u8 || note.velocity > 127u8 {
+            return .Err("physical.process: note ${i} velocity ${note.velocity} must be in 1..127")
+        }
+        if note.duration < 1u64 {
+            return .Err("physical.process: note ${i} duration must be at least 1 frame")
+        }
+        if note.duration > MAX_DURATION {
+            return .Err("physical.process: note ${i} duration ${note.duration} exceeds ${MAX_DURATION} frames")
+        }
+        if note.legato {
+            return .Err("physical.process: note ${i} legato is unsupported by ${core.iname}; send separate notes")
+        }
+        if !std.f64.is_finite(note.detune) || note.detune.abs() > 1200.0 || (note.detune != 0.0 && (core.iname == "jazz_grand" || core.iname == "jazz_kit")) {
+            return .Err("physical.process: note ${i} detune is unsupported by ${core.iname}; use MIDI pitch")
+        }
+        if note.pan != 0.0 {
+            return .Err("physical.process: note ${i} pan is unsupported by ${core.iname}")
+        }
+        if !note.articulation.is_empty() {
+            return .Err("physical.process: note ${i} articulation '${note.articulation}' is unsupported by ${core.iname}")
+        }
+        if !(note.expression is .Null) {
+            return .Err("physical.process: note ${i} expression is unsupported by ${core.iname}; use pressure/brightness curves")
+        }
+        if !(note.bend is .Null) {
+            return .Err("physical.process: note ${i} bend is unsupported by ${core.iname}; pitch bend is not supported")
+        }
+        if core.pos > std.u64.MAX - note.offset {
+            return .Err("physical.process: note ${i} frame position overflows")
+        }
+        let start = core.pos + note.offset
+        if start > std.u64.MAX - note.duration {
+            return .Err("physical.process: note ${i} end frame overflows")
+        }
+        if core.iname == "jazz_kit" && !gm_pitch_supported(note.pitch) {
+            return .Err("physical.process: jazz_kit does not map GM drum pitch ${note.pitch}; supported GM pitches are 35-57, 59-64, 69-70, 75-77, 80-84 (36 kick, 38 snare, 42 closed hat, 46 open hat, 49 crash, 51 ride)")
+        }
+    }
+    .Ok(())
+}
+
+priv fn check_block_controls(core: Core, ctx: signal.Context, n: u64) -> Result<(), str> {
+    for i in 0..ctx.controls.len() {
+        let c = ctx.controls[i]
+        if c.offset >= n {
+            return .Err("physical.process: control ${i} offset ${c.offset} is outside block of ${n} frames")
+        }
+        if c.pitch > 127u8 {
+            return .Err("physical.process: control ${i} pitch ${c.pitch} is outside MIDI 0..127")
+        }
+        if !std.f64.is_finite(c.value) {
+            return .Err("physical.process: control '${c.kind}' value must be finite")
+        }
+        if c.kind == "pressure" || c.kind == "brightness" {
+            if core.iname == "jazz_grand" || core.iname == "jazz_kit" {
+                return .Err("physical.process: ${core.iname} does not support note control '${c.kind}'; use note velocity or sustain")
+            }
+            if c.value < 0.0 || c.value > 1.0 {
+                return .Err("physical.process: control '${c.kind}' value must be in 0..1")
+            }
+        } else if c.kind == "tuning" {
+            if core.iname == "jazz_grand" || core.iname == "jazz_kit" || c.value.abs() > 60.0 {
+                return .Err("physical.process: unsupported tuning for ${core.iname}")
+            }
+        } else if c.kind == "sustain" {
+            if core.iname == "jazz_kit" {
+                return .Err("physical.process: jazz_kit has no sustain pedal; use GM pitch 44 for pedal hi-hat")
+            }
+            if c.value < 0.0 || c.value > 1.0 {
+                return .Err("physical.process: control 'sustain' value must be in 0..1")
+            }
+        } else {
+            return .Err("physical.process: unsupported note control '${c.kind}' for ${core.iname}; supported controls are pressure, brightness and sustain")
+        }
+    }
+    .Ok(())
+}
+
+priv fn check_block_events(core: Core, ctx: signal.Context, n: u64) -> Result<(), str> {
+    for i in 0..ctx.events.len() {
+        let e = ctx.events[i]
+        if e.offset >= n {
+            return .Err("physical.process: event ${i} offset ${e.offset} is outside block of ${n} frames")
+        }
+        if !std.f64.is_finite(e.value) {
+            return .Err("physical.process: event '${e.parameter}' value must be finite")
+        }
+        if e.parameter == "sustain" || e.parameter == "cc64" {
+            if core.iname == "jazz_kit" {
+                return .Err("physical.process: jazz_kit has no sustain pedal; use GM pitch 44 for pedal hi-hat")
+            }
+            if e.value < 0.0 || e.value > 127.0 {
+                return .Err("physical.process: event '${e.parameter}' value must be in 0..127")
+            }
+        } else if e.parameter == "pressure" || e.parameter == "brightness" {
+            if core.iname == "jazz_grand" || core.iname == "jazz_kit" {
+                return .Err("physical.process: ${core.iname} does not support '${e.parameter}'; use note velocity or sustain")
+            }
+            if e.value < 0.0 || e.value > 1.0 {
+                return .Err("physical.process: event '${e.parameter}' value must be in 0..1")
+            }
+        } else {
+            return .Err("physical.process: unsupported automation parameter '${e.parameter}' for ${core.iname}; supported: pressure, brightness, sustain (cc64)")
+        }
+    }
+    .Ok(())
+}
+
+priv fn ev_push(mut v: Vec<EvItem>, frame: u64, what: sounds.Gesture) {
+    let seq = v.len()
+    v.push(EvItem { frame, rank: sounds.gesture_rank(what), seq, what })
+}
+
+priv fn process_core(mut core: Core, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    let n = block.left.len()
+    if block.right.len() != n {
+        return .Err("physical.process: block channel lengths differ")
+    }
+    if ctx.sidechain is .Some(_) {
+        return .Err("physical.process: sidechain input is unsupported by stock.physical")
+    }
+    if n == 0u64 {
+        return .Ok(())
+    }
+    if core.pos > std.u64.MAX - n {
+        return .Err("physical.process: stream position overflows")
+    }
+    let end = core.pos + n
+    check_block_notes(core, ctx, n)?
+    check_block_controls(core, ctx, n)?
+    check_block_events(core, ctx, n)?
+    let evs = std.mem.take(mut core.queue)
+    evs.clear()
+    let kit = core.iname == "jazz_kit"
+    if !kit {
+        if core.pending.len() + ctx.notes.len() > MAX_PENDING {
+            return .Err("physical.process: pending note-off queue exceeds ${MAX_PENDING} entries")
+        }
+        for i in 0..ctx.notes.len() {
+            let note = ctx.notes[i]
+            let due = core.pos + note.offset + note.duration
+            core.pending.push(Pending { due, pitch: note.pitch })
+        }
+        let keep = 0u64
+        for i in 0..core.pending.len() {
+            let p = core.pending[i]
+            if p.due < end {
+                ev_push(mut evs, p.due, .NoteOff {
+                    note: sounds.NoteRef { key: p.pitch }
+                    vel: sounds.Norm.of(0.5)
+                })
+            } else {
+                core.pending[keep] = p
+                keep += 1
+            }
+        }
+        core.pending.truncate(keep)
+    }
+    for i in 0..ctx.notes.len() {
+        let note = ctx.notes[i]
+        let fr = core.pos + note.offset
+        ev_push(mut evs, fr, .NoteOn {
+            note: sounds.NoteRef { key: note.pitch }
+            vel: sounds.Norm.of(note.velocity.to_f32() / 127.0)
+        })
+        if note.detune != 0.0 {
+            ev_push(mut evs, fr, .Bend {
+                note: .Some(sounds.NoteRef { key: note.pitch }),
+                semitones: (note.detune / 100.0).to_f32(),
+                over_ms: 0.0,
+            })
+        }
+    }
+    for i in 0..ctx.controls.len() {
+        let c = ctx.controls[i]
+        let fr = core.pos + c.offset
+        if c.kind == "pressure" || c.kind == "brightness" {
+            let axis = if c.kind == "pressure" { sounds.TouchAxis.Pressure } else { sounds.TouchAxis.Bright }
+            ev_push(mut evs, fr, .Touch {
+                note: .Some(sounds.NoteRef { key: c.pitch })
+                axis
+                to: sounds.Norm.of(c.value.to_f32())
+                over_ms: 0.0
+            })
+        } else if c.kind == "tuning" {
+            ev_push(mut evs, fr, .Bend {
+                note: .Some(sounds.NoteRef { key: c.pitch }),
+                semitones: c.value.to_f32(),
+                over_ms: 0.0,
+            })
+        } else if c.kind == "sustain" {
+            let on = c.value >= 0.5
+            ev_push(mut evs, fr, .Pedal {
+                kind: .Sustain
+                to: sounds.Norm.of(if on { 1.0 } else { 0.0 })
+            })
+        }
+    }
+    for i in 0..ctx.events.len() {
+        let e = ctx.events[i]
+        let fr = core.pos + e.offset
+        if e.parameter == "pressure" || e.parameter == "brightness" {
+            let axis = if e.parameter == "pressure" { sounds.TouchAxis.Pressure } else { sounds.TouchAxis.Bright }
+            ev_push(mut evs, fr, .Touch {
+                note: .None
+                axis
+                to: sounds.Norm.of(e.value.to_f32())
+                over_ms: 0.0
+            })
+        } else {
+            let on = e.value >= 64.0
+            ev_push(mut evs, fr, .Pedal {
+                kind: .Sustain
+                to: sounds.Norm.of(if on { 1.0 } else { 0.0 })
+            })
+        }
+    }
+    evs.sort_by({ (a: EvItem, b: EvItem) -> std.Ordering =>
+        if a.frame < b.frame { .Less }
+        else if a.frame > b.frame { .Greater }
+        else if a.rank < b.rank { .Less }
+        else if a.rank > b.rank { .Greater }
+        else if a.seq < b.seq { .Less }
+        else if a.seq > b.seq { .Greater }
+        else { .Equal }
+    })
+    let out_evs = std.mem.take(mut core.events)
+    out_evs.clear()
+    for i in 0..evs.len() {
+        out_evs.push(sounds.Event { frame: evs[i].frame, what: evs[i].what })
+    }
+    let l = block.left.items.slice_mut(0, n)
+    let r = block.right.items.slice_mut(0, n)
+    sounds.Stream.process(mut core.stream, out_evs.view_of(), mut l, mut r)
+    if core.iname == "jazz_grand" {
+        for i in 0..n {
+            block.left[i] = block.left[i] * PIANO_SCALE
+            block.right[i] = block.right[i] * PIANO_SCALE
+        }
+    }
+    core.events = move out_evs
+    core.queue = move evs
+    core.pos = end
+    .Ok(())
+}
+
+pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    let state = d.core.view_of_mut()
+    process_core(mut state[0], mut block, ctx)
+}
+
+priv fn reset_core(mut core: Core) {
+    core.pos = 0u64
+    core.pending.clear()
+    sounds.Stream.reset(mut core.stream, core.seed)
+}
+
+pub fn reset(mut d: Device) {
+    let state = d.core.view_of_mut()
+    reset_core(mut state[0])
+}
+
+pub fn latency(d: Device) -> u64 {
+    d.lat
+}

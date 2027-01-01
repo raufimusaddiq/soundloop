@@ -1,0 +1,178 @@
+namespace modalfit
+
+priv const MIN_SR: u32 = 16000u32
+priv const MAX_SR: u32 = 96000u32
+priv const MAX_SECONDS: f64 = 10.0
+priv const DEFAULT_MODES: u64 = 6u64
+priv const MIN_MODES: u64 = 1u64
+priv const MAX_MODES: u64 = 12u64
+priv const NYQ_FRAC: f64 = 0.45
+
+priv fn parse_max_modes(args: std.json.Value) -> Result<u64, str> {
+    if !args.is_object() {
+        return .Err("modalfit: args must be a JSON object")
+    }
+    match args.get_view("maxModes") {
+        .None => .Ok(DEFAULT_MODES),
+        .Some(v) => {
+            if v.is_null() || !v.is_number() {
+                return .Err("modalfit: maxModes must be an integer in 1..12")
+            }
+            let n = v.as_u64() ?? 0u64
+            if n < MIN_MODES || n > MAX_MODES {
+                return .Err("modalfit: maxModes must be an integer in 1..12")
+            }
+            .Ok(n)
+        },
+    }
+}
+
+priv fn lit(x: f64, decimals: u32) -> str {
+    if !std.f64.is_finite(x) {
+        return "0.0"
+    }
+    sounds.fmt_fixed(x.to_f32(), decimals)
+}
+
+priv fn build_source(base_hz: f64, freqs: [f64], gains: [f64], decays: [f64]) -> Result<str, str> {
+    let n = freqs.len()
+    if n == 0 || gains.len() != n || decays.len() != n {
+        return .Err("modalfit: invalid mode arrays")
+    }
+    if !(std.f64.is_finite(base_hz) && base_hz > 0.0) {
+        return .Err("modalfit: invalid base frequency")
+    }
+    let sum_gain: f64 = 0.0
+    for i in 0..n {
+        if !(std.f64.is_finite(freqs[i]) && freqs[i] > 0.0) {
+            return .Err("modalfit: non-finite or non-positive mode frequency")
+        }
+        if !(std.f64.is_finite(gains[i]) && gains[i] > 0.0) {
+            return .Err("modalfit: non-finite or non-positive mode gain")
+        }
+        if !(std.f64.is_finite(decays[i]) && decays[i] > 0.0) {
+            return .Err("modalfit: non-finite or non-positive mode decay")
+        }
+        sum_gain += gains[i]
+    }
+    if !(std.f64.is_finite(sum_gain) && sum_gain > 0.0) {
+        return .Err("modalfit: invalid mode gain sum")
+    }
+    let src = ""
+    src.push("const params = {\n")
+    src.push("  outputGain: { default: 0.35, min: 0, max: 1, unit: \"x\" },\n")
+    src.push("  releaseS: { default: 0.08, min: 0.005, max: 2, unit: \"s\" },\n")
+    src.push("}\n")
+    src.push("const polyphony = 8\n")
+    src.push("const delays = {")
+    for i in 0..n {
+        if i > 0 { src.push(", ") }
+        src.push("m${i}: 3")
+    }
+    src.push("}\n")
+    src.push("function voice(v, p, s, d) {\n")
+    src.push("  const ratio = v.freq / ${lit(base_hz, 6)}\n")
+    src.push("  const exc = v.age * v.sr < 1 ? v.vel : 0\n")
+    src.push("  const env = adsr(v, 0.0005, 0.05, 1, p.releaseS)\n")
+    src.push("  const nyq = v.sr * ${lit(NYQ_FRAC, 2)}\n")
+    src.push("  let sum = 0\n")
+    for i in 0..n {
+        let g = gains[i] / sum_gain
+        let d = std.num.clamp(decays[i], 0.001, 120.0)
+        src.push("  sum += resonate(d.m${i}, exc * ${lit(g, 6)}, clamp(${lit(freqs[i], 6)} * ratio, 20, nyq), ${lit(d, 6)})\n")
+    }
+    src.push("  return Math.tanh(sum * p.outputGain * env)\n")
+    src.push("}\n")
+    match dspvm.compile(src) {
+        .Ok(_) => .Ok(src),
+        .Err(e) => .Err("modalfit: generated voice failed validation: ${dspvm.Error.text(e)}"),
+    }
+}
+
+pub fn fit(buf: sounds.AudioBuffer, args: std.json.Value) -> Result<std.json.Value, str> {
+    let max_modes = parse_max_modes(args)?
+    let sr = buf.sample_rate
+    if sr < MIN_SR || sr > MAX_SR {
+        return .Err("modalfit: sample rate must be between 16000 and 96000 Hz")
+    }
+    let len = buf.samples.len()
+    if len == 0u64 {
+        return .Err("modalfit: audio buffer is empty")
+    }
+    if len % 2u64 != 0u64 {
+        return .Err("modalfit: audio buffer must be interleaved stereo or duplicated mono")
+    }
+    let frames = len / 2u64
+    if frames.to_f64() > sr.to_f64() * MAX_SECONDS {
+        return .Err("modalfit: audio longer than 10 seconds")
+    }
+    for i in 0..len {
+        if !std.f32.is_finite(buf.samples[i]) {
+            return .Err("modalfit: audio contains non-finite samples")
+        }
+    }
+    let spec = sounds.verify.MatchSpec { max_modes: max_modes.to_u32() }
+    let res = sounds.verify.match_modes(buf, spec) catch {
+        e => return .Err("modalfit: ${e.detail}")
+    }
+    if !(std.f32.is_finite(res.base_hz) && res.base_hz > 0.0) {
+        return .Err("modalfit: matched base frequency is invalid")
+    }
+    if !(std.f32.is_finite(res.onset_s) && res.onset_s >= 0.0) {
+        return .Err("modalfit: matched onset is invalid")
+    }
+    let n = res.peak_freqs_hz.len()
+    if n == 0 || res.peak_t60_s.len() != n || res.peak_gains.len() != n {
+        return .Err("modalfit: matched mode list is empty or inconsistent")
+    }
+    let freqs: Vec<f64> = Vec.with_capacity(n)
+    let gains: Vec<f64> = Vec.with_capacity(n)
+    let decays: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let f = res.peak_freqs_hz[i].to_f64()
+        let g = res.peak_gains[i].to_f64()
+        let d = res.peak_t60_s[i].to_f64()
+        if !(std.f64.is_finite(f) && f > 0.0) {
+            return .Err("modalfit: matched mode frequency is invalid")
+        }
+        if !(std.f64.is_finite(g) && g > 0.0) {
+            return .Err("modalfit: matched mode gain is invalid")
+        }
+        if !(std.f64.is_finite(d) && d > 0.0) {
+            return .Err("modalfit: matched mode decay is invalid")
+        }
+        freqs.push(f)
+        gains.push(g)
+        decays.push(d)
+    }
+    let base_hz = res.base_hz.to_f64()
+    let total = 0.0f64
+    for gain in gains.view_of() { total += gain }
+    let source = match build_source(base_hz, freqs.view_of(), gains.view_of(), decays.view_of()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let modes: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..n {
+        let m: std.json.ObjectBuilder = std.json.object()
+        m.push("freqHz", std.json.Value.from_f64(freqs[i]))
+        m.push("ratio", std.json.Value.from_f64(freqs[i] / base_hz))
+        m.push("gain", std.json.Value.from_f64(gains[i]))
+        m.push("decayS", std.json.Value.from_f64(decays[i]))
+        let voice_gain = try { std.json.Value.parse(lit(gains[i] / total, 6))? } catch {
+            std.json.Bad { .. } => return .Err("modalfit: invalid voice gain")
+        }
+        let voice_decay = try { std.json.Value.parse(lit(std.num.clamp(decays[i], 0.001, 120.0), 6))? } catch {
+            std.json.Bad { .. } => return .Err("modalfit: invalid voice decay")
+        }
+        m.push("voiceGain", voice_gain)
+        m.push("voiceDecayS", voice_decay)
+        modes.push(m.finish())
+    }
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("baseHz", std.json.Value.from_f64(base_hz))
+    out.push("onsetS", std.json.Value.from_f64(res.onset_s.to_f64()))
+    out.push("modes", std.json.Value.List { items: modes })
+    out.push("source", std.json.Value.Str { value: source })
+    .Ok(out.finish())
+}

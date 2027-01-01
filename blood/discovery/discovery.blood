@@ -540,7 +540,7 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
         so.push("type", sval(ty))
         so.push("kind", sval(jstr(d, "kind")))
         so.push("sourceType", sval(stock_source_type(ty)))
-        so.push("approximation", bval(ty == "stock.multisampler" || ty == "stock.sampler"))
+        so.push("approximation", bval(ty == "stock.multisampler" || ty == "stock.sampler" || ty == "stock.physical"))
         so.push("why", sval(why_stock(q, d)))
         so.push("note", sval(stock_note(ty)))
         stock_info_out.push(so.finish())
@@ -575,11 +575,16 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
             if sc > 0 && ty != "stock.sampler" && ty != "stock.multisampler" {
                 let example: std.json.ObjectBuilder = std.json.object()
                 example.push("type", sval(ty))
+                if ty == "stock.physical" {
+                    let params = std.json.object()
+                    params.push("instrument", sval(physical_choice(q)))
+                    example.push("params", params.finish())
+                }
                 let co: std.json.ObjectBuilder = std.json.object()
                 co.push("kind", sval(jstr(d, "kind")))
                 co.push("example", example.finish())
                 co.push("sourceType", sval(stock_source_type(ty)))
-                co.push("approximation", bval(false))
+                co.push("approximation", bval(ty == "stock.physical"))
                 co.push("why", sval(why_stock(q, d)))
                 co.push("note", sval(stock_note(ty)))
                 candidates.push(co.finish())
@@ -616,7 +621,8 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
     let example_patch: str = jstr(example, "patch")
     let use_notes: bool = have_example && example_kind == "instrument" &&
         (percussion || example_patch == "808" || example_patch == "clap" || example_patch == "metallic_hat" ||
-            (has_key(example, "preset") && example_preset == "stock.kit") || example_type == "stock.drum")
+            (has_key(example, "preset") && example_preset == "stock.kit") || example_type == "stock.drum" ||
+            (example_type == "stock.physical" && physical_choice(q) == "jazz_kit"))
     let mut_pitch: u64 = 36
     if q.contains("snare") {
         mut_pitch = 38
@@ -658,7 +664,7 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
             },
             _ => {}
         }
-        chain_item.push("params", empty_object())
+        if !has_key(example, "params") { chain_item.push("params", empty_object()) }
         let chain: buf<std.json.Value> = std.buf.new<std.json.Value>()
         chain.push(chain_item.finish())
         probe.push("chain", .List { items: chain })

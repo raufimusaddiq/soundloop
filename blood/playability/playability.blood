@@ -1,0 +1,1207 @@
+namespace playability
+
+priv const MAX_PARTS: u64 = 32
+priv const MAX_FINDINGS: u64 = 128
+priv const MAX_FINGERS: u64 = 100000
+priv const MAX_NOTE_IDS: u64 = 32
+priv const MAX_PEDAL_POINTS: u64 = 4096
+priv const FAST_LEAP_MIN_SEMITONES: i64 = 12
+priv const FAST_LEAP_MAX_SECONDS: f64 = 0.5
+priv const PEDAL_DOWN_CC: f64 = 64.0
+priv const BASS_MAX_PITCH: i64 = 59
+priv const K_SPAN: u64 = 0
+priv const K_FINGER: u64 = 1
+priv const K_LEAP: u64 = 2
+priv const K_PEDAL: u64 = 3
+priv const K_FINAL: u64 = 4
+priv const K_BREATH: u64 = 5
+priv const K_MONO: u64 = 6
+priv const EXP4_M1: f64 = 53.598150033144236
+priv const LN16: f64 = 2.772588722239781
+
+priv fn sv(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn uv(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn iv(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+priv fn fv(x: f64) -> std.json.Value { std.json.Value.from_f64(x) }
+priv fn bv(b: bool) -> std.json.Value { .Bool { value: b } }
+
+priv fn r4(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return 0.0 }
+    let v = std.f64.round(x * 10000.0) / 10000.0
+    if v == 0.0 { 0.0 } else { v }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn safe_tick(tick: u64) -> u64 {
+    if tick > timing.MAX_TICK { timing.MAX_TICK } else { tick }
+}
+
+priv fn bar_at(tm: timing.Timing, tick: u64) -> u64 {
+    timing.bar_at(tm, safe_tick(tick))
+}
+
+priv fn sec_at(tm: timing.Timing, tick: u64) -> f64 {
+    timing.seconds_at(tm, safe_tick(tick))
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn ju64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn jf64(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(x) => x.as_f64(),
+        .None => .None,
+    }
+}
+
+priv fn strings_value(xs: Vec<str>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for x in xs { items.push(sv(x)) }
+    .List { items: items }
+}
+
+priv struct PartSpec {
+    track: str,
+    role: str,
+    fingers: Map<str, i64>,
+    has_fingers: bool,
+    finger_entries: u64,
+}
+
+priv struct ScoreNote {
+    id: str,
+    at: u64,
+    end: u64,
+    pitch: i64,
+    track: str,
+    legato: bool,
+    finger: i64,
+}
+
+@derive(Copy)
+priv struct PedalPoint {
+    tick: u64,
+    value: f64,
+}
+
+priv struct PedalLane {
+    id: str,
+    curve: u64,
+    points: Vec<PedalPoint>,
+}
+
+priv struct PedalState {
+    down: Vec<(u64, u64)>,
+    final_down: bool,
+    final_tick: u64,
+    final_value: f64,
+    final_lane: str,
+    lane_count: u64,
+}
+
+priv struct PartData {
+    track: str,
+    role: str,
+    start: u64,
+    count: u64,
+    has_fingers: bool,
+    finger_entries: u64,
+    lane_count: u64,
+}
+
+priv struct Sink {
+    findings: buf<std.json.Value>,
+    c_span: u64,
+    c_finger: u64,
+    c_leap: u64,
+    c_pedal: u64,
+    c_final: u64,
+    c_breath: u64,
+    c_mono: u64,
+}
+
+priv fn new_sink() -> Sink {
+    Sink {
+        findings: std.buf.new<std.json.Value>(),
+        c_span: 0,
+        c_finger: 0,
+        c_leap: 0,
+        c_pedal: 0,
+        c_final: 0,
+        c_breath: 0,
+        c_mono: 0,
+    }
+}
+
+priv fn sink_count(mut s: Sink, kind: u64, n: u64) {
+    if n == 0 { return }
+    if kind == K_SPAN { s.c_span += n }
+    else if kind == K_FINGER { s.c_finger += n }
+    else if kind == K_LEAP { s.c_leap += n }
+    else if kind == K_PEDAL { s.c_pedal += n }
+    else if kind == K_FINAL { s.c_final += n }
+    else if kind == K_BREATH { s.c_breath += n }
+    else if kind == K_MONO { s.c_mono += n }
+}
+
+priv fn sink_room(s: Sink) -> bool {
+    s.findings.len() < MAX_FINDINGS
+}
+
+priv fn sink_push(mut s: Sink, row: std.json.Value) {
+    if s.findings.len() < MAX_FINDINGS { s.findings.push(row.clone()) }
+}
+
+priv fn finding_base(
+    kind: str,
+    tracks: Vec<str>,
+    role: str,
+    bar: u64,
+    tick: u64,
+    note_ids: Vec<str>,
+    advice: str,
+) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    o.push("kind", sv(kind))
+    let primary: str = if tracks.len() > 0 { tracks[0].clone() } else { "" }
+    o.push("track", sv(primary))
+    o.push("tracks", strings_value(tracks))
+    o.push("role", sv(role))
+    o.push("bar", uv(bar))
+    o.push("tick", uv(tick))
+    o.push("noteIds", strings_value(note_ids))
+    o.push("advice", sv(advice))
+    o
+}
+
+priv fn parse_span(args: std.json.Value) -> Result<u64, str> {
+    match args.get_view("spanSemitones") {
+        .None => .Ok(12u64),
+        .Some(v) => {
+            if v.is_null() { return .Err("INVALID_ARGUMENT: spanSemitones must be an integer in 5..24") }
+            match v.as_f64() {
+                .Some(x) => if std.f64.is_finite(x) && std.f64.trunc(x) == x && x >= 5.0 && x <= 24.0 {
+                    .Ok(x.to_u64())
+                } else {
+                    .Err("INVALID_ARGUMENT: spanSemitones must be an integer in 5..24")
+                },
+                .None => .Err("INVALID_ARGUMENT: spanSemitones must be an integer in 5..24"),
+            }
+        }
+    }
+}
+
+priv fn parse_breath(args: std.json.Value) -> Result<f64, str> {
+    match args.get_view("breathSeconds") {
+        .None => .Ok(12.0),
+        .Some(v) => {
+            if v.is_null() { return .Err("INVALID_ARGUMENT: breathSeconds must be a finite number in 1..60") }
+            match v.as_f64() {
+                .Some(x) => if std.f64.is_finite(x) && x >= 1.0 && x <= 60.0 {
+                    .Ok(x)
+                } else {
+                    .Err("INVALID_ARGUMENT: breathSeconds must be a finite number in 1..60")
+                },
+                .None => .Err("INVALID_ARGUMENT: breathSeconds must be a finite number in 1..60"),
+            }
+        }
+    }
+}
+
+priv fn parse_parts(args: std.json.Value) -> Result<Vec<PartSpec>, str> {
+    if !args.is_object() { return .Err("BAD_ARGUMENTS: Expected a JSON object") }
+    let pv = match args.get_view("parts") {
+        .Some(v) => v.to_owned(),
+        .None => return .Err("INVALID_ARGUMENT: Missing parts"),
+    }
+    if pv.is_null() { return .Err("INVALID_ARGUMENT: Missing parts") }
+    let items = match pv {
+        .List { items } => items,
+        _ => return .Err("INVALID_ARGUMENT: parts must be an array of 1..32 objects"),
+    }
+    if items.len() == 0 || items.len() > MAX_PARTS {
+        return .Err("INVALID_ARGUMENT: parts must contain 1..32 objects")
+    }
+    let out: Vec<PartSpec> = Vec.with_capacity(items.len())
+    let seen: Set<str> = Set.new()
+    for i in 0..items.len() {
+        let item = items.get(i)
+        if !item.is_object() {
+            return .Err("INVALID_ARGUMENT: parts[${i}] must be an object")
+        }
+        match item {
+            .Object { keys, .. } => {
+                for k in 0..keys.len() {
+                    let key = keys.get(k)
+                    if key != "track" && key != "role" && key != "fingers" {
+                        return .Err("INVALID_ARGUMENT: parts[${i}] has unknown field ${key}")
+                    }
+                }
+            },
+            _ => {},
+        }
+        let track = match jstr(item, "track") {
+            .Some(s) => s.clone(),
+            .None => return .Err("INVALID_ARGUMENT: parts[${i}].track must be a non-empty string"),
+        }
+        if track.trim().len() == 0 {
+            return .Err("INVALID_ARGUMENT: parts[${i}].track must be a non-empty string")
+        }
+        if !seen.insert(track.clone()) {
+            return .Err("INVALID_ARGUMENT: track \"${track}\" appears in more than one part")
+        }
+        let role = match jstr(item, "role") {
+            .Some(s) => s.clone(),
+            .None => return .Err("INVALID_ARGUMENT: parts[${i}].role must be left, right, wind or mono"),
+        }
+        if role != "left" && role != "right" && role != "wind" && role != "mono" {
+            return .Err("INVALID_ARGUMENT: parts[${i}].role must be left, right, wind or mono, got \"${role}\"")
+        }
+        let fingers: Map<str, i64> = Map.new<str, i64>()
+        let has_fingers = false
+        let finger_entries = 0u64
+        match item.get_view("fingers") {
+            .None => {},
+            .Some(fv) => {
+                if fv.is_null() || !(fv is .Object { .. }) {
+                    return .Err("INVALID_ARGUMENT: parts[${i}].fingers must be an object mapping note IDs to integers 1..5")
+                }
+                has_fingers = true
+                match fv.to_owned() {
+                    .Object { keys: fkeys, values: fvals } => {
+                        if fkeys.len() > MAX_FINGERS {
+                            return .Err("INVALID_ARGUMENT: parts[${i}].fingers has too many entries (limit ${MAX_FINGERS})")
+                        }
+                        let fn_count = min_u64(fkeys.len(), fvals.len())
+                        for j in 0..fn_count {
+                            let nid = fkeys.get(j)
+                            if nid.len() == 0 || nid.trim().len() == 0 {
+                                return .Err("INVALID_ARGUMENT: parts[${i}].fingers has an empty note ID")
+                            }
+                            if fingers.contains_str(nid) {
+                                return .Err("INVALID_ARGUMENT: parts[${i}].fingers repeats note ID \"${nid}\"")
+                            }
+                            let valv = fvals.get(j)
+                            match valv.as_f64() {
+                                .Some(x) => if std.f64.is_finite(x) && std.f64.trunc(x) == x && x >= 1.0 && x <= 5.0 {
+                                    fingers.insert(nid.clone(), x.to_i64())
+                                    finger_entries += 1
+                                } else {
+                                    return .Err("INVALID_ARGUMENT: parts[${i}].fingers[\"${nid}\"] must be an integer in 1..5")
+                                },
+                                .None => return .Err("INVALID_ARGUMENT: parts[${i}].fingers[\"${nid}\"] must be an integer in 1..5"),
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            },
+        }
+        out.push(PartSpec {
+            track: track,
+            role: role,
+            fingers: fingers,
+            has_fingers: has_fingers,
+            finger_entries: finger_entries,
+        })
+    }
+    .Ok(out)
+}
+
+priv fn build_notes(expanded: std.json.Value, part: PartSpec) -> Result<Vec<ScoreNote>, str> {
+    let index = for i in 0..expanded.len() {
+        if expanded.at_view(i) is .Some(track) && jstr(track, "id") == .Some(part.track.clone()) { break i }
+    } else { return .Err("BAD_TRACKS: track ${part.track} is missing from the score") }
+    let .Some(track) = expanded.at_view(index) else { return .Err("BAD_SCORE: missing track") }
+    let .Some(events) = track.get_view("notes") else { return .Err("BAD_SCORE: no expanded notes") }
+    let notes = Vec.with_capacity<ScoreNote>(events.len())
+    let matched: Set<str> = Set.new()
+    for i in 0..events.len() {
+        let .Some(n) = events.at_view(i) else { return .Err("BAD_SCORE: missing note") }
+        let .Some(id) = jstr(n, "id") else { return .Err("BAD_SCORE: missing note ID") }
+        let .Some(at) = ju64(n, "at") else { return .Err("BAD_SCORE: missing note tick") }
+        let .Some(duration) = ju64(n, "duration") else { return .Err("BAD_SCORE: missing note duration") }
+        let .Some(pitch) = ju64(n, "pitch") else { return .Err("BAD_SCORE: missing note pitch") }
+        let finger = part.fingers.lookup_str(id) ?? 0
+        if finger != 0 { let _ = matched.insert(id.clone()) }
+        notes.push(ScoreNote {
+            id, at, end: at + duration, pitch: pitch.to_i64(), track: part.track.clone(), finger,
+            legato: (n.get("legato") ?? .Null).as_bool() ?? false,
+        })
+    }
+    if matched.len() != part.fingers.len() {
+        for key in part.fingers.keys_view() {
+            if !matched.contains_str(key) {
+                return .Err("BAD_NOTE_ID: fingers references note ID \"${key}\" not present on track \"${part.track}\"")
+            }
+        }
+    }
+    .Ok(notes)
+}
+
+priv fn parse_curve(s: str) -> Option<u64> {
+    if s == "linear" { return .Some(0u64) }
+    if s == "step" || s == "hold" { return .Some(1u64) }
+    if s == "scurve" { return .Some(2u64) }
+    if s == "exp" { return .Some(3u64) }
+    if s == "log" { return .Some(4u64) }
+    .None
+}
+
+priv fn curve_u(tag: u64, t: f64) -> f64 {
+    if tag == 1 { return 0.0 }
+    if tag == 2 { return t * t * (3.0 - 2.0 * t) }
+    if tag == 3 { return (std.f64.exp(4.0 * t) - 1.0) / EXP4_M1 }
+    if tag == 4 { return std.f64.log1p(15.0 * t) / LN16 }
+    t
+}
+
+priv fn parse_pedal_lanes(song: std.json.Value, track: str) -> Result<Vec<PedalLane>, str> {
+    let av = match song.get_view("automation") {
+        .Some(v) => v,
+        .None => return .Ok([]),
+    }
+    if av.is_null() { return .Ok([]) }
+    if !av.is_array() { return .Err("BAD_AUTOMATION: automation must be an array") }
+    let out: Vec<PedalLane> = Vec.new()
+    let total_points = 0u64
+    for i in 0..av.len() {
+        let row = match av.at_view(i) {
+            .Some(v) => v,
+            .None => return .Err("BAD_AUTOMATION: automation[${i}] must be an object"),
+        }
+        let tv = match row.get_view("target") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if !tv.is_object() { continue }
+        let kind = jstr(tv, "kind") ?? ""
+        if kind != "track" { continue }
+        let tid = jstr(tv, "id") ?? ""
+        if tid != track { continue }
+        let param = jstr(tv, "parameter") ?? ""
+        if param != "cc64" { continue }
+        let lane_id = match jstr(row, "id") {
+            .Some(s) => if s.trim().len() > 0 { s.clone() } else { "automation ${i}" },
+            .None => "automation ${i}",
+        }
+        let unit = match jstr(row, "unit") {
+            .Some(s) => s.clone(),
+            .None => return .Err("BAD_AUTOMATION: ${lane_id}: cc64 lane needs a unit"),
+        }
+        if unit != "cc" && unit != "normalized" {
+            return .Err("BAD_AUTOMATION: ${lane_id}: cc64 unit must be \"cc\" or \"normalized\", got \"${unit}\"")
+        }
+        let curve_s = match jstr(row, "curve") {
+            .Some(s) => s.clone(),
+            .None => return .Err("BAD_AUTOMATION: ${lane_id}: cc64 lane needs a curve"),
+        }
+        let curve_tag = match parse_curve(curve_s) {
+            .Some(c) => c,
+            .None => return .Err("BAD_AUTOMATION: ${lane_id}: unknown cc64 curve \"${curve_s}\""),
+        }
+        let pv = match row.get_view("points") {
+            .Some(v) => v,
+            .None => return .Err("BAD_AUTOMATION: ${lane_id}: cc64 lane needs points"),
+        }
+        if !pv.is_array() { return .Err("BAD_AUTOMATION: ${lane_id}: cc64 points must be an array") }
+        let plen = pv.len()
+        if total_points + plen > MAX_PEDAL_POINTS {
+            return .Err("TOO_MANY_POINTS: CC64 lanes on track \"${track}\" exceed ${MAX_PEDAL_POINTS} points")
+        }
+        let pts: Vec<PedalPoint> = Vec.with_capacity(plen)
+        let last_tick: Option<u64> = .None
+        for j in 0..plen {
+            let pt = match pv.at_view(j) {
+                .Some(v) => v,
+                .None => return .Err("BAD_AUTOMATION: ${lane_id}: points[${j}] must be an object"),
+            }
+            if !pt.is_object() { return .Err("BAD_AUTOMATION: ${lane_id}: points[${j}] must be an object") }
+            let tick_f = match jf64(pt, "tick") {
+                .Some(x) => x,
+                .None => return .Err("BAD_AUTOMATION: ${lane_id}: points[${j}].tick must be an integer in 0..${timing.MAX_TICK}"),
+            }
+            if !std.f64.is_finite(tick_f) || std.f64.trunc(tick_f) != tick_f || tick_f < 0.0 || tick_f > timing.MAX_TICK.to_f64() {
+                return .Err("BAD_AUTOMATION: ${lane_id}: points[${j}].tick must be an integer in 0..${timing.MAX_TICK}")
+            }
+            let tick = tick_f.to_u64()
+            match last_tick {
+                .Some(lt) => if tick <= lt {
+                    return .Err("BAD_AUTOMATION: ${lane_id}: points must be strictly ascending in tick")
+                },
+                .None => {},
+            }
+            let value = match jf64(pt, "value") {
+                .Some(x) => x,
+                .None => return .Err("BAD_AUTOMATION: ${lane_id}: points[${j}].value must be a finite number"),
+            }
+            if !std.f64.is_finite(value) {
+                return .Err("BAD_AUTOMATION: ${lane_id}: points[${j}].value must be a finite number")
+            }
+            let scaled: f64 = 0.0
+            if unit == "normalized" {
+                if value < 0.0 || value > 1.0 {
+                    return .Err("BAD_AUTOMATION: ${lane_id}: normalized cc64 value must be in 0..1")
+                }
+                scaled = value * 127.0
+            } else {
+                if value < 0.0 || value > 127.0 {
+                    return .Err("BAD_AUTOMATION: ${lane_id}: cc cc64 value must be in 0..127")
+                }
+                scaled = value
+            }
+            pts.push(PedalPoint { tick: tick, value: scaled })
+            last_tick = .Some(tick)
+        }
+        total_points += plen
+        out.push(PedalLane { id: lane_id, curve: curve_tag, points: pts })
+    }
+    .Ok(out)
+}
+
+priv fn lane_cc_at(lanes: Vec<PedalLane>, li: u64, tick: u64) -> Option<f64> {
+    let plen = lanes[li].points.len()
+    if plen == 0 { return .None }
+    if tick < lanes[li].points[0].tick { return .None }
+    let lo = 0u64
+    let hi = plen - 1
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if lanes[li].points[mid].tick <= tick { lo = mid } else { hi = mid - 1 }
+    }
+    let a = lanes[li].points[lo]
+    let raw: f64 = if lo + 1 == plen {
+        a.value
+    } else {
+        let b = lanes[li].points[lo + 1]
+        if lanes[li].curve == 1 || a.tick == b.tick || a.value == b.value {
+            a.value
+        } else {
+            let t = (tick - a.tick).to_f64() / (b.tick - a.tick).to_f64()
+            a.value + (b.value - a.value) * curve_u(lanes[li].curve, t)
+        }
+    }
+    let rounded = std.f64.floor(raw + 0.5)
+    .Some(rounded)
+}
+
+priv fn push_interval(mut iv: Vec<(u64, u64)>, from: u64, to: u64) {
+    if from >= to { return }
+    if iv.len() > 0 {
+        let last = iv[iv.len() - 1]
+        if last.1 >= from {
+            if to > last.1 { iv[iv.len() - 1] = (last.0, to) }
+            return
+        }
+    }
+    iv.push((from, to))
+}
+
+priv fn build_pedal_state(lanes: Vec<PedalLane>, part_end: u64) -> PedalState {
+    let lane_count = lanes.len()
+    let events: Vec<(u64, u64)> = Vec.new()
+    for i in 0..lane_count {
+        for j in 0..lanes[i].points.len() {
+            events.push((lanes[i].points[j].tick, i))
+        }
+    }
+    events.sort()
+    let ticks: Vec<u64> = Vec.new()
+    let tick_lane: Vec<u64> = Vec.new()
+    let e = 0u64
+    while e < events.len() {
+        let t = events[e].0
+        let li = events[e].1
+        let ne = e + 1
+        while ne < events.len() && events[ne].0 == t {
+            if events[ne].1 > li { li = events[ne].1 }
+            ne += 1
+        }
+        ticks.push(t)
+        tick_lane.push(li)
+        e = ne
+    }
+    let down: Vec<(u64, u64)> = Vec.new()
+    for k in 0..ticks.len() {
+        let t0 = ticks[k]
+        let t_next: Option<u64> = if k + 1 < ticks.len() { .Some(ticks[k + 1]) } else { .None }
+        let t_last = match t_next {
+            .Some(tn) => tn - 1,
+            .None => timing.MAX_TICK,
+        }
+        let interval_end = match t_next {
+            .Some(tn) => tn,
+            .None => timing.MAX_TICK + 1,
+        }
+        if t_last < t0 { continue }
+        let li = tick_lane[k]
+        let c0 = lane_cc_at(lanes, li, t0) ?? 0.0
+        let c1 = lane_cc_at(lanes, li, t_last) ?? 0.0
+        let d0 = c0 >= PEDAL_DOWN_CC
+        let d1 = c1 >= PEDAL_DOWN_CC
+        if d0 && d1 {
+            push_interval(mut down, t0, interval_end)
+        } else if d0 != d1 {
+            let lo = t0
+            let hi = t_last
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let cm = lane_cc_at(lanes, li, mid) ?? 0.0
+                let dm = cm >= PEDAL_DOWN_CC
+                if dm == d1 { hi = mid } else { lo = mid + 1 }
+            }
+            let cross = lo
+            if d0 {
+                if cross > t0 { push_interval(mut down, t0, cross) }
+            } else {
+                if interval_end > cross { push_interval(mut down, cross, interval_end) }
+            }
+        }
+    }
+    let last_point_tick = if ticks.len() > 0 { ticks[ticks.len() - 1] } else { 0u64 }
+    let final_eval_tick = max_u64(part_end, last_point_tick)
+    let final_down = false
+    let final_value = 0.0
+    let final_lane: str = ""
+    if ticks.len() > 0 {
+        let li = tick_lane[ticks.len() - 1]
+        let cc = lane_cc_at(lanes, li, final_eval_tick) ?? 0.0
+        final_value = cc
+        final_down = cc >= PEDAL_DOWN_CC
+        final_lane = lanes[li].id.clone()
+    }
+    PedalState {
+        down: down,
+        final_down: final_down,
+        final_tick: last_point_tick,
+        final_value: final_value,
+        final_lane: final_lane,
+        lane_count: lane_count,
+    }
+}
+
+priv fn pedal_down_at(state: PedalState, tick: u64) -> bool {
+    let n = state.down.len()
+    if n == 0 { return false }
+    if tick < state.down[0].0 { return false }
+    let lo = 0u64
+    let hi = n - 1
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if state.down[mid].0 <= tick { lo = mid } else { hi = mid - 1 }
+    }
+    tick >= state.down[lo].0 && tick < state.down[lo].1
+}
+
+priv fn pedal_effective_end(state: PedalState, note_end: u64) -> u64 {
+    if pedal_down_at(state, note_end) {
+        let n = state.down.len()
+        if n == 0 { return note_end }
+        if note_end < state.down[0].0 { return note_end }
+        let lo = 0u64
+        let hi = n - 1
+        while lo < hi {
+            let mid = lo + (hi - lo + 1) / 2
+            if state.down[mid].0 <= note_end { lo = mid } else { hi = mid - 1 }
+        }
+        let e = state.down[lo].1
+        if e > note_end { return e }
+    }
+    note_end
+}
+
+priv fn check_span(
+    mut sink: Sink,
+    notes: Vec<ScoreNote>,
+    idxs: Vec<u64>,
+    role: str,
+    span_limit: u64,
+    tm: timing.Timing,
+) {
+    if idxs.len() == 0 { return }
+    let active: Vec<bool> = Vec.filled(notes.len(), false)
+    let counts: Vec<u64> = Vec.filled(128, 0u64)
+    let by_pitch: Vec<Vec<u64>> = Vec.with_capacity(128)
+    for _ in 0..128 { by_pitch.push(Vec.new<u64>()) }
+    let pitch_top: Vec<u64> = Vec.filled(128, 0u64)
+    let heap: std.BinaryHeap<std.Reverse<(u64, u64)>> = std.BinaryHeap.new()
+    let i = 0u64
+    while i < idxs.len() {
+        let t = notes[idxs[i]].at
+        while heap.len() > 0 {
+            let top = match heap.peek_cloned() {
+                .Some(v) => v,
+                .None => break,
+            }
+            let tup = std.Reverse.into_inner(top)
+            if tup.0 > t { break }
+            match heap.pop() {
+                .Some(rv) => {
+                    let ev = std.Reverse.into_inner(rv)
+                    let idx = ev.1
+                    if active[idx] {
+                        active[idx] = false
+                        let p = notes[idx].pitch.to_u64()
+                        if counts[p] > 0 { counts[p] -= 1 }
+                    }
+                },
+                .None => {},
+            }
+        }
+        let j = i
+        while j < idxs.len() && notes[idxs[j]].at == t {
+            let idx = idxs[j]
+            active[idx] = true
+            let p = notes[idx].pitch.to_u64()
+            counts[p] += 1
+            by_pitch[p].push(idx)
+            pitch_top[p] = by_pitch[p].len()
+            heap.push(std.Reverse.new((notes[idx].end, idx)))
+            j += 1
+        }
+        let low: i64 = -1
+        let high: i64 = -1
+        for p in 0..128 {
+            if counts[p] > 0 {
+                if low < 0 { low = p.to_i64() }
+                high = p.to_i64()
+            }
+        }
+        if high >= 0 && low >= 0 && (high - low) > span_limit.to_i64() {
+            let low_p = low.to_u64()
+            let high_p = high.to_u64()
+            while pitch_top[low_p] > 0 && !active[by_pitch[low_p][pitch_top[low_p] - 1]] {
+                pitch_top[low_p] -= 1
+            }
+            while pitch_top[high_p] > 0 && !active[by_pitch[high_p][pitch_top[high_p] - 1]] {
+                pitch_top[high_p] -= 1
+            }
+            if pitch_top[low_p] > 0 && pitch_top[high_p] > 0 {
+                sink_count(mut sink, K_SPAN, 1)
+                if sink_room(sink) {
+                    let low_idx = by_pitch[low_p][pitch_top[low_p] - 1]
+                    let high_idx = by_pitch[high_p][pitch_top[high_p] - 1]
+                    let tracks: Vec<str> = Vec.new()
+                    tracks.push(notes[low_idx].track.clone())
+                    if notes[high_idx].track != tracks[0] { tracks.push(notes[high_idx].track.clone()) }
+                    let ids: Vec<str> = Vec.new()
+                    ids.push(notes[low_idx].id.clone())
+                    ids.push(notes[high_idx].id.clone())
+                    let o = finding_base("handSpan", tracks, role, bar_at(tm, t), t, ids, "If this chord is intended, ignore; otherwise move a note closer, roll the chord, or split notes between hands to fit the configured hand span.")
+                    o.push("pitchLow", iv(low))
+                    o.push("pitchHigh", iv(high))
+                    o.push("spanSemitones", iv(high - low))
+                    o.push("limitSemitones", uv(span_limit))
+                    sink_push(mut sink, o.finish())
+                }
+            }
+        }
+        i = j
+    }
+}
+
+priv fn check_finger_collisions(
+    mut sink: Sink,
+    notes: Vec<ScoreNote>,
+    idxs: Vec<u64>,
+    role: str,
+    tm: timing.Timing,
+) {
+    if idxs.len() == 0 { return }
+    let active_end: [u64; 6] = [0; 6]
+    let active_idx: [u64; 6] = [std.u64.MAX; 6]
+    for k in 0..idxs.len() {
+        let idx = idxs[k]
+        let f = notes[idx].finger
+        if f <= 0 || f > 5 { continue }
+        let fu = f.to_u64()
+        if active_end[fu] > notes[idx].at {
+            let prev = active_idx[fu]
+            if prev != std.u64.MAX {
+                let tn = notes[idx].at
+                let pn = notes[prev].end
+                let ov = min_u64(notes[idx].end, pn) - tn
+                sink_count(mut sink, K_FINGER, 1)
+                if sink_room(sink) {
+                    let tracks: Vec<str> = Vec.new()
+                    tracks.push(notes[prev].track.clone())
+                    if notes[idx].track != tracks[0] { tracks.push(notes[idx].track.clone()) }
+                    let ids: Vec<str> = Vec.new()
+                    ids.push(notes[prev].id.clone())
+                    ids.push(notes[idx].id.clone())
+                    let advice = "Two sounding notes use finger ${f}. If unintended, assign a different finger or avoid overlapping these notes."
+                    let o = finding_base("fingerCollision", tracks, role, bar_at(tm, tn), tn, ids, advice)
+                    o.push("finger", iv(f))
+                    o.push("pitchEarlier", iv(notes[prev].pitch))
+                    o.push("pitchLater", iv(notes[idx].pitch))
+                    o.push("overlapTicks", uv(ov))
+                    sink_push(mut sink, o.finish())
+                }
+            }
+        }
+        if notes[idx].end > active_end[fu] {
+            active_end[fu] = notes[idx].end
+            active_idx[fu] = idx
+        }
+    }
+}
+
+priv fn check_fast_leaps(
+    mut sink: Sink,
+    notes: Vec<ScoreNote>,
+    idxs: Vec<u64>,
+    role: str,
+    tm: timing.Timing,
+) {
+    if idxs.len() < 2 { return }
+    let have_prev = false
+    let prev_at = 0u64
+    let prev_min = 0i64
+    let prev_max = 0i64
+    let prev_min_idx = 0u64
+    let prev_max_idx = 0u64
+    let prev_max_end = 0u64
+    let i = 0u64
+    while i < idxs.len() {
+        let t = notes[idxs[i]].at
+        let min_p: i64 = 128
+        let max_p: i64 = -1
+        let min_i: u64 = 0u64
+        let max_i: u64 = 0u64
+        let max_end = 0u64
+        let j = i
+        while j < idxs.len() && notes[idxs[j]].at == t {
+            let idx = idxs[j]
+            let p = notes[idx].pitch
+            if p < min_p { min_p = p; min_i = idx }
+            if p > max_p { max_p = p; max_i = idx }
+            if notes[idx].end > max_end { max_end = notes[idx].end }
+            j += 1
+        }
+        if have_prev {
+            let d: i64 = if min_p > prev_max { min_p - prev_max } else if prev_min > max_p { prev_min - max_p } else { 0 }
+            if d >= FAST_LEAP_MIN_SEMITONES {
+                let gap_s = if t > prev_max_end { sec_at(tm, t) - sec_at(tm, prev_max_end) } else { 0.0 }
+                if gap_s <= FAST_LEAP_MAX_SECONDS {
+                    let from_i: u64 = if min_p > prev_max { prev_max_idx } else { prev_min_idx }
+                    let to_i: u64 = if min_p > prev_max { min_i } else { max_i }
+                    sink_count(mut sink, K_LEAP, 1)
+                    if sink_room(sink) {
+                        let tracks: Vec<str> = Vec.new()
+                        tracks.push(notes[from_i].track.clone())
+                        if notes[to_i].track != tracks[0] { tracks.push(notes[to_i].track.clone()) }
+                        let ids: Vec<str> = Vec.new()
+                        ids.push(notes[from_i].id.clone())
+                        ids.push(notes[to_i].id.clone())
+                        let advice = "A leap of ${d} semitones leaves ${r4(gap_s)} s to move (threshold ${FAST_LEAP_MIN_SEMITONES} semitones, ${FAST_LEAP_MAX_SECONDS} s). If intended, ignore; otherwise add time, move the notes closer, or split between hands."
+                        let o = finding_base("fastLeap", tracks, role, bar_at(tm, t), t, ids, advice)
+                        o.push("fromTick", uv(prev_at))
+                        o.push("toTick", uv(t))
+                        o.push("fromPitch", iv(notes[from_i].pitch))
+                        o.push("toPitch", iv(notes[to_i].pitch))
+                        o.push("leapSemitones", iv(d))
+                        o.push("gapSeconds", fv(r4(gap_s)))
+                        o.push("thresholdSemitones", iv(FAST_LEAP_MIN_SEMITONES))
+                        o.push("thresholdSeconds", fv(FAST_LEAP_MAX_SECONDS))
+                        o.push("fast", bv(true))
+                        sink_push(mut sink, o.finish())
+                    }
+                }
+            }
+        }
+        have_prev = true
+        prev_at = t
+        prev_min = min_p
+        prev_max = max_p
+        prev_min_idx = min_i
+        prev_max_idx = max_i
+        prev_max_end = max_end
+        i = j
+    }
+}
+
+priv fn check_wind_breath(
+    mut sink: Sink,
+    notes: Vec<ScoreNote>,
+    start: u64,
+    count: u64,
+    track: str,
+    role: str,
+    tm: timing.Timing,
+    breath_s: f64,
+) {
+    if count == 0 { return }
+    let k = 0u64
+    while k < count {
+        let phrase_start = notes[start + k].at
+        let phrase_end = notes[start + k].end
+        let ids: Vec<str> = Vec.new()
+        ids.push(notes[start + k].id.clone())
+        let note_count = 1u64
+        let j = k + 1
+        while j < count && notes[start + j].at <= phrase_end {
+            if notes[start + j].end > phrase_end { phrase_end = notes[start + j].end }
+            note_count += 1
+            if ids.len() < MAX_NOTE_IDS { ids.push(notes[start + j].id.clone()) }
+            j += 1
+        }
+        let dur = sec_at(tm, phrase_end) - sec_at(tm, phrase_start)
+        if dur > breath_s + 1e-9 {
+            sink_count(mut sink, K_BREATH, 1)
+            if sink_room(sink) {
+                let tracks: Vec<str> = Vec.new()
+                tracks.push(track.clone())
+                let out_ids: Vec<str> = Vec.new()
+                for x in ids { out_ids.push(x.clone()) }
+                let advice = "Continuous wind phrase lasts ${r4(dur)} s, over breathSeconds ${r4(breath_s)} s. If a breath is needed, insert a rest or shorten the phrase; raise breathSeconds if the player can sustain it."
+                let o = finding_base("windBreath", tracks, role, bar_at(tm, phrase_start), phrase_start, out_ids, advice)
+                o.push("endTick", uv(phrase_end))
+                o.push("durationSeconds", fv(r4(dur)))
+                o.push("limitSeconds", fv(r4(breath_s)))
+                o.push("noteCount", uv(note_count))
+                o.push("noteIdsTruncated", bv(note_count > ids.len()))
+                sink_push(mut sink, o.finish())
+            }
+        }
+        k = j
+    }
+}
+
+priv fn check_mono_overlaps(
+    mut sink: Sink,
+    notes: Vec<ScoreNote>,
+    start: u64,
+    count: u64,
+    track: str,
+    role: str,
+    tm: timing.Timing,
+) {
+    if count == 0 { return }
+    let heap: std.BinaryHeap<std.Reverse<(u64, u64)>> = std.BinaryHeap.new()
+    let active: Vec<u64> = Vec.new()
+    let pos: Vec<u64> = Vec.filled(count, std.u64.MAX)
+    for k in 0..count {
+        let at = notes[start + k].at
+        while heap.len() > 0 {
+            let top = match heap.peek_cloned() {
+                .Some(v) => v,
+                .None => break,
+            }
+            let tup = std.Reverse.into_inner(top)
+            if tup.0 > at { break }
+            match heap.pop() {
+                .Some(rv) => {
+                    let ev = std.Reverse.into_inner(rv)
+                    let idx = ev.1
+                    let p = pos[idx]
+                    if p != std.u64.MAX && p < active.len() {
+                        let last_i = active.len() - 1
+                        if p != last_i {
+                            let moved = active[last_i]
+                            active[p] = moved
+                            pos[moved] = p
+                        }
+                        active.truncate(last_i)
+                        pos[idx] = std.u64.MAX
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !active.is_empty() && !(notes[start + k].legato && active.len() == 1 && notes[start + active[0]].at < at) {
+            let ids: Vec<str> = Vec.new()
+            ids.push(notes[start + k].id.clone())
+            let lim = min_u64(active.len(), 8)
+            let max_ov = 0u64
+            for a in 0..lim {
+                let ai = active[a]
+                ids.push(notes[start + ai].id.clone())
+                let ov_end = min_u64(notes[start + k].end, notes[start + ai].end)
+                if ov_end > at {
+                    let ov = ov_end - at
+                    if ov > max_ov { max_ov = ov }
+                }
+            }
+            sink_count(mut sink, K_MONO, 1)
+            if sink_room(sink) {
+                let tracks: Vec<str> = Vec.new()
+                tracks.push(track.clone())
+                let advice = "Two notes on this monophonic part overlap (${active.len()} earlier notes sounding at the new onset). If unintended, shorten the earlier note, move the later note, or use a polyphonic track."
+                let o = finding_base("monoOverlap", tracks, role, bar_at(tm, at), at, ids, advice)
+                o.push("pitch", iv(notes[start + k].pitch))
+                o.push("overlapCount", uv(active.len()))
+                o.push("overlapTicks", uv(max_ov))
+                o.push("endTick", uv(notes[start + k].end))
+                sink_push(mut sink, o.finish())
+            }
+        }
+        pos[k] = active.len()
+        active.push(k)
+        heap.push(std.Reverse.new((notes[start + k].end, k)))
+    }
+}
+
+priv fn check_pedal(
+    mut sink: Sink,
+    notes: Vec<ScoreNote>,
+    start: u64,
+    count: u64,
+    track: str,
+    role: str,
+    tm: timing.Timing,
+    state: PedalState,
+) {
+    if state.lane_count == 0 { return }
+    let mut_end = state.final_tick
+    if count > 0 {
+        let le = notes[start + count - 1].end
+        if le > mut_end { mut_end = le }
+    }
+    if state.final_down {
+        let ids: Vec<str> = Vec.new()
+        if count > 0 { ids.push(notes[start + count - 1].id.clone()) }
+        sink_count(mut sink, K_FINAL, 1)
+        if sink_room(sink) {
+            let tracks: Vec<str> = Vec.new()
+            tracks.push(track.clone())
+            let advice = "The CC64 lane ends down (value ${r4(state.final_value)} >= ${PEDAL_DOWN_CC}), leaving the pedal held at the end of the part. Add a CC64 point below ${PEDAL_DOWN_CC} after the last note so the pedal releases."
+            let o = finding_base("finalCC64Down", tracks, role, bar_at(tm, state.final_tick), state.final_tick, ids, advice)
+            o.push("value", fv(r4(state.final_value)))
+            o.push("threshold", fv(PEDAL_DOWN_CC))
+            o.push("lane", sv(state.final_lane))
+            o.push("endTick", uv(mut_end))
+            sink_push(mut sink, o.finish())
+        }
+    }
+    if count == 0 { return }
+    let active_end: Vec<u64> = Vec.filled(60, 0u64)
+    let active_idx: Vec<u64> = Vec.filled(60, std.u64.MAX)
+    let i = 0u64
+    while i < count {
+        let t = notes[start + i].at
+        let j = i
+        while j < count && notes[start + j].at == t { j += 1 }
+        if pedal_down_at(state, t) {
+            for k in i..j {
+                let n = notes[start + k]
+                if n.pitch >= 0 && n.pitch <= BASS_MAX_PITCH {
+                    let ids: Vec<str> = Vec.new()
+                    ids.push(notes[start + k].id.clone())
+                    let earlier_count = 0u64
+                    let max_ov = 0u64
+                    for p in 0..60 {
+                        if active_end[p] > t && p.to_i64() != notes[start + k].pitch {
+                            earlier_count += 1
+                            let ai = active_idx[p]
+                            if ai != std.u64.MAX && ids.len() <= 8 {
+                                ids.push(notes[ai].id.clone())
+                            }
+                            let e = min_u64(active_end[p], notes[start + k].end)
+                            if e > t {
+                                let ov = e - t
+                                if ov > max_ov { max_ov = ov }
+                            }
+                        }
+                    }
+                    if earlier_count > 0 {
+                        sink_count(mut sink, K_PEDAL, 1)
+                        if sink_room(sink) {
+                            let tracks: Vec<str> = Vec.new()
+                            tracks.push(track.clone())
+                            let advice = "A bass note is still ringing under CC64 when the later bass note starts (${earlier_count} earlier bass pitches sounding). If unintended, lift or re-pedal before the later note or shorten the earlier bass note."
+                            let o = finding_base("pedalBassConflict", tracks, role, bar_at(tm, t), t, ids, advice)
+                            o.push("pitch", iv(notes[start + k].pitch))
+                            o.push("conflictingNotes", uv(earlier_count))
+                            o.push("overlapTicks", uv(max_ov))
+                            sink_push(mut sink, o.finish())
+                        }
+                    }
+                }
+            }
+        }
+        for k in i..j {
+            if notes[start + k].pitch >= 0 && notes[start + k].pitch <= BASS_MAX_PITCH {
+                let eff = pedal_effective_end(state, notes[start + k].end)
+                if eff > t {
+                    let p = notes[start + k].pitch.to_u64()
+                    if eff >= active_end[p] {
+                        active_end[p] = eff
+                        active_idx[p] = start + k
+                    }
+                }
+            }
+        }
+        i = j
+    }
+}
+
+pub fn check(song: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> {
+    if !args.is_object() { return .Err("BAD_ARGUMENTS: Expected a JSON object") }
+    let span_limit = parse_span(args)?
+    let breath_limit = parse_breath(args)?
+    let parts = parse_parts(args)?
+    let expanded = score.expand_checked(score.check(song)?, true)
+    let tm = timing.parse(song)?
+    let notes: Vec<ScoreNote> = Vec.new()
+    let part_data: Vec<PartData> = Vec.with_capacity(parts.len())
+    let sink = new_sink()
+    let any_hand = false
+    let any_left = false
+    let any_right = false
+    let any_wind = false
+    let any_mono = false
+    let hand_note_total = 0u64
+    let hand_finger_notes = 0u64
+    let wind_note_total = 0u64
+    let mono_note_total = 0u64
+    let any_lane = false
+    let lane_note_total = 0u64
+    for pi in 0..parts.len() {
+        let part_notes = build_notes(expanded, parts[pi])?
+        let start = notes.len()
+        for n in move part_notes { notes.push(move n) }
+        let count = notes.len() - start
+        let lanes = parse_pedal_lanes(song, parts[pi].track)?
+        let lane_count = lanes.len()
+        let part_end = 0u64
+        for k in start..start + count {
+            if notes[k].end > part_end { part_end = notes[k].end }
+        }
+        let pedal_state = build_pedal_state(lanes, part_end)
+        if lane_count > 0 {
+            any_lane = true
+            lane_note_total += count
+        }
+        part_data.push(PartData {
+            track: parts[pi].track.clone(),
+            role: parts[pi].role.clone(),
+            start: start,
+            count: count,
+            has_fingers: parts[pi].has_fingers,
+            finger_entries: parts[pi].finger_entries,
+            lane_count: lane_count,
+        })
+        if parts[pi].role == "left" || parts[pi].role == "right" {
+            any_hand = true
+            if parts[pi].role == "left" { any_left = true } else { any_right = true }
+            hand_note_total += count
+            for k in start..start + count {
+                if notes[k].finger > 0 { hand_finger_notes += 1 }
+            }
+        } else if parts[pi].role == "wind" {
+            any_wind = true
+            wind_note_total += count
+            mono_note_total += count
+            check_wind_breath(mut sink, notes, start, count, parts[pi].track, parts[pi].role, tm, breath_limit)
+            check_mono_overlaps(mut sink, notes, start, count, parts[pi].track, parts[pi].role, tm)
+        } else if parts[pi].role == "mono" {
+            any_mono = true
+            mono_note_total += count
+            check_mono_overlaps(mut sink, notes, start, count, parts[pi].track, parts[pi].role, tm)
+        }
+        if lane_count > 0 {
+            check_pedal(mut sink, notes, start, count, parts[pi].track, parts[pi].role, tm, pedal_state)
+        }
+    }
+    if any_left || any_right {
+        for ri in 0..2 {
+            let role = if ri == 0 { "left" } else { "right" }
+            let idxs: Vec<u64> = Vec.new()
+            for p in 0..part_data.len() {
+                if part_data[p].role == role {
+                    for k in part_data[p].start..part_data[p].start + part_data[p].count { idxs.push(k) }
+                }
+            }
+            idxs.sort_by(|a: u64, b: u64| -> std.Ordering {
+                if notes[a].at < notes[b].at { return .Less }
+                if notes[a].at > notes[b].at { return .Greater }
+                a.cmp(b)
+            })
+            check_span(mut sink, notes, idxs, role, span_limit, tm)
+            check_finger_collisions(mut sink, notes, idxs, role, tm)
+            check_fast_leaps(mut sink, notes, idxs, role, tm)
+        }
+    }
+    let total = sink.c_span + sink.c_finger + sink.c_leap + sink.c_pedal + sink.c_final + sink.c_breath + sink.c_mono
+    let truncated = total > sink.findings.len()
+    let out = std.json.object()
+    let parts_rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for p in 0..part_data.len() {
+        let row = std.json.object()
+        row.push("track", sv(part_data[p].track.clone()))
+        row.push("role", sv(part_data[p].role.clone()))
+        row.push("notes", uv(part_data[p].count))
+        row.push("cc64Lanes", uv(part_data[p].lane_count))
+        row.push("fingersProvided", bv(part_data[p].has_fingers))
+        row.push("fingerEntries", uv(part_data[p].finger_entries))
+        if part_data[p].count > 0 {
+            row.push("firstBar", uv(bar_at(tm, notes[part_data[p].start].at)))
+            row.push("lastBar", uv(bar_at(tm, notes[part_data[p].start + part_data[p].count - 1].at)))
+        } else {
+            row.push("firstBar", .Null)
+            row.push("lastBar", .Null)
+        }
+        parts_rows.push(row.finish())
+    }
+    out.push("parts", .List { items: parts_rows })
+    let counts = std.json.object()
+    counts.push("handSpan", uv(sink.c_span))
+    counts.push("fingerCollision", uv(sink.c_finger))
+    counts.push("fastLeap", uv(sink.c_leap))
+    counts.push("pedalBassConflict", uv(sink.c_pedal))
+    counts.push("finalCC64Down", uv(sink.c_final))
+    counts.push("windBreath", uv(sink.c_breath))
+    counts.push("monoOverlap", uv(sink.c_mono))
+    counts.push("total", uv(total))
+    out.push("counts", counts.finish())
+    out.push("findings", .List { items: sink.findings })
+    out.push("truncated", bv(truncated))
+    let checks = std.json.object()
+    checks.push("handSpan", sv(if any_hand && hand_note_total > 0 { "checked" } else { "notRun" }))
+    let finger_status: str = if !any_hand || hand_note_total == 0 {
+        "notRun"
+    } else if hand_finger_notes == 0 {
+        "notRun"
+    } else if hand_finger_notes < hand_note_total {
+        "partial"
+    } else {
+        "checked"
+    }
+    checks.push("fingerCollision", sv(finger_status))
+    checks.push("fastLeap", sv(if any_hand && hand_note_total > 0 { "checked" } else { "notRun" }))
+    checks.push("pedalBassConflict", sv(if any_lane && lane_note_total > 0 { "checked" } else { "notRun" }))
+    checks.push("finalCC64Down", sv(if any_lane { "checked" } else { "notRun" }))
+    checks.push("windBreath", sv(if any_wind && wind_note_total > 0 { "checked" } else { "notRun" }))
+    checks.push("monoOverlap", sv(if (any_wind || any_mono) && mono_note_total > 0 { "checked" } else { "notRun" }))
+    out.push("checks", checks.finish())
+    let limits = std.json.object()
+    limits.push("spanSemitones", uv(span_limit))
+    limits.push("breathSeconds", fv(breath_limit))
+    limits.push("fastLeapMinSemitones", iv(FAST_LEAP_MIN_SEMITONES))
+    limits.push("fastLeapMaxSeconds", fv(FAST_LEAP_MAX_SECONDS))
+    limits.push("pedalDownThreshold", fv(PEDAL_DOWN_CC))
+    limits.push("bassMaxPitch", iv(BASS_MAX_PITCH))
+    limits.push("maxFindings", uv(MAX_FINDINGS))
+    out.push("limits", limits.finish())
+    out.push("method", sv("Advisory checks of expanded written score notes using the session meter and tempo map. Bars are 1-based. handSpan reports simultaneous notes on one explicit left/right hand role wider than spanSemitones. fingerCollision reports overlapping notes with the same supplied finger number 1..5. fastLeap reports consecutive hand onset groups at least 12 semitones apart with at most 0.5 s between previous release and next onset. pedalBassConflict reports bass notes (MIDI <= 59) sounding together under a CC64 lane; finalCC64Down reports a lane ending at or above CC64=64. windBreath checks continuous sounding phrases on wind parts against breathSeconds. monoOverlap reports overlapping notes on mono/wind parts. Counts are complete even when findings are truncated to maxFindings; truncation and partial checks are reported explicitly."))
+    out.push("advisory", sv("Measurements describe the written score, not performance ability. Passing these checks does not certify playability."))
+    .Ok(out.finish())
+}

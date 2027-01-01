@@ -106,7 +106,7 @@ foreach ($topic in @('start-and-compose', 'score-first', 'genre-and-arrangement'
   if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p).Length -le 0) { Write-Error "release-stage: missing skill reference $topic.md"; exit 1 }
 }
 if (-not (Test-Path -LiteralPath (Join-Path $stage 'skills/soundloop/references/subtract.js') -PathType Leaf)) { throw 'Missing subtract.js' }
-foreach ($f in @('blood-LICENSE.txt', 'blood-THIRD-PARTY-NOTICES.md', 'blood-UNICODE-LICENSE.txt', 'psychoscript-LICENSE.txt')) {
+foreach ($f in @('blood-LICENSE.txt', 'blood-THIRD-PARTY-NOTICES.md', 'blood-UNICODE-LICENSE.txt', 'psychoscript-LICENSE.txt', 'blood-sound-THIRD-PARTY-NOTICES.md')) {
   $src = Join-Path $repo "tools/notices/$f"
   if (-not (Test-Path -LiteralPath $src -PathType Leaf) -or (Get-Item -LiteralPath $src).Length -le 0) { Write-Error "release-stage: missing notice tools/notices/$f"; exit 1 }
   Copy-Item -LiteralPath $src -Destination (Join-Path $stage "notices/$f")
