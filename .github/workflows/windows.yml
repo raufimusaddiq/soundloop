@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-${{ github.ref }}
+  group: windows-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -18,7 +18,7 @@ env:
 
 jobs:
   windows-candidate:
-    name: Windows x64 candidate (not published)
+    name: Windows x64 candidate
     runs-on: windows-2025
     timeout-minutes: 120
     defaults:
@@ -119,34 +119,45 @@ jobs:
       - name: Build the executable and plugin hosts
         run: ./tools/build-blood.ps1
 
-      - name: Verify the standalone executable
+      - name: Stage the Windows archive
+        run: ./tools/release-stage.ps1 --out "$env:RUNNER_TEMP\release" artifacts
+
+      - name: Verify the packaged Windows executable and hosts
         run: |
-          $exe = "$PWD\artifacts\soundloop-blood.exe"
+          $version = (& bash tools/release-versions app).Trim()
+          $name = "soundloop-$version-windows-x64"
+          $unpacked = Join-Path $env:RUNNER_TEMP "unpacked"
+          Expand-Archive -LiteralPath "$env:RUNNER_TEMP\release\$name.zip" -DestinationPath $unpacked
+          $bundle = Join-Path $unpacked $name
+          Push-Location $bundle
+          try {
+            & bash -c 'sha256sum --quiet -c CHECKSUMS.sha256'
+            if ($LASTEXITCODE -ne 0) { throw 'Windows archive checksum mismatch' }
+          } finally { Pop-Location }
+          $exe = Join-Path $bundle "soundloop.exe"
           $homeDir = Join-Path $env:RUNNER_TEMP "home"
           $pluginsDir = Join-Path $env:RUNNER_TEMP "plugins"
           New-Item -ItemType Directory -Force -Path $homeDir, (Join-Path $homeDir "plugins-build"), $pluginsDir | Out-Null
           $env:SOUNDLOOP_HOME = $homeDir
           $env:SOUNDLOOP_PLUGIN_PATH = $pluginsDir
-          $version = (& bash tools/release-versions app).Trim()
           $toolchain = (& bash tools/release-versions blood).Trim()
           if ((& $exe --version) -ne "soundloop $version") { throw 'version mismatch' }
           if ((& $exe --build-info) -ne ('{"engine":"blood","toolchain":"' + $toolchain + '"}')) { throw 'build-info mismatch' }
           foreach ($h in @('clap-host.exe', 'vst3-host.exe')) {
-            if (-not (Test-Path "$PWD\artifacts\$h")) { throw "missing $h" }
-            Copy-Item "$PWD\artifacts\$h" (Join-Path $homeDir "plugins-build/$h")
+            Copy-Item -LiteralPath (Join-Path $bundle $h) -Destination (Join-Path $homeDir "plugins-build/$h")
           }
           $scan = (& $exe plugins.scan '{}' | ConvertFrom-Json)
           if ($scan.total -ne 0) { throw "expected 0 plugins, got $($scan.total)" }
           $patches = (& $exe patches '{}' | Out-String)
           if ($patches -notlike '*bowed_string*') { throw 'built-in patches missing' }
 
-      - name: Stage the Windows archive
-        run: ./tools/release-stage.ps1 --out "$env:RUNNER_TEMP\release" artifacts
-
       - name: Upload the checked archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: soundloop-windows-x64
-          path: ${{ runner.temp }}/release/soundloop-*-windows-x64.zip
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/release/soundloop-*-windows-x64.zip
+            ${{ runner.temp }}/release/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 7

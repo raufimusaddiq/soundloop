@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       optimized:
-        description: "Also run every test in the optimized build"
+        description: "Also run the native tests in the optimized build"
         type: boolean
         default: false
 
@@ -12,7 +12,11 @@ permissions:
   contents: read
 
 jobs:
-  lint:
+  checks:
+    name: ${{ matrix.task }}
+    strategy:
+      matrix:
+        task: ${{ fromJSON(inputs.optimized && '["tests", "candidate", "optimized"]' || '["tests", "candidate"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -20,17 +24,22 @@ jobs:
         with:
           persist-credentials: false
       - name: Preserve shipped guidance and refuse temporary plans
+        if: matrix.task == 'candidate'
         run: tools/check-guidance
       - name: Refuse committed audio
+        if: matrix.task == 'candidate'
         run: tools/check-audio
       - name: Check script syntax
+        if: matrix.task == 'candidate'
         run: |
           for script in tools/* blood/pluginhost/*.sh; do
             if [[ -f $script && $script != *.ps1 ]]; then bash -n "$script"; fi
           done
       - name: Check the version pins match entry.blood and workspace.blood
+        if: matrix.task == 'candidate'
         run: tools/release-versions --check
       - name: Download pinned legacy release binary for the rollback drill
+        if: matrix.task == 'candidate'
         working-directory: ${{ runner.temp }}
         run: |
           curl -fsSL --retry 3 -o legacy.tar.gz https://github.com/raufimusaddiq/soundloop/releases/download/v0.1.0/soundloop-0.1.0-linux-x64.tar.gz
@@ -55,39 +64,64 @@ jobs:
         run: |
           tools/blood-deps --fetch
       - name: Test the comment checker
+        if: matrix.task == 'candidate'
         working-directory: tools/no-comments
         run: |
           blood test --engine native
           blood check
           blood lint
-      - name: Test and lint first-party Blood packages
+      - name: Prepare the native-only tool path
         run: |
           mkdir "$RUNNER_TEMP/native-path"
           for tool in bash sh env git tar diff grep mkdir rm mktemp dirname find tr paste xargs chmod cat sort head sed ln file mv sha256sum ld as ar gcc cc realpath pwd clang cp strip sleep cut readlink uname ls; do
             ln -s "$(type -P "$tool")" "$RUNNER_TEMP/native-path/$tool"
           done
           ln -s "$(clang -print-prog-name=ld.lld)" "$RUNNER_TEMP/native-path/ld.lld"
-          export PATH="$RUNNER_TEMP/blood:$RUNNER_TEMP/native-path"
-          tools/check-blood ${{ inputs.optimized && '--release' || '' }}
+          echo "NATIVE_PATH=$RUNNER_TEMP/blood:$RUNNER_TEMP/native-path" >> "$GITHUB_ENV"
+      - name: Run all first-party tests
+        if: matrix.task == 'tests'
+        run: PATH="$NATIVE_PATH" tools/check-blood --tests-only
+      - name: Repeat native tests in the optimized build
+        if: matrix.task == 'optimized'
+        run: PATH="$NATIVE_PATH" tools/check-blood --optimized-only
+      - name: Run 10,000 timing cases, type checks and lint
+        if: matrix.task == 'candidate'
+        run: PATH="$NATIVE_PATH" tools/check-blood --checks-only
       - name: Build and verify the standalone Blood executable
+        if: matrix.task == 'candidate'
         run: |
-          export PATH="$RUNNER_TEMP/blood:$RUNNER_TEMP/native-path"
-          tools/check-candidate
+          test -x "${SOUNDLOOP_PEER:?missing rollback peer}"
+          PATH="$NATIVE_PATH" tools/check-candidate
 
       - name: Stage the native release archive and run the offline smoke check
+        if: matrix.task == 'candidate'
         run: |
           tools/release-stage --out "$RUNNER_TEMP/release" artifacts
           tools/release-test-plugins "$RUNNER_TEMP/test-plugins"
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap python3
+          if ! command -v bwrap >/dev/null || ! command -v python3 >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap python3
+          fi
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           tools/release-smoke "$RUNNER_TEMP/release/soundloop-$(tools/release-versions app)-linux-x64.tar.gz" --plugins "$RUNNER_TEMP/test-plugins"
       - name: Upload the checked archive
+        if: matrix.task == 'candidate' && github.event_name != 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: soundloop-linux-x64
+          compression-level: 0
           path: |
             ${{ runner.temp }}/release/soundloop-*-linux-x64.tar.gz
             ${{ runner.temp }}/release/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 7
+
+  # Keep the existing linux / lint status for branch rules and report failed matrix jobs.
+  lint:
+    needs: checks
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every Linux job to pass
+        run: test "${{ needs.checks.result }}" = success

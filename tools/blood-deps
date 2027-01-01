@@ -32,9 +32,19 @@ source_repo() {
   [[ $(git -C "$repo" rev-parse --verify "$commit^{commit}") == "$commit" ]] || die "invalid $name commit"
 }
 
-source_repo psychoscript "$ps_repo" "$ps"
-source_repo blood "$bl_repo" "$bl"
-source_repo blood-sound "$bs_repo" "$bs"
+# The large Blood fetch can overlap both smaller repositories. Wait for both
+# workers even on failure so a retry never races a fetch still writing its cache.
+source_repo blood "$bl_repo" "$bl" &
+blood_pid=$!
+(
+  source_repo psychoscript "$ps_repo" "$ps"
+  source_repo blood-sound "$bs_repo" "$bs"
+) &
+packages_pid=$!
+status=0
+wait "$blood_pid" || status=$?
+wait "$packages_pid" || status=$?
+if ((status)); then exit "$status"; fi
 
 vendor=blood/pkg
 [[ -d blood && ! -L blood && ! -L $vendor ]] || die 'expected a real blood/ directory'

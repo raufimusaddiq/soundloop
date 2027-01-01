@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-case "${1:-}" in
-  ""|--release) ;;
-  *) echo "usage: tools/check-blood [--release]" >&2; exit 2 ;;
+
+mode=${1:-}
+case "$mode" in
+  ""|--release|--tests-only|--optimized-only|--checks-only) ;;
+  *) echo "usage: tools/check-blood [--release | --tests-only | --optimized-only | --checks-only]" >&2; exit 2 ;;
 esac
+[[ $# -le 1 ]] || { echo "tools/check-blood: choose one mode" >&2; exit 2; }
+
 tools/blood-deps --check
-tools/lint-blood
-(cd tools/rollback && blood check && blood lint)
+if [[ $mode == "" || $mode == --release ]]; then
+  tools/lint-blood
+fi
+
 cd blood
 export BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_ALL_REACHING=1
 targets=()
@@ -15,9 +21,17 @@ for manifest in */package.blood; do
   [[ -f "$manifest" ]] && targets+=("${manifest%package.blood}")
 done
 ((${#targets[@]} > 0)) || { echo 'No first-party Blood packages found.' >&2; exit 1; }
-blood test --list "${targets[@]}"
-blood test "${targets[@]}"
-blood test -k timing-generated --engine vm --seeds 0:10000 timing/
-if [[ "${1:-}" == --release ]]; then blood test --release -k native- "${targets[@]}"; fi
-blood check "${targets[@]}"
-blood lint "${targets[@]}"
+
+# CI runs these groups on separate runners. The candidate build runs tools/lint-blood.
+if [[ $mode == "" || $mode == --release || $mode == --tests-only ]]; then
+  blood test "${targets[@]}"
+fi
+if [[ $mode == --release || $mode == --optimized-only ]]; then
+  blood test --release -k native- "${targets[@]}"
+fi
+if [[ $mode == "" || $mode == --release || $mode == --checks-only ]]; then
+  (cd ../tools/rollback && blood check && blood lint)
+  blood test -k timing-generated --engine vm --seeds 0:10000 timing/
+  blood check "${targets[@]}"
+  blood lint "${targets[@]}"
+fi
