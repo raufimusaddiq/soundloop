@@ -3,11 +3,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 mode=${1:-}
-case "$mode" in
-  ""|--release|--tests-only|--optimized-only|--checks-only) ;;
-  *) echo "usage: tools/check-blood [--release | --tests-only | --optimized-only | --checks-only]" >&2; exit 2 ;;
+part=${2:-}
+case "$mode:$part" in
+  :|--release:|--checks-only:|--tests-only:|--optimized-only:|--tests-only:[ab]|--optimized-only:[ab]) ;;
+  *) echo "usage: tools/check-blood [--release | --tests-only [a|b] | --optimized-only [a|b] | --checks-only]" >&2; exit 2 ;;
 esac
-[[ $# -le 1 ]] || { echo "tools/check-blood: choose one mode" >&2; exit 2; }
+[[ $# -le 2 ]] || { echo "tools/check-blood: too many arguments" >&2; exit 2; }
 
 tools/blood-deps --check
 if [[ $mode == "" || $mode == --release ]]; then
@@ -21,6 +22,35 @@ for manifest in */package.blood; do
   [[ -f "$manifest" ]] && targets+=("${manifest%package.blood}")
 done
 ((${#targets[@]} > 0)) || { echo 'No first-party Blood packages found.' >&2; exit 1; }
+
+# Package arguments also select tests in other packages that call them. Split
+# by test file instead, and compare both selections with the unsplit suite.
+if [[ -n $part ]]; then
+  export LC_ALL=C
+  shopt -s nullglob
+  a=() b=()
+  for pkg in "${targets[@]}"; do
+    case "$pkg" in
+      [a-n]*) a+=("$pkg"*tests.blood) ;;
+      *) b+=("$pkg"*tests.blood) ;;
+    esac
+  done
+  ((${#a[@]} && ${#b[@]})) || { echo 'Expected two nonempty test groups.' >&2; exit 1; }
+  if [[ $mode == --tests-only && $part == a ]]; then
+    tmp=$(mktemp -d)
+    trap 'rm -rf -- "$tmp"' EXIT
+    list_tests() { blood test --list "$@" | grep -F '(depth '; }
+    list_tests "${targets[@]}" | sort > "$tmp/all"
+    list_tests "${a[@]}" > "$tmp/a"
+    list_tests "${b[@]}" > "$tmp/b"
+    sort "$tmp/a" "$tmp/b" > "$tmp/parts"
+    diff -u "$tmp/all" "$tmp/parts" || {
+      echo 'Test groups differ from the full suite. Put tests in PACKAGE/*tests.blood or update the split.' >&2
+      exit 1
+    }
+  fi
+  if [[ $part == a ]]; then targets=("${a[@]}"); else targets=("${b[@]}"); fi
+fi
 
 # CI runs these groups on separate runners. The candidate build runs tools/lint-blood.
 if [[ $mode == "" || $mode == --release || $mode == --tests-only ]]; then

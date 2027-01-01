@@ -13,10 +13,13 @@ permissions:
 
 jobs:
   checks:
-    name: ${{ matrix.task }}
+    name: ${{ matrix.task }} ${{ matrix.part }}
     strategy:
       matrix:
-        task: ${{ fromJSON(inputs.optimized && '["tests", "candidate", "optimized"]' || '["tests", "candidate"]') }}
+        task: ${{ fromJSON(inputs.optimized && '["tests", "optimized"]' || '["tests"]') }}
+        part: [a, b]
+        include:
+          - task: candidate
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -50,10 +53,10 @@ jobs:
       - name: Install pinned Blood compiler
         working-directory: ${{ runner.temp }}
         run: |
-          version="$($GITHUB_WORKSPACE/tools/release-versions blood)"
+          version="$("$GITHUB_WORKSPACE/tools/release-versions" blood)"
           echo "blood version $version"
           curl -fsSL --retry 3 -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-linux-x86_64.tar.gz"
-          echo "$($GITHUB_WORKSPACE/tools/release-versions blood-sha256)  blood.tar.gz" | sha256sum -c -
+          echo "$("$GITHUB_WORKSPACE/tools/release-versions" blood-sha256)  blood.tar.gz" | sha256sum -c -
           mkdir blood
           tar -xzf blood.tar.gz -C blood
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
@@ -78,12 +81,12 @@ jobs:
           done
           ln -s "$(clang -print-prog-name=ld.lld)" "$RUNNER_TEMP/native-path/ld.lld"
           echo "NATIVE_PATH=$RUNNER_TEMP/blood:$RUNNER_TEMP/native-path" >> "$GITHUB_ENV"
-      - name: Run all first-party tests
+      - name: Run first-party tests
         if: matrix.task == 'tests'
-        run: PATH="$NATIVE_PATH" tools/check-blood --tests-only
+        run: PATH="$NATIVE_PATH" tools/check-blood --tests-only "${{ matrix.part }}"
       - name: Repeat native tests in the optimized build
         if: matrix.task == 'optimized'
-        run: PATH="$NATIVE_PATH" tools/check-blood --optimized-only
+        run: PATH="$NATIVE_PATH" tools/check-blood --optimized-only "${{ matrix.part }}"
       - name: Run 10,000 timing cases, type checks and lint
         if: matrix.task == 'candidate'
         run: PATH="$NATIVE_PATH" tools/check-blood --checks-only
