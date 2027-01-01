@@ -10,8 +10,6 @@ pub const MAX_ASSET_BYTES: u64 = 268_435_456
 pub const MAX_CHANNELS: u64 = 16
 pub const MAX_SOURCE_FRAMES: u64 = 33_554_432
 pub const PPQ: u64 = 960
-pub const SRC_HALF: u64 = 16
-pub const SRC_PHASES: u64 = 2048
 
 priv const TICK_SCALE: u64 = timing.MAX_RATE / (timing.MIN_BPM * 16u64)
 
@@ -515,60 +513,9 @@ priv fn resolve_entry(entries: [AssetEntry], aliases: [AssetAlias], asset: str) 
     .None
 }
 
-priv fn blackman_harris(x: f64) -> f64 {
-    let t = std.f64.PI * (x + 1.0)
-    0.35875 - 0.48829 * std.f64.cos(t) + 0.14128 * std.f64.cos(2.0 * t) - 0.01168 * std.f64.cos(3.0 * t)
-}
-
-priv fn resample_table(from: u64, to: u64) -> Vec<f32> {
-    let ratio = to.to_f64() / from.to_f64()
-    let fc = min_f64(1.0, ratio) * 0.95
-    let stride = 2u64 * SRC_HALF
-    let table: Vec<f32> = Vec.with_capacity((SRC_PHASES + 1u64) * stride)
-    for p in 0..=(SRC_PHASES) {
-        let frac = p.to_f64() / SRC_PHASES.to_f64()
-        let row: Vec<f64> = Vec.filled(stride, 0.0)
-        let sum: f64 = 0.0
-        for k in 0..stride {
-            let d = k.to_f64() + 1.0 - SRC_HALF.to_f64() - frac
-            let a = std.f64.PI * fc * d
-            let raw = if std.f64.abs(d) < 1e-12 { 1.0 } else { std.f64.sin(a) / a }
-            let w = raw * fc * blackman_harris(d / SRC_HALF.to_f64())
-            row[k] = w
-            sum += w
-        }
-        for k in 0..stride {
-            table.push((row[k] / sum).to_f32())
-        }
-    }
-    table
-}
-
-priv fn resample_channel(x: [f32], from: u64, to: u64, table: [f32], frames: u64) -> Vec<f32> {
-    let stride = 2u64 * SRC_HALF
-    let out: Vec<f32> = Vec.with_capacity(frames)
-    for j in 0..frames {
-        let t = (j.to_f64() * from.to_f64()) / to.to_f64()
-        let i0 = std.f64.floor(t)
-        let frac = t - i0
-        let phase = js_round(frac * SRC_PHASES.to_f64())
-        let phase_u = if phase < 0.0 { 0u64 } else { phase.to_u64() }
-        let base = phase_u * stride
-        let i0i = i0.to_i64()
-        let s: f64 = 0.0
-        for k in 0..stride {
-            let idx = i0i + k.to_i64() + 1i64 - SRC_HALF.to_i64()
-            if idx >= 0i64 && idx < x.len().to_i64() {
-                s += x[idx.to_u64()].to_f64() * table[base + k].to_f64()
-            }
-        }
-        out.push(s.to_f32())
-    }
-    out
-}
-
 priv fn resample_pcm(left: [f32], right: [f32], from: u64, to: u64, where: str) -> Result<(Vec<f32>, Vec<f32>), str> {
     let n = left.len()
+    if n != right.len() { return .Err("${where}: audio channels have unequal length") }
     if n > MAX_SOURCE_FRAMES {
         return .Err("${where}: source audio exceeds ${MAX_SOURCE_FRAMES} frames")
     }
@@ -576,13 +523,7 @@ priv fn resample_pcm(left: [f32], right: [f32], from: u64, to: u64, where: str) 
         if n > MAX_FRAMES {
             return .Err("${where}: audio exceeds ${MAX_FRAMES} frames")
         }
-        let l: Vec<f32> = Vec.with_capacity(n)
-        let r: Vec<f32> = Vec.with_capacity(n)
-        for i in 0..n {
-            l.push(left[i])
-            r.push(right[i])
-        }
-        return .Ok((l, r))
+        return .Ok((left.to_vec(), right.to_vec()))
     }
     if from < 1u64 || from > 4_000_000u64 {
         return .Err("${where}: unsupported source sample rate ${from}")
@@ -599,10 +540,7 @@ priv fn resample_pcm(left: [f32], right: [f32], from: u64, to: u64, where: str) 
     if frames == 0u64 {
         return .Ok((Vec.new(), Vec.new()))
     }
-    let table = resample_table(from, to)
-    let l = resample_channel(left, from, to, table.view_of(), frames)
-    let r = resample_channel(right, from, to, table.view_of(), frames)
-    .Ok((l, r))
+    .Ok(signal.resample(left, right, from, to, frames))
 }
 
 priv fn decode_base64(text: str, where: str) -> Result<Vec<u8>, str> {

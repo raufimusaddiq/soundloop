@@ -1611,47 +1611,11 @@ priv fn audition_result(home: str, args: std.json.Value) -> Result<std.json.Valu
     .Ok(o.finish())
 }
 
-priv fn biquad_f32(x: [f32], b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Vec<f64> {
-    let y: Vec<f64> = Vec.with_capacity(x.len())
-    let x1: f64 = 0.0
-    let x2: f64 = 0.0
-    let y1: f64 = 0.0
-    let y2: f64 = 0.0
-    for i in 0..x.len() {
-        let xi = x[i].to_f64()
-        let v = b0 * xi + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
-        y.push(v)
-        x2 = x1
-        x1 = xi
-        y2 = y1
-        y1 = v
-    }
-    y
-}
-
-priv fn biquad_f64(x: [f64], b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Vec<f64> {
-    let y: Vec<f64> = Vec.with_capacity(x.len())
-    let x1: f64 = 0.0
-    let x2: f64 = 0.0
-    let y1: f64 = 0.0
-    let y2: f64 = 0.0
-    for i in 0..x.len() {
-        let xi = x[i]
-        let v = b0 * xi + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
-        y.push(v)
-        x2 = x1
-        x1 = xi
-        y2 = y1
-        y1 = v
-    }
-    y
-}
-
 priv fn k_weighted_channel(c: [f32], kw: levels.KWeightingCoefficients) -> Vec<f64> {
-    let s = kw.shelf
-    let h = kw.hp
-    let first = biquad_f32(c, s.b0, s.b1, s.b2, s.a1, s.a2)
-    biquad_f64(first.view_of(), h.b0, h.b1, h.b2, h.a1, h.a2)
+    let filter = levels.KFilter.new(kw)
+    let out: Vec<f64> = Vec.with_capacity(c.len())
+    for x in c { out.push(filter.step(x.to_f64())) }
+    out
 }
 
 priv fn score_bar_start_frames(score: std.json.Value, tm: timing.Timing, sr: u64, total_frames: u64) -> Option<Vec<u64>> {

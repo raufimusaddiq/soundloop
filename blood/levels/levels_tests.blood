@@ -459,3 +459,38 @@ test "native-non-finite-samples-do-not-hide-the-true-peak" {
 priv fn none_like(n: u64) -> Vec<f32> {
     Vec.filled(n, 0.0f32)
 }
+
+priv fn direct_stage(samples: [f64], c: KWeightingStage) -> Vec<f64> {
+    let y: Vec<f64> = Vec.with_capacity(samples.len())
+    let x1 = 0.0
+    let x2 = 0.0
+    let y1 = 0.0
+    let y2 = 0.0
+    for x in samples {
+        let v = c.b0 * x + c.b1 * x1 + c.b2 * x2 - c.a1 * y1 - c.a2 * y2
+        y.push(v)
+        x2 = x1
+        x1 = x
+        y2 = y1
+        y1 = v
+    }
+    y
+}
+
+test "native-k-filter-follows-direct-form-at-supported-rates" {
+    for rate in [8000u64, 11025, 44100, 48000, 96000, 192000, 384000] {
+        let .Some(kw) = k_weighting_coefficients(rate) else { assert false; return }
+        assert kw.hp.b0 == 1.0 && kw.hp.b1 == -2.0 && kw.hp.b2 == 1.0
+        let samples: Vec<f64> = Vec.filled(16384, 0.0)
+        samples[0] = 1.0
+        for i in 64..8192u64 {
+            samples[i] = 0.2 + 0.7 * std.f64.sin(2.0 * std.f64.PI * 997.0 * i.to_f64() / rate.to_f64())
+        }
+        let shelf = direct_stage(samples.view_of(), kw.shelf)
+        let expected = direct_stage(shelf.view_of(), kw.hp)
+        let filter = KFilter.new(kw)
+        for i in 0..samples.len() {
+            assert close(filter.step(samples[i]), expected[i], 1e-8)
+        }
+    }
+}

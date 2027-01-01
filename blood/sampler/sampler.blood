@@ -13,9 +13,6 @@ priv const SINC_TAPS: u64 = 16
 priv const SINC_HALF: u64 = 8
 priv const SINC_ROW: u64 = 8208
 
-priv const SRC_PHASES: u64 = 2048
-priv const SRC_TAPS: u64 = 32
-priv const SRC_HALF: u64 = 16
 
 priv const FIL_LP: u8 = 0
 priv const FIL_HP: u8 = 1
@@ -830,48 +827,6 @@ pub fn set_regions(mut d: Device, move regions: Vec<Region>) -> Result<(), str> 
     .Ok(())
 }
 
-priv fn resample_kernel(d: f64, fc: f64) -> f64 {
-    let a = std.f64.PI * fc * d
-    let s = if std.f64.abs(d) < 1e-12 { 1.0 } else { std.f64.sin(a) / a }
-    s * fc * blackman_harris(d / 16.0)
-}
-
-priv fn resample_table(from: u64, to: u64) -> Vec<f32> {
-    let fc = if to < from { to.to_f64() / from.to_f64() } else { 1.0 } * 0.95
-    let table: Vec<f32> = Vec.with_capacity<f32>((SRC_PHASES + 1u64) * SRC_TAPS)
-    for p in 0..(SRC_PHASES + 1u64) {
-        let frac = p.to_f64() / SRC_PHASES.to_f64()
-        let sum: f64 = 0.0
-        for k in 0..SRC_TAPS {
-            sum += resample_kernel(k.to_f64() + 1.0 - SRC_HALF.to_f64() - frac, fc)
-        }
-        for k in 0..SRC_TAPS {
-            let w = resample_kernel(k.to_f64() + 1.0 - SRC_HALF.to_f64() - frac, fc)
-            table.push((w / sum).to_f32())
-        }
-    }
-    table
-}
-
-priv fn resample_channel(src: [f32], table: [f32], from: u64, to: u64, frames: u64) -> Vec<f32> {
-    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
-    let src_n = src.len().to_i64()
-    for j in 0..frames {
-        let t = j.to_f64() * from.to_f64() / to.to_f64()
-        let i0 = std.f64.floor(t).to_i64()
-        let base = js_round((t - i0.to_f64()) * SRC_PHASES.to_f64()).to_u64() * SRC_TAPS
-        let acc: f64 = 0.0
-        for k in 0..SRC_TAPS {
-            let idx = i0 + k.to_i64() + 1i64 - SRC_HALF.to_i64()
-            if idx >= 0 && idx < src_n {
-                acc += src[idx.to_u64()].to_f64() * table[base + k].to_f64()
-            }
-        }
-        out.push(acc.to_f32())
-    }
-    out
-}
-
 priv fn same_bits(a: [f32], b: [f32]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
@@ -913,19 +868,8 @@ pub fn add_sample(mut d: Device, name: str, move left: Vec<f32>, move right: Vec
         std.f64.floor(scaled).to_u64()
     }
     let scale = d.rate.to_f64() / rate.to_f64()
-    let table: Vec<f32> = if rate == d.rate { [] } else { resample_table(rate, d.rate) }
-    let new_left: Vec<f32> = if rate == d.rate {
-        left
-    } else {
-        resample_channel(left.view_of(), table.view_of(), rate, d.rate, frames)
-    }
-    let new_right: Vec<f32> = if !stereo {
-        []
-    } else if rate == d.rate {
-        right
-    } else {
-        resample_channel(right.view_of(), table.view_of(), rate, d.rate, frames)
-    }
+    let keep_right: Vec<f32> = if stereo { right } else { [] }
+    let (new_left, new_right) = signal.resample_pair(move left, move keep_right, rate, d.rate)
     let meta = SampleMeta { rate: d.rate, stereo: stereo, frames: frames, scale: scale }
     for i in 0..d.sample_names.len() {
         if d.sample_names.items[i] == name {

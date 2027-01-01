@@ -41,81 +41,59 @@ priv fn sample_length(left: [f32], right: [f32]) -> u64 {
 }
 
 pub fn k_weighting_coefficients(rate: u64) -> Option<KWeightingCoefficients> {
-    if rate < K_WEIGHTING_MIN_RATE { return .None }
-    if rate == 48000 {
-        return .Some(KWeightingCoefficients {
-            shelf: KWeightingStage {
-                b0: 1.53512485958697,
-                b1: -2.69169618940638,
-                b2: 1.19839281075203,
-                a1: -1.69065929318241,
-                a2: 0.73248077421585,
-            },
-            hp: KWeightingStage {
-                b0: 1.0,
-                b1: -2.0,
-                b2: 1.0,
-                a1: -1.99004745483398,
-                a2: 0.99007225036621,
-            },
-        })
-    }
-    let sr = rate.to_f64()
-    let pi = std.f64.PI
-    let shelf_k = std.f64.tan((pi * 1681.974450955533) / sr)
-    let g = 3.999843853973347
-    let qs = 0.7071752369554196
-    let vh = std.f64.pow(10.0, g / 20.0)
-    let vb = std.f64.pow(vh, 0.4996667741545416)
-    let shelf_a0 = 1.0 + shelf_k / qs + shelf_k * shelf_k
+    if rate < K_WEIGHTING_MIN_RATE || rate > std.u32.MAX_U64 { return .None }
+    let s = audio.k_weight_stage1(rate.to_u32())
+    let h = audio.k_weight_stage2(rate.to_u32())
     let shelf = KWeightingStage {
-        b0: (vh + (vb * shelf_k) / qs + shelf_k * shelf_k) / shelf_a0,
-        b1: (2.0 * (shelf_k * shelf_k - vh)) / shelf_a0,
-        b2: (vh - (vb * shelf_k) / qs + shelf_k * shelf_k) / shelf_a0,
-        a1: (2.0 * (shelf_k * shelf_k - 1.0)) / shelf_a0,
-        a2: (1.0 - shelf_k / qs + shelf_k * shelf_k) / shelf_a0,
+        b0: s.b0, b1: s.b1, b2: if rate == 48000 { 1.19839281075203 } else { s.b2 },
+        a1: s.a1, a2: s.a2,
     }
-    let hp_k = std.f64.tan((pi * 38.13547087602444) / sr)
-    let qh = 0.5003270373238773
-    let hp_a0 = 1.0 + hp_k / qh + hp_k * hp_k
-    let hp = KWeightingStage {
-        b0: 1.0,
-        b1: -2.0,
-        b2: 1.0,
-        a1: (2.0 * (hp_k * hp_k - 1.0)) / hp_a0,
-        a2: (1.0 - hp_k / qh + hp_k * hp_k) / hp_a0,
-    }
+    let hp = KWeightingStage { b0: 1.0, b1: -2.0, b2: 1.0, a1: h.a1, a2: h.a2 }
     .Some(KWeightingCoefficients { shelf, hp })
 }
 
-priv fn weighted_prefix(x: [f32], n: u64, kw: KWeightingCoefficients) -> Vec<f64> {
-    let prefix: Vec<f64> = Vec.with_capacity(n + 1)
+pub struct KFilter {
+    shelf: KWeightingStage
+    hp: KWeightingStage
+    x1: f64 = 0.0
+    x2: f64 = 0.0
+    s1: f64 = 0.0
+    s2: f64 = 0.0
+    y1: f64 = 0.0
+    y2: f64 = 0.0
+}
+
+pub fn KFilter.new(kw: KWeightingCoefficients) -> KFilter {
+    KFilter { shelf: kw.shelf, hp: kw.hp }
+}
+
+@inline
+pub fn KFilter.step(mut f: KFilter, x: f64) -> f64 {
+    let s = f.shelf.b0 * x + f.shelf.b1 * f.x1 + f.shelf.b2 * f.x2 - f.shelf.a1 * f.s1 - f.shelf.a2 * f.s2
+    let y = f.hp.b0 * s + f.hp.b1 * f.s1 + f.hp.b2 * f.s2 - f.hp.a1 * f.y1 - f.hp.a2 * f.y2
+    f.x2 = f.x1
+    f.x1 = x
+    f.s2 = f.s1
+    f.s1 = s
+    f.y2 = f.y1
+    f.y1 = y
+    y
+}
+
+pub fn weighted_prefix(x: [f32], n: u64, kw: KWeightingCoefficients, hop: u64 = 1) -> Vec<f64> requires hop > 0 && n <= x.len() {
+    let prefix: Vec<f64> = Vec.with_capacity(n / hop + 1)
     prefix.push(0.0)
-    let shelf = kw.shelf
-    let hp = kw.hp
-    let sx1: f64 = 0.0
-    let sx2: f64 = 0.0
-    let sy1: f64 = 0.0
-    let sy2: f64 = 0.0
-    let hx1: f64 = 0.0
-    let hx2: f64 = 0.0
-    let hy1: f64 = 0.0
-    let hy2: f64 = 0.0
+    let filter = KFilter.new(kw)
     let acc: f64 = 0.0
+    let step = 0u64
     for i in 0..n {
-        let v = x[i].to_f64()
-        let s = shelf.b0 * v + shelf.b1 * sx1 + shelf.b2 * sx2 - shelf.a1 * sy1 - shelf.a2 * sy2
-        sx2 = sx1
-        sx1 = v
-        sy2 = sy1
-        sy1 = s
-        let h = hp.b0 * s + hp.b1 * hx1 + hp.b2 * hx2 - hp.a1 * hy1 - hp.a2 * hy2
-        hx2 = hx1
-        hx1 = s
-        hy2 = hy1
-        hy1 = h
+        let h = filter.step(x[i].to_f64())
         acc += h * h
-        prefix.push(acc)
+        step += 1
+        if step == hop {
+            prefix.push(acc)
+            step = 0
+        }
     }
     prefix
 }
@@ -134,68 +112,30 @@ priv fn k_block_powers(left: [f32], right: [f32], rate: u64, block: u64, hop: u6
     if block % hop == 0u64 {
         let nhops = block / hop
         let ring: Vec<f64> = Vec.filled(nhops, 0.0)
-        let shelf = kw.shelf
-        let hp = kw.hp
-        let lsx1: f64 = 0.0
-        let lsx2: f64 = 0.0
-        let lsy1: f64 = 0.0
-        let lsy2: f64 = 0.0
-        let lhx1: f64 = 0.0
-        let lhx2: f64 = 0.0
-        let lhy1: f64 = 0.0
-        let lhy2: f64 = 0.0
-        let rsx1: f64 = 0.0
-        let rsx2: f64 = 0.0
-        let rsy1: f64 = 0.0
-        let rsy2: f64 = 0.0
-        let rhx1: f64 = 0.0
-        let rhx2: f64 = 0.0
-        let rhy1: f64 = 0.0
-        let rhy2: f64 = 0.0
-        let hop_sum: f64 = 0.0
-        let hop_fill: u64 = 0
-        let rpos: u64 = 0
-        let hops_seen: u64 = 0
-        for i in 0..n {
-            let lv = left[i].to_f64()
-            let ls = shelf.b0 * lv + shelf.b1 * lsx1 + shelf.b2 * lsx2 - shelf.a1 * lsy1 - shelf.a2 * lsy2
-            lsx2 = lsx1
-            lsx1 = lv
-            lsy2 = lsy1
-            lsy1 = ls
-            let lh = hp.b0 * ls + hp.b1 * lhx1 + hp.b2 * lhx2 - hp.a1 * lhy1 - hp.a2 * lhy2
-            lhx2 = lhx1
-            lhx1 = ls
-            lhy2 = lhy1
-            lhy1 = lh
-            hop_sum += lh * lh
+        let l = KFilter.new(kw)
+        let r = KFilter.new(kw)
+        for h in 0..(n / hop) {
+            let start = h * hop
+            let end = start + hop
+            let sum = 0.0
             if stereo {
-                let rv = right[i].to_f64()
-                let rs = shelf.b0 * rv + shelf.b1 * rsx1 + shelf.b2 * rsx2 - shelf.a1 * rsy1 - shelf.a2 * rsy2
-                rsx2 = rsx1
-                rsx1 = rv
-                rsy2 = rsy1
-                rsy1 = rs
-                let rh = hp.b0 * rs + hp.b1 * rhx1 + hp.b2 * rhx2 - hp.a1 * rhy1 - hp.a2 * rhy2
-                rhx2 = rhx1
-                rhx1 = rs
-                rhy2 = rhy1
-                rhy1 = rh
-                hop_sum += rh * rh
-            }
-            hop_fill += 1u64
-            if hop_fill == hop {
-                ring[rpos] = hop_sum
-                rpos += 1u64
-                if rpos == nhops { rpos = 0u64 }
-                hops_seen += 1u64
-                if hops_seen >= nhops {
-                    let win_sum: f64 = 0.0
-                    for j in 0..nhops { win_sum += ring[j] }
-                    powers.push(win_sum / block_f)
+                for i in start..end {
+                    let lh = l.step(left[i].to_f64())
+                    let rh = r.step(right[i].to_f64())
+                    sum += lh * lh
+                    sum += rh * rh
                 }
-                hop_sum = 0.0
-                hop_fill = 0u64
+            } else {
+                for i in start..end {
+                    let lh = l.step(left[i].to_f64())
+                    sum += lh * lh
+                }
+            }
+            ring[h % nhops] = sum
+            if h + 1 >= nhops {
+                let win_sum = 0.0
+                for j in 0..nhops { win_sum += ring[j] }
+                powers.push(win_sum / block_f)
             }
         }
         return .Some(powers)
@@ -214,7 +154,7 @@ priv fn k_block_powers(left: [f32], right: [f32], rate: u64, block: u64, hop: u6
 }
 
 pub fn lufs(left: [f32], right: [f32], rate: u64) -> Option<f64> {
-    if k_weighting_coefficients(rate) is .None { return .None }
+    if rate < K_WEIGHTING_MIN_RATE || rate > std.u32.MAX_U64 { return .None }
     let n = sample_length(left, right)
     if n == 0 { return .None }
     let sr = rate.to_f64()
@@ -256,37 +196,6 @@ pub fn lufs(left: [f32], right: [f32], rate: u64) -> Option<f64> {
 }
 
 @derive(Copy)
-priv struct KState {
-    sx1: f64
-    sx2: f64
-    sy1: f64
-    sy2: f64
-    hx1: f64
-    hx2: f64
-    hy1: f64
-    hy2: f64
-}
-
-priv fn k_state() -> KState {
-    KState { sx1: 0.0, sx2: 0.0, sy1: 0.0, sy2: 0.0, hx1: 0.0, hx2: 0.0, hy1: 0.0, hy2: 0.0 }
-}
-
-priv fn k_step(mut st: KState, x: f32, shelf: KWeightingStage, hp: KWeightingStage) -> f64 {
-    let v = x.to_f64()
-    let s = shelf.b0 * v + shelf.b1 * st.sx1 + shelf.b2 * st.sx2 - shelf.a1 * st.sy1 - shelf.a2 * st.sy2
-    st.sx2 = st.sx1
-    st.sx1 = v
-    st.sy2 = st.sy1
-    st.sy1 = s
-    let h = hp.b0 * s + hp.b1 * st.hx1 + hp.b2 * st.hx2 - hp.a1 * st.hy1 - hp.a2 * st.hy2
-    st.hx2 = st.hx1
-    st.hx1 = s
-    st.hy2 = st.hy1
-    st.hy1 = h
-    h * h
-}
-
-@derive(Copy)
 priv struct Mark {
     at: u64
     left: f64
@@ -294,7 +203,7 @@ priv struct Mark {
 }
 
 pub struct LoudnessMeter {
-    kw: Option<KWeightingCoefficients>
+    active: bool
     block: u64
     hop: u64
     count: u64
@@ -302,8 +211,8 @@ pub struct LoudnessMeter {
     head: u64
     marks: Vec<Mark>
     powers: Vec<f64>
-    left: KState
-    right: KState
+    left: KFilter
+    right: KFilter
     left_sum: f64
     right_sum: f64
 }
@@ -313,23 +222,24 @@ pub fn LoudnessMeter.new(rate: u64) -> LoudnessMeter {
     let block = if raw < 1 { 1 } else { raw }
     let hop = if block / 4 < 1 { 1 } else { block / 4 }
     let marks: Vec<Mark> = [Mark { at: 0, left: 0.0, right: 0.0 }]
-    LoudnessMeter { kw: k_weighting_coefficients(rate), block, hop, count: 0, next: hop, head: 0, marks, powers: [], left: k_state(), right: k_state(), left_sum: 0.0, right_sum: 0.0 }
+    let kw = k_weighting_coefficients(rate)
+    let active = kw.is_some()
+    let zero = KWeightingStage { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 }
+    let coefficients = kw ?? KWeightingCoefficients { shelf: zero, hp: zero }
+    LoudnessMeter { active, block, hop, count: 0, next: hop, head: 0, marks, powers: [], left: KFilter.new(coefficients), right: KFilter.new(coefficients), left_sum: 0.0, right_sum: 0.0 }
 }
 
 pub fn LoudnessMeter.push(mut m: LoudnessMeter, left: [f32], right: [f32]) {
-    let (shelf, hp) = match m.kw {
-        .Some(kw) => (kw.shelf, kw.hp),
-        .None => return,
-    }
+    if !m.active { return }
     let n = std.num.min(left.len(), right.len())
-    let l = m.left
-    let r = m.right
     let left_sum = m.left_sum
     let right_sum = m.right_sum
     let block_f = m.block.to_f64()
     for i in 0..n {
-        left_sum += k_step(mut l, left[i], shelf, hp)
-        right_sum += k_step(mut r, right[i], shelf, hp)
+        let lv = m.left.step(left[i].to_f64())
+        let rv = m.right.step(right[i].to_f64())
+        left_sum += lv * lv
+        right_sum += rv * rv
         m.count += 1
         if m.head < m.marks.len() && m.count == m.marks[m.head].at + m.block {
             let mark = m.marks[m.head]
@@ -347,8 +257,6 @@ pub fn LoudnessMeter.push(mut m: LoudnessMeter, left: [f32], right: [f32]) {
             m.next += m.hop
         }
     }
-    m.left = l
-    m.right = r
     m.left_sum = left_sum
     m.right_sum = right_sum
 }
@@ -414,7 +322,7 @@ priv fn round_pos(x: f64) -> u64 {
 }
 
 pub fn lra(left: [f32], right: [f32], rate: u64) -> f64 {
-    if k_weighting_coefficients(rate) is .None { return 0.0 }
+    if rate < K_WEIGHTING_MIN_RATE || rate > std.u32.MAX_U64 { return 0.0 }
     let sr = rate.to_f64()
     let block = round_pos(3.0 * sr)
     if block < 1 { block = 1 }
@@ -428,7 +336,7 @@ pub fn lra(left: [f32], right: [f32], rate: u64) -> f64 {
 }
 
 pub fn lra_or_null(left: [f32], right: [f32], rate: u64) -> Option<f64> {
-    if k_weighting_coefficients(rate) is .None { return .None }
+    if rate < K_WEIGHTING_MIN_RATE || rate > std.u32.MAX_U64 { return .None }
     let sr = rate.to_f64()
     let block = round_pos(3.0 * sr)
     if block < 1 { block = 1 }

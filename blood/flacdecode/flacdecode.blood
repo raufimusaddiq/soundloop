@@ -126,6 +126,15 @@ priv fn align_reader(mut r: Reader) {
     }
 }
 
+pub fn stream_fields(block: [u8]) -> (u64, u64, u64, u64) requires block.len() == 34 {
+    let packed = std.bytes.load_u64_be(block, 10)
+    let rate = packed >> 44
+    let channels = ((packed >> 41) & 7) + 1
+    let bits = ((packed >> 36) & 31) + 1
+    let frames = packed & 0xFFFFFFFFF
+    (rate, channels, bits, frames)
+}
+
 priv fn parse_info(data: [u8]) -> Result<StreamInfo, str> {
     let len: u64 = data.len()
     if len < 42u64 || data[0] != 'f' || data[1] != 'L' || data[2] != 'a' || data[3] != 'C' {
@@ -159,18 +168,11 @@ priv fn parse_info(data: [u8]) -> Result<StreamInfo, str> {
             if blen != 34u64 {
                 return .Err("FLAC: invalid STREAMINFO")
             }
-            let b10: u64 = data[off + 10u64].to_u64()
-            let b11: u64 = data[off + 11u64].to_u64()
-            let b12: u64 = data[off + 12u64].to_u64()
-            let b13: u64 = data[off + 13u64].to_u64()
-            rate = (b10 << 12u64) | (b11 << 4u64) | (b12 >> 4u64)
-            channels = ((b12 >> 1u64) & 7u64) + 1u64
-            bps = ((((b12 & 1u64) << 4u64) | (b13 >> 4u64)) + 1u64)
-            total = ((b13 & 15u64) << 32u64)
-                | (data[off + 14u64].to_u64() << 24u64)
-                | (data[off + 15u64].to_u64() << 16u64)
-                | (data[off + 16u64].to_u64() << 8u64)
-                | data[off + 17u64].to_u64()
+            let (hz, count, bits, frames) = stream_fields(data[off..off + blen])
+            rate = hz
+            channels = count
+            bps = bits
+            total = frames
             have = true
         } else if !have {
             return .Err("FLAC: STREAMINFO must be first")

@@ -95,14 +95,7 @@ priv fn value_list(items: Vec<f64>) -> std.json.Value {
 }
 
 priv struct ChannelState {
-    sx1: f64
-    sx2: f64
-    sy1: f64
-    sy2: f64
-    hx1: f64
-    hx2: f64
-    hy1: f64
-    hy2: f64
+    filter: levels.KFilter
     lufs_ring: Vec<f64>
     lufs_sum: f64
     lufs_acc: f64
@@ -118,10 +111,9 @@ priv struct ChannelState {
     hop_mode: bool
 }
 
-priv fn empty_channel() -> ChannelState {
+priv fn empty_channel(move filter: levels.KFilter) -> ChannelState {
     ChannelState {
-        sx1: 0.0, sx2: 0.0, sy1: 0.0, sy2: 0.0,
-        hx1: 0.0, hx2: 0.0, hy1: 0.0, hy2: 0.0,
+        filter,
         lufs_ring: Vec.new<f64>(), lufs_sum: 0.0,
         lufs_acc: 0.0, lufs_pos: 0, lufs_fill: 0, lufs_nhops: 0,
         st_ring: Vec.new<f64>(), st_sum: 0.0,
@@ -151,18 +143,8 @@ priv fn init_channel(mut s: ChannelState, block: u64, hop: u64, st_block: u64, s
 priv fn feed_channel(
     mut s: ChannelState, x: f64, k: u64,
     block: u64, hop: u64, st_block: u64, st_hop: u64,
-    shelf: levels.KWeightingStage, hp: levels.KWeightingStage,
 ) {
-    let sv = shelf.b0 * x + shelf.b1 * s.sx1 + shelf.b2 * s.sx2 - shelf.a1 * s.sy1 - shelf.a2 * s.sy2
-    s.sx2 = s.sx1
-    s.sx1 = x
-    s.sy2 = s.sy1
-    s.sy1 = sv
-    let y = hp.b0 * sv + hp.b1 * s.hx1 + hp.b2 * s.hx2 - hp.a1 * s.hy1 - hp.a2 * s.hy2
-    s.hx2 = s.hx1
-    s.hx1 = sv
-    s.hy2 = s.hy1
-    s.hy1 = y
+    let y = s.filter.step(x)
     let sq = y * y
     if s.hop_mode {
         s.lufs_acc += sq
@@ -499,8 +481,6 @@ pub struct Meter {
     st_block: u64
     st_hop: u64
     kw_on: bool
-    shelf: levels.KWeightingStage
-    hp: levels.KWeightingStage
     frames: u64
     sample_count: u64
     blocks: u64
@@ -535,10 +515,9 @@ pub fn open(rate: u64) -> Result<Meter, str> {
     let st_block = std.num.max<u64>(1u64, js_round(3.0 * sr).to_u64())
     let st_hop = std.num.max<u64>(1u64, js_round(0.1 * sr).to_u64())
     let zero_stage = levels.KWeightingStage { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 }
-    let (kw_on, shelf, hp) = match levels.k_weighting_coefficients(rate) {
-        .Some(c) => (true, c.shelf, c.hp),
-        .None => (false, zero_stage, zero_stage),
-    }
+    let kw = levels.k_weighting_coefficients(rate)
+    let kw_on = kw.is_some()
+    let coefficients = kw ?? levels.KWeightingCoefficients { shelf: zero_stage, hp: zero_stage }
     .Ok(Meter {
         rate,
         lufs_block,
@@ -546,8 +525,6 @@ pub fn open(rate: u64) -> Result<Meter, str> {
         st_block,
         st_hop,
         kw_on,
-        shelf,
-        hp,
         frames: 0,
         sample_count: 0,
         blocks: 0,
@@ -559,8 +536,8 @@ pub fn open(rate: u64) -> Result<Meter, str> {
         st_powers: Vec.new<f64>(),
         tp_left: levels.TruePeakMeter.new(),
         tp_right: levels.TruePeakMeter.new(),
-        left_state: empty_channel(),
-        right_state: empty_channel(),
+        left_state: empty_channel(levels.KFilter.new(coefficients)),
+        right_state: empty_channel(levels.KFilter.new(coefficients)),
         findings: Vec.new<NonFiniteFinding>(),
         errors: Vec.new<ErrorRecord>(),
         telemetry: new_telemetry_acc(""),
@@ -636,8 +613,6 @@ pub fn push(mut m: Meter, block: signal.Block) -> Result<(), str> {
     if chans == 2u64 {
         let _ = m.tp_right.push(block.right.view_of()) ?? ()
     }
-    let shelf = m.shelf
-    let hp = m.hp
     let kw_on = m.kw_on
     let lufs_block = m.lufs_block
     let lufs_hop = m.lufs_hop
@@ -652,7 +627,7 @@ pub fn push(mut m: Meter, block: signal.Block) -> Result<(), str> {
         if ax > 1.0 { m.clip_count += 1 }
         m.sum_squares += x * x
         m.sample_count += 1
-        if kw_on { feed_channel(mut m.left_state, x, k, lufs_block, lufs_hop, st_block, st_hop, shelf, hp) }
+        if kw_on { feed_channel(mut m.left_state, x, k, lufs_block, lufs_hop, st_block, st_hop) }
         if chans == 2u64 {
             let xr = block.right[i].to_f64()
             let axr = abs_f64(xr)
@@ -660,7 +635,7 @@ pub fn push(mut m: Meter, block: signal.Block) -> Result<(), str> {
             if axr > 1.0 { m.clip_count += 1 }
             m.sum_squares += xr * xr
             m.sample_count += 1
-            if kw_on { feed_channel(mut m.right_state, xr, k, lufs_block, lufs_hop, st_block, st_hop, shelf, hp) }
+            if kw_on { feed_channel(mut m.right_state, xr, k, lufs_block, lufs_hop, st_block, st_hop) }
         }
         if kw_on && k + 1u64 >= lufs_block && (k + 1u64 - lufs_block) % lufs_hop == 0u64 {
             let p = m.left_state.lufs_sum

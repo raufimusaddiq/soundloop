@@ -125,6 +125,34 @@ priv fn same_str(a: Vec<str>, b: Vec<str>) -> bool {
     true
 }
 
+test "native-scale-degrees-preserve-tonics-modes-and-midi-limits" {
+    let scales: Vec<(str, Vec<i64>)> = [
+        ("major", [0, 2, 4, 5, 7, 9, 11]),
+        ("minor", [0, 2, 3, 5, 7, 8, 10]),
+        ("dorian", [0, 2, 3, 5, 7, 9, 10]),
+        ("phrygian", [0, 1, 3, 5, 7, 8, 10]),
+        ("lydian", [0, 2, 4, 6, 7, 9, 11]),
+        ("mixolydian", [0, 2, 4, 5, 7, 9, 10]),
+        ("locrian", [0, 1, 3, 5, 6, 8, 10]),
+        ("harmonicMinor", [0, 2, 3, 5, 7, 8, 11]),
+        ("minorPentatonic", [0, 3, 5, 7, 10]),
+        ("majorPentatonic", [0, 2, 4, 7, 9]),
+        ("blues", [0, 3, 5, 6, 7, 10]),
+    ]
+    for (name, intervals) in scales {
+        for root in [0i64, 11, 60, 103] {
+            let result = okval(call("scale", jparse("[$root,\"$name\"]")))
+            let pitches = note_nums(result, "pitch")
+            let n = intervals.len()
+            assert pitches.len() == n * 2 + 1
+            for i in 0..pitches.len() {
+                assert pitches[i] == root + intervals[i % n] + 12 * (i / n).to_i64()
+            }
+        }
+        assert errmsg(call("scale", jparse("[104,\"$name\"]"))) == "Scale starting at pitch 104 exceeds MIDI range 0..127"
+    }
+}
+
 test "native-note-chord-scale-and-bar-match-music-rules" {
     assert inum(jget(okval(call("note", jparse(r#"["B#-2"]"#))), "pitch")) == 0
     assert inum(jget(okval(call("note", jparse(r#"["Cb4"]"#))), "pitch")) == 59

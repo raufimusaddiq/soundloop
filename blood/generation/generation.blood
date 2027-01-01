@@ -188,7 +188,13 @@ priv fn optional_f64_field(args: std.json.Value, key: str) -> Result<Option<f64>
     }
 }
 
-priv fn generate_dsp(normalized: str, args: std.json.Value, sr: u64, kind: str, max_frames: u64) -> Result<Vec<Vec<f32>>, str> {
+priv struct Generated {
+    bytes: Vec<u8>
+    channels: u64
+    frames: u64
+}
+
+priv fn generate_dsp(normalized: str, args: std.json.Value, sr: u64, kind: str, max_frames: u64) -> Result<Generated, str> {
     if kind == "wavetable" {
         return .Err("generateAsset: dsl voice/process cannot build wavetables; use a script returning 2048-sample frames")
     }
@@ -260,67 +266,27 @@ priv fn generate_dsp(normalized: str, args: std.json.Value, sr: u64, kind: str, 
     }
     let mono = instrument || (field(args, "channels") ?? std.json.Value.Null).as_f64() == .Some(1.0)
     if mono {
-        for i in 0..frames {
-            if !std.f32.is_finite(left[i]) {
-                return .Err("samples element ${i} is not a finite number")
-            }
+        let bytes = try { audio.encode_wav_mono_f32(left.view_of(), sr.to_u32())? } catch {
+            audio.Error { detail } => {
+                for i in 0..frames {
+                    if !std.f32.is_finite(left[i]) {
+                        return .Err("samples element ${i} is not a finite number")
+                    }
+                }
+                return .Err(detail.clone())
+            },
         }
-    } else {
-        for i in 0..frames {
-            if !std.f32.is_finite(left[i]) {
-                return .Err("channel 0 element ${i} is not a finite number")
-            }
-            if !std.f32.is_finite(right[i]) {
-                return .Err("channel 1 element ${i} is not a finite number")
-            }
-        }
+        return .Ok(Generated { bytes, channels: 1, frames })
     }
-    let out: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
-    out.push(left)
-    if !mono { out.push(right) }
-    .Ok(out)
+    for i in 0..frames {
+        if !std.f32.is_finite(left[i]) { return .Err("channel 0 element ${i} is not a finite number") }
+        if !std.f32.is_finite(right[i]) { return .Err("channel 1 element ${i} is not a finite number") }
+    }
+    let bytes = wav.encode(wav.Audio { rate: sr, channels: [left, right] }, "float32")?
+    .Ok(Generated { bytes, channels: 2, frames })
 }
 
-pub fn generate(source: str, args: std.json.Value) -> Result<(Vec<u8>, std.json.Value), str> needs { std.sys.Clock } {
-    if source.len() == 0u64 {
-        return .Err("generateAsset: source must be a non-empty string")
-    }
-    let normalized: str = normalize_newlines(source)
-    if utf16_length(normalized) > MAX_SOURCE_UNITS {
-        return .Err("generateAsset: source exceeds 64 KB")
-    }
-    let sr: u64 = sample_rate_of(args)?
-    let kind: str = kind_of(args)?
-    let max_frames: u64 = MAX_SECONDS * sr
-    let source_digest: str = identity.digest(normalized)
-    let is_dsp: bool = has_dsp_entry(normalized)
-    if is_dsp {
-        let channels: Vec<Vec<f32>> = match generate_dsp(normalized, args, sr, kind, max_frames) {
-            .Ok(v) => v,
-            .Err(reason) => return .Err(reason),
-        }
-        let channel_count: u64 = channels.len()
-        let frame_count: u64 = channels[0].len()
-        let audio: wav.Audio = wav.Audio { rate: sr, channels: channels }
-        let wav_bytes: Vec<u8> = match wav.encode(audio, "float32") {
-            .Ok(bytes) => bytes,
-            .Err(e) => return .Err(e),
-        }
-        let meta: std.json.ObjectBuilder = std.json.object()
-        meta.push("source", std.json.Value.Str { value: "generated" })
-        meta.push("engine", std.json.Value.Str { value: "dspvm" })
-        meta.push("sourceDigest", std.json.Value.Str { value: source_digest })
-        meta.push("kind", std.json.Value.Str { value: kind.clone() })
-        meta.push("sampleRate", std.json.Value.from_u64(sr))
-        meta.push("channels", std.json.Value.from_u64(channel_count))
-        meta.push("frames", std.json.Value.from_u64(frame_count))
-        meta.push("role", std.json.Value.Str { value: kind.clone() })
-        let tags: buf<std.json.Value> = std.buf.new<std.json.Value>()
-        tags.push(std.json.Value.Str { value: "generated" })
-        tags.push(std.json.Value.Str { value: kind })
-        meta.push("tags", std.json.Value.List { items: tags })
-        return .Ok((wav_bytes, meta.finish()))
-    }
+priv fn generate_script(normalized: str, args: std.json.Value, sr: u64, kind: str, max_frames: u64) -> Result<Generated, str> needs { std.sys.Clock } {
     let seconds_opt: Option<f64> = seconds_of(args)?
     let explicit_frames: Option<u64> = .None
     if kind == "wavetable" {
@@ -369,14 +335,34 @@ pub fn generate(source: str, args: std.json.Value) -> Result<(Vec<u8>, std.json.
         return .Err("generateAsset: script returned ${frame_count / WAVETABLE_FRAME} wavetable frames, expected ${want}")
     }
     let channel_count: u64 = channels.len()
-    let audio: wav.Audio = wav.Audio { rate: sr, channels: channels }
-    let wav_bytes: Vec<u8> = match wav.encode(audio, "float32") {
-        .Ok(bytes) => bytes,
-        .Err(e) => return .Err(e),
+    let bytes = wav.encode(wav.Audio { rate: sr, channels }, "float32")?
+    .Ok(Generated { bytes, frames: frame_count, channels: channel_count })
+}
+
+pub fn generate(source: str, args: std.json.Value) -> Result<(Vec<u8>, std.json.Value), str> needs { std.sys.Clock } {
+    if source.len() == 0u64 {
+        return .Err("generateAsset: source must be a non-empty string")
     }
+    let normalized: str = normalize_newlines(source)
+    if utf16_length(normalized) > MAX_SOURCE_UNITS {
+        return .Err("generateAsset: source exceeds 64 KB")
+    }
+    let sr: u64 = sample_rate_of(args)?
+    let kind: str = kind_of(args)?
+    let max_frames: u64 = MAX_SECONDS * sr
+    let source_digest: str = identity.digest(normalized)
+    let is_dsp: bool = has_dsp_entry(normalized)
+    let generated = if is_dsp {
+        generate_dsp(normalized, args, sr, kind, max_frames)?
+    } else {
+        generate_script(normalized, args, sr, kind, max_frames)?
+    }
+    let frame_count = generated.frames
+    let channel_count = generated.channels
+    let wav_bytes = generated.bytes
     let meta: std.json.ObjectBuilder = std.json.object()
     meta.push("source", std.json.Value.Str { value: "generated" })
-    meta.push("engine", std.json.Value.Str { value: "psychoscript" })
+    meta.push("engine", std.json.Value.Str { value: if is_dsp { "dspvm" } else { "psychoscript" } })
     meta.push("sourceDigest", std.json.Value.Str { value: source_digest })
     meta.push("kind", std.json.Value.Str { value: kind.clone() })
     meta.push("sampleRate", std.json.Value.from_u64(sr))

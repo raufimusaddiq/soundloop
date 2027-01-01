@@ -631,3 +631,11 @@ test "native-flac-fixture-media-decodes-both-entries" {
         }
     }
 }
+
+test "native-flac-stream-fields-preserve-36-bit-frame-counts" {
+    for count in [0u64, 1, 4294967295, 4294967296, 68719476735] {
+        let data = bw_finish(file_begin(42, 8, 384000, 24, count))
+        let (rate, channels, bits, frames) = flacdecode.stream_fields(data[8..42])
+        assert rate == 384000 && channels == 8 && bits == 24 && frames == count
+    }
+}

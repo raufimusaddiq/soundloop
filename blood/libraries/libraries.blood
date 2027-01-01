@@ -151,18 +151,7 @@ priv fn parse_flac(bytes: [u8]) -> Result<Media, str> {
     if (bytes[4] & 0x7fu8) != 0u8 { return .Err("STREAMINFO must be the first metadata block"); }
     let block_len: u64 = (bytes[5].to_u64() << 16u64) | (bytes[6].to_u64() << 8u64) | bytes[7].to_u64();
     if block_len != 34u64 { return .Err("Bad STREAMINFO length"); }
-    let b18: u64 = bytes[18].to_u64();
-    let b19: u64 = bytes[19].to_u64();
-    let b20: u64 = bytes[20].to_u64();
-    let b21: u64 = bytes[21].to_u64();
-    let b22: u64 = bytes[22].to_u64();
-    let b23: u64 = bytes[23].to_u64();
-    let b24: u64 = bytes[24].to_u64();
-    let b25: u64 = bytes[25].to_u64();
-    let rate: u64 = (b18 << 12u64) | (b19 << 4u64) | (b20 >> 4u64);
-    let channels: u64 = ((b20 >> 1u64) & 7u64) + 1u64;
-    let bit_depth: u64 = (((b20 & 1u64) << 4u64) | (b21 >> 4u64)) + 1u64;
-    let frames: u64 = ((b21 & 15u64) << 32u64) | (b22 << 24u64) | (b23 << 16u64) | (b24 << 8u64) | b25;
+    let (rate, channels, bit_depth, frames) = flacdecode.stream_fields(bytes[8..42]);
     if rate < 1u64 || rate > 384000u64 { return .Err("Bad FLAC sample rate"); }
     let duration: f64 = frames.to_f64() * 1000.0 / rate.to_f64();
     let info: std.json.ObjectBuilder = std.json.object();

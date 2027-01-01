@@ -418,8 +418,8 @@ priv fn lufs_detail(track: Track, rate: u64) -> LufsDetail {
     let powers: Vec<f64> = Vec.with_capacity((n / hop) + 1)
     if block % hop == 0u64 {
         let nhops = block / hop
-        let pl = weighted_prefix_hop(left, n, kw, hop)
-        let pr = if stereo { weighted_prefix_hop(track.chans[1], n, kw, hop) } else { Vec.filled(0, 0.0) }
+        let pl = levels.weighted_prefix(left, n, kw, hop)
+        let pr = if stereo { levels.weighted_prefix(track.chans[1], n, kw, hop) } else { Vec.filled(0, 0.0) }
         let k = 0u64
         while k + nhops < pl.len() {
             let p = (pl[k + nhops] - pl[k]) / block_f
@@ -432,8 +432,8 @@ priv fn lufs_detail(track: Track, rate: u64) -> LufsDetail {
             k += 1
         }
     } else {
-        let pl = weighted_prefix(left, n, kw)
-        let pr = if stereo { weighted_prefix(track.chans[1], n, kw) } else { Vec.filled(0, 0.0) }
+        let pl = levels.weighted_prefix(left, n, kw)
+        let pr = if stereo { levels.weighted_prefix(track.chans[1], n, kw) } else { Vec.filled(0, 0.0) }
         let s: u64 = 0
         while s + block <= n {
             let e = s + block
@@ -466,75 +466,6 @@ priv fn lufs_detail(track: Track, rate: u64) -> LufsDetail {
         return LufsDetail { value: .None, reason: "filter_unstable", evidence: 0 }
     }
     LufsDetail { value: .Some(r3(value)), reason: "", evidence: gated }
-}
-
-priv fn weighted_prefix_hop(x: [f32], n: u64, kw: levels.KWeightingCoefficients, hop: u64) -> Vec<f64> {
-    let prefix: Vec<f64> = Vec.with_capacity(n / hop + 1)
-    prefix.push(0.0)
-    let shelf = kw.shelf
-    let hp = kw.hp
-    let sx1: f64 = 0.0
-    let sx2: f64 = 0.0
-    let sy1: f64 = 0.0
-    let sy2: f64 = 0.0
-    let hx1: f64 = 0.0
-    let hx2: f64 = 0.0
-    let hy1: f64 = 0.0
-    let hy2: f64 = 0.0
-    let acc: f64 = 0.0
-    let step = 0u64
-    for i in 0..n {
-        let v = x[i].to_f64()
-        let s = shelf.b0 * v + shelf.b1 * sx1 + shelf.b2 * sx2 - shelf.a1 * sy1 - shelf.a2 * sy2
-        sx2 = sx1
-        sx1 = v
-        sy2 = sy1
-        sy1 = s
-        let h = hp.b0 * s + hp.b1 * hx1 + hp.b2 * hx2 - hp.a1 * hy1 - hp.a2 * hy2
-        hx2 = hx1
-        hx1 = s
-        hy2 = hy1
-        hy1 = h
-        acc += h * h
-        step += 1
-        if step == hop {
-            prefix.push(acc)
-            step = 0
-        }
-    }
-    prefix
-}
-
-priv fn weighted_prefix(x: [f32], n: u64, kw: levels.KWeightingCoefficients) -> Vec<f64> {
-    let prefix: Vec<f64> = Vec.with_capacity(n + 1)
-    prefix.push(0.0)
-    let shelf = kw.shelf
-    let hp = kw.hp
-    let sx1: f64 = 0.0
-    let sx2: f64 = 0.0
-    let sy1: f64 = 0.0
-    let sy2: f64 = 0.0
-    let hx1: f64 = 0.0
-    let hx2: f64 = 0.0
-    let hy1: f64 = 0.0
-    let hy2: f64 = 0.0
-    let acc: f64 = 0.0
-    for i in 0..n {
-        let v = x[i].to_f64()
-        let s = shelf.b0 * v + shelf.b1 * sx1 + shelf.b2 * sx2 - shelf.a1 * sy1 - shelf.a2 * sy2
-        sx2 = sx1
-        sx1 = v
-        sy2 = sy1
-        sy1 = s
-        let h = hp.b0 * s + hp.b1 * hx1 + hp.b2 * hx2 - hp.a1 * hy1 - hp.a2 * hy2
-        hx2 = hx1
-        hx1 = s
-        hy2 = hy1
-        hy1 = h
-        acc += h * h
-        prefix.push(acc)
-    }
-    prefix
 }
 
 priv fn true_peak_linear(track: Track) -> f64 {

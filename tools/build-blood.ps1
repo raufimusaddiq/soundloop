@@ -20,7 +20,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'build application.main failed' }
   } finally { Pop-Location }
   Copy-Item -Recurse blood/claphost, blood/vsthost (Join-Path $hostwork 'blood')
-  Set-Content -NoNewline -Path (Join-Path $hostwork 'blood/workspace.blood') -Value 'Workspace { members: ["claphost", "vsthost"] }'
+  $version = [regex]::Match((Get-Content -Raw 'blood/workspace.blood'), '(?m)^\s*toolchain: "([^"]*)"').Groups[1].Value
+  if (-not $version) { throw 'Cannot read the pinned Blood version' }
+  Set-Content -NoNewline -Path (Join-Path $hostwork 'blood/workspace.blood') -Value ('Workspace { toolchain: "' + $version + '", members: ["claphost", "vsthost"] }')
   Push-Location (Join-Path $hostwork 'blood')
   try {
     & blood build claphost @mode -o (Join-Path $stage 'clap-host.exe')

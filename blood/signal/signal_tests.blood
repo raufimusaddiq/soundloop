@@ -58,3 +58,66 @@ test "native-first-fault-simd-lanes-tail-and-precedence" {
     extremes.right[7] = -3.4e38f32
     assert first_fault(extremes) is .None
 }
+
+test "native-rate-conversion-preserves-frame-count-and-channel-order" {
+    for from in [44100u64, 48000, 96000] {
+        let left = Vec.filled(1025, 0.0f32)
+        let right = Vec.filled(1025, 0.0f32)
+        left[200] = 0.75
+        right[800] = -0.5
+        let mono = signal.resample_pair(left.clone(), [], from, 48000)
+        let (l, r) = signal.resample_pair(move left, move right, from, 48000)
+        assert mono.1.is_empty() && mono.0 == l
+        assert l.len() == 1025u64 * 48000 / from && l.len() == r.len()
+        let a = (200u64 * 48000 + from / 2) / from
+        let b = (800u64 * 48000 + from / 2) / from
+        assert l[a] > 0.25 && r[a] == 0.0
+        assert r[b] < -0.15 && l[b] == 0.0
+    }
+}
+
+priv fn resample_input(n: u64) -> Block {
+    let b = silence(n)
+    for i in 0..n {
+        b.left[i] = (0.75 * std.f64.sin(0.73 * i.to_f64())).to_f32()
+        b.right[i] = (0.38 * std.f64.cos(1.4 * i.to_f64())).to_f32()
+    }
+    b
+}
+
+test "native-shared-stereo-resampler-matches-scalar-at-both-edges" {
+    verify.compare(
+        .{ name: "resample", seed: 497, trials: 30 },
+        |mut t: std.Tape| -> (u64, u64) {
+            let rates: [u64; 6] = [8000, 22050, 44100, 47999, 88200, 96000]
+            (t.uint_span(1, 255), rates[t.pick(6)])
+        },
+        |shape: (u64, u64)| -> (Vec<f32>, Vec<f32>) {
+            let b = resample_input(shape.0)
+            resample_pair(move b.left, move b.right, shape.1, 48000)
+        },
+        |shape: (u64, u64)| -> (Vec<f32>, Vec<f32>) {
+            let (n, rate) = shape
+            let b = resample_input(n)
+            let table = resample_table(0.95 * std.f64.min(1.0, 48000.0 / rate.to_f64()))
+            let out = silence(n * 48000 / rate)
+            for j in 0..out.left.len() {
+                let t = j.to_f64() * rate.to_f64() / 48000.0
+                let center = std.f64.floor(t)
+                let row = std.f64.round((t - center) * 2048.0).to_u64() * 32
+                let l = 0.0
+                let r = 0.0
+                for k in 0..32u64 {
+                    let p = center.to_i64() + k.to_i64() - 15
+                    if p >= 0 && p.to_u64() < n {
+                        l += b.left[p.to_u64()].to_f64() * table[row + k].to_f64()
+                        r += b.right[p.to_u64()].to_f64() * table[row + k].to_f64()
+                    }
+                }
+                out.left[j] = l.to_f32()
+                out.right[j] = r.to_f32()
+            }
+            (out.left, out.right)
+        },
+    )
+}

@@ -3,8 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ps=aebf7d674d4c1467d543d125d1b00e3827797ac8
-bl=c3b7430d145ebedb7248e0b92a86780d14c8c211
-audio=1d74852ad7c01e6fd5e5c6adcb3b91ec65122101
+bl=e81cbcb1b714fe58b5f7105029795fb684385674
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/soundloop/sources
 export GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1
 
@@ -33,36 +32,41 @@ source_repo() {
 
 source_repo psychoscript "$ps_repo" "$ps"
 source_repo blood "$bl_repo" "$bl"
-source_repo blood "$bl_repo" "$audio"
 
 vendor=blood/pkg
 [[ -d blood && ! -L blood && ! -L $vendor ]] || die 'expected a real blood/ directory'
 [[ -z $(git ls-files -- "$vendor") ]] || die 'no tracked files permitted under blood/pkg'
 stage=$(mktemp -d blood/.vendor.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
-mkdir -p "$stage/out/psychoscript"
-git -C "$ps_repo" archive "$ps" blood/psychoscript/package.blood blood/psychoscript/src |
-  tar -xf - -C "$stage/out/psychoscript" --strip-components=2
-git -C "$ps_repo" show "$ps:LICENSE" > "$stage/out/psychoscript/LICENSE"
-for pkg in regex verify audio; do
-  commit=$bl
-  if [[ $pkg == audio ]]; then commit=$audio; fi
-  mkdir "$stage/out/$pkg"
-  git -C "$bl_repo" archive "$commit:pkg/$pkg" | tar -xf - -C "$stage/out/$pkg"
-  git -C "$bl_repo" show "$commit:LICENSE" > "$stage/out/$pkg/LICENSE"
-done
+stage_packages() {
+  local out=$1 release=$2 audio=$3 pkg commit
+  mkdir -p "$out/psychoscript"
+  git -C "$ps_repo" archive "$ps" blood/psychoscript/package.blood blood/psychoscript/src |
+    tar -xf - -C "$out/psychoscript" --strip-components=2
+  git -C "$ps_repo" show "$ps:LICENSE" > "$out/psychoscript/LICENSE"
+  for pkg in regex verify audio; do
+    commit=$release
+    if [[ $pkg == audio ]]; then commit=$audio; fi
+    mkdir "$out/$pkg"
+    git -C "$bl_repo" archive "$commit:pkg/$pkg" | tar -xf - -C "$out/$pkg"
+    git -C "$bl_repo" show "$commit:LICENSE" > "$out/$pkg/LICENSE"
+  done
+}
 
+stage_packages "$stage/out" "$bl" "$bl"
 if [[ -e $vendor ]]; then
   [[ -d $vendor ]] || die 'unexpected vendor path'
   [[ -z $(find "$vendor" ! -type f ! -type d -print -quit) ]] || die 'non-regular file in vendor tree'
-  if [[ $mode == fetch && ! -e $vendor/audio ]]; then
-    mv "$stage/out/audio" "$stage/audio"
+  if ! diff -qr "$stage/out" "$vendor" >/dev/null; then
+    [[ $mode == fetch ]] || die 'staged dependencies differ from the pins; run tools/blood-deps --fetch to upgrade a pristine checkout'
+    stage_packages "$stage/previous" c3b7430d145ebedb7248e0b92a86780d14c8c211 1d74852ad7c01e6fd5e5c6adcb3b91ec65122101
+    diff -qr "$stage/previous" "$vendor" || die 'vendor differs from pinned upstream; refusing to overwrite'
+    mv "$vendor" "$stage/old"
+    mv "$stage/out" "$vendor" || { mv "$stage/old" "$vendor"; exit 1; }
   fi
-  diff -qr "$stage/out" "$vendor" || die 'vendor differs from pinned upstream; refusing to overwrite'
-  if [[ -d $stage/audio ]]; then mv "$stage/audio" "$vendor/audio"; fi
 elif [[ $mode == check ]]; then
   die 'dependencies have not been staged'
 else
   mv "$stage/out" "$vendor"
 fi
-printf 'Verified PsychoScript %.12s, Blood %.12s and audio %.12s\n' "$ps" "$bl" "$audio"
+printf 'Verified PsychoScript %.12s and Blood %.12s (audio, regex, verify)\n' "$ps" "$bl"

@@ -1,8 +1,5 @@
 namespace sfzload
 
-priv const RESAMPLE_PHASES: u64 = 2048u64
-priv const RESAMPLE_HALF: u64 = 16u64
-priv const RESAMPLE_TAPS: u64 = 32u64
 priv const SAMPLE_BUDGET: u64 = 256u64 * 1024u64 * 1024u64
 priv const GEN_RATE: u64 = 44100u64
 priv const GEN_PI: f64 = 3.141592653589793
@@ -63,64 +60,6 @@ priv struct DecodedAudio {
     channels: u64,
     left: Vec<f32>,
     right: Vec<f32>,
-}
-
-priv fn blackman_harris(x: f64) -> f64 {
-    let t: f64 = std.f64.PI * (x + 1.0)
-    0.35875 - 0.48829 * std.f64.cos(t) + 0.14128 * std.f64.cos(2.0 * t) - 0.01168 * std.f64.cos(3.0 * t)
-}
-
-priv fn resample_table(fc: f64) -> Vec<f32> {
-    let table: Vec<f32> = Vec.with_capacity<f32>((RESAMPLE_PHASES + 1u64) * RESAMPLE_TAPS)
-    let row: [f64; 32] = [0.0; 32]
-    for p in 0..=RESAMPLE_PHASES {
-        let frac: f64 = p.to_f64() / RESAMPLE_PHASES.to_f64()
-        let sum: f64 = 0.0
-        for k in 0..RESAMPLE_TAPS {
-            let d: f64 = k.to_f64() + 1.0 - RESAMPLE_HALF.to_f64() - frac
-            let a: f64 = std.f64.PI * fc * d
-            let sinc: f64 = if std.f64.abs(d) < 1e-12 { 1.0 } else { std.f64.sin(a) / a }
-            let w: f64 = sinc * fc * blackman_harris(d / RESAMPLE_HALF.to_f64())
-            row[k] = w
-            sum += w
-        }
-        for k in 0..RESAMPLE_TAPS {
-            table.push((row[k] / sum).to_f32())
-        }
-    }
-    table
-}
-
-priv fn resample_channel(move x: Vec<f32>, table: [f32], from: u64, to: u64) -> Vec<f32> {
-    if from == to { return x }
-    let n_f: f64 = std.f64.floor(x.len().to_f64() * to.to_f64() / from.to_f64())
-    let n: u64 = n_f.to_u64()
-    let out: Vec<f32> = Vec.with_capacity<f32>(n)
-    for j in 0..n {
-        let t: f64 = j.to_f64() * from.to_f64() / to.to_f64()
-        let i0: u64 = std.f64.floor(t).to_u64()
-        let frac: f64 = t - i0.to_f64()
-        let phase: u64 = std.f64.round(frac * RESAMPLE_PHASES.to_f64()).to_u64()
-        let base: u64 = phase * RESAMPLE_TAPS
-        let s: f64 = 0.0
-        for k in 0..RESAMPLE_TAPS {
-            let idx: i64 = i0.to_i64() + k.to_i64() + 1i64 - RESAMPLE_HALF.to_i64()
-            if idx >= 0i64 && idx.to_u64() < x.len() {
-                s += x[idx.to_u64()].to_f64() * table[base + k].to_f64()
-            }
-        }
-        out.push(s.to_f32())
-    }
-    out
-}
-
-priv fn resample_pair(move left: Vec<f32>, move right: Vec<f32>, from: u64, to: u64) -> (Vec<f32>, Vec<f32>) {
-    if from == to { return (left, right) }
-    let fc: f64 = std.f64.min(1.0, to.to_f64() / from.to_f64()) * 0.95
-    let table: Vec<f32> = resample_table(fc)
-    let l2: Vec<f32> = resample_channel(move left, table.view_of(), from, to)
-    let r2: Vec<f32> = if right.len() > 0 { resample_channel(move right, table.view_of(), from, to) } else { Vec.new<f32>() }
-    (l2, r2)
 }
 
 priv fn valid_channels(left: Vec<f32>, right: Vec<f32>) -> bool {
@@ -898,7 +837,7 @@ pub fn load_bytes(mut device: sampler.Device, source: str, files: std.Map<str, V
             }
             remaining -= frames * ch
             let scale: f64 = rate_f / src_f
-            let pair: (Vec<f32>, Vec<f32>) = resample_pair(move decoded.left, move decoded.right, decoded.source_rate, rate)
+            let pair: (Vec<f32>, Vec<f32>) = signal.resample_pair(move decoded.left, move decoded.right, decoded.source_rate, rate)
             let left: Vec<f32> = pair.0
             let right: Vec<f32> = pair.1
             if left.len() == 0u64 {

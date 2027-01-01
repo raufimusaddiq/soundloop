@@ -46,9 +46,9 @@ SOFTWARE.
 
 ## Blood compiler runtime and standard library
 
-The native `soundloop` binary embeds the Blood 0.0.28 compiler runtime and standard
-library from [anomalyco/blood](https://github.com/anomalyco/blood/tree/v0.0.28)
-(commit `c3b7430d145ebedb7248e0b92a86780d14c8c211`, MIT License, Copyright (c)
+The native `soundloop` binary embeds the Blood 0.0.29 compiler runtime and standard
+library from [anomalyco/blood](https://github.com/anomalyco/blood/tree/v0.0.29)
+(commit `e81cbcb1b714fe58b5f7105029795fb684385674`, MIT License, Copyright (c)
 2026 Anomaly). Its notices are kept unmodified in `tools/notices/` and staged under
 `notices/` in the archive: `blood-LICENSE.txt`,
 `blood-THIRD-PARTY-NOTICES.md` and `blood-UNICODE-LICENSE.txt`. The vendored
@@ -63,14 +63,18 @@ is involved. Use `tools/blood-deps --fetch` once, then `tools/blood-deps --check
 Local Git repositories can also be supplied as positional arguments in the
 order PsychoScript, Blood. The script compares staged files to the pinned
 commits and refuses to overwrite changed or extra files.
+On the first upgrade from Soundloop 0.2.9, `--fetch` also recognizes the
+unmodified previous package set before replacing it. Audio now comes from
+the same release as the compiler. The two previous Blood commits in the
+upgrade check are used only to verify the old files.
 
 | Staged path | Upstream repository and commit | Upstream path | Git object |
 | --- | --- | --- | --- |
 | `blood/pkg/psychoscript/src` | [anomalyco/psychoscript `aebf7d674d4c1467d543d125d1b00e3827797ac8`](https://github.com/anomalyco/psychoscript/tree/aebf7d674d4c1467d543d125d1b00e3827797ac8) | `blood/psychoscript/src` | tree `a549fefc89f3396514dd1fc735b355b427b5e8f5` |
 | `blood/pkg/psychoscript/package.blood` | same | `blood/psychoscript/package.blood` | blob `a5d2cca25e09b9a5eef96c026e5274cb234bc488` |
-| `blood/pkg/regex` | [anomalyco/blood `c3b7430d145ebedb7248e0b92a86780d14c8c211`](https://github.com/anomalyco/blood/tree/c3b7430d145ebedb7248e0b92a86780d14c8c211) | `pkg/regex` | tree `cff302f673aea583d79c4c4aa047f7ce82659b01` |
-| `blood/pkg/verify` | same | `pkg/verify` | tree `5a1baca339605d6cd1ab6b54a72b128d983a4c45` |
-| `blood/pkg/audio` | [anomalyco/blood `1d74852ad7c01e6fd5e5c6adcb3b91ec65122101`](https://github.com/anomalyco/blood/tree/1d74852ad7c01e6fd5e5c6adcb3b91ec65122101/pkg/audio) | `pkg/audio` | tree `9e7732ebcef6405ff20f6c031962f0ed1c5d8c14` |
+| `blood/pkg/regex` | [anomalyco/blood `e81cbcb1b714fe58b5f7105029795fb684385674`](https://github.com/anomalyco/blood/tree/e81cbcb1b714fe58b5f7105029795fb684385674) | `pkg/regex` | tree `d243d663725fcb42894ab23b0a7767c1ff0af51e` |
+| `blood/pkg/verify` | same | `pkg/verify` | tree `888f16e463dab6e97eba01cd9bc8b7d87884149c` |
+| `blood/pkg/audio` | same | `pkg/audio` | tree `cb97eba896f8bd5b3125ebe30111ee965336b358` |
 
 Both upstream repositories license these files under MIT (Copyright (c) 2026
 Anomaly) via the same `LICENSE` blob
