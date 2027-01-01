@@ -1,0 +1,742 @@
+namespace acoustics
+
+priv const MIN_RATE: u32 = 16000u32
+priv const MAX_RATE: u32 = 96000u32
+priv const MAX_SECONDS: u64 = 30u64
+priv const SPACE_LO: [f64; 5] = [0.0, 250.0, 1000.0, 4000.0, 12000.0]
+priv const SPACE_HI: [f64; 5] = [250.0, 1000.0, 4000.0, 12000.0, 20000.0]
+
+priv fn sv(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn uv(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn bv(b: bool) -> std.json.Value { .Bool { value: b } }
+
+priv fn fv(x: f64) -> std.json.Value {
+    if !std.f64.is_finite(x) { return .Null }
+    let r = std.f64.round(x * 10000.0) / 10000.0
+    std.json.Value.from_f64(if r == 0.0 { 0.0 } else { r })
+}
+
+priv fn fv_opt(x: f64, ok: bool) -> std.json.Value {
+    if ok && std.f64.is_finite(x) { fv(x) } else { .Null }
+}
+
+priv fn f2(x: f64) -> str {
+    if std.f64.is_finite(x) { std.text.fmt_f64_fixed(x, 2) } else { "n/a" }
+}
+
+priv fn f3(x: f64) -> str {
+    if std.f64.is_finite(x) { std.text.fmt_f64_fixed(x, 3) } else { "n/a" }
+}
+
+priv fn f4(x: f64) -> str {
+    if std.f64.is_finite(x) { std.text.fmt_f64_fixed(x, 4) } else { "n/a" }
+}
+
+priv fn require_object(args: std.json.Value) -> Result<(), str> {
+    if args.is_object() { .Ok(()) } else { .Err("INVALID_ARGUMENT: Expected a JSON object") }
+}
+
+priv fn opt_mode(args: std.json.Value) -> Result<str, str> {
+    match args.get_view("mode") {
+        .None => .Ok("texture"),
+        .Some(_) => {
+            let v = args.get("mode") ?? .Null
+            match v {
+                .Str { value } => {
+                    if value == "texture" || value == "space" || value == "ir" || value == "hits" {
+                        .Ok(value)
+                    } else {
+                        .Err("INVALID_ARGUMENT: mode must be one of texture, space, ir, hits")
+                    }
+                },
+                _ => .Err("INVALID_ARGUMENT: mode must be one of texture, space, ir, hits"),
+            }
+        },
+    }
+}
+
+priv fn opt_window(args: std.json.Value) -> Result<f64, str> {
+    match args.get_view("windowMs") {
+        .None => .Ok(160.0),
+        .Some(_) => {
+            let v = args.get("windowMs") ?? .Null
+            match v.as_f64() {
+                .Some(x) => if std.f64.is_finite(x) && x >= 40.0 && x <= 1000.0 {
+                    .Ok(x)
+                } else {
+                    .Err("INVALID_ARGUMENT: windowMs must be a finite number in 40..1000")
+                },
+                .None => .Err("INVALID_ARGUMENT: windowMs must be a finite number in 40..1000"),
+            }
+        },
+    }
+}
+
+priv fn opt_hits(args: std.json.Value, required: bool) -> Result<Vec<f64>, str> {
+    match args.get_view("hitsMs") {
+        .None => if required {
+            .Err("MISSING_ARGUMENT: hitsMs is required in hits mode; provide 3..24 strictly increasing start times in milliseconds")
+        } else {
+            .Ok(Vec.new<f64>())
+        },
+        .Some(_) => {
+            let v = args.get("hitsMs") ?? .Null
+            match v {
+                .List { items } => {
+                    let n = items.len()
+                    if n < 3 || n > 24 {
+                        return .Err("INVALID_ARGUMENT: hitsMs must contain 3..24 start times in milliseconds")
+                    }
+                    let out: Vec<f64> = Vec.with_capacity(n)
+                    let prev: f64 = -1.0
+                    for i in 0..n {
+                        let item = items.get(i).clone()
+                        let x = match item.as_f64() {
+                            .Some(x) => x,
+                            .None => return .Err("INVALID_ARGUMENT: hitsMs[${i}] must be a finite number in 0..30000 ms"),
+                        }
+                        if !std.f64.is_finite(x) || x < 0.0 || x > 30000.0 {
+                            return .Err("INVALID_ARGUMENT: hitsMs[${i}] must be a finite number in 0..30000 ms")
+                        }
+                        if i > 0 && !(x > prev) {
+                            return .Err("INVALID_ARGUMENT: hitsMs must be strictly increasing (hitsMs[${i}] is not greater than hitsMs[${i - 1}])")
+                        }
+                        prev = x
+                        out.push(x)
+                    }
+                    .Ok(out)
+                },
+                _ => .Err("INVALID_ARGUMENT: hitsMs must be an array of 3..24 finite numbers in 0..30000 ms"),
+            }
+        },
+    }
+}
+
+priv fn validate_audio(buf: sounds.AudioBuffer) -> Result<u64, str> {
+    let sr = buf.sample_rate
+    if sr < MIN_RATE || sr > MAX_RATE {
+        return .Err("INVALID_AUDIO: sample rate ${sr} Hz is outside 16000..96000 Hz")
+    }
+    let ns = buf.samples.len()
+    if ns < 32 || ns % 2 != 0 {
+        return .Err("INVALID_AUDIO: expected nonempty interleaved stereo samples (at least 16 frames)")
+    }
+    let frames = ns / 2
+    let max_frames = sr.to_u64() * MAX_SECONDS
+    if frames > max_frames {
+        let ms = frames.to_f64() * 1000.0 / sr.to_f64()
+        return .Err("INVALID_AUDIO: duration ${f2(ms)} ms exceeds 30000 ms")
+    }
+    for i in 0..ns {
+        if !std.f32.is_finite(buf.samples[i]) {
+            return .Err("INVALID_AUDIO: non-finite sample at frame ${i / 2} channel ${i % 2}")
+        }
+    }
+    .Ok(frames)
+}
+
+pub fn measure(buf: sounds.AudioBuffer, args: std.json.Value) -> Result<std.json.Value, str> {
+    require_object(args)?
+    let mode = opt_mode(args)?
+    let window_ms = opt_window(args)?
+    let hits_ms = opt_hits(args, mode == "hits")?
+    let frames = validate_audio(buf)?
+    if mode == "texture" { return measure_texture(buf, frames) }
+    if mode == "space" { return measure_space(buf, frames) }
+    if mode == "ir" { return measure_ir(buf, frames) }
+    measure_hits(buf, frames, hits_ms.view_of(), window_ms)
+}
+
+priv fn measure_texture(buf: sounds.AudioBuffer, frames: u64) -> Result<std.json.Value, str> {
+    let tex = sounds.verify.ear_texture_stats(buf)
+    if !tex.valid {
+        return .Err("TEXTURE_UNMEASURABLE: no measurable sustained content; supply a non-silent note with at least about 20 ms of audible signal")
+    }
+    let n_bands = tex.band_ok.len()
+    let max_v: f64 = 0.0
+    let min_v: f64 = 1.0e30
+    let max_b: u64 = 0
+    let min_b: u64 = 0
+    let w_sum: f64 = 0.0
+    let v_sum: f64 = 0.0
+    let ok_count: u64 = 0
+    for b in 0..n_bands {
+        if tex.band_ok[b] {
+            ok_count += 1
+            let w = tex.mean[b] * tex.mean[b]
+            w_sum += w
+            v_sum += w * tex.var_norm[b]
+            if tex.var_norm[b] > max_v { max_v = tex.var_norm[b]; max_b = b }
+            if tex.var_norm[b] < min_v { min_v = tex.var_norm[b]; min_b = b }
+        }
+    }
+    let weighted = if w_sum > 1.0e-12 { v_sum / w_sum } else { 0.0 }
+    let active_ms = if tex.env_sr > 0.0 { tex.active_frames.to_f64() * 1000.0 / tex.env_sr } else { 0.0 }
+    let vib_resolved = active_ms >= 400.0
+    let mod_hz = sounds.verify.ear_mod_band_hz()
+    let rough_resolved = for i in 0..mod_hz.len() {
+        if mod_hz[i] >= 16.0 && tex.mod_ok[i] { break true }
+    } else { false }
+    let dom_i: u64 = 0
+    let dom_v: f64 = -1.0
+    let resolved_count: u64 = 0
+    for m in 0..tex.mod_ok.len() {
+        if tex.mod_ok[m] {
+            resolved_count += 1
+            if tex.mod_summary[m] > dom_v { dom_v = tex.mod_summary[m]; dom_i = m }
+        }
+    }
+    let can_static = ok_count > 0 && vib_resolved && rough_resolved
+    let near_static = can_static && tex.roughness < 0.05 && tex.vib_depth < 0.02 && max_v < 0.25
+    let max_hz = if ok_count > 0 && max_b < tex.band_hz.len() { tex.band_hz[max_b] } else { 0.0 }
+    let min_hz = if ok_count > 0 && min_b < tex.band_hz.len() { tex.band_hz[min_b] } else { 0.0 }
+    let o = std.json.object()
+    o.push("mode", sv("texture"))
+    o.push("valid", bv(true))
+    o.push("sampleRate", uv(buf.sample_rate.to_u64()))
+    o.push("durationMs", fv(frames.to_f64() * 1000.0 / buf.sample_rate.to_f64()))
+    o.push("activeMs", fv(active_ms))
+    o.push("roughness", if rough_resolved { fv(tex.roughness) } else { .Null })
+    let vib = std.json.object()
+    vib.push("depth", if vib_resolved { fv(tex.vib_depth) } else { .Null })
+    vib.push("peakiness", if vib_resolved { fv(tex.vib_peakiness) } else { .Null })
+    let vb: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    vb.push(fv(2.5))
+    vb.push(fv(10.0))
+    vib.push("bandHz", .List { items: vb })
+    o.push("vibrato", vib.finish())
+    let mods: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for m in 0..tex.mod_ok.len() {
+        let mb = std.json.object()
+        mb.push("hz", fv(mod_hz[m]))
+        mb.push("depth", if tex.mod_ok[m] { fv(tex.mod_summary[m]) } else { .Null })
+        mb.push("resolved", bv(tex.mod_ok[m]))
+        mods.push(mb.finish())
+    }
+    o.push("modulation", .List { items: mods })
+    let sus = std.json.object()
+    sus.push("nearStatic", if can_static { bv(near_static) } else { .Null })
+    sus.push("energyWeightedVarNorm", fv(weighted))
+    sus.push("maxBandVarNorm", fv(max_v))
+    sus.push("maxBandHz", fv(max_hz))
+    sus.push("minBandVarNorm", if ok_count > 0 { fv(min_v) } else { .Null })
+    sus.push("minBandHz", if ok_count > 0 { fv(min_hz) } else { .Null })
+    sus.push("rule", sv("nearStatic when roughness < 0.05, vibrato depth < 0.02 and max band varNorm < 0.25 over resolved bands"))
+    o.push("sustain", sus.finish())
+    let cb = std.json.object()
+    let lags: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    lags.push(fv(1.0))
+    lags.push(fv(2.0))
+    lags.push(fv(4.0))
+    cb.push("lagsErb", .List { items: lags })
+    let cc: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..tex.cross_mean.len() { cc.push(fv(tex.cross_mean[i])) }
+    cb.push("meanCorrelation", .List { items: cc })
+    o.push("crossBand", cb.finish())
+    let obs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if can_static && near_static {
+        obs.push(sv("Near-static sustain: roughness ${f3(tex.roughness)} (16-64 Hz), vibrato depth ${f3(tex.vib_depth)} (2.5-10 Hz), max band varNorm ${f3(max_v)} at ${f2(max_hz)} Hz. Add modulation or vibrato if movement is intended."))
+    } else if can_static {
+        if max_v >= 0.25 {
+            obs.push(sv("Envelope movement peaks in the ${f2(max_hz)} Hz band (normalized variance ${f3(max_v)}); check amplitude modulation, tremolo or beating around that band."))
+        }
+        if tex.vib_depth >= 0.02 {
+            obs.push(sv("Vibrato energy at 2.5-10 Hz: depth ${f3(tex.vib_depth)}, peakiness ${f3(tex.vib_peakiness)} (1 = one regular rate, lower = irregular). Check vibrato rate and depth on the sustained section."))
+        }
+        if tex.roughness >= 0.05 {
+            let dom_hz = if dom_v >= 0.0 && dom_i < mod_hz.len() { mod_hz[dom_i] } else { 0.0 }
+            obs.push(sv("Roughness (16-64 Hz modulation index) is ${f3(tex.roughness)}; strongest resolved modulation at ${f2(dom_hz)} Hz (index ${f3(dom_v)}). Check fast modulation, grit or noise."))
+        }
+        if obs.len() == 0 {
+            obs.push(sv("Sustain modulation is measurable; see modulation bands and sustain metrics."))
+        }
+    } else {
+        if !vib_resolved {
+            obs.push(sv("Vibrato depth was not resolved: active region is ${f2(active_ms)} ms (< 400 ms); use a longer sustained note."))
+        }
+        if !rough_resolved {
+            obs.push(sv("Roughness was not resolved by the clip duration; use a longer sustained note."))
+        }
+        if ok_count == 0 {
+            obs.push(sv("No cochlear band had measurable envelope energy."))
+        }
+    }
+    if ok_count > 0 {
+        obs.push(sv("Band envelope variance is highest at ${f2(max_hz)} Hz (${f3(max_v)}) and lowest at ${f2(min_hz)} Hz (${f3(min_v)})."))
+    }
+    if resolved_count < tex.mod_ok.len() {
+        let missing = tex.mod_ok.len() - resolved_count
+        obs.push(sv("${missing} of ${tex.mod_ok.len()} modulation bands were not resolved by the active clip duration; use a longer sustained note for low-rate modulation."))
+    }
+    o.push("observations", .List { items: obs })
+    o.push("method", sv("Cochlear ERB-band envelope texture from sounds.verify.ear_texture_stats. Relative estimates only; no reference clip or aesthetic grade."))
+    .Ok(o.finish())
+}
+
+priv fn space_label(b: u64) -> str {
+    if b == 0 { "<250 Hz" } else if b == 1 { "250-1k Hz" } else if b == 2 { "1-4k Hz" } else if b == 3 { "4-12k Hz" } else { "12-20k Hz" }
+}
+
+priv fn measure_space(buf: sounds.AudioBuffer, frames: u64) -> Result<std.json.Value, str> {
+    let sp = sounds.verify.ear_space_stats(buf)
+    if !sp.valid {
+        return .Err("SPACE_UNMEASURABLE: no measurable stereo content; supply a non-silent stereo clip")
+    }
+    let o = std.json.object()
+    o.push("mode", sv("space"))
+    o.push("valid", bv(true))
+    o.push("sampleRate", uv(buf.sample_rate.to_u64()))
+    o.push("durationMs", fv(frames.to_f64() * 1000.0 / buf.sample_rate.to_f64()))
+    o.push("isMono", bv(sp.is_mono))
+    o.push("coherence", fv(sp.coh))
+    o.push("iacc", fv(sp.iacc))
+    o.push("itdMs", fv(sp.itd_ms))
+    o.push("sideMidDb", if sp.is_mono { .Null } else { fv(sp.side_mid_db) })
+    o.push("iaccEarly", fv(sp.iacc_early))
+    o.push("iaccLate", if sp.has_late { fv(sp.iacc_late) } else { .Null })
+    let bands: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let best_abs: f64 = -1.0
+    let best_itd: f64 = 0.0
+    let best_i: u64 = 0
+    let min_coh: f64 = 2.0
+    let min_i: u64 = 0
+    let wide_sm: f64 = -1000.0
+    let wide_i: u64 = 0
+    let narrow_sm: f64 = 1000.0
+    let narrow_i: u64 = 0
+    let band_count: u64 = 0
+    for b in 0..sp.band_ok.len() {
+        if sp.is_mono || !sp.band_ok[b] { continue }
+        if b >= sp.band_coh.len() || b >= sp.band_iacc.len() || b >= sp.band_itd_ms.len() || b >= sp.band_sm_db.len() { continue }
+        band_count += 1
+        let bb = std.json.object()
+        bb.push("band", sv(space_label(b)))
+        bb.push("loHz", fv(SPACE_LO[b]))
+        bb.push("hiHz", fv(SPACE_HI[b]))
+        bb.push("coherence", fv(sp.band_coh[b]))
+        bb.push("iacc", fv(sp.band_iacc[b]))
+        bb.push("itdMs", fv(sp.band_itd_ms[b]))
+        bb.push("sideMidDb", fv(sp.band_sm_db[b]))
+        bands.push(bb.finish())
+        let ad = sp.band_itd_ms[b].abs()
+        if ad > best_abs { best_abs = ad; best_itd = sp.band_itd_ms[b]; best_i = b }
+        if sp.band_coh[b] < min_coh { min_coh = sp.band_coh[b]; min_i = b }
+        if sp.band_sm_db[b] > wide_sm { wide_sm = sp.band_sm_db[b]; wide_i = b }
+        if sp.band_sm_db[b] < narrow_sm { narrow_sm = sp.band_sm_db[b]; narrow_i = b }
+    }
+    o.push("bands", .List { items: bands })
+    let obs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if sp.is_mono {
+        obs.push(sv("Signal is effectively mono (side/mid below -50 dB); no per-band timing or width differences to report. Supply a stereo render to measure width and interchannel timing."))
+    } else if band_count == 0 {
+        obs.push(sv("No stereo band was measurable; check sample rate and audio content."))
+    } else {
+        if best_abs >= 0.05 {
+            let dir = if best_itd >= 0.0 { "right lags left" } else { "right leads left" }
+            obs.push(sv("Largest interchannel delay: ${space_label(best_i)} (${f2(SPACE_LO[best_i])}-${f2(SPACE_HI[best_i])} Hz), ${dir} by ${f3(best_abs)} ms; check panning, delay or polarity alignment in that band."))
+        } else {
+            obs.push(sv("Interchannel delays stay within ${f3(best_abs)} ms across bands; no timing offset above 0.05 ms."))
+        }
+        obs.push(sv("Lowest coherence: ${space_label(min_i)} at ${f3(min_coh)}; widest side/mid is ${space_label(wide_i)} at ${f2(wide_sm)} dB, narrowest ${space_label(narrow_i)} at ${f2(narrow_sm)} dB. Check stereo width or phase in those bands."))
+        if sp.has_late {
+            let el = sp.iacc_early - sp.iacc_late
+            if el.abs() > 0.15 {
+                obs.push(sv("Early/late IACC differs: ${f3(sp.iacc_early)} in the first 80 ms vs ${f3(sp.iacc_late)} in the late tail; check reverb/ambience or stereo widening."))
+            }
+        }
+    }
+    o.push("observations", .List { items: obs })
+    o.push("method", sv("sounds.verify.ear_space_stats; side/mid is 10*log10(side/mid), IACC within +/-1 ms. Relative stereo estimates only; no reference clip or aesthetic grade."))
+    .Ok(o.finish())
+}
+
+priv fn measure_ir(buf: sounds.AudioBuffer, frames: u64) -> Result<std.json.Value, str> {
+    let m = sounds.verify.ear_measure_ir(buf)
+    if !m.valid {
+        let reason: str = if m.reason.len() > 0 { m.reason.clone() } else { "no measurable impulse response" }
+        return .Err("IR_UNMEASURABLE: ${reason}")
+    }
+    let o = std.json.object()
+    o.push("mode", sv("ir"))
+    o.push("valid", bv(true))
+    o.push("sampleRate", uv(buf.sample_rate.to_u64()))
+    o.push("durationMs", fv(frames.to_f64() * 1000.0 / buf.sample_rate.to_f64()))
+    o.push("peakMs", fv(m.peak_ms))
+    o.push("isMono", bv(m.is_mono))
+    let decay = std.json.object()
+    decay.push("edtS", fv_opt(m.edt_s, m.edt_valid))
+    decay.push("t20S", fv_opt(m.t20_s, m.t20_valid))
+    decay.push("t30S", fv_opt(m.t30_s, m.t30_valid))
+    decay.push("snrDb", fv(m.snr_db))
+    decay.push("noiseFloorDb", fv(m.noise_floor_db))
+    decay.push("truncMs", fv(m.trunc_ms))
+    o.push("decay", decay.finish())
+    let clarity = std.json.object()
+    clarity.push("c50Db", fv(m.c50_db))
+    clarity.push("c80Db", fv(m.c80_db))
+    clarity.push("d50", fv(m.d50))
+    clarity.push("drrDb", fv(m.drr_db))
+    clarity.push("itdgMs", fv_opt(m.itdg_ms, m.itdg_ms > 0.0))
+    o.push("clarity", clarity.finish())
+    let spatial = std.json.object()
+    spatial.push("iaccEarly", fv(m.iacc_e))
+    spatial.push("iaccLate", fv(m.iacc_l))
+    spatial.push("itdMs", fv(m.itd_ms))
+    o.push("spatial", spatial.finish())
+    let echo = std.json.object()
+    echo.push("ned10Ms", fv_opt(m.ned_10ms, m.ned_10ms >= 0.0))
+    echo.push("ned25Ms", fv_opt(m.ned_25ms, m.ned_25ms >= 0.0))
+    echo.push("ned50Ms", fv_opt(m.ned_50ms, m.ned_50ms >= 0.0))
+    echo.push("ned100Ms", fv_opt(m.ned_100ms, m.ned_100ms >= 0.0))
+    echo.push("ned200Ms", fv_opt(m.ned_200ms, m.ned_200ms >= 0.0))
+    echo.push("mixingTimeMs", fv_opt(m.mixing_time_ms, m.mixing_time_ms >= 0.0))
+    let n_fft_want = std.f64.round(0.0427 * buf.sample_rate.to_f64()).to_u64()
+    let n_fft_frames = std.num.max(512u64, std.num.min(8192u64, sounds.fft_next_pow2(n_fft_want)))
+    let tail_min_ms = 80.0 + n_fft_frames.to_f64() * 1000.0 / buf.sample_rate.to_f64()
+    let tail_ok = m.trunc_ms > tail_min_ms
+    echo.push("tailFlatnessDb", if tail_ok { fv(m.tail_flatness_db) } else { .Null })
+    echo.push("tailRingDb", if tail_ok { fv(m.tail_ring_db) } else { .Null })
+    o.push("echoDensity", echo.finish())
+    let bands: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let n_ir = m.band_hz.len()
+    for b in 0..n_ir {
+        let bb = std.json.object()
+        bb.push("hz", fv(m.band_hz[b]))
+        let ok = b < m.band_ok.len() && m.band_ok[b]
+        bb.push("ok", bv(ok))
+        let e = if b < m.band_edt_s.len() { m.band_edt_s[b] } else { -1.0 }
+        let t20 = if b < m.band_t20_s.len() { m.band_t20_s[b] } else { -1.0 }
+        let t30 = if b < m.band_t30_s.len() { m.band_t30_s[b] } else { -1.0 }
+        bb.push("edtS", fv_opt(e, e > 0.0))
+        bb.push("t20S", fv_opt(t20, t20 > 0.0))
+        bb.push("t30S", fv_opt(t30, t30 > 0.0))
+        bands.push(bb.finish())
+    }
+    o.push("bands", .List { items: bands })
+    let obs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if !m.t20_valid && !m.t30_valid {
+        obs.push(sv("T20 and T30 are not measurable (SNR ${f2(m.snr_db)} dB, decay truncated at ${f2(m.trunc_ms)} ms); T30 needs at least 45 dB SNR and a decay reaching -35 dB, T20 at least 35 dB. Supply a longer or cleaner impulse response."))
+    } else if !m.t30_valid {
+        obs.push(sv("T30 is not measurable (SNR ${f2(m.snr_db)} dB, decay truncated at ${f2(m.trunc_ms)} ms); T30 needs at least 45 dB SNR and a decay reaching -35 dB. Supply a longer or cleaner impulse response."))
+    } else if !m.t20_valid {
+        obs.push(sv("T20 is not measurable (SNR ${f2(m.snr_db)} dB, decay truncated at ${f2(m.trunc_ms)} ms); T20 needs at least 35 dB SNR. Supply a longer or cleaner impulse response."))
+    }
+    let slow_i: u64 = 0
+    let fast_i: u64 = 0
+    let slow_v: f64 = -1.0
+    let fast_v: f64 = 1.0e30
+    let measurable_bands: u64 = 0
+    let missing_hz: str = ""
+    for b in 0..n_ir {
+        let v: f64 = if b < m.band_t30_s.len() && m.band_t30_s[b] > 0.0 { m.band_t30_s[b] } else if b < m.band_t20_s.len() && m.band_t20_s[b] > 0.0 { m.band_t20_s[b] } else if b < m.band_edt_s.len() && m.band_edt_s[b] > 0.0 { m.band_edt_s[b] } else { -1.0 }
+        if v > 0.0 {
+            measurable_bands += 1
+            if v > slow_v { slow_v = v; slow_i = b }
+            if v < fast_v { fast_v = v; fast_i = b }
+        } else {
+            if missing_hz.len() > 0 { missing_hz.push(", ") }
+            missing_hz.push("${f2(m.band_hz[b])} Hz")
+        }
+    }
+    if measurable_bands >= 2 {
+        let ratio = slow_v / fast_v
+        obs.push(sv("Band decay (T30/T20/EDT fallback): slowest ${f2(m.band_hz[slow_i])} Hz at ${f3(slow_v)} s, fastest ${f2(m.band_hz[fast_i])} Hz at ${f3(fast_v)} s (ratio ${f2(ratio)}). Check frequency-dependent damping or EQ in those bands."))
+    } else if measurable_bands == 1 {
+        obs.push(sv("Only the ${f2(m.band_hz[slow_i])} Hz octave band has measurable decay (${f3(slow_v)} s); check band SNR or lengthen the impulse response."))
+    } else {
+        obs.push(sv("No octave band had measurable decay; check impulse-response SNR and length."))
+    }
+    if missing_hz.len() > 0 {
+        obs.push(sv("No measurable T20/T30 in octave bands: ${missing_hz}; supply a longer or cleaner impulse response."))
+    }
+    if m.ned_50ms < 0.0 {
+        obs.push(sv("Echo density at 50 ms is not measurable past the ${f2(m.trunc_ms)} ms truncation point; supply a longer impulse response."))
+    } else if m.ned_50ms < 0.6 {
+        obs.push(sv("Echo density at 50 ms is ${f3(m.ned_50ms)} (diffuse tails approach 1.0); early reflections are sparse or discrete. Check for isolated echoes or comb filtering."))
+    } else if m.mixing_time_ms < 0.0 {
+        obs.push(sv("Echo density never reaches 0.95 before the ${f2(m.trunc_ms)} ms truncation point; check sparse late echoes or lengthen the impulse response."))
+    } else if m.mixing_time_ms > 100.0 {
+        obs.push(sv("Echo density reaches 0.95 at ${f2(m.mixing_time_ms)} ms; check late or sparse reflections."))
+    } else {
+        obs.push(sv("Echo density at 50 ms is ${f3(m.ned_50ms)} and reaches 0.95 at ${f2(m.mixing_time_ms)} ms; dense diffuse tail."))
+    }
+    if !tail_ok {
+        obs.push(sv("Late-tail coloration is not measurable: decay truncates at ${f2(m.trunc_ms)} ms (needs more than ${f2(tail_min_ms)} ms); supply a longer impulse response."))
+    } else if m.tail_ring_db > 6.0 || m.tail_flatness_db < -3.0 {
+        obs.push(sv("Late-tail spectrum is uneven (p95-median ${f2(m.tail_ring_db)} dB, flatness ${f2(m.tail_flatness_db)} dB); check metallic/comb modes or feedback EQ."))
+    }
+    if m.itdg_ms > 20.0 {
+        obs.push(sv("First reflection detected ${f2(m.itdg_ms)} ms after the direct peak; check early-reflection delay or pre-delay."))
+    } else if m.itdg_ms <= 0.0 {
+        obs.push(sv("No reflection above the ITDG threshold was found 1.5-120 ms after the direct peak."))
+    }
+    if m.is_mono {
+        obs.push(sv("Impulse response is mono; interchannel timing and width are not measured."))
+    }
+    o.push("observations", .List { items: obs })
+    o.push("method", sv("sounds.verify.ear_measure_ir: ISO 3382-1 decay and Abel-Huang echo density. Missing or sentinel values are reported as null; no reference impulse response or aesthetic grade."))
+    .Ok(o.finish())
+}
+
+priv fn attack_time_ms(mono: [f32], onset: u64, rate: sounds.SampleRate) -> f64 {
+    let n = mono.len()
+    if onset >= n { return 0.0 }
+    let step = std.num.max(1u64, rate.frames(0.001))
+    let end = std.num.min(n, onset + rate.frames(0.060))
+    let nb = if end > onset { (end - onset + step - 1) / step } else { 0 }
+    if nb == 0 { return 0.0 }
+    let env: Vec<f64> = Vec.with_capacity(nb)
+    let pk: f64 = 0.0
+    for b in 0..nb {
+        let a = onset + b * step
+        let e = std.num.min(end, a + step)
+        let sq: f64 = 0.0
+        for i in a..e { let v = mono[i].to_f64(); sq += v * v }
+        let r = std.f64.sqrt(sq / std.num.max(1u64, e - a).to_f64())
+        if r > pk { pk = r }
+        env.push(r)
+    }
+    if pk <= 1.0e-9 { return 0.0 }
+    let th = 0.9 * pk
+    for b in 0..nb {
+        if env[b] >= th {
+            return b.to_f64() * step.to_f64() * 1000.0 / rate.hz()
+        }
+    }
+    nb.to_f64() * step.to_f64() * 1000.0 / rate.hz()
+}
+
+priv fn sort_f64(mut v: Vec<f64>) {
+    let n = v.len()
+    let i: u64 = 1
+    while i < n {
+        let x = v[i]
+        let j = i
+        while j > 0 && v[j - 1] > x {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+        i += 1
+    }
+}
+
+priv fn median_sorted(v: [f64]) -> f64 {
+    let n = v.len()
+    if n == 0 { return 0.0 }
+    let mid = n / 2
+    if n % 2 == 1 { v[mid] } else { 0.5 * (v[mid - 1] + v[mid]) }
+}
+
+priv fn measure_hits(buf: sounds.AudioBuffer, frames: u64, hits_ms: [f64], window_ms: f64) -> Result<std.json.Value, str> {
+    let sr = buf.sample_rate
+    let srf = sr.to_f64()
+    let wf = std.num.max(1u64, std.f64.round(window_ms * srf / 1000.0).to_u64())
+    let rate = sounds.SampleRate.from_hz(sr) catch { sounds.RateError { .. } => return .Err("INVALID_AUDIO: unsupported sample rate ${sr} Hz") }
+    let n = hits_ms.len()
+    let textures: Vec<sounds.verify.EarTexture> = Vec.with_capacity(n)
+    let attacks: Vec<Vec<f64>> = Vec.with_capacity(n)
+    let attack_ms: Vec<f64> = Vec.with_capacity(n)
+    let rms_db: Vec<f64> = Vec.with_capacity(n)
+    let peak_db: Vec<f64> = Vec.with_capacity(n)
+    let prev_start: u64 = 0
+    let has_prev = false
+    for i in 0..n {
+        let start = std.f64.round(hits_ms[i] * srf / 1000.0).to_u64()
+        if start >= frames {
+            return .Err("INVALID_ARGUMENT: hitsMs[${i}] (${f2(hits_ms[i])} ms) is past the ${f2(frames.to_f64() * 1000.0 / srf)} ms audio")
+        }
+        if start + wf > frames {
+            return .Err("INVALID_ARGUMENT: hitsMs[${i}] (${f2(hits_ms[i])} ms) plus windowMs (${f2(window_ms)} ms) extends past the audio end (${f2(frames.to_f64() * 1000.0 / srf)} ms); shorten windowMs or move the hit earlier")
+        }
+        if has_prev && start <= prev_start {
+            return .Err("INVALID_ARGUMENT: hitsMs[${i}] (${f2(hits_ms[i])} ms) is not at least one frame after hitsMs[${i - 1}] at ${sr} Hz")
+        }
+        prev_start = start
+        has_prev = true
+        let samples: Vec<f32> = Vec.with_capacity(wf * 2)
+        for k in 0..wf {
+            let fi = (start + k) * 2
+            samples.push(buf.samples[fi])
+            samples.push(buf.samples[fi + 1])
+        }
+        let win = sounds.AudioBuffer { sample_rate: sr, samples: move samples }
+        let tex = sounds.verify.ear_texture_stats(win)
+        if !tex.valid {
+            return .Err("HIT_UNMEASURABLE: hit ${i} at ${f2(hits_ms[i])} ms has no measurable texture; check hitsMs and windowMs or silent hits")
+        }
+        let mono: Vec<f32> = Vec.with_capacity(wf)
+        let rms_sq: f64 = 0.0
+        let peak: f64 = 0.0
+        for k in 0..wf {
+            let l = win.samples[k * 2].to_f64()
+            let r = win.samples[k * 2 + 1].to_f64()
+            let m = 0.5 * (l + r)
+            rms_sq += m * m
+            let a = m.abs()
+            if a > peak { peak = a }
+            mono.push(m.to_f32())
+        }
+        let rms = std.f64.sqrt(rms_sq / wf.to_f64())
+        rms_db.push(20.0 * std.f64.log10(std.num.max(1.0e-9, rms)))
+        peak_db.push(20.0 * std.f64.log10(std.num.max(1.0e-9, peak)))
+        let inv = if rms > 1.0e-9 { 0.1 / rms } else { 0.0 }
+        for k in 0..wf { mono[k] = (mono[k].to_f64() * inv).to_f32() }
+        let onset = sounds.verify.tone_onset(mono.view_of(), rate)
+        let step = std.num.max(1u64, rate.frames(0.001))
+        let bins: u64 = 30
+        let atk: Vec<f64> = Vec.filled(bins, -60.0)
+        for b in 0..bins {
+            let a = onset + b * step
+            let e = std.num.min(wf, a + step)
+            if e <= a { break }
+            let sq: f64 = 0.0
+            for k in a..e { let v = mono[k].to_f64(); sq += v * v }
+            let brms = std.f64.sqrt(sq / (e - a).to_f64())
+            atk[b] = sounds.clamp_f64(20.0 * std.f64.log10(std.num.max(1.0e-5, brms / 0.1)), -60.0, 40.0)
+        }
+        attack_ms.push(attack_time_ms(mono.view_of(), onset, rate))
+        textures.push(tex)
+        attacks.push(atk)
+    }
+    let n_pairs = n * (n - 1) / 2
+    let tex_dists: Vec<f64> = Vec.with_capacity(n_pairs)
+    let atk_dists: Vec<f64> = Vec.with_capacity(n_pairs)
+    let ax_marg: Vec<f64> = Vec.with_capacity(n_pairs)
+    let ax_mod: Vec<f64> = Vec.with_capacity(n_pairs)
+    let ax_cross: Vec<f64> = Vec.with_capacity(n_pairs)
+    let ax_rough: Vec<f64> = Vec.with_capacity(n_pairs)
+    let ax_vib: Vec<f64> = Vec.with_capacity(n_pairs)
+    let worst_t: f64 = -1.0
+    let worst_ti: u64 = 0
+    let worst_tj: u64 = 0
+    let worst_a: f64 = -1.0
+    let worst_ai: u64 = 0
+    let worst_aj: u64 = 0
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let td = sounds.verify.ear_texture_dist(textures[i], textures[j])
+            if !td.valid {
+                return .Err("HIT_COMPARISON_FAILED: texture comparison was invalid for hits ${i} and ${j}; check windowMs and hit content")
+            }
+            tex_dists.push(td.total)
+            ax_marg.push(td.marginal)
+            ax_mod.push(td.mod_spec)
+            ax_cross.push(td.cross_band)
+            ax_rough.push(td.roughness)
+            ax_vib.push(td.vib_reg_err)
+            if td.total > worst_t { worst_t = td.total; worst_ti = i; worst_tj = j }
+            let ab = std.num.min(attacks[i].len(), attacks[j].len())
+            let aerr: f64 = 0.0
+            for k in 0..ab { aerr += (attacks[i][k] - attacks[j][k]).abs() }
+            let ad = if ab > 0 { (aerr / ab.to_f64()) / 20.0 } else { 0.0 }
+            atk_dists.push(ad)
+            if ad > worst_a { worst_a = ad; worst_ai = i; worst_aj = j }
+        }
+    }
+    sort_f64(mut tex_dists)
+    sort_f64(mut atk_dists)
+    sort_f64(mut ax_marg)
+    sort_f64(mut ax_mod)
+    sort_f64(mut ax_cross)
+    sort_f64(mut ax_rough)
+    sort_f64(mut ax_vib)
+    let tex_min = if tex_dists.len() > 0 { tex_dists[0] } else { 0.0 }
+    let tex_max = if tex_dists.len() > 0 { tex_dists[tex_dists.len() - 1] } else { 0.0 }
+    let tex_med = median_sorted(tex_dists.view_of())
+    let atk_min = if atk_dists.len() > 0 { atk_dists[0] } else { 0.0 }
+    let atk_max = if atk_dists.len() > 0 { atk_dists[atk_dists.len() - 1] } else { 0.0 }
+    let atk_med = median_sorted(atk_dists.view_of())
+    let max_rms: f64 = -1000.0
+    let min_rms: f64 = 1000.0
+    let min_att: f64 = 1.0e30
+    let max_att: f64 = -1.0
+    let min_att_i: u64 = 0
+    let max_att_i: u64 = 0
+    for i in 0..n {
+        if rms_db[i] > max_rms { max_rms = rms_db[i] }
+        if rms_db[i] < min_rms { min_rms = rms_db[i] }
+        if attack_ms[i] < min_att { min_att = attack_ms[i]; min_att_i = i }
+        if attack_ms[i] > max_att { max_att = attack_ms[i]; max_att_i = i }
+    }
+    let hits_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..n {
+        let h = std.json.object()
+        h.push("index", uv(i))
+        h.push("startMs", fv(hits_ms[i]))
+        h.push("attackMs", fv(attack_ms[i]))
+        h.push("rmsDb", fv(rms_db[i]))
+        h.push("peakDb", fv(peak_db[i]))
+        hits_out.push(h.finish())
+    }
+    let tex_obj = std.json.object()
+    tex_obj.push("min", fv(tex_min))
+    tex_obj.push("median", fv(tex_med))
+    tex_obj.push("max", fv(tex_max))
+    let axes = std.json.object()
+    axes.push("marginal", fv(median_sorted(ax_marg.view_of())))
+    axes.push("modSpec", fv(median_sorted(ax_mod.view_of())))
+    axes.push("crossBand", fv(median_sorted(ax_cross.view_of())))
+    axes.push("roughness", fv(median_sorted(ax_rough.view_of())))
+    axes.push("vibRegErr", fv(median_sorted(ax_vib.view_of())))
+    tex_obj.push("axesMedian", axes.finish())
+    let wp_t = std.json.object()
+    wp_t.push("a", uv(worst_ti))
+    wp_t.push("b", uv(worst_tj))
+    wp_t.push("aMs", fv(hits_ms[worst_ti]))
+    wp_t.push("bMs", fv(hits_ms[worst_tj]))
+    wp_t.push("value", fv(if worst_t >= 0.0 { worst_t } else { 0.0 }))
+    tex_obj.push("worstPair", wp_t.finish())
+    let atk_obj = std.json.object()
+    atk_obj.push("min", fv(atk_min))
+    atk_obj.push("median", fv(atk_med))
+    atk_obj.push("max", fv(atk_max))
+    let wp_a = std.json.object()
+    wp_a.push("a", uv(worst_ai))
+    wp_a.push("b", uv(worst_aj))
+    wp_a.push("aMs", fv(hits_ms[worst_ai]))
+    wp_a.push("bMs", fv(hits_ms[worst_aj]))
+    wp_a.push("value", fv(if worst_a >= 0.0 { worst_a } else { 0.0 }))
+    atk_obj.push("worstPair", wp_a.finish())
+    let obs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if n_pairs > 0 {
+        if tex_max <= 0.001 && atk_max <= 0.001 {
+            obs.push(sv("Hits are near-identical in attack and texture (max pairwise texture ${f4(tex_max)}, attack ${f4(atk_max)}); check whether exact repetition or cloning was intended."))
+        } else {
+            obs.push(sv("Pairwise texture distance median ${f3(tex_med)} (range ${f3(tex_min)}..${f3(tex_max)}), attack difference median ${f3(atk_med)} (range ${f3(atk_min)}..${f3(atk_max)}) across ${n_pairs} pairs. Largest texture difference: hits at ${f2(hits_ms[worst_ti])} and ${f2(hits_ms[worst_tj])} ms; largest attack difference: hits at ${f2(hits_ms[worst_ai])} and ${f2(hits_ms[worst_aj])} ms. Check velocity, sample choice or hit timing."))
+            if tex_max <= 0.001 {
+                obs.push(sv("Texture is near-identical across hits (max ${f4(tex_max)}), but attack shape differs (max ${f4(atk_max)}); check attack time, transient or pre-roll alignment."))
+            }
+            if atk_max <= 0.001 {
+                obs.push(sv("Attack shape is near-identical across hits (max ${f4(atk_max)}), but texture differs (max ${f4(tex_max)}); check tail decay, pitch or noise content."))
+            }
+        }
+        if max_att - min_att > 5.0 {
+            obs.push(sv("Attack time (onset to 90% of peak) ranges ${f2(min_att)}..${f2(max_att)} ms; hits at ${f2(hits_ms[min_att_i])} and ${f2(hits_ms[max_att_i])} ms differ. Check hit alignment or attack."))
+        }
+        if max_rms - min_rms > 2.0 {
+            obs.push(sv("Hit RMS levels span ${f2(max_rms - min_rms)} dB (${f2(min_rms)}..${f2(max_rms)} dBFS); check velocity or dynamics."))
+        }
+        let overlap = false
+        for i in 1..n {
+            if hits_ms[i] - hits_ms[i - 1] < window_ms { overlap = true }
+        }
+        if overlap {
+            obs.push(sv("Hit windows overlap (spacing below windowMs ${f2(window_ms)} ms); use a shorter windowMs or isolate hits for cleaner pairwise comparison."))
+        }
+    }
+    let o = std.json.object()
+    o.push("mode", sv("hits"))
+    o.push("valid", bv(true))
+    o.push("sampleRate", uv(buf.sample_rate.to_u64()))
+    o.push("durationMs", fv(frames.to_f64() * 1000.0 / srf))
+    o.push("windowMs", fv(window_ms))
+    o.push("hits", .List { items: hits_out })
+    o.push("pairs", uv(n_pairs))
+    o.push("texture", tex_obj.finish())
+    o.push("attack", atk_obj.finish())
+    o.push("levelSpreadDb", fv(max_rms - min_rms))
+    o.push("observations", .List { items: obs })
+    o.push("method", sv("Pairwise sounds.verify.ear_texture_dist on each hit window and attack-envelope difference over the first 30 ms after sounds.verify.tone_onset. No reference hit or aesthetic grade."))
+    .Ok(o.finish())
+}

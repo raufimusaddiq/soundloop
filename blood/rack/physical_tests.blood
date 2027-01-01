@@ -1,0 +1,45 @@
+namespace rack
+
+test "native-physical-rack-retains-exact-release-through-block-splits" {
+    let params = r#"{"instrument":"bowed_cello","seed":17}"#
+    let dev = open_ok("stock.physical", params, 48000)
+    assert is_device_instrument(dev)
+    let ctx = signal.Context { notes: [note(47, 55, 102, 3817)] }
+    let count = 8192u64
+    let whole = signal.silence(count)
+    assert process(mut dev, mut whole, ctx).is_ok()
+    let peak = 0.0f32
+    for i in 0..count {
+        if i < 47 { assert whole.left[i].abs() < 1.0e-6f32 }
+        peak = std.f32.max(peak, whole.left[i].abs())
+    }
+    assert peak > 0.0001f32
+    reset(mut dev)
+    let pos = 0u64
+    while pos < count {
+        let n = std.num.min(131u64, count - pos)
+        let piece = signal.silence(n)
+        let context = if pos == 0 { signal.Context { notes: [note(47, 55, 102, 3817)] } } else { signal.Context { frame: pos } }
+        assert process(mut dev, mut piece, context).is_ok()
+        for i in 0..n {
+            assert close(piece.left[i].to_f64(), whole.left[pos + i].to_f64(), 1.0e-6)
+            assert close(piece.right[i].to_f64(), whole.right[pos + i].to_f64(), 1.0e-6)
+        }
+        pos += n
+    }
+    assert open("stock.physical", std.json.Value.parse(r#"{"instrument":"invalid"}"#)?, 48000).is_err()
+}
+
+test "native-physical-instrument-settings-require-reopening" {
+    let dev = open_ok("stock.physical", r#"{"instrument":"jazz_grand"}"#, 48000)
+    assert set_param(mut dev, "seed", 7.0).is_err()
+    assert set_param(mut dev, "instrument", 3.0).is_err()
+    let b = signal.silence(1024)
+    let ctx = instrument_ctx()
+    ctx.controls.push(signal.NoteControl { pitch: 60, kind: "sustain", value: 1.0, offset: 0 })
+    assert process(mut dev, mut b, ctx).is_ok()
+    let direct = open_ok("stock.physical", r#"{"instrument":"jazz_grand"}"#, 48000)
+    let baseline = signal.silence(1024)
+    assert process(mut direct, mut baseline, ctx).is_ok()
+    assert b.left == baseline.left && b.right == baseline.right
+}

@@ -1,0 +1,816 @@
+namespace pocket
+
+priv const MAX_HITS: u64 = 2048
+priv const MAX_LIST: u64 = 128
+priv const MAX_SAFE: u64 = 9007199254740991
+priv const MAX_RATE: u64 = 384000
+priv const MAX_SECONDS: u64 = 30
+priv const RISE_RATIO: f64 = 1.1
+
+@derive(Copy, Eq)
+priv enum Quality {
+    Good,
+    Missing,
+    Ambiguous,
+    Truncated,
+}
+
+@derive(Copy)
+priv struct Written {
+    tick: u64,
+    frame: u64,
+}
+
+priv struct WrittenList {
+    hits: Vec<Written>,
+    total: u64,
+}
+
+@derive(Copy)
+priv struct Hit {
+    tick: u64,
+    bar: u64,
+    frame: u64,
+    status: Quality,
+    onset_frame: u64,
+    offset_frames: i64,
+    offset_ms: f64,
+}
+
+priv struct TrackAnalysis {
+    id: str,
+    hits: Vec<Hit>,
+    written: u64,
+    dropped: u64,
+}
+
+@derive(Copy)
+priv struct Stats {
+    measured: u64,
+    missing: u64,
+    ambiguous: u64,
+    truncated: u64,
+    outside: u64,
+    mean_ms: f64,
+    median_ms: f64,
+    max_abs_ms: f64,
+}
+
+@derive(Copy)
+priv struct Detection {
+    status: Quality,
+    onset_rel: u64,
+    offset_frames: i64,
+    offset_ms: f64,
+}
+
+priv struct PairStats {
+    matched: u64,
+    measured: u64,
+    simultaneous: u64,
+    outside: u64,
+    unmatched_a: u64,
+    unmatched_b: u64,
+    mean_ms: f64,
+    median_ms: f64,
+    max_abs_ms: f64,
+    rows_capped: bool,
+}
+
+priv fn sv(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn uv(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn iv(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+priv fn fv(x: f64) -> std.json.Value { std.json.Value.from_f64(x) }
+priv fn bv(b: bool) -> std.json.Value { .Bool { value: b } }
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn r3(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return 0.0 }
+    let v = std.f64.round(x * 1000.0) / 1000.0
+    if v == 0.0 { 0.0 } else { v }
+}
+
+priv fn mean_of(xs: [f64]) -> f64 {
+    if xs.len() == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0..xs.len() { sum += xs[i] }
+    sum / xs.len().to_f64()
+}
+
+priv fn median_of(xs: [f64]) -> f64 {
+    let n = xs.len()
+    if n == 0 { return 0.0 }
+    let s: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { s.push(xs[i]) }
+    for i in 1..n {
+        let key = s[i]
+        let j = i
+        while j > 0 && s[j - 1] > key { s[j] = s[j - 1]; j -= 1 }
+        s[j] = key
+    }
+    let mid = n / 2
+    if (n & 1) == 1 { s[mid] } else { 0.5 * (s[mid - 1] + s[mid]) }
+}
+
+priv fn status_name(s: Quality) -> str {
+    match s {
+        .Good => "ok",
+        .Missing => "missing",
+        .Ambiguous => "ambiguous",
+        .Truncated => "truncated",
+    }
+}
+
+priv fn worse_status(a: Quality, b: Quality) -> Quality {
+    match a {
+        .Good => b,
+        .Missing => match b {
+            .Good => .Missing,
+            .Missing => .Missing,
+            .Ambiguous => .Ambiguous,
+            .Truncated => .Truncated,
+        },
+        .Ambiguous => match b {
+            .Good => .Ambiguous,
+            .Missing => .Ambiguous,
+            .Ambiguous => .Ambiguous,
+            .Truncated => .Truncated,
+        },
+        .Truncated => .Truncated,
+    }
+}
+
+priv fn str_arg(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn rel_i64(frame: u64, origin: u64) -> i64 {
+    if frame >= origin {
+        (frame - origin).to_i64()
+    } else {
+        -((origin - frame).to_i64())
+    }
+}
+
+priv fn validate_tap(a: wav.Audio, label: str) -> Result<u64, str> {
+    if a.rate < 1 || a.rate > MAX_RATE {
+        return .Err("BAD_AUDIO: ${label} sample rate must be in 1..${MAX_RATE}")
+    }
+    let nc = a.channels.len()
+    if nc == 0 { return .Err("BAD_AUDIO: ${label} has no channels") }
+    let n = a.channels[0].len()
+    if n == 0 { return .Err("BAD_AUDIO: ${label} has no frames") }
+    if n > a.rate * MAX_SECONDS {
+        return .Err("BAD_AUDIO: ${label} is longer than 30 seconds")
+    }
+    for ci in 0..nc {
+        if a.channels[ci].len() != n {
+            return .Err("BAD_AUDIO: ${label} channel lengths differ")
+        }
+        for i in 0..n {
+            if !std.f32.is_finite(a.channels[ci][i]) {
+                return .Err("BAD_AUDIO: ${label} has a non-finite sample at frame ${i}")
+            }
+        }
+    }
+    .Ok(n)
+}
+
+priv fn tap_frames(a: wav.Audio) -> u64 {
+    if a.channels.len() == 0 { return 0 }
+    a.channels[0].len()
+}
+
+priv fn tap_mag(a: wav.Audio, frame: u64) -> f32 {
+    let m: f32 = 0.0
+    for ci in 0..a.channels.len() {
+        let x = a.channels[ci][frame].abs()
+        if x > m { m = x }
+    }
+    m
+}
+
+priv fn rms_range(a: wav.Audio, from: u64, to: u64) -> f64 {
+    let n = tap_frames(a)
+    let lo = if from > n { n } else { from }
+    let hi = if to > n { n } else { to }
+    if hi <= lo { return 0.0 }
+    let sum: f64 = 0.0
+    for i in lo..hi {
+        let m = tap_mag(a, i).to_f64()
+        sum += m * m
+    }
+    std.f64.sqrt(sum / (hi - lo).to_f64())
+}
+
+priv fn window_buffer(mut clip: audio.Buffer, a: wav.Audio, lo: u64, hi: u64) {
+    clip.samples.clear()
+    for i in lo..hi {
+        let m = tap_mag(a, i)
+        clip.samples.push(m)
+        clip.samples.push(m)
+    }
+}
+
+priv fn attack_rise(a: wav.Audio, onset: u64, rate: u64) -> f64 {
+    let n = tap_frames(a)
+    let pre_n = std.num.max(1u64, (rate.to_f64() * 0.008).to_u64())
+    let post_n = std.num.max(1u64, (rate.to_f64() * 0.012).to_u64())
+    let pre_from = if onset > pre_n { onset - pre_n } else { 0 }
+    let pre = rms_range(a, pre_from, onset)
+    let post_to = std.num.min(n, onset + post_n)
+    let post = rms_range(a, onset, post_to)
+    if pre <= 1.0e-7 {
+        if post > 1.0e-6 { return 1.0e9 }
+        return 0.0
+    }
+    post / pre
+}
+
+priv fn count_events(a: wav.Audio, lo: u64, hi: u64, rate: u64) -> u64 {
+    if hi <= lo { return 0 }
+    let block = std.num.max(1u64, rate / 1000u64)
+    let blocks = (hi - lo + block - 1) / block
+    let vals: Vec<f64> = Vec.with_capacity(blocks)
+    let max_r: f64 = 0.0
+    for b in 0..blocks {
+        let from = lo + b * block
+        let to = std.num.min(hi, from + block)
+        let r = rms_range(a, from, to)
+        vals.push(r)
+        if r > max_r { max_r = r }
+    }
+    if max_r <= 1.0e-6 { return 0 }
+    let floor = max_r * 0.15
+    let rise_min = max_r * 0.30
+    let events: u64 = 0
+    let last: u64 = 0
+    for b in 0..blocks {
+        let r = vals[b]
+        if r < floor { continue }
+        if b == 0 {
+            events += 1
+            last = 0
+            continue
+        }
+        let rise = r - vals[b - 1]
+        if rise >= rise_min && (events == 0 || b > last + 2) {
+            events += 1
+            last = b
+        }
+    }
+    if events == 0 { 1 } else { events }
+}
+
+priv fn detect(mut clip: audio.Buffer, tap: wav.Audio, mu: u64, hu: u64, wfi: i64, lo_i: i64, rate: u64) -> Detection {
+    window_buffer(mut clip, tap, mu, hu)
+    match clip.sync_frame(.Onset) {
+        .None => Detection { status: .Missing, onset_rel: 0, offset_frames: 0, offset_ms: 0.0 },
+        .Some(found) => {
+            let onset_rel_i = lo_i + found.to_i64()
+            let onset_u = onset_rel_i.to_u64()
+            let events = count_events(tap, mu, hu, rate)
+            if events >= 2 {
+                return Detection { status: .Ambiguous, onset_rel: 0, offset_frames: 0, offset_ms: 0.0 }
+            }
+            let ratio = attack_rise(tap, onset_u, rate)
+            if ratio < RISE_RATIO {
+                return Detection { status: .Ambiguous, onset_rel: 0, offset_frames: 0, offset_ms: 0.0 }
+            }
+            let off = onset_rel_i - wfi
+            let ms = off.to_f64() * 1000.0 / rate.to_f64()
+            Detection { status: .Good, onset_rel: onset_u, offset_frames: off, offset_ms: ms }
+        },
+    }
+}
+
+priv fn collect_written(expanded: std.json.Value, id: str, grid: timing.Timing, from_tick: u64, until_tick: u64, rate: u64) -> Result<WrittenList, str> {
+    if !expanded.is_array() { return .Err("BAD_SCORE: Expanded score is not a track list") }
+    let hits: Vec<Written> = []
+    let total: u64 = 0
+    let found: bool = false
+    for j in 0..expanded.len() {
+        let .Some(track) = expanded.at_view(j) else { continue }
+        if str_arg(track, "id") != .Some(id.clone()) { continue }
+        found = true
+        let .Some(notes) = track.get_view("notes") else { return .Err("BAD_SCORE: Track ${id} has no notes list") }
+        for i in 0..notes.len() {
+            let .Some(note) = notes.at_view(i) else { continue }
+            let tick = match (note.get("at") ?? .Null).as_u64() {
+                .Some(t) => t,
+                .None => return .Err("BAD_SCORE: Track ${id} has a note without an integer at tick"),
+            }
+            if tick > timing.MAX_TICK { return .Err("BAD_SCORE: Track ${id} has a note beyond MAX_TICK") }
+            if tick < from_tick || tick >= until_tick { continue }
+            let frame = timing.frame_at(grid, tick, rate)
+            if hits.len() > 0 {
+                let last = hits[hits.len() - 1]
+                if last.tick == tick || last.frame == frame { continue }
+            }
+            total += 1
+            if hits.len() < MAX_HITS {
+                hits.push(Written { tick: tick, frame: frame })
+            }
+        }
+        break
+    }
+    if !found { return .Err("BAD_TRACKS: Track ${id} was not found in the score") }
+    .Ok(WrittenList { hits: hits, total: total })
+}
+
+priv fn analyze_track(expanded: std.json.Value, id: str, grid: timing.Timing, tap: wav.Audio, n: u64, origin: u64, from_tick: u64, until_tick: u64, rate: u64, win_frames: u64) -> Result<TrackAnalysis, str> {
+    let wl = collect_written(expanded, id, grid, from_tick, until_tick, rate)?
+    let hits: Vec<Hit> = Vec.with_capacity(wl.hits.len())
+    let ni = n.to_i64()
+    let win_i = win_frames.to_i64()
+    let clip = audio.Buffer { sample_rate: rate.to_u32(), samples: Vec.with_capacity<f32>((2 * win_frames + 1) * 2) }
+    for i in 0..wl.hits.len() {
+        let w = wl.hits[i]
+        let bar = timing.bar_at(grid, w.tick)
+        let rel = rel_i64(w.frame, origin)
+        if rel < 0 || rel >= ni {
+            hits.push(Hit { tick: w.tick, bar: bar, frame: w.frame, status: .Truncated, onset_frame: 0, offset_frames: 0, offset_ms: 0.0 })
+            continue
+        }
+        let lo0 = if rel > win_i { rel - win_i } else { 0 }
+        let hi0r = rel + win_i + 1
+        let hi0 = if hi0r > ni { ni } else { hi0r }
+        let lo = lo0
+        let hi = hi0
+        if i > 0 {
+            let prev = wl.hits[i - 1]
+            let mid_abs = (prev.frame + w.frame) / 2
+            let cut = rel_i64(mid_abs, origin) + 1
+            if cut > lo { lo = cut }
+        }
+        if i + 1 < wl.hits.len() {
+            let next = wl.hits[i + 1]
+            let mid_abs = (w.frame + next.frame) / 2
+            let cut = rel_i64(mid_abs, origin) + 1
+            if cut < hi { hi = cut }
+        }
+        if lo < 0 { lo = 0 }
+        if hi > ni { hi = ni }
+        if lo > rel { lo = rel }
+        if hi <= rel { hi = rel + 1 }
+        if lo >= hi {
+            hits.push(Hit { tick: w.tick, bar: bar, frame: w.frame, status: .Truncated, onset_frame: 0, offset_frames: 0, offset_ms: 0.0 })
+            continue
+        }
+        let det = detect(mut clip, tap, lo.to_u64(), hi.to_u64(), rel, lo, rate)
+        let onset_abs = if det.status is .Good { origin + det.onset_rel } else { 0 }
+        hits.push(Hit {
+            tick: w.tick,
+            bar: bar,
+            frame: w.frame,
+            status: det.status,
+            onset_frame: onset_abs,
+            offset_frames: det.offset_frames,
+            offset_ms: det.offset_ms,
+        })
+    }
+    let dropped = if wl.total > wl.hits.len() { wl.total - wl.hits.len() } else { 0 }
+    .Ok(TrackAnalysis { id: id.clone(), hits: hits, written: wl.total, dropped: dropped })
+}
+
+priv fn hit_stats(hits: [Hit], dropped: u64, tol: f64) -> Stats {
+    let measured: u64 = 0
+    let missing: u64 = 0
+    let ambiguous: u64 = 0
+    let truncated: u64 = 0
+    let outside: u64 = 0
+    let offsets: Vec<f64> = []
+    let max_abs: f64 = 0.0
+    for i in 0..hits.len() {
+        let h = hits[i]
+        match h.status {
+            .Good => {
+                measured += 1
+                offsets.push(h.offset_ms)
+                let a = abs_f64(h.offset_ms)
+                if a > max_abs { max_abs = a }
+                if a > tol + 1.0e-9 { outside += 1 }
+            },
+            .Missing => missing += 1,
+            .Ambiguous => ambiguous += 1,
+            .Truncated => truncated += 1,
+        }
+    }
+    truncated += dropped
+    let mean: f64 = if measured > 0 { mean_of(offsets.view_of()) } else { 0.0 }
+    let med: f64 = if measured > 0 { median_of(offsets.view_of()) } else { 0.0 }
+    Stats {
+        measured: measured,
+        missing: missing,
+        ambiguous: ambiguous,
+        truncated: truncated,
+        outside: outside,
+        mean_ms: mean,
+        median_ms: med,
+        max_abs_ms: max_abs,
+    }
+}
+
+priv fn track_value(t: TrackAnalysis, st: Stats, tol: f64) -> std.json.Value {
+    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let limit = std.num.min<u64>(t.hits.len(), MAX_LIST)
+    for i in 0..limit {
+        let h = t.hits[i]
+        let row = std.json.object()
+        row.push("tick", uv(h.tick))
+        row.push("bar", uv(h.bar))
+        row.push("frame", uv(h.frame))
+        row.push("status", sv(status_name(h.status)))
+        match h.status {
+            .Good => {
+                row.push("onsetFrame", uv(h.onset_frame))
+                row.push("offsetFrames", iv(h.offset_frames))
+                row.push("offsetMs", fv(r3(h.offset_ms)))
+                row.push("outsideTolerance", bv(abs_f64(h.offset_ms) > tol + 1.0e-9))
+            },
+            .Missing => row.push("reason", sv("no audible attack within windowMs")),
+            .Ambiguous => row.push("reason", sv("overlapping or competing attacks near the written frame")),
+            .Truncated => row.push("reason", sv("written attack lies outside the supplied tap")),
+        }
+        rows.push(row.finish())
+    }
+    let o = std.json.object()
+    o.push("id", sv(t.id))
+    o.push("writtenAttacks", uv(t.written))
+    o.push("measured", uv(st.measured))
+    o.push("missing", uv(st.missing))
+    o.push("ambiguous", uv(st.ambiguous))
+    o.push("truncated", uv(st.truncated))
+    o.push("outsideTolerance", uv(st.outside))
+    if st.measured > 0 {
+        o.push("meanOffsetMs", fv(r3(st.mean_ms)))
+        o.push("medianOffsetMs", fv(r3(st.median_ms)))
+        o.push("maxAbsOffsetMs", fv(r3(st.max_abs_ms)))
+    } else {
+        o.push("meanOffsetMs", .Null)
+        o.push("medianOffsetMs", .Null)
+        o.push("maxAbsOffsetMs", .Null)
+    }
+    o.push("hitsListed", uv(rows.len()))
+    o.push("hitsTruncated", bv(t.hits.len() > MAX_LIST || t.dropped > 0))
+    o.push("hits", .List { items: rows })
+    o.finish()
+}
+
+priv fn pair_report(a_id: str, a: [Hit], a_written: u64, b_id: str, b: [Hit], b_written: u64, rate: u64, tol: f64, reach_frames: i64) -> (std.json.Value, PairStats) {
+    let match_for_a: Vec<i64> = Vec.filled(a.len(), -1)
+    let b_used: Vec<bool> = Vec.filled(b.len(), false)
+    let si: u64 = 0
+    let sj: u64 = 0
+    while si < a.len() && sj < b.len() {
+        if a[si].tick == b[sj].tick {
+            match_for_a[si] = sj.to_i64()
+            b_used[sj] = true
+            si += 1
+            sj += 1
+        } else if a[si].tick < b[sj].tick {
+            si += 1
+        } else {
+            sj += 1
+        }
+    }
+    let j0: u64 = 0
+    for i in 0..a.len() {
+        if match_for_a[i] >= 0 { continue }
+        let af = a[i].frame.to_i64()
+        while j0 < b.len() && b[j0].frame.to_i64() + reach_frames < af { j0 += 1 }
+        let best: i64 = -1
+        let best_d: i64 = reach_frames + 1
+        let j = j0
+        while j < b.len() && b[j].frame.to_i64() <= af + reach_frames {
+            if !b_used[j] {
+                let d = b[j].frame.to_i64() - af
+                let ad = if d < 0 { -d } else { d }
+                if ad < best_d {
+                    best_d = ad
+                    best = j.to_i64()
+                }
+            }
+            j += 1
+        }
+        if best >= 0 {
+            match_for_a[i] = best
+            b_used[best.to_u64()] = true
+        }
+    }
+    let matched: u64 = 0
+    let measured: u64 = 0
+    let simultaneous: u64 = 0
+    let outside: u64 = 0
+    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let gaps: Vec<f64> = []
+    let max_abs: f64 = 0.0
+    let capped: bool = false
+    for i in 0..a.len() {
+        if match_for_a[i] < 0 { continue }
+        let bi = match_for_a[i].to_u64()
+        let ha = a[i]
+        let hb = b[bi]
+        let diff = hb.frame.to_i64() - ha.frame.to_i64()
+        matched += 1
+        let sim = ha.tick == hb.tick
+        if sim { simultaneous += 1 }
+        let written_gap_ms = diff.to_f64() * 1000.0 / rate.to_f64()
+        let combined = worse_status(ha.status, hb.status)
+        let ok = combined is .Good
+        let audible_gap_ms: f64 = if ok {
+            (hb.onset_frame.to_i64() - ha.onset_frame.to_i64()).to_f64() * 1000.0 / rate.to_f64()
+        } else { 0.0 }
+        let gap_ms = if ok { audible_gap_ms - written_gap_ms } else { 0.0 }
+        if ok {
+            measured += 1
+            gaps.push(gap_ms)
+            let ag = abs_f64(gap_ms)
+            if ag > max_abs { max_abs = ag }
+            if ag > tol + 1.0e-9 { outside += 1 }
+        }
+        if rows.len() < MAX_LIST {
+            let row = std.json.object()
+            row.push("aTick", uv(ha.tick))
+            row.push("aBar", uv(ha.bar))
+            row.push("bTick", uv(hb.tick))
+            row.push("bBar", uv(hb.bar))
+            row.push("simultaneous", bv(sim))
+            row.push("writtenGapMs", fv(r3(written_gap_ms)))
+            row.push("aStatus", sv(status_name(ha.status)))
+            row.push("bStatus", sv(status_name(hb.status)))
+            row.push("status", sv(status_name(combined)))
+            if ok {
+                row.push("aOffsetMs", fv(r3(ha.offset_ms)))
+                row.push("bOffsetMs", fv(r3(hb.offset_ms)))
+                row.push("audibleGapMs", fv(r3(audible_gap_ms)))
+                row.push("gapMs", fv(r3(gap_ms)))
+                row.push("outsideTolerance", bv(abs_f64(gap_ms) > tol + 1.0e-9))
+            } else if combined is .Missing {
+                row.push("reason", sv("at least one attack is missing"))
+            } else if combined is .Ambiguous {
+                row.push("reason", sv("at least one attack is ambiguous"))
+            } else {
+                row.push("reason", sv("at least one attack is truncated"))
+            }
+            rows.push(row.finish())
+        } else {
+            capped = true
+        }
+    }
+    let mean_ms: f64 = if measured > 0 { mean_of(gaps.view_of()) } else { 0.0 }
+    let median_ms: f64 = if measured > 0 { median_of(gaps.view_of()) } else { 0.0 }
+    let p = std.json.object()
+    p.push("a", sv(a_id))
+    p.push("b", sv(b_id))
+    p.push("matched", uv(matched))
+    p.push("measured", uv(measured))
+    p.push("simultaneous", uv(simultaneous))
+    p.push("outsideTolerance", uv(outside))
+    p.push("unmatchedA", uv(a_written - matched))
+    p.push("unmatchedB", uv(b_written - matched))
+    if measured > 0 {
+        p.push("meanGapMs", fv(r3(mean_ms)))
+        p.push("medianGapMs", fv(r3(median_ms)))
+        p.push("maxAbsGapMs", fv(r3(max_abs)))
+    } else {
+        p.push("meanGapMs", .Null)
+        p.push("medianGapMs", .Null)
+        p.push("maxAbsGapMs", .Null)
+    }
+    p.push("matchesListed", uv(rows.len()))
+    p.push("matchesTruncated", bv(capped))
+    p.push("matches", .List { items: rows })
+    let st = PairStats {
+        matched: matched,
+        measured: measured,
+        simultaneous: simultaneous,
+        outside: outside,
+        unmatched_a: a_written - matched,
+        unmatched_b: b_written - matched,
+        mean_ms: mean_ms,
+        median_ms: median_ms,
+        max_abs_ms: max_abs,
+        rows_capped: capped,
+    }
+    (p.finish(), st)
+}
+
+priv fn require_object(args: std.json.Value) -> Result<(), str> {
+    if args.is_object() { .Ok(()) } else { .Err("INVALID_ARGUMENT: Expected a JSON object") }
+}
+
+priv fn opt_tolerance(args: std.json.Value) -> Result<f64, str> {
+    match args.get_view("toleranceMs") {
+        .None => .Ok(5.0),
+        .Some(_) => {
+            let v = args.get("toleranceMs") ?? .Null
+            match v.as_f64() {
+                .Some(x) => if std.f64.is_finite(x) && x >= 0.0 && x <= 100.0 {
+                    .Ok(x)
+                } else {
+                    .Err("INVALID_ARGUMENT: toleranceMs must be a finite number in 0..100")
+                },
+                .None => .Err("INVALID_ARGUMENT: toleranceMs must be a finite number in 0..100"),
+            }
+        },
+    }
+}
+
+priv fn opt_window(args: std.json.Value) -> Result<f64, str> {
+    match args.get_view("windowMs") {
+        .None => .Ok(45.0),
+        .Some(_) => {
+            let v = args.get("windowMs") ?? .Null
+            match v.as_f64() {
+                .Some(x) => if std.f64.is_finite(x) && x >= 5.0 && x <= 120.0 {
+                    .Ok(x)
+                } else {
+                    .Err("INVALID_ARGUMENT: windowMs must be a finite number in 5..120")
+                },
+                .None => .Err("INVALID_ARGUMENT: windowMs must be a finite number in 5..120"),
+            }
+        },
+    }
+}
+
+priv fn req_bar(args: std.json.Value, key: str, lo: u64, hi: u64) -> Result<u64, str> {
+    match args.get_view(key) {
+        .None => .Err("MISSING_ARGUMENT: Missing ${key}"),
+        .Some(_) => {
+            let v = args.get(key) ?? .Null
+            match v.as_f64() {
+                .Some(x) => if std.f64.is_finite(x) && x == std.f64.trunc(x) && x >= lo.to_f64() && x <= hi.to_f64() {
+                    .Ok(x.to_u64())
+                } else {
+                    .Err("INVALID_ARGUMENT: ${key} must be an integer in ${lo}..${hi}")
+                },
+                .None => .Err("INVALID_ARGUMENT: ${key} must be an integer in ${lo}..${hi}"),
+            }
+        },
+    }
+}
+
+priv fn validate_args(args: std.json.Value, ids: [str]) -> Result<(u64, u64, f64, f64), str> {
+    require_object(args)?
+    match args.get_view("session") {
+        .None => return .Err("MISSING_ARGUMENT: Missing session"),
+        .Some(_) => {
+            let v = args.get("session") ?? .Null
+            match v.as_str() {
+                .Some(s) => if s.is_empty() { return .Err("INVALID_ARGUMENT: session must be a nonempty string") },
+                .None => return .Err("INVALID_ARGUMENT: session must be a string"),
+            }
+        },
+    }
+    let from_bar = req_bar(args, "fromBar", 1u64, timing.MAX_TICK)?
+    let until_bar = req_bar(args, "untilBar", 2u64, timing.MAX_TICK)?
+    if until_bar <= from_bar {
+        return .Err("BAD_BAR_RANGE: untilBar must be after fromBar")
+    }
+    let tol = opt_tolerance(args)?
+    let win = opt_window(args)?
+    match args.get_view("tracks") {
+        .None => return .Err("MISSING_ARGUMENT: Missing tracks"),
+        .Some(_) => {
+            let tv = args.get("tracks") ?? .Null
+            if !tv.is_array() || tv.len() != 2 {
+                return .Err("BAD_TRACKS: tracks must be an array of two track IDs")
+            }
+            for i in 0..2 {
+                let item = tv.at(i) ?? .Null
+                match item.as_str() {
+                    .Some(s) => if s != ids[i] {
+                        return .Err("BAD_TRACKS: tracks[${i}] must match the supplied track ID ${ids[i]}")
+                    },
+                    .None => return .Err("BAD_TRACKS: tracks[${i}] must be a string"),
+                }
+            }
+        },
+    }
+    .Ok((from_bar, until_bar, tol, win))
+}
+
+pub fn analyze(song: std.json.Value, ids: [str], taps: [wav.Audio], origin: u64, args: std.json.Value) -> Result<std.json.Value, str> {
+    if ids.len() != 2 {
+        return .Err("BAD_TRACKS: Provide exactly two distinct track IDs")
+    }
+    if ids[0] == ids[1] {
+        return .Err("BAD_TRACKS: Provide exactly two distinct track IDs")
+    }
+    if taps.len() != 2 {
+        return .Err("BAD_AUDIO: Provide exactly two isolated track taps")
+    }
+    if origin > MAX_SAFE {
+        return .Err("INVALID_ARGUMENT: originFrame must be in 0..${MAX_SAFE}")
+    }
+    let (from_bar, until_bar, tol, win) = validate_args(args, ids)?
+    let n0 = validate_tap(taps[0], "taps[0]")?
+    let n1 = validate_tap(taps[1], "taps[1]")?
+    if taps[0].rate != taps[1].rate {
+        return .Err("BAD_AUDIO: Both taps must have the same sample rate")
+    }
+    if n0 != n1 {
+        return .Err("BAD_AUDIO: Both taps must have the same duration")
+    }
+    let rate = taps[0].rate
+    let n = n0
+    let grid = timing.parse(song)?
+    let bounds = timing.bar_frames(grid, from_bar, until_bar, rate)?
+    let expanded = score.expand(song)?
+    let win_frames = std.num.max(1u64, std.f64.round(win * rate.to_f64() / 1000.0).to_u64())
+    let tol_frames = std.num.max(0u64, std.f64.round(tol * rate.to_f64() / 1000.0).to_u64())
+    let reach_frames = std.num.max(win_frames, tol_frames).to_i64()
+    let track_a = analyze_track(expanded, ids[0], grid, taps[0], n, origin, bounds.from_tick, bounds.until_tick, rate, win_frames)?
+    let track_b = analyze_track(expanded, ids[1], grid, taps[1], n, origin, bounds.from_tick, bounds.until_tick, rate, win_frames)?
+    let st_a = hit_stats(track_a.hits.view_of(), track_a.dropped, tol)
+    let st_b = hit_stats(track_b.hits.view_of(), track_b.dropped, tol)
+    let value_a = track_value(track_a, st_a, tol)
+    let value_b = track_value(track_b, st_b, tol)
+    let (pair_value, ps) = pair_report(track_a.id, track_a.hits.view_of(), track_a.written, track_b.id, track_b.hits.view_of(), track_b.written, rate, tol, reach_frames)
+    let total_written = track_a.written + track_b.written
+    let total_measured = st_a.measured + st_b.measured
+    let missing = st_a.missing + st_b.missing
+    let ambiguous = st_a.ambiguous + st_b.ambiguous
+    let truncated = st_a.truncated + st_b.truncated
+    let hit_outside = st_a.outside + st_b.outside
+    let issues = missing + ambiguous + truncated + hit_outside + ps.outside
+    let status = if total_written == 0 || total_measured == 0 {
+        "unknown"
+    } else if issues > 0 || (ps.matched == 0) {
+        "warn"
+    } else {
+        "ok"
+    }
+    let evidence: str = ""
+    if total_written == 0 {
+        evidence.push("No written attacks in the selected bars on both tracks.")
+    } else if total_measured == 0 {
+        evidence.push("No audible attack was measured within ±${win} ms of ${total_written} written attacks; check tap alignment, mute state and windowMs.")
+    } else {
+        evidence.push("Measured ${total_measured} of ${total_written} written attacks; ${missing} missing, ${ambiguous} ambiguous, ${truncated} truncated; ${hit_outside} hit offsets outside ±${tol} ms; ${ps.measured} pairs measured, ${ps.outside} pairs outside tolerance.")
+        if ps.measured > 0 {
+            evidence.push(" Mean pair gap ${r3(ps.mean_ms)} ms, median ${r3(ps.median_ms)} ms, max abs ${r3(ps.max_abs_ms)} ms.")
+        }
+    }
+    let advice = if status == "unknown" {
+        "Check tap alignment, mute state, written notes in the selected bars and windowMs."
+    } else if status == "warn" {
+        "Inspect missing, ambiguous or truncated hits and deliberate offsets before editing; positive offsets are late."
+    } else {
+        "Measurements are within tolerance; keep deliberate timing and verify the final master."
+    }
+    let summary = std.json.object()
+    summary.push("status", sv(status))
+    summary.push("thresholdMs", fv(tol))
+    summary.push("toleranceMs", fv(tol))
+    summary.push("windowMs", fv(win))
+    summary.push("writtenAttacks", uv(total_written))
+    summary.push("measured", uv(total_measured))
+    summary.push("missing", uv(missing))
+    summary.push("ambiguous", uv(ambiguous))
+    summary.push("truncated", uv(truncated))
+    summary.push("outsideTolerance", uv(hit_outside))
+    summary.push("pairsMatched", uv(ps.matched))
+    summary.push("pairsMeasured", uv(ps.measured))
+    summary.push("simultaneousPairs", uv(ps.simultaneous))
+    summary.push("pairOutsideTolerance", uv(ps.outside))
+    summary.push("unmatchedA", uv(ps.unmatched_a))
+    summary.push("unmatchedB", uv(ps.unmatched_b))
+    if ps.measured > 0 {
+        summary.push("meanGapMs", fv(r3(ps.mean_ms)))
+        summary.push("medianGapMs", fv(r3(ps.median_ms)))
+        summary.push("maxAbsGapMs", fv(r3(ps.max_abs_ms)))
+    } else {
+        summary.push("meanGapMs", .Null)
+        summary.push("medianGapMs", .Null)
+        summary.push("maxAbsGapMs", .Null)
+    }
+    summary.push("evidence", sv(evidence))
+    summary.push("advice", sv(advice))
+    let tracks: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    tracks.push(value_a)
+    tracks.push(value_b)
+    let pairs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    pairs.push(pair_value)
+    let rows_truncated = track_a.hits.len() > MAX_LIST || track_b.hits.len() > MAX_LIST || track_a.dropped > 0 || track_b.dropped > 0 || ps.rows_capped
+    let out = std.json.object()
+    out.push("toleranceMs", fv(tol))
+    out.push("windowMs", fv(win))
+    out.push("originFrame", uv(origin))
+    out.push("sampleRate", uv(rate))
+    out.push("fromBar", uv(from_bar))
+    out.push("untilBar", uv(until_bar))
+    out.push("tracks", .List { items: tracks })
+    out.push("pairs", .List { items: pairs })
+    out.push("summary", summary.finish())
+    out.push("method", sv("Isolated post-fader taps aligned at origin frame; local onset detection uses audio.Buffer.sync_frame(.Onset) within ±${win} ms of each written attack, clamped to adjacent written attacks. Positive offsets and gaps are late. No score edits."))
+    out.push("rowsTruncated", bv(rows_truncated))
+    .Ok(out.finish())
+}

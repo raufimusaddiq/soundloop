@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-${{ github.ref }}
+  group: windows-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -18,7 +18,10 @@ env:
 
 jobs:
   windows-candidate:
-    name: Windows x64 candidate (not published)
+    name: Windows x64 (${{ matrix.part }})
+    strategy:
+      matrix:
+        part: [a, b]
     runs-on: windows-2025
     timeout-minutes: 120
     defaults:
@@ -46,9 +49,13 @@ jobs:
             if ($val) { "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
           }
 
-      - name: Install pinned LLVM
+      - name: Install pinned LLVM and stage Blood dependencies
         timeout-minutes: 15
         run: |
+          $deps = Start-Job -WorkingDirectory $PWD.Path -ScriptBlock {
+            & bash tools/blood-deps --fetch
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to stage pinned Blood dependencies' }
+          }
           $llvmRoot = "C:\blood-ci-tools\llvm-$($env:LLVM_VERSION)"
           $llvmBin = Join-Path $llvmRoot "bin"
           if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "clang.exe"))) {
@@ -66,6 +73,7 @@ jobs:
           foreach ($req in @("clang.exe", "lld-link.exe")) {
             if (-not (Test-Path -LiteralPath (Join-Path $llvmBin $req))) { throw "Missing $req in $llvmBin" }
           }
+          Receive-Job -Job $deps -Wait -AutoRemoveJob -ErrorAction Stop
           $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Install pinned Blood compiler
@@ -82,15 +90,12 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $bin 'blood.exe'))) { throw 'Missing blood.exe' }
           $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Stage pinned Blood dependencies
-        shell: bash
-        run: tools/blood-deps --fetch
-
       - name: Check pinned versions
         shell: bash
         run: tools/release-versions --check
 
       - name: Check and lint first-party Blood packages
+        if: matrix.part == 'b'
         run: |
           cd blood
           $targets = Get-ChildItem -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'package.blood') } | ForEach-Object { $_.Name + '/' }
@@ -100,53 +105,67 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'blood lint failed' }
 
       - name: Build shared synthetic plugin fixtures before timed tests
+        # Only pluginhost, plugrunlive, presets and sessions use these fixtures.
+        if: matrix.part == 'b'
         run: |
-          $assets = Join-Path ([IO.Path]::GetTempPath()) 'soundloop-pluginhost-test-assets'
+          $assets = Join-Path $env:TEMP 'soundloop-pluginhost-test-assets'
           & ./blood/pluginhost/prepare-assets.ps1 $assets
           if ($LASTEXITCODE -ne 0) { throw 'Failed to build synthetic plugins' }
+          Get-Content -LiteralPath (Join-Path $assets 'digests')
 
       - name: Test first-party Blood packages
-        run: |
-          cd blood
-          $targets = Get-ChildItem -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'package.blood') } | ForEach-Object { $_.Name + '/' }
-          $env:BLOOD_NO_VERDICT_CACHE = '1'
-          $env:BLOOD_TEST_ALL_REACHING = '1'
+        shell: bash
+        env:
           # Windows test processes may also need to start PowerShell and native hosts.
-          $env:BLOOD_TEST_TIMEOUT_MS = '120000'
-          & blood test @targets
-          if ($LASTEXITCODE -ne 0) { throw 'blood test failed' }
+          BLOOD_TEST_TIMEOUT_MS: '120000'
+        run: tools/check-blood --tests-only "${{ matrix.part }}"
 
       - name: Build the executable and plugin hosts
+        if: matrix.part == 'a'
         run: ./tools/build-blood.ps1
 
-      - name: Verify the standalone executable
+      - name: Stage the Windows archive
+        if: matrix.part == 'a'
+        run: ./tools/release-stage.ps1 --out "$env:RUNNER_TEMP\release" artifacts
+
+      - name: Verify the packaged Windows executable and hosts
+        if: matrix.part == 'a'
         run: |
-          $exe = "$PWD\artifacts\soundloop-blood.exe"
+          $version = (& bash tools/release-versions app).Trim()
+          $name = "soundloop-$version-windows-x64"
+          $unpacked = Join-Path $env:RUNNER_TEMP "unpacked"
+          Expand-Archive -LiteralPath "$env:RUNNER_TEMP\release\$name.zip" -DestinationPath $unpacked
+          $bundle = Join-Path $unpacked $name
+          Push-Location $bundle
+          try {
+            & bash -c 'sha256sum --quiet -c CHECKSUMS.sha256'
+            if ($LASTEXITCODE -ne 0) { throw 'Windows archive checksum mismatch' }
+          } finally { Pop-Location }
+          $exe = Join-Path $bundle "soundloop.exe"
           $homeDir = Join-Path $env:RUNNER_TEMP "home"
           $pluginsDir = Join-Path $env:RUNNER_TEMP "plugins"
           New-Item -ItemType Directory -Force -Path $homeDir, (Join-Path $homeDir "plugins-build"), $pluginsDir | Out-Null
           $env:SOUNDLOOP_HOME = $homeDir
           $env:SOUNDLOOP_PLUGIN_PATH = $pluginsDir
-          $version = (& bash tools/release-versions app).Trim()
           $toolchain = (& bash tools/release-versions blood).Trim()
           if ((& $exe --version) -ne "soundloop $version") { throw 'version mismatch' }
           if ((& $exe --build-info) -ne ('{"engine":"blood","toolchain":"' + $toolchain + '"}')) { throw 'build-info mismatch' }
           foreach ($h in @('clap-host.exe', 'vst3-host.exe')) {
-            if (-not (Test-Path "$PWD\artifacts\$h")) { throw "missing $h" }
-            Copy-Item "$PWD\artifacts\$h" (Join-Path $homeDir "plugins-build/$h")
+            Copy-Item -LiteralPath (Join-Path $bundle $h) -Destination (Join-Path $homeDir "plugins-build/$h")
           }
           $scan = (& $exe plugins.scan '{}' | ConvertFrom-Json)
           if ($scan.total -ne 0) { throw "expected 0 plugins, got $($scan.total)" }
           $patches = (& $exe patches '{}' | Out-String)
           if ($patches -notlike '*bowed_string*') { throw 'built-in patches missing' }
 
-      - name: Stage the Windows archive
-        run: ./tools/release-stage.ps1 --out "$env:RUNNER_TEMP\release" artifacts
-
       - name: Upload the checked archive
+        if: matrix.part == 'a'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: soundloop-windows-x64
-          path: ${{ runner.temp }}/release/soundloop-*-windows-x64.zip
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/release/soundloop-*-windows-x64.zip
+            ${{ runner.temp }}/release/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 7

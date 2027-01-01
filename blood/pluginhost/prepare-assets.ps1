@@ -91,7 +91,7 @@ try {
   function Build-Plugin([string]$src, [string]$dst) {
     $dir = Split-Path -Parent $dst
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    & clang -std=c11 -O2 -shared -fuse-ld=lld -ffp-contract=off -I $abiDir (Join-Path $repo $src) -o $dst
+    & clang -std=c11 -O2 -shared -fuse-ld=lld '-Wl,/timestamp:0' -ffp-contract=off -I $abiDir (Join-Path $repo $src) -o $dst
     if ($LASTEXITCODE -ne 0) { throw "clang failed for $src" }
     Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object {
       $_.Name -like '*.pdb' -or $_.Name -like '*.exp' -or $_.Name -like '*.lib' -or $_.Name -like '*.old'

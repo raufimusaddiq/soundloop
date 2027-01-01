@@ -1523,6 +1523,471 @@ fn call_phrase(args: std.json.Value) -> Result<std.json.Value, str> {
     .Ok(notes_to_json(fix_overlaps(mut out, .None)))
 }
 
+fn motif_finite(v: std.json.Value, label: str) -> Result<f64, str> {
+    match v.as_f64() {
+        .Some(x) => {
+            if !std.f64.is_finite(x) { return .Err("${label} must be a finite number") }
+            .Ok(x)
+        },
+        .None => .Err("${label} must be a finite number"),
+    }
+}
+
+fn motif_check_ramp(v: std.json.Value, label: str, lo: f64, hi: f64) -> Result<(), str> {
+    if !v.is_object() { return .Err("${label} must be an object") }
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k: str = keys.get(i).clone()
+                if k != "from" && k != "to" && k != "at" && k != "ticks" {
+                    return .Err("${label} has unknown field ${k}")
+                }
+            }
+        },
+        _ => {},
+    }
+    let from: f64 = match field(v, "from") {
+        .Some(x) => motif_finite(x, "${label}.from")?,
+        .None => return .Err("${label}.from must be a finite number in ${lo.to_i64()}..${hi.to_i64()}"),
+    }
+    if from < lo || from > hi { return .Err("${label}.from must be within ${lo.to_i64()}..${hi.to_i64()}") }
+    let to: f64 = match field(v, "to") {
+        .Some(x) => motif_finite(x, "${label}.to")?,
+        .None => return .Err("${label}.to must be a finite number in ${lo.to_i64()}..${hi.to_i64()}"),
+    }
+    if to < lo || to > hi { return .Err("${label}.to must be within ${lo.to_i64()}..${hi.to_i64()}") }
+    let ticks: i64 = int_opt(field(v, "ticks"), 1, MAX_TICK, "${label}.ticks")?
+    let at: i64 = match field(v, "at") {
+        .None => 0,
+        .Some(x) => int_of(x, 0, MAX_TICK, "${label}.at")?,
+    }
+    if at + ticks > MAX_TICK { return .Err("${label}.at + ticks exceeds ${MAX_TICK}") }
+    .Ok(())
+}
+
+fn motif_check_expression(v: std.json.Value, duration: i64, label: str) -> Result<(), str> {
+    if !v.is_object() { return .Err("${label} must be an object") }
+    let is_ramp: bool = field(v, "from").is_some() || field(v, "to").is_some() || field(v, "ticks").is_some()
+    if is_ramp { return motif_check_ramp(v, label, 0.0, 1.0) }
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k: str = keys.get(i).clone()
+                if k != "bend" && k != "pressure" && k != "brightness" {
+                    return .Err("${label} has unknown field ${k}")
+                }
+            }
+        },
+        _ => {},
+    }
+    let j: u64 = 0
+    while j < 3 {
+        let key: str = if j == 0 { "bend" } else if j == 1 { "pressure" } else { "brightness" }
+        match field(v, key) {
+            .Some(arr) => {
+                if !arr.is_array() { return .Err("${label}.${key} must be an array of at most 256 points") }
+                if arr.len() > 256 { return .Err("${label}.${key} must be an array of at most 256 points") }
+                let val_key: str = if key == "bend" { "semitones" } else { "value" }
+                let lo: f64 = if key == "bend" { -48.0 } else { 0.0 }
+                let hi: f64 = if key == "bend" { 48.0 } else { 1.0 }
+                let prev: i64 = -1
+                for k in 0..arr.len() {
+                    let pt: std.json.Value = match arg_at(arr, k) {
+                        .Some(x) => x,
+                        .None => return .Err("${label}.${key}[${k}] must be an object"),
+                    }
+                    if !pt.is_object() { return .Err("${label}.${key}[${k}] must be an object") }
+                    match pt {
+                        .Object { keys: pkeys, .. } => {
+                            for m in 0..pkeys.len() {
+                                let pk: str = pkeys.get(m).clone()
+                                if pk != "offsetTick" && pk != val_key {
+                                    return .Err("${label}.${key}[${k}] has unknown field ${pk}")
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                    let off: i64 = int_opt(field(pt, "offsetTick"), 0, duration, "${label}.${key}[${k}].offsetTick")?
+                    if off <= prev { return .Err("${label}.${key} offsetTick must increase") }
+                    prev = off
+                    let val_v: std.json.Value = match field(pt, val_key) {
+                        .Some(x) => x,
+                        .None => return .Err("${label}.${key}[${k}].${val_key} must be a finite number"),
+                    }
+                    let val: f64 = motif_finite(val_v, "${label}.${key}[${k}].${val_key}")?
+                    if val < lo || val > hi { return .Err("${label}.${key}[${k}].${val_key} must be within ${lo.to_i64()}..${hi.to_i64()}") }
+                }
+            },
+            .None => {},
+        }
+        j += 1
+    }
+    .Ok(())
+}
+
+fn motif_check_extras(v: std.json.Value, duration: i64, idx: u64) -> Result<(), str> {
+    let prefix: str = "notes[${idx}]"
+    match field(v, "articulation") {
+        .Some(x) => if x.as_str() is .None { return .Err("${prefix}.articulation must be a string") },
+        .None => {},
+    }
+    match field(v, "legato") {
+        .Some(x) => if x.as_bool() is .None { return .Err("${prefix}.legato must be a boolean") },
+        .None => {},
+    }
+    match field(v, "pan") {
+        .Some(x) => {
+            let p: f64 = motif_finite(x, "${prefix}.pan")?
+            if p < -1.0 || p > 1.0 { return .Err("${prefix}.pan must be within -1..1") }
+        },
+        .None => {},
+    }
+    match field(v, "detuneCents") {
+        .Some(x) => {
+            let d: f64 = motif_finite(x, "${prefix}.detuneCents")?
+            if d < -1200.0 || d > 1200.0 { return .Err("${prefix}.detuneCents must be within -1200..1200") }
+        },
+        .None => {},
+    }
+    match field(v, "bendCents") {
+        .Some(x) => motif_check_ramp(x, "${prefix}.bendCents", -4800.0, 4800.0)?,
+        .None => {},
+    }
+    match field(v, "expression") {
+        .Some(x) => motif_check_expression(x, duration, "${prefix}.expression")?,
+        .None => {},
+    }
+    .Ok(())
+}
+
+fn parse_motif_notes(v: std.json.Value) -> Result<Vec<Note>, str> {
+    if !v.is_array() { return .Err("notes must be an array") }
+    let count: u64 = v.len()
+    if count < 1 || count > 4096 { return .Err("notes must contain 1..4096 notes") }
+    let out: Vec<Note> = []
+    for i in 0..count {
+        let item: std.json.Value = match arg_at(v, i) {
+            .Some(x) => x,
+            .None => return .Err("notes must be an array"),
+        }
+        if !item.is_object() { return .Err("notes[${i}] must be an object") }
+        match field(item, "id") {
+            .Some(x) => if x.as_str() is .None { return .Err("notes[${i}].id must be a string") },
+            .None => {},
+        }
+        let at: i64 = int_opt(field(item, "at"), 0, MAX_TICK, "notes[${i}].at")?
+        let duration: i64 = int_opt(field(item, "duration"), 1, MAX_TICK, "notes[${i}].duration")?
+        let pitch: i64 = int_opt(field(item, "pitch"), 0, 127, "notes[${i}].pitch")?
+        let velocity: i64 = int_opt(field(item, "velocity"), 1, 127, "notes[${i}].velocity")?
+        motif_check_extras(item, duration, i)?
+        let n: Note = parse_note(item)?
+        out.push(note_with(n, n.id, at.to_f64(), duration.to_f64(), pitch.to_f64(), velocity.to_f64()))
+    }
+    .Ok(out)
+}
+
+fn motif_note_order(notes: Vec<Note>) -> Vec<u64> {
+    let keys: Vec<(f64, f64, f64, str, u64)> = []
+    for i in 0..notes.len() {
+        keys.push((notes[i].at, notes[i].pitch, notes[i].duration, notes[i].id.clone(), i))
+    }
+    keys.sort_by(|a: (f64, f64, f64, str, u64), b: (f64, f64, f64, str, u64)| -> std.Ordering {
+        if a.0 < b.0 { std.Ordering.Less }
+        else if a.0 > b.0 { std.Ordering.Greater }
+        else if a.1 < b.1 { std.Ordering.Less }
+        else if a.1 > b.1 { std.Ordering.Greater }
+        else if a.2 < b.2 { std.Ordering.Less }
+        else if a.2 > b.2 { std.Ordering.Greater }
+        else {
+            let c: std.Ordering = std.Ord.cmp(a.3, b.3)
+            if c is std.Ordering.Equal {
+                if a.4 < b.4 { std.Ordering.Less }
+                else if a.4 > b.4 { std.Ordering.Greater }
+                else { std.Ordering.Equal }
+            } else { c }
+        }
+    })
+    let out: Vec<u64> = []
+    for k in keys { out.push(k.4) }
+    out
+}
+
+fn sort_motif_notes(notes: Vec<Note>) -> Vec<Note> {
+    let order: Vec<u64> = motif_note_order(notes)
+    let out: Vec<Note> = []
+    for i in order { out.push(notes[i].clone()) }
+    out
+}
+
+fn motif_reject_overlaps(notes: Vec<Note>) -> Result<(), str> {
+    let ends: Vec<(i64, i64)> = []
+    for n in notes {
+        let p: i64 = n.pitch.to_i64()
+        let at: i64 = n.at.to_i64()
+        let end: i64 = at + n.duration.to_i64()
+        if end > MAX_TICK { return .Err("motif note ${n.id} ends after tick ${MAX_TICK}") }
+        let prev_end: i64 = match find_i64(ends, p) {
+            .Some(e) => e,
+            .None => 0,
+        }
+        if at < prev_end {
+            return .Err("motif output has overlapping notes for pitch ${p} at tick ${at}")
+        }
+        if end > prev_end { set_pair_i64(mut ends, p, end) }
+    }
+    .Ok(())
+}
+
+fn motif_invert(notes: Vec<Note>, pivot: i64) -> Result<Vec<Note>, str> {
+    let out: Vec<Note> = []
+    for i in 0..notes.len() {
+        let n = notes[i]
+        let p: i64 = 2 * pivot - n.pitch.to_i64()
+        if p < 0 || p > 127 {
+            return .Err("invert maps notes[${i}] pitch ${n.pitch.to_i64()} to ${p} outside MIDI range 0..127")
+        }
+        out.push(note_with(n, n.id, n.at, n.duration, p.to_f64(), n.velocity))
+    }
+    .Ok(out)
+}
+
+fn motif_retrograde(notes: Vec<Note>, length_opt: Option<i64>) -> Result<Vec<Note>, str> {
+    let max_end: i64 = 0
+    for n in notes {
+        let end: i64 = n.at.to_i64() + n.duration.to_i64()
+        if end > max_end { max_end = end }
+    }
+    let length: i64 = match length_opt {
+        .Some(l) => l,
+        .None => {
+            if max_end > MAX_TICK { return .Err("retrograde span ${max_end} exceeds ${MAX_TICK}") }
+            max_end
+        },
+    }
+    if length < 1 || length > MAX_TICK { return .Err("length must be an integer in 1..${MAX_TICK}") }
+    if length < max_end { return .Err("retrograde length ${length} is shorter than note end ${max_end}") }
+    let out: Vec<Note> = []
+    for n in notes {
+        let new_at: i64 = length - (n.at.to_i64() + n.duration.to_i64())
+        if new_at < 0 || new_at > MAX_TICK { return .Err("retrograde produced out-of-range start ${new_at}") }
+        out.push(note_with(n, n.id, new_at.to_f64(), n.duration, n.pitch, n.velocity))
+    }
+    .Ok(out)
+}
+
+fn motif_scale_tick(x: i64, factor: f64, min: i64, max: i64, label: str) -> Result<i64, str> {
+    let scaled: f64 = js_round(x.to_f64() * factor)
+    if !std.f64.is_finite(scaled) || scaled < min.to_f64() || scaled > max.to_f64() {
+        return .Err("${label} scaled out of range ${min}..${max}")
+    }
+    .Ok(scaled.to_i64())
+}
+
+fn motif_scale_ramp(v: std.json.Value, factor: f64, label: str) -> Result<std.json.Value, str> {
+    let old_at: i64 = match field(v, "at") {
+        .Some(x) => int_of(x, 0, MAX_TICK, "${label}.at")?,
+        .None => 0,
+    }
+    let old_ticks: i64 = int_opt(field(v, "ticks"), 1, MAX_TICK, "${label}.ticks")?
+    let new_at: i64 = motif_scale_tick(old_at, factor, 0, MAX_TICK, "${label}.at")?
+    let new_ticks: i64 = motif_scale_tick(old_ticks, factor, 1, MAX_TICK, "${label}.ticks")?
+    if new_at + new_ticks > MAX_TICK { return .Err("${label}.at + ticks scaled beyond ${MAX_TICK}") }
+    let o = std.json.object()
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k: str = keys.get(i).clone()
+                let cur: std.json.Value = match v.get_view(k) {
+                    .Some(x) => x.to_owned(),
+                    .None => .Null,
+                }
+                if k == "at" {
+                    o.push(k, jnum(new_at.to_f64()))
+                } else if k == "ticks" {
+                    o.push(k, jnum(new_ticks.to_f64()))
+                } else {
+                    o.push(k, cur)
+                }
+            }
+        },
+        _ => return .Err("${label} must be an object"),
+    }
+    .Ok(o.finish())
+}
+
+fn motif_scale_expression(v: std.json.Value, factor: f64, label: str) -> Result<std.json.Value, str> {
+    if !v.is_object() { return .Err("${label} must be an object") }
+    let is_ramp: bool = field(v, "from").is_some() || field(v, "to").is_some() || field(v, "ticks").is_some()
+    if is_ramp { return motif_scale_ramp(v, factor, label) }
+    let o = std.json.object()
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k: str = keys.get(i).clone()
+                let cur: std.json.Value = match v.get_view(k) {
+                    .Some(x) => x.to_owned(),
+                    .None => .Null,
+                }
+                let arr: std.json.Value = match cur {
+                    .List { .. } => cur,
+                    _ => return .Err("${label}.${k} must be an array of at most 256 points"),
+                }
+                let scaled_arr: Vec<std.json.Value> = []
+                for j in 0..arr.len() {
+                    let pt: std.json.Value = match arg_at(arr, j) {
+                        .Some(x) => x,
+                        .None => return .Err("${label}.${k}[${j}] must be an object"),
+                    }
+                    if !pt.is_object() { return .Err("${label}.${k}[${j}] must be an object") }
+                    let po = std.json.object()
+                    match pt {
+                        .Object { keys: pkeys, .. } => {
+                            for m in 0..pkeys.len() {
+                                let pk: str = pkeys.get(m).clone()
+                                let pv: std.json.Value = match pt.get_view(pk) {
+                                    .Some(x) => x.to_owned(),
+                                    .None => .Null,
+                                }
+                                if pk == "offsetTick" {
+                                    let off: i64 = int_of(pv, 0, MAX_TICK, "${label}.${k}[${j}].offsetTick")?
+                                    let soff: i64 = motif_scale_tick(off, factor, 0, MAX_TICK, "${label}.${k}[${j}].offsetTick")?
+                                    po.push(pk, jnum(soff.to_f64()))
+                                } else {
+                                    po.push(pk, pv)
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                    scaled_arr.push(po.finish())
+                }
+                o.push(k, json_list(scaled_arr))
+            }
+        },
+        _ => {},
+    }
+    .Ok(o.finish())
+}
+
+fn motif_scale_extra(e: Extra, factor: f64, idx: u64) -> Result<Extra, str> {
+    let key: str = e.key.clone()
+    if key == "bendCents" {
+        let value: std.json.Value = motif_scale_ramp(e.value, factor, "notes[${idx}].bendCents")?
+        .Ok(Extra { key, value })
+    } else if key == "expression" {
+        let value: std.json.Value = motif_scale_expression(e.value, factor, "notes[${idx}].expression")?
+        .Ok(Extra { key, value })
+    } else {
+        .Ok(e.clone())
+    }
+}
+
+fn motif_scale(notes: Vec<Note>, factor: f64) -> Result<Vec<Note>, str> {
+    let out: Vec<Note> = []
+    for i in 0..notes.len() {
+        let n: Note = notes[i].clone()
+        let new_at: i64 = motif_scale_tick(n.at.to_i64(), factor, 0, MAX_TICK, "notes[${i}].at")?
+        let new_duration: i64 = motif_scale_tick(n.duration.to_i64(), factor, 1, MAX_TICK, "notes[${i}].duration")?
+        let extras: Vec<Extra> = []
+        for e in n.extras { extras.push(motif_scale_extra(e, factor, i)?) }
+        out.push(Note { id: n.id.clone(), at: new_at.to_f64(), duration: new_duration.to_f64(), pitch: n.pitch, velocity: n.velocity, extras })
+    }
+    .Ok(out)
+}
+
+fn motif_arpeggiate(notes: Vec<Note>, step: i64, duration_opt: Option<i64>) -> Result<Vec<Note>, str> {
+    let order: Vec<u64> = motif_note_order(notes)
+    let first_at: i64 = notes[order[0]].at.to_i64()
+    let out: Vec<Note> = []
+    for i in 0..order.len() {
+        let n = notes[order[i]]
+        let new_at: i64 = first_at + i.to_i64() * step
+        if new_at > MAX_TICK { return .Err("arpeggiate overflows maximum tick ${MAX_TICK}") }
+        let dur: i64 = match duration_opt {
+            .Some(d) => d,
+            .None => n.duration.to_i64(),
+        }
+        out.push(note_with(n, n.id, new_at.to_f64(), dur.to_f64(), n.pitch, n.velocity))
+    }
+    .Ok(out)
+}
+
+fn call_motif(args: std.json.Value) -> Result<std.json.Value, str> {
+    let notes: Vec<Note> = match arg_at(args, 0) {
+        .Some(v) => parse_motif_notes(v)?,
+        .None => return .Err("notes must be an array"),
+    }
+    let options: std.json.Value = match arg_at(args, 1) {
+        .Some(v) => v,
+        .None => return .Err("motif options must be an object"),
+    }
+    if !options.is_object() { return .Err("motif options must be an object") }
+    match options {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k: str = keys.get(i).clone()
+                if k != "op" && k != "pivot" && k != "length" && k != "factor" && k != "step" && k != "duration" {
+                    return .Err("Unknown motif option: ${k}")
+                }
+            }
+        },
+        _ => {},
+    }
+    let op: str = match field(options, "op") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => return .Err("motif op must be one of invert, retrograde, scale, arpeggiate"),
+        },
+        .None => return .Err("motif op is required (invert, retrograde, scale or arpeggiate)"),
+    }
+    let out: Vec<Note> = []
+    if op == "invert" {
+        let pivot: i64 = match field(options, "pivot") {
+            .None => 60,
+            .Some(x) => int_of(x, 0, 127, "pivot")?,
+        }
+        out = motif_invert(notes, pivot)?
+    } else if op == "retrograde" {
+        let length_opt: Option<i64> = match field(options, "length") {
+            .None => .None,
+            .Some(x) => .Some(int_of(x, 1, MAX_TICK, "length")?),
+        }
+        out = motif_retrograde(notes, length_opt)?
+    } else if op == "scale" {
+        let factor: f64 = match field(options, "factor") {
+            .Some(x) => match x.as_f64() {
+                .Some(f) => f,
+                .None => return .Err("factor must be a number in 0.0625..16"),
+            },
+            .None => return .Err("scale requires factor in 0.0625..16"),
+        }
+        if !std.f64.is_finite(factor) || factor < 0.0625 || factor > 16.0 {
+            return .Err("factor must be a number in 0.0625..16")
+        }
+        out = motif_scale(notes, factor)?
+    } else if op == "arpeggiate" {
+        let step: i64 = int_opt(field(options, "step"), 1, MAX_TICK, "step")?
+        let duration_opt: Option<i64> = match field(options, "duration") {
+            .None => .None,
+            .Some(x) => .Some(int_of(x, 1, MAX_TICK, "duration")?),
+        }
+        out = motif_arpeggiate(notes, step, duration_opt)?
+    } else {
+        return .Err("Unknown motif op: ${op}; expected invert, retrograde, scale or arpeggiate")
+    }
+    let sorted: Vec<Note> = sort_motif_notes(out)
+    motif_reject_overlaps(sorted)?
+    if op == "scale" || op == "arpeggiate" {
+        for i in 0..sorted.len() {
+            for e in sorted[i].extras {
+                if e.key == "expression" { motif_check_expression(e.value, sorted[i].duration.to_i64(), "notes[${i}].expression")? }
+            }
+        }
+    }
+    .Ok(notes_to_json(sorted))
+}
+
 pub fn call(name: str, args: std.json.Value) -> Result<std.json.Value, str> {
     if !args.is_array() { return .Err("arguments must be a JSON array") }
     if name == "bar" { return call_bar(args) }
@@ -1537,6 +2002,7 @@ pub fn call(name: str, args: std.json.Value) -> Result<std.json.Value, str> {
     if name == "strum" { return call_strum(args) }
     if name == "voiceLead" { return call_voice_lead(args) }
     if name == "phrase" { return call_phrase(args) }
+    if name == "motif" { return call_motif(args) }
     if name == "voiceMovement" {
         let a_val: std.json.Value = match arg_at(args, 0) { .Some(v) => v, .None => std.json.Value.Null }
         let b_val: std.json.Value = match arg_at(args, 1) { .Some(v) => v, .None => std.json.Value.Null }

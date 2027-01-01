@@ -319,7 +319,6 @@ pub fn check(discovery: std.json.Value, list: std.json.Value, app_tools: std.jso
     let devices = items_of(or_null(field(discovery, "descriptors")))
     let seen: Vec<str> = []
     let entries = items_of(or_null(field(list, "changes")))
-    if entries.is_empty() { problems.push("the change list is empty or unreadable") }
     for entry in entries {
         let kind = text_of(entry, "kind")
         let name = text_of(entry, "name")
@@ -386,6 +385,34 @@ pub fn check(discovery: std.json.Value, list: std.json.Value, app_tools: std.jso
             .None => false,
         }
         if !present { problems.push("$place: the listed change is not in the app") }
+    }
+    let additions = or_null(field(list, "additions"))
+    let new_tools = or_null(field(additions, "tools"))
+    let new_devices = or_null(field(additions, "descriptors"))
+    if entries.is_empty() && keys_of(new_tools).is_empty() && keys_of(new_devices).is_empty() {
+        problems.push("the change list is empty or unreadable")
+    }
+    for name in keys_of(new_tools) {
+        let .Some(current) = field(app_tools, name) else {
+            problems.push("tool $name: missing addition")
+            continue
+        }
+        if field(tools, name).is_some() || value_hash(current) != text_of(new_tools, name) {
+            problems.push("tool $name: changed or duplicate addition")
+            continue
+        }
+        if replaced(tools, [name.clone()], 0, current, "") is .Some(next) { tools = move next }
+    }
+    for name in keys_of(new_devices) {
+        let .Some(current) = shipped_item(app_tools, app_devices, "device", name) else {
+            problems.push("device $name: missing addition")
+            continue
+        }
+        if recorded_item(discovery, "device", name).is_some() || value_hash(current) != text_of(new_devices, name) {
+            problems.push("device $name: changed or duplicate addition")
+            continue
+        }
+        devices.push(move current)
     }
     let recorded_tools = or_null(field(discovery, "tools"))
     for name in keys_of(recorded_tools) {

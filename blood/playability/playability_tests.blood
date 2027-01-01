@@ -1,0 +1,212 @@
+namespace playability
+
+priv fn jparse(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn okval(r: Result<std.json.Value, str>) -> std.json.Value {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => assert false,
+    }
+}
+
+priv fn errmsg(r: Result<std.json.Value, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => assert false,
+    }
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn at(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) ?? .Null
+}
+
+priv fn unum(v: std.json.Value) -> u64 {
+    v.as_u64() ?? 999999u64
+}
+
+priv fn inum(v: std.json.Value) -> i64 {
+    v.as_i64() ?? -999999i64
+}
+
+priv fn fnum(v: std.json.Value) -> f64 {
+    v.as_f64() ?? -999999.0
+}
+
+priv fn tstr(v: std.json.Value) -> str {
+    v.as_str() ?? ""
+}
+
+priv fn near(a: f64, b: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= 0.01 } else { d <= 0.01 }
+}
+
+priv fn count_of(out: std.json.Value, kind: str) -> u64 {
+    unum(field(field(out, "counts"), kind))
+}
+
+test "native-playability-hand-span-fingers-and-leaps" {
+    let score = jparse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pl\",\"length\":1920,\"notes\":[{\"id\":\"n1\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100},{\"id\":\"n2\",\"at\":0,\"duration\":480,\"pitch\":73,\"velocity\":100}]},{\"id\":\"pr\",\"length\":1920,\"notes\":[{\"id\":\"r1\",\"at\":0,\"duration\":240,\"pitch\":48,\"velocity\":100},{\"id\":\"r2\",\"at\":240,\"duration\":240,\"pitch\":72,\"velocity\":100}]}],\"tracks\":[{\"id\":\"left\",\"name\":\"L\",\"clips\":[{\"pattern\":\"pl\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"right\",\"name\":\"R\",\"clips\":[{\"pattern\":\"pr\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    let args = jparse("{\"parts\":[{\"track\":\"left\",\"role\":\"left\",\"fingers\":{\"n1\":1,\"n2\":1}},{\"track\":\"right\",\"role\":\"right\"}],\"spanSemitones\":12}")
+    let out = okval(check(score, args))
+    assert count_of(out, "handSpan") == 1
+    assert count_of(out, "fingerCollision") == 1
+    assert count_of(out, "fastLeap") == 1
+    assert count_of(out, "total") == 3
+    assert field(out, "truncated").as_bool() == .Some(false)
+    let fs = field(out, "findings")
+    assert fs.len() == 3
+    let kinds: Set<str> = Set.new()
+    for i in 0..fs.len() {
+        let row = at(fs, i)
+        let kind = tstr(field(row, "kind"))
+        kinds.insert(kind)
+        assert unum(field(row, "bar")) >= 1
+        assert field(row, "noteIds").len() >= 1
+        assert tstr(field(row, "advice")).len() > 10
+        assert tstr(field(row, "track")).len() > 0
+    }
+    assert kinds.contains_str("handSpan")
+    assert kinds.contains_str("fingerCollision")
+    assert kinds.contains_str("fastLeap")
+    let checks = field(out, "checks")
+    assert tstr(field(checks, "handSpan")) == "checked"
+    assert tstr(field(checks, "fingerCollision")) == "partial"
+    assert tstr(field(checks, "fastLeap")) == "checked"
+    assert tstr(field(checks, "windBreath")) == "notRun"
+    let bad_id = errmsg(check(score, jparse("{\"parts\":[{\"track\":\"left\",\"role\":\"left\",\"fingers\":{\"zzz\":1}}]}")))
+    assert bad_id.contains("BAD_NOTE_ID") && bad_id.contains("zzz")
+    let bad_finger = errmsg(check(score, jparse("{\"parts\":[{\"track\":\"left\",\"role\":\"left\",\"fingers\":{\"n1\":6}}]}")))
+    assert bad_finger.contains("INVALID_ARGUMENT")
+    assert errmsg(check(score, jparse("{\"parts\":[{\"track\":\"nope\",\"role\":\"left\"}]}"))).contains("BAD_TRACKS")
+    assert errmsg(check(score, jparse("{\"parts\":[{\"track\":\"left\",\"role\":\"left\"},{\"track\":\"left\",\"role\":\"right\"}]}"))).contains("more than one part")
+    assert errmsg(check(score, jparse("{\"parts\":[]}"))).contains("INVALID_ARGUMENT")
+    assert errmsg(check(score, jparse("{\"parts\":[{\"track\":\"left\",\"role\":\"left\"}],\"spanSemitones\":4}"))).contains("spanSemitones")
+    assert errmsg(check(score, jparse("{\"parts\":[{\"track\":\"left\",\"role\":\"left\"}],\"spanSemitones\":12.5}"))).contains("spanSemitones")
+    assert errmsg(check(score, jparse("{\"parts\":[{\"track\":\"left\",\"role\":\"left\"}],\"breathSeconds\":61}"))).contains("breathSeconds")
+    assert errmsg(check(score, jparse("{\"parts\":[{\"track\":\"left\",\"role\":\"drummer\"}]}"))).contains("role")
+}
+
+test "native-playability-breath-mono-and-tempo-map" {
+    let score = jparse("{\"version\":1,\"bpm\":120,\"tempoMap\":[{\"atTick\":0,\"bpm\":120},{\"atTick\":1920,\"bpm\":240}],\"patterns\":[{\"id\":\"pw\",\"length\":7680,\"notes\":[{\"id\":\"h1\",\"at\":0,\"duration\":1920,\"pitch\":67,\"velocity\":100},{\"id\":\"h2\",\"at\":1920,\"duration\":1920,\"pitch\":69,\"velocity\":100},{\"id\":\"h3\",\"at\":5760,\"duration\":960,\"pitch\":71,\"velocity\":100}]},{\"id\":\"pm\",\"length\":3840,\"notes\":[{\"id\":\"s1\",\"at\":0,\"duration\":960,\"pitch\":60,\"velocity\":100},{\"id\":\"s2\",\"at\":480,\"duration\":960,\"pitch\":64,\"velocity\":100}]}],\"tracks\":[{\"id\":\"horn\",\"name\":\"Horn\",\"clips\":[{\"pattern\":\"pw\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"solo\",\"name\":\"Solo\",\"clips\":[{\"pattern\":\"pm\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    let args = jparse("{\"parts\":[{\"track\":\"horn\",\"role\":\"wind\"},{\"track\":\"solo\",\"role\":\"mono\"}],\"breathSeconds\":1.25}")
+    let out = okval(check(score, args))
+    assert count_of(out, "windBreath") == 1
+    assert count_of(out, "monoOverlap") == 1
+    let fs = field(out, "findings")
+    let found_breath = false
+    let found_overlap = false
+    for i in 0..fs.len() {
+        let row = at(fs, i)
+        let kind = tstr(field(row, "kind"))
+        if kind == "windBreath" {
+            found_breath = true
+            assert near(fnum(field(row, "durationSeconds")), 1.5)
+            assert near(fnum(field(row, "limitSeconds")), 1.25)
+            assert unum(field(row, "bar")) == 1
+            assert unum(field(row, "endTick")) == 3840
+        }
+        if kind == "monoOverlap" {
+            found_overlap = true
+            assert unum(field(row, "overlapTicks")) == 480
+            assert unum(field(row, "bar")) == 1
+        }
+    }
+    assert found_breath && found_overlap
+    let no_tempo = jparse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":1920,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100},{\"id\":\"b\",\"at\":960,\"duration\":240,\"pitch\":72,\"velocity\":100}]}],\"tracks\":[{\"id\":\"rh\",\"name\":\"R\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    let fast_args = jparse("{\"parts\":[{\"track\":\"rh\",\"role\":\"right\"}]}")
+    let fast_out = okval(check(no_tempo, fast_args))
+    assert count_of(fast_out, "fastLeap") == 1
+    let slow_tempo = jparse("{\"version\":1,\"bpm\":120,\"tempoMap\":[{\"atTick\":0,\"bpm\":120},{\"atTick\":480,\"bpm\":30}],\"patterns\":[{\"id\":\"p\",\"length\":1920,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100},{\"id\":\"b\",\"at\":960,\"duration\":240,\"pitch\":72,\"velocity\":100}]}],\"tracks\":[{\"id\":\"rh\",\"name\":\"R\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    let slow_out = okval(check(slow_tempo, fast_args))
+    assert count_of(slow_out, "fastLeap") == 0
+}
+
+test "native-playability-pedal-bass-conflict-and-final-cc64" {
+    let score = jparse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pb\",\"length\":3840,\"notes\":[{\"id\":\"b1\",\"at\":0,\"duration\":480,\"pitch\":36,\"velocity\":100},{\"id\":\"b2\",\"at\":480,\"duration\":480,\"pitch\":40,\"velocity\":100}]},{\"id\":\"pr\",\"length\":3840,\"notes\":[{\"id\":\"r1\",\"at\":0,\"duration\":480,\"pitch\":64,\"velocity\":100}]}],\"tracks\":[{\"id\":\"keys\",\"name\":\"Keys\",\"clips\":[{\"pattern\":\"pb\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"upper\",\"name\":\"Upper\",\"clips\":[{\"pattern\":\"pr\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"automation\":[{\"id\":\"sus\",\"target\":{\"kind\":\"track\",\"id\":\"keys\",\"parameter\":\"cc64\"},\"unit\":\"cc\",\"curve\":\"step\",\"points\":[{\"tick\":0,\"value\":127}]},{\"id\":\"sus2\",\"target\":{\"kind\":\"track\",\"id\":\"upper\",\"parameter\":\"cc64\"},\"unit\":\"normalized\",\"curve\":\"step\",\"points\":[{\"tick\":0,\"value\":1.0}]}]}")
+    let args = jparse("{\"parts\":[{\"track\":\"keys\",\"role\":\"left\"},{\"track\":\"upper\",\"role\":\"right\"}]}")
+    let out = okval(check(score, args))
+    assert count_of(out, "pedalBassConflict") == 1
+    assert count_of(out, "finalCC64Down") == 2
+    let fs = field(out, "findings")
+    let pedal_rows = 0u64
+    let final_rows = 0u64
+    for i in 0..fs.len() {
+        let row = at(fs, i)
+        let kind = tstr(field(row, "kind"))
+        if kind == "pedalBassConflict" {
+            pedal_rows += 1
+            assert unum(field(row, "bar")) == 1
+            assert field(row, "noteIds").len() == 2
+            assert unum(field(row, "conflictingNotes")) == 1
+        }
+        if kind == "finalCC64Down" {
+            final_rows += 1
+            assert near(fnum(field(row, "value")), 127.0)
+            assert near(fnum(field(row, "threshold")), 64.0)
+        }
+    }
+    assert pedal_rows == 1 && final_rows == 2
+    let checks = field(out, "checks")
+    assert tstr(field(checks, "pedalBassConflict")) == "checked"
+    assert tstr(field(checks, "finalCC64Down")) == "checked"
+    let bad_lane = jparse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pb\",\"length\":3840,\"notes\":[{\"id\":\"b1\",\"at\":0,\"duration\":480,\"pitch\":36,\"velocity\":100}]}],\"tracks\":[{\"id\":\"keys\",\"name\":\"Keys\",\"clips\":[{\"pattern\":\"pb\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"automation\":[{\"id\":\"sus\",\"target\":{\"kind\":\"track\",\"id\":\"keys\",\"parameter\":\"cc64\"},\"unit\":\"cc\",\"curve\":\"step\",\"points\":[{\"tick\":100,\"value\":127},{\"tick\":50,\"value\":0}]}]}")
+    let bad_msg = errmsg(check(bad_lane, jparse("{\"parts\":[{\"track\":\"keys\",\"role\":\"left\"}]}")))
+    assert bad_msg.contains("BAD_AUTOMATION") && bad_msg.contains("ascending")
+    let released = jparse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pb\",\"length\":3840,\"notes\":[{\"id\":\"b1\",\"at\":0,\"duration\":480,\"pitch\":36,\"velocity\":100},{\"id\":\"b2\",\"at\":480,\"duration\":480,\"pitch\":40,\"velocity\":100}]}],\"tracks\":[{\"id\":\"keys\",\"name\":\"Keys\",\"clips\":[{\"pattern\":\"pb\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"automation\":[{\"id\":\"sus\",\"target\":{\"kind\":\"track\",\"id\":\"keys\",\"parameter\":\"cc64\"},\"unit\":\"cc\",\"curve\":\"step\",\"points\":[{\"tick\":0,\"value\":127},{\"tick\":1920,\"value\":0}]}]}")
+    let rel_out = okval(check(released, jparse("{\"parts\":[{\"track\":\"keys\",\"role\":\"left\"}]}")))
+    assert count_of(rel_out, "pedalBassConflict") == 1
+    assert count_of(rel_out, "finalCC64Down") == 0
+    let invalid_score = jparse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100},{\"id\":\"b\",\"at\":100,\"duration\":100,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"h\",\"name\":\"H\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    assert errmsg(check(invalid_score, jparse("{\"parts\":[{\"track\":\"h\",\"role\":\"left\"}]}"))).contains("OVERLAPPING_NOTES")
+}
+
+test "native-playability-bounds-truncated-findings" {
+    let notes: str = ""
+    for i in 0..130u64 {
+        if i > 0 { notes.push(",") }
+        let pitch = 40u64 + (i % 20u64)
+        notes.push("{\"id\":\"n${i}\",\"at\":0,\"duration\":480,\"pitch\":${pitch},\"velocity\":100}")
+    }
+    let text = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[${notes}]}],\"tracks\":[{\"id\":\"solo\",\"name\":\"Solo\",\"allowOverlap\":true,\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"
+    let out = okval(check(jparse(text), jparse("{\"parts\":[{\"track\":\"solo\",\"role\":\"mono\"}]}")))
+    assert count_of(out, "monoOverlap") == 129
+    assert count_of(out, "total") == 129
+    assert field(out, "findings").len() == 128
+    assert field(out, "truncated").as_bool() == .Some(true)
+    assert unum(field(field(out, "limits"), "maxFindings")) == 128
+}
+
+test "native-playability-verify-span-boundary" {
+    verify.property(name: "playability_span_boundary", seed: 511u64, trials: 32u64) { mut t =>
+        let p1 = 36u64 + std.Draw.draw<u8>(mut t).to_u64() % 48u64
+        let d = std.Draw.draw<u8>(mut t).to_u64() % 25u64
+        let p2 = p1 + d
+        let limit = 5u64 + std.Draw.draw<u8>(mut t).to_u64() % 20u64
+        let text = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":480,\"pitch\":${p1},\"velocity\":100},{\"id\":\"b\",\"at\":0,\"duration\":480,\"pitch\":${p2},\"velocity\":100}]}],\"tracks\":[{\"id\":\"h\",\"name\":\"H\",\"allowOverlap\":true,\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"
+        let args = jparse("{\"parts\":[{\"track\":\"h\",\"role\":\"right\"}],\"spanSemitones\":${limit}}")
+        match check(jparse(text), args) {
+            .Ok(out) => {
+                let c = count_of(out, "handSpan")
+                if d > limit { c == 1u64 } else { c == 0u64 }
+            },
+            .Err(_) => false,
+        }
+    }
+}
+test "native-playability-preserves-ids-across-clips-and-slurs" {
+    let song = jparse(r#"{"version":1,"bpm":120,"patterns":[{"id":"p","length":960,"notes":[{"id":"a","at":0,"duration":500,"pitch":50,"velocity":98},{"id":"b","at":450,"duration":400,"pitch":64,"velocity":90,"legato":true}]}],"tracks":[{"id":"t","name":"T","clips":[{"pattern":"p","at":100,"repeats":2,"transpose":2}]}]}"#)
+    let hand = okval(check(song, jparse(r#"{"parts":[{"track":"t","role":"left","fingers":{"a":1,"b":1}}]}"#)))
+    assert count_of(hand, "fingerCollision") == 2
+    assert count_of(hand, "handSpan") == 2
+    let mono = okval(check(song, jparse(r#"{"parts":[{"track":"t","role":"mono"}]}"#)))
+    assert count_of(mono, "monoOverlap") == 0
+    let .Ok(original) = score.expand(song) else { assert false; return }
+    assert original.at(0)?.get("notes")?.at(0)?.get_view("id").is_none()
+}

@@ -411,3 +411,18 @@ test "native-midi-strip-ramps-exports-notes-and-counts-ramps" {
         .Err(e) => std.test.fail_msg(e),
     }
 }
+
+test "native-midi-ties-keep-releases-controls-and-new-attacks-in-order" {
+    let score = j(r#"{"bpm":120,"automation":[{"id":"pedal","target":{"kind":"track","id":"t1","parameter":"cc64"},"unit":"cc","curve":"step","points":[{"tick":480,"value":127}]}]}"#)
+    let expanded = one_track("Mélodie", r#"[{"at":0,"duration":480,"pitch":61,"velocity":80},{"at":480,"duration":240,"pitch":61,"velocity":100}]"#, false)
+    let bytes = must_encode(score, expanded)
+    let file = sounds.decode_midi(bytes.view_of())?
+    assert file.format == 1 && file.ppqn == 960 && file.tracks.len() == 2
+    assert file.tracks[1].name == "Mélodie"
+    let events = file.tracks[1].events.view_of()
+    assert events.len() == 6
+    assert events[2].tick == 480 && events[2].kind is .NoteOff
+    assert events[3].tick == 480 && events[3].kind is .ControlChange
+    assert events[4].tick == 480 && events[4].kind is .NoteOn
+    assert sounds.encode_midi(file)? == bytes
+}

@@ -1,0 +1,601 @@
+namespace takes
+
+priv const MAX_NOTES: u64 = 1024
+priv const MAX_SYLLABLES: u64 = 1024
+priv const MAX_WORDS: u64 = 256
+priv const MAX_TRANSCRIPT_BYTES: u64 = 1024
+priv const MAX_ALIGN_CELLS: u64 = 65536
+priv const MAX_ACCENTS: u64 = 128
+priv const MIN_RATE_HZ: u64 = 16000
+priv const MAX_RATE_HZ: u64 = 96000
+priv const MAX_SECONDS: f64 = 30.0
+priv const SILENCE_PEAK: f32 = 1.0e-5
+priv const MAX_TICK: u64 = timing.MAX_TICK
+
+priv fn sv(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn uv(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn fv(x: f64) -> std.json.Value { std.json.Value.from_f64(x) }
+priv fn bv(b: bool) -> std.json.Value { .Bool { value: b } }
+
+priv fn r3(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return 0.0 }
+    let v = std.f64.round(x * 1000.0) / 1000.0
+    if v == 0.0 { 0.0 } else { v }
+}
+
+priv fn val_repr(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => "\"${value}\"",
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .List { .. } | .Object { .. } => v.encode(),
+    }
+}
+
+priv fn require_object(args: std.json.Value) -> Result<(), str> {
+    match args {
+        .Object { .. } => .Ok(()),
+        _ => .Err("BAD_ARGUMENTS: options must be a JSON object"),
+    }
+}
+
+priv fn opt_mode(args: std.json.Value) -> Result<str, str> {
+    match args.get_view("mode") {
+        .None => .Ok("melody"),
+        .Some(_) => {
+            let v = args.get("mode") ?? .Null
+            match v.as_str() {
+                .Some(s) => {
+                    if s == "melody" || s == "beatbox" || s == "taps" { .Ok(s.clone()) }
+                    else { .Err("mode must be \"melody\", \"beatbox\" or \"taps\", got ${val_repr(v)}") }
+                },
+                .None => .Err("mode must be \"melody\", \"beatbox\" or \"taps\", got ${val_repr(v)}"),
+            }
+        },
+    }
+}
+
+priv fn opt_start_tick(args: std.json.Value) -> Result<u64, str> {
+    match args.get_view("startTick") {
+        .None => .Ok(0u64),
+        .Some(_) => {
+            let v = args.get("startTick") ?? .Null
+            match v.as_u64() {
+                .Some(t) => if t <= MAX_TICK { .Ok(t) } else { .Err("startTick must be an integer in 0..${MAX_TICK}, got ${val_repr(v)}") },
+                .None => .Err("startTick must be an integer in 0..${MAX_TICK}, got ${val_repr(v)}"),
+            }
+        },
+    }
+}
+
+priv fn opt_min_note_ms(args: std.json.Value) -> Result<Option<f64>, str> {
+    match args.get_view("minNoteMs") {
+        .None => .Ok(.None),
+        .Some(_) => {
+            let v = args.get("minNoteMs") ?? .Null
+            match v.as_f64() {
+                .Some(x) => if std.f64.is_finite(x) && x >= 10.0 && x <= 1000.0 {
+                    .Ok(.Some(x))
+                } else {
+                    .Err("minNoteMs must be a finite number in 10..1000, got ${val_repr(v)}")
+                },
+                .None => .Err("minNoteMs must be a finite number in 10..1000, got ${val_repr(v)}"),
+            }
+        },
+    }
+}
+
+priv fn opt_transcript(args: std.json.Value) -> Result<Option<str>, str> {
+    match args.get_view("transcript") {
+        .None => .Ok(.None),
+        .Some(_) => {
+            let v = args.get("transcript") ?? .Null
+            match v.as_str() {
+                .Some(s) => {
+                    if s.len() > MAX_TRANSCRIPT_BYTES {
+                        return .Err("transcript must be at most ${MAX_TRANSCRIPT_BYTES} bytes; shorten the transcript")
+                    }
+                    let bs = std.bytes.of_str(s)
+                    let words: u64 = 0
+                    let in_word: bool = false
+                    for i in 0..bs.len() {
+                        let b = bs[i]
+                        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                            in_word = false
+                        } else {
+                            if b < 32u8 || b > 126u8 {
+                                return .Err("transcript must be plain English text (printable ASCII), got byte ${b}")
+                            }
+                            if !in_word {
+                                words += 1
+                                in_word = true
+                            }
+                        }
+                    }
+                    if words == 0 { return .Err("transcript must contain at least one English word") }
+                    if words > MAX_WORDS {
+                        return .Err("transcript has ${words} words; keep it to at most ${MAX_WORDS} words")
+                    }
+                    .Ok(.Some(s))
+                },
+                .None => .Err("transcript must be a string, got ${val_repr(v)}"),
+            }
+        },
+    }
+}
+
+priv fn validate_input(mono: [f32], rate: sounds.SampleRate) -> Result<u64, str> {
+    let hz = rate.hz_u32().to_u64()
+    if hz < MIN_RATE_HZ || hz > MAX_RATE_HZ {
+        return .Err("SAMPLE_RATE: sample rate must be in 16000..96000 Hz, got ${hz}")
+    }
+    let n = mono.len()
+    if n == 0 { return .Err("EMPTY_AUDIO: mono audio has no samples") }
+    let max_frames = (hz.to_f64() * MAX_SECONDS).to_u64()
+    if n > max_frames { return .Err("TOO_LONG: audio is longer than 30 s; trim the take first") }
+    for i in 0..n {
+        if !std.f32.is_finite(mono[i]) {
+            return .Err("NON_FINITE: mono[${i}] is not finite")
+        }
+    }
+    .Ok(hz)
+}
+
+priv fn peak_abs(mono: [f32]) -> f32 {
+    let p: f32 = 0.0
+    for i in 0..mono.len() {
+        let a = mono[i].abs()
+        if a > p { p = a }
+    }
+    p
+}
+
+@derive(Copy)
+priv struct Clock {
+    rate_hz: u64
+    start_tick: u64
+    start_frame: u64
+}
+
+priv fn make_clock(grid: timing.Timing, rate_hz: u64, start_tick: u64) -> Clock {
+    let start_frame = timing.frame_at(grid, start_tick, rate_hz)
+    Clock { rate_hz, start_tick, start_frame }
+}
+
+priv fn tick_of(c: Clock, grid: timing.Timing, t_s: f64) -> u64 {
+    let frames_f = if std.f64.is_finite(t_s) && t_s > 0.0 { std.f64.round(t_s * c.rate_hz.to_f64()) } else { 0.0 }
+    let room = timing.MAX_SAFE_INTEGER - c.start_frame
+    let add: u64 = if frames_f >= room.to_f64() { room } else { frames_f.to_u64() }
+    timing.tick_at(grid, c.start_frame + add, c.rate_hz)
+}
+
+priv fn rel_tick(c: Clock, grid: timing.Timing, base: u64, t_s: f64) -> u64 {
+    let abs = tick_of(c, grid, t_s)
+    if abs > base { abs - base } else { 0u64 }
+}
+
+priv fn pattern_value(id: str, length: u64, move notes: buf<std.json.Value>) -> std.json.Value {
+    let p = std.json.object()
+    p.push("id", sv(id))
+    p.push("length", uv(length))
+    p.push("notes", .List { items: notes })
+    p.finish()
+}
+
+priv fn key_value(conf: f32, key: sounds.Key) -> std.json.Value {
+    if !(conf > 0.0) { return .Null }
+    let o = std.json.object()
+    o.push("root", sv(sounds.pitch_class_name(key.root_pc)))
+    o.push("scale", sv(sounds.scale_kind_name(key.scale)))
+    o.push("confidence", fv(r3(conf.to_f64())))
+    o.finish()
+}
+
+priv fn tempo_value(valid: bool, bpm: f32, conf: f32) -> std.json.Value {
+    if !valid || !(bpm > 0.0) || !(conf > 0.0) { return .Null }
+    let o = std.json.object()
+    o.push("bpm", fv(r3(bpm.to_f64())))
+    o.push("confidence", fv(r3(conf.to_f64())))
+    o.finish()
+}
+
+priv fn gm_pitch(role: sounds.BeatRole) -> u64 {
+    match role {
+        .Kick => 36u64,
+        .Snare => 38u64,
+        .ClosedHat => 42u64,
+        .OpenHat => 46u64,
+        .Rim => 37u64,
+        .Clap => 39u64,
+        .Perc => 54u64,
+    }
+}
+
+priv fn clamp_u64(x: f64, lo: u64, hi: u64) -> u64 {
+    let r = std.f64.round(x)
+    if r <= lo.to_f64() { lo } else if r >= hi.to_f64() { hi } else { r.to_u64() }
+}
+
+pub fn transcribe(mono: [f32], rate: sounds.SampleRate, grid: timing.Timing, args: std.json.Value) -> Result<std.json.Value, str> {
+    require_object(args)?
+    let hz = validate_input(mono, rate)?
+    let mode = opt_mode(args)?
+    let start_tick = opt_start_tick(args)?
+    if timing.frame_at(grid, start_tick, hz) + mono.len() > timing.frame_at(grid, MAX_TICK, hz) {
+        return .Err("TOO_LONG: take exceeds the timeline; lower startTick or use a shorter take")
+    }
+    let min_note = opt_min_note_ms(args)?
+    if mode != "melody" && min_note is .Some(_) {
+        return .Err("INVALID_ARGUMENT: minNoteMs applies only to mode \"melody\"")
+    }
+    let peak = peak_abs(mono)
+    if peak < SILENCE_PEAK {
+        return .Err("SILENT_TAKE: audio peak is below -100 dBFS; record an audible take")
+    }
+    let clock = make_clock(grid, hz, start_tick)
+    let base_tick = tick_of(clock, grid, 0.0)
+    let pat_notes: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let details: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let length: u64 = 1
+
+    if mode == "melody" {
+        let spec = sounds.MelodySpec {}
+        match min_note {
+            .Some(ms) => spec.min_note_ms = ms.to_f32(),
+            .None => {},
+        }
+        let track = sounds.track_pitch(mono, rate, sounds.PitchSpec {})
+        let mel = sounds.transcribe_melody(track, spec)
+        if mel.notes.len() == 0 {
+            return .Err("NO_NOTES: no stable pitched notes were found; use a clearer monophonic take or lower minNoteMs")
+        }
+        let count = if mel.notes.len() > MAX_NOTES { MAX_NOTES } else { mel.notes.len() }
+        for i in 0..count {
+            let nt = mel.notes[i]
+            let at = rel_tick(clock, grid, base_tick, nt.at_s)
+            let end_rel = rel_tick(clock, grid, base_tick, nt.at_s + nt.dur_s)
+            let dur = if end_rel > at { end_rel - at } else { 1u64 }
+            if base_tick + at + dur > MAX_TICK { return .Err("TOO_LONG: converted note ticks exceed the session range") }
+            if at + dur > length { length = at + dur }
+            let pitch = clamp_u64(nt.midi.to_f64(), 0u64, 127u64)
+            let vel = if std.f32.is_finite(nt.vel) { nt.vel } else { 0.8f32 }
+            let velocity = clamp_u64(vel.to_f64() * 127.0, 1u64, 127u64)
+            let cents = if std.f32.is_finite(nt.cents) { nt.cents } else { 0.0f32 }
+            let note = std.json.object()
+            note.push("id", sv("n${i + 1}"))
+            note.push("at", uv(at))
+            note.push("duration", uv(dur))
+            note.push("pitch", uv(pitch))
+            note.push("velocity", uv(velocity))
+            note.push("detuneCents", fv(r3(cents.to_f64())))
+            pat_notes.push(note.finish())
+            let row = std.json.object()
+            row.push("id", sv("n${i + 1}"))
+            row.push("at", uv(at))
+            row.push("tick", uv(base_tick + at))
+            row.push("duration", uv(dur))
+            row.push("pitch", uv(pitch))
+            row.push("midi", fv(r3(nt.midi.to_f64())))
+            row.push("cents", fv(r3(cents.to_f64())))
+            row.push("velocity", uv(velocity))
+            row.push("vel", fv(r3(vel.to_f64())))
+            row.push("startS", fv(r3(nt.at_s)))
+            row.push("durationS", fv(r3(nt.dur_s)))
+            row.push("confidence", fv(r3(nt.conf.to_f64())))
+            details.push(row.finish())
+        }
+        let phrases: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 0..mel.phrases.len() {
+            let sp = mel.phrases[i]
+            let p = std.json.object()
+            p.push("startS", fv(r3(sp.start_s)))
+            p.push("endS", fv(r3(sp.end_s)))
+            p.push("at", uv(rel_tick(clock, grid, base_tick, sp.start_s)))
+            p.push("endAt", uv(rel_tick(clock, grid, base_tick, sp.end_s)))
+            p.push("startTick", uv(tick_of(clock, grid, sp.start_s)))
+            p.push("endTick", uv(tick_of(clock, grid, sp.end_s)))
+            phrases.push(p.finish())
+        }
+        let out = std.json.object()
+        out.push("mode", sv("melody"))
+        out.push("sampleRate", uv(hz))
+        out.push("durationMs", fv(r3(mono.len().to_f64() * 1000.0 / hz.to_f64())))
+        out.push("startTick", uv(start_tick))
+        out.push("originTick", uv(base_tick))
+        out.push("pattern", pattern_value("transcribe-melody", length, move pat_notes))
+        out.push("notes", .List { items: details })
+        out.push("phrases", .List { items: phrases })
+        out.push("key", key_value(mel.key_conf, mel.key))
+        out.push("tempo", .Null)
+        out.push("tuningCents", fv(r3(mel.tuning_cents.to_f64())))
+        out.push("voicedPct", fv(r3(mel.voiced_pct.to_f64())))
+        out.push("truncated", bv(mel.notes.len() > count))
+        let u = std.json.object()
+        u.push("timingMs", fv(r3(track.hop_s() * 1000.0)))
+        u.push("pitchResolutionCents", fv(50.0))
+        u.push("minNoteMs", fv(r3(spec.min_note_ms.to_f64())))
+        u.push("note", sv("cents are residual detune stored in pattern detuneCents; velocity is relative to the 95th percentile note level; key is null when fewer than 3 pitch classes or confidence is 0; tempo is not estimated for melody"))
+        out.push("uncertainty", u.finish())
+        return .Ok(out.finish())
+    }
+
+    let kind = if mode == "beatbox" { sounds.TakeKind.Beatbox } else { sounds.TakeKind.Object }
+    let br = sounds.transcribe_beats(mono, rate, kind, sounds.BeatSpec {})
+    if br.hits.len() == 0 {
+        return .Err("NO_HITS: no percussive attacks were found; use isolated hits or taps")
+    }
+    let count = if br.hits.len() > MAX_NOTES { MAX_NOTES } else { br.hits.len() }
+    let ats: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = rel_tick(clock, grid, base_tick, br.hits[i].at_s)
+        ats.push(at)
+    }
+    for i in 0..count {
+        let h = br.hits[i]
+        let at = ats[i]
+        let next_at = if i + 1 < count { ats[i + 1] } else { at + 120u64 }
+        let gap = if next_at > at { next_at - at } else { 1u64 }
+        let dur = if gap > 120u64 { 120u64 } else { gap }
+        if base_tick + at + dur > MAX_TICK { return .Err("TOO_LONG: converted hit ticks exceed the session range") }
+        if at + dur > length { length = at + dur }
+        let pitch = gm_pitch(h.role)
+        let vel = if std.f32.is_finite(h.vel) { h.vel } else { 0.8f32 }
+        let velocity = clamp_u64(vel.to_f64() * 127.0, 1u64, 127u64)
+        let note = std.json.object()
+        note.push("id", sv("n${i + 1}"))
+        note.push("at", uv(at))
+        note.push("duration", uv(dur))
+        note.push("pitch", uv(pitch))
+        note.push("velocity", uv(velocity))
+        pat_notes.push(note.finish())
+        let row = std.json.object()
+        row.push("id", sv("n${i + 1}"))
+        row.push("at", uv(at))
+        row.push("tick", uv(base_tick + at))
+        row.push("duration", uv(dur))
+        row.push("role", sv(sounds.BeatRole.name(h.role)))
+        row.push("gmPitch", uv(pitch))
+        row.push("velocity", uv(velocity))
+        row.push("vel", fv(r3(vel.to_f64())))
+        row.push("startS", fv(r3(h.at_s)))
+        details.push(row.finish())
+    }
+    let valid_tempo = br.bpm > 0.0 && br.bpm_conf > 0.0
+    let out = std.json.object()
+    out.push("mode", sv(mode))
+    out.push("sampleRate", uv(hz))
+    out.push("durationMs", fv(r3(mono.len().to_f64() * 1000.0 / hz.to_f64())))
+    out.push("startTick", uv(start_tick))
+    out.push("originTick", uv(base_tick))
+    out.push("pattern", pattern_value("transcribe-${mode}", length, move pat_notes))
+    out.push("hits", .List { items: details })
+    out.push("tempo", tempo_value(valid_tempo, br.bpm, br.bpm_conf))
+    out.push("bpmConfidence", if valid_tempo { fv(r3(br.bpm_conf.to_f64())) } else { .Null })
+    if valid_tempo {
+        let db = if br.downbeat_s > 0.0 { br.downbeat_s } else { 0.0 }
+        out.push("downbeatS", fv(r3(db)))
+        out.push("downbeatTick", uv(tick_of(clock, grid, db)))
+        out.push("beatsPerBar", uv(br.beats_per_bar.to_u64()))
+        out.push("swingPct", fv(r3(br.swing_pct.to_f64())))
+        out.push("swingUnit", uv(br.swing_unit.to_u64()))
+    } else {
+        out.push("downbeatS", .Null)
+        out.push("downbeatTick", .Null)
+        out.push("beatsPerBar", .Null)
+        out.push("swingPct", .Null)
+        out.push("swingUnit", .Null)
+    }
+    out.push("truncated", bv(br.hits.len() > count))
+    let u = std.json.object()
+    u.push("timingMs", fv(5.0))
+    u.push("role", sv("roles are acoustic guesses from spectral features; verify each hit before arranging"))
+    u.push("velocity", sv("relative to the loudest detected hit, range 0.25..1.0"))
+    u.push("tempo", sv("tempo is null when fewer than 4 hits or the beat fit is not confident"))
+    out.push("uncertainty", u.finish())
+    .Ok(out.finish())
+}
+
+pub fn prosody(mono: [f32], rate: sounds.SampleRate, grid: timing.Timing, args: std.json.Value) -> Result<std.json.Value, str> {
+    require_object(args)?
+    let hz = validate_input(mono, rate)?
+    let start_tick = opt_start_tick(args)?
+    if timing.frame_at(grid, start_tick, hz) + mono.len() > timing.frame_at(grid, MAX_TICK, hz) {
+        return .Err("TOO_LONG: take exceeds the timeline; lower startTick or use a shorter take")
+    }
+    let transcript = opt_transcript(args)?
+    let peak = peak_abs(mono)
+    if peak < SILENCE_PEAK {
+        return .Err("SILENT_TAKE: audio peak is below -100 dBFS; record an audible take")
+    }
+    let pm = sounds.extract_prosody(mono, rate, sounds.PitchTrack.empty(rate.hz_u32(), 0u32), sounds.ProsodySpec {})
+    if pm.syllables.len() == 0 {
+        return .Err("NO_SPEECH: no syllables were detected; use a clear isolated voice recording")
+    }
+    let aligned: bool = false
+    match transcript {
+        .Some(text) => {
+            let nw: u64 = 0
+            let bs = std.bytes.of_str(text)
+            let in_word: bool = false
+            for i in 0..bs.len() {
+                let b = bs[i]
+                if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                    in_word = false
+                } else if !in_word {
+                    nw += 1
+                    in_word = true
+                }
+            }
+            if nw * pm.syllables.len() > MAX_ALIGN_CELLS {
+                return .Err("TRANSCRIPT_TOO_LONG: transcript words times detected syllables exceeds the alignment limit; shorten the transcript")
+            }
+            sounds.align_transcript_text(mut pm, text)
+            aligned = true
+        },
+        .None => {},
+    }
+    let clock = make_clock(grid, hz, start_tick)
+    let base_tick = tick_of(clock, grid, 0.0)
+    let syl_count = if pm.syllables.len() > MAX_SYLLABLES { MAX_SYLLABLES } else { pm.syllables.len() }
+    let syllables: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..syl_count {
+        let sy = pm.syllables[i]
+        let row = std.json.object()
+        row.push("index", uv(sy.idx.to_u64()))
+        row.push("word", if sy.word.is_empty() { .Null } else { sv(sy.word) })
+        row.push("wordIndex", if sy.word_idx >= 0i32 { uv(sy.word_idx.to_u64()) } else { .Null })
+        row.push("syllableInWord", uv(sy.syl_in_word.to_u64()))
+        row.push("onsetS", fv(r3(sy.onset_s)))
+        row.push("pCenterS", fv(r3(sy.p_center_s)))
+        row.push("peakS", fv(r3(sy.peak_s)))
+        row.push("endS", fv(r3(sy.end_s)))
+        row.push("at", uv(rel_tick(clock, grid, base_tick, sy.p_center_s)))
+        row.push("tick", uv(tick_of(clock, grid, sy.p_center_s)))
+        row.push("onsetTick", uv(tick_of(clock, grid, sy.onset_s)))
+        row.push("endTick", uv(tick_of(clock, grid, sy.end_s)))
+        row.push("stress", fv(r3(sy.stress.to_f64())))
+        row.push("stressTier", uv(sy.stress_tier.to_u64()))
+        row.push("phraseIndex", uv(sy.phrase_idx.to_u64()))
+        row.push("midi", if sy.f0_mid_hz > 0.0 { fv(r3(sy.midi.to_f64())) } else { .Null })
+        row.push("cents", if sy.f0_mid_hz > 0.0 { fv(r3(sy.cents.to_f64())) } else { .Null })
+        row.push("f0MidHz", if sy.f0_mid_hz > 0.0 { fv(r3(sy.f0_mid_hz.to_f64())) } else { .Null })
+        row.push("contour", sv(sounds.PitchContour.name(sy.contour)))
+        row.push("leadTransient", match sy.lead_transient { .Some(k) => sv(sounds.TransientKind.name(k)), .None => .Null })
+        row.push("phraseStart", bv(sy.is_phrase_start))
+        row.push("phraseEnd", bv(sy.is_phrase_end))
+        row.push("wordStart", bv(sy.is_word_start))
+        syllables.push(row.finish())
+    }
+    let word_limit = if pm.words.len() > MAX_WORDS { MAX_WORDS } else { pm.words.len() }
+    let words: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..word_limit {
+        let wd = pm.words[i]
+        let row = std.json.object()
+        row.push("word", sv(wd.word))
+        row.push("punct", sv(wd.punct))
+        row.push("startS", fv(r3(wd.start_s)))
+        row.push("endS", fv(r3(wd.end_s)))
+        row.push("at", uv(rel_tick(clock, grid, base_tick, wd.start_s)))
+        row.push("endAt", uv(rel_tick(clock, grid, base_tick, wd.end_s)))
+        row.push("startTick", uv(tick_of(clock, grid, wd.start_s)))
+        row.push("endTick", uv(tick_of(clock, grid, wd.end_s)))
+        row.push("syllables", uv(wd.syllables_est.to_u64()))
+        row.push("content", bv(wd.is_content))
+        words.push(row.finish())
+    }
+    let phrases: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..pm.phrases.len() {
+        let ph = pm.phrases[i]
+        let row = std.json.object()
+        row.push("index", uv(ph.idx.to_u64()))
+        row.push("startS", fv(r3(ph.start_s)))
+        row.push("endS", fv(r3(ph.end_s)))
+        row.push("at", uv(rel_tick(clock, grid, base_tick, ph.start_s)))
+        row.push("endAt", uv(rel_tick(clock, grid, base_tick, ph.end_s)))
+        row.push("startTick", uv(tick_of(clock, grid, ph.start_s)))
+        row.push("endTick", uv(tick_of(clock, grid, ph.end_s)))
+        row.push("syllables", uv(ph.syl_count.to_u64()))
+        row.push("nuclearSyllable", uv(ph.nuclear_syl.to_u64()))
+        row.push("contour", sv(sounds.PhraseContour.name(ph.contour)))
+        row.push("localBpm", if ph.local_bpm > 0.0 { fv(r3(ph.local_bpm.to_f64())) } else { .Null })
+        row.push("rateSps", fv(r3(ph.rate_sps.to_f64())))
+        row.push("f0MeanHz", if ph.f0_mean_hz > 0.0 { fv(r3(ph.f0_mean_hz.to_f64())) } else { .Null })
+        row.push("f0SpanSt", fv(r3(ph.f0_span_st.to_f64())))
+        row.push("finalSlopeSt", fv(r3(ph.final_slope_st.to_f64())))
+        phrases.push(row.finish())
+    }
+    let pauses: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..pm.pauses.len() {
+        let pa = pm.pauses[i]
+        let row = std.json.object()
+        row.push("startS", fv(r3(pa.start_s)))
+        row.push("endS", fv(r3(pa.end_s)))
+        row.push("durationS", fv(r3(pa.dur_s)))
+        row.push("at", uv(rel_tick(clock, grid, base_tick, pa.start_s)))
+        row.push("endAt", uv(rel_tick(clock, grid, base_tick, pa.end_s)))
+        row.push("startTick", uv(tick_of(clock, grid, pa.start_s)))
+        row.push("endTick", uv(tick_of(clock, grid, pa.end_s)))
+        row.push("afterPhrase", uv(pa.after_phrase.to_u64()))
+        row.push("hasBreath", bv(pa.has_breath))
+        pauses.push(row.finish())
+    }
+    let accents: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let cue_notes: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let cue_ats: Vec<u64> = Vec.with_capacity(MAX_ACCENTS)
+    let cue_vels: Vec<u64> = Vec.with_capacity(MAX_ACCENTS)
+    let accent_count: u64 = 0
+    let more_accents = for i in 0..syl_count {
+        let sy = pm.syllables[i]
+        if sy.stress_tier < 2u8 { continue }
+        if accent_count >= MAX_ACCENTS { break true }
+        let at = rel_tick(clock, grid, base_tick, sy.p_center_s)
+        let strength = if std.f32.is_finite(sy.stress) { sy.stress } else { 0.0f32 }
+        let vel = clamp_u64(80.0 + 40.0 * strength.to_f64(), 64u64, 120u64)
+        let reason = if sy.stress_tier >= 3u8 { "strongest stress in its phrase" } else { "stressed syllable" }
+        let row = std.json.object()
+        row.push("syllableIndex", uv(sy.idx.to_u64()))
+        row.push("word", if sy.word.is_empty() { .Null } else { sv(sy.word) })
+        row.push("at", uv(at))
+        row.push("tick", uv(tick_of(clock, grid, sy.p_center_s)))
+        row.push("stress", fv(r3(strength.to_f64())))
+        row.push("stressTier", uv(sy.stress_tier.to_u64()))
+        row.push("suggestedVelocity", uv(vel))
+        row.push("reason", sv(reason))
+        accents.push(row.finish())
+        cue_ats.push(at)
+        cue_vels.push(vel)
+        accent_count += 1
+    } else { false }
+    let cue_length: u64 = 1
+    for i in 0..cue_ats.len() {
+        let at = cue_ats[i]
+        let next_at = if i + 1 < cue_ats.len() { cue_ats[i + 1] } else { at + 120u64 }
+        let gap = if next_at > at { next_at - at } else { 1u64 }
+        let dur = if gap > 120u64 { 120u64 } else { gap }
+        if base_tick + at + dur > MAX_TICK { return .Err("TOO_LONG: suggested cue exceeds the timeline") }
+        if at + dur > cue_length { cue_length = at + dur }
+        let note = std.json.object()
+        note.push("id", sv("c${i + 1}"))
+        note.push("at", uv(at))
+        note.push("duration", uv(dur))
+        note.push("pitch", uv(60u64))
+        note.push("velocity", uv(cue_vels[i]))
+        cue_notes.push(note.finish())
+    }
+    let out = std.json.object()
+    out.push("sampleRate", uv(hz))
+    out.push("durationMs", fv(r3(pm.dur_s * 1000.0)))
+    out.push("startTick", uv(start_tick))
+    out.push("originTick", uv(base_tick))
+    out.push("transcript", if aligned { sv(pm.transcript) } else { .Null })
+    out.push("wordsSource", if pm.words_source.is_empty() { .Null } else { sv(pm.words_source) })
+    out.push("syllables", .List { items: syllables })
+    out.push("words", .List { items: words })
+    out.push("phrases", .List { items: phrases })
+    out.push("pauses", .List { items: pauses })
+    out.push("suggestedAccents", .List { items: accents })
+    out.push("cuePattern", pattern_value("prosody-cues", cue_length, move cue_notes))
+    out.push("key", key_value(pm.key_conf, pm.key))
+    out.push("tempo", tempo_value(pm.bpm > 0.0, pm.bpm, pm.bpm_conf))
+    if pm.bpm > 0.0 && pm.bpm_conf > 0.0 {
+        out.push("downbeatS", fv(r3(pm.downbeat_s)))
+        out.push("downbeatTick", uv(tick_of(clock, grid, pm.downbeat_s)))
+        out.push("isochrony", fv(r3(pm.isochrony.to_f64())))
+    } else {
+        out.push("downbeatS", .Null)
+        out.push("downbeatTick", .Null)
+        out.push("isochrony", .Null)
+    }
+    out.push("meanSps", fv(r3(pm.mean_sps.to_f64())))
+    out.push("tuningCents", fv(r3(pm.tuning_cents.to_f64())))
+    out.push("truncated", bv(pm.syllables.len() > syl_count || pm.words.len() > word_limit || more_accents))
+    let u = std.json.object()
+    u.push("timingMs", fv(5.0))
+    u.push("stress", sv("relative acoustic score 0..1, not a linguistic judgement"))
+    u.push("pitch", sv("f0 is measured on voiced frames and null when unvoiced"))
+    u.push("transcript", if aligned { sv("word timing comes from a proportional DP estimate over detected syllables, not speech recognition") } else { .Null })
+    u.push("cues", sv("cuePattern notes are timing guides at pitch 60, not a melody"))
+    out.push("uncertainty", u.finish())
+    .Ok(out.finish())
+}

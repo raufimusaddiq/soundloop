@@ -212,7 +212,11 @@ test "native-guardmix-stock-parameter-edges" {
         expect_ok(base_score("[${dmax}]", ""))
         checked += 1
     }
-    assert checked == 22
+    assert checked == 23
+    let bad_model = expect_err(base_score(r#"[{"id":"d","type":"stock.physical","params":{"instrument":"absent"}}]"#, ""))
+    assert has_message(bad_model, "instrument absent not in")
+    let bad_seed = expect_err(base_score(r#"[{"id":"d","type":"stock.physical","params":{"seed":0.5}}]"#, ""))
+    assert has_message(bad_seed, "seed must be an integer")
     let low = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.gain\",\"params\":{\"trimDb\":-25}}]", ""))
     assert has_message(low, "device d: trimDb -25 out of -24..24")
     let high = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.delay\",\"params\":{\"feedback\":0.96}}]", ""))

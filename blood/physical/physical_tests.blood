@@ -1,0 +1,357 @@
+namespace physical
+
+priv fn test_params(iname: str) -> std.json.Value {
+    let b = std.json.object()
+    b.push("instrument", .Str { value: iname.clone() })
+    b.push("seed", std.json.Value.from_u64(1u64))
+    b.push("session", .Str { value: "test" })
+    b.finish()
+}
+
+priv fn note_ctx(offset: u64, pitch: u8, vel: u8, dur: u64) -> signal.Context {
+    let ns = Vec.new<signal.Note>()
+    ns.push(signal.Note { offset, pitch, velocity: vel, duration: dur })
+    signal.Context { notes: ns }
+}
+
+priv fn render_part(iname: str, pitch: u8, total: u64, bsize: u64, dur: u64) -> Result<Vec<f32>, str> {
+    let d = match open(test_params(iname), 48000u64) {
+        .Ok(x) => x
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<f32> = Vec.with_capacity(total * 2)
+    let pos: u64 = 0
+    while pos < total {
+        let take = if total - pos < bsize { total - pos } else { bsize }
+        let block = signal.silence(take)
+        let ctx = if pos == 0u64 { note_ctx(0u64, pitch, 100u8, dur) } else { signal.Context {} }
+        match process(mut d, mut block, ctx) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+        for i in 0..take {
+            out.push(block.left[i])
+            out.push(block.right[i])
+        }
+        pos += take
+    }
+    .Ok(out)
+}
+
+priv fn max_abs(v: [f32]) -> f32 {
+    let pk: f32 = 0.0
+    for i in 0..v.len() {
+        let a = v[i].abs()
+        if a > pk { pk = a }
+    }
+    pk
+}
+
+priv fn max_diff(a: [f32], b: [f32]) -> f32 {
+    let pk: f32 = 0.0
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let d = (a[i] - b[i]).abs()
+        if d > pk { pk = d }
+    }
+    pk
+}
+
+test "native-physical-all-families-audible-across-blocks" {
+    let names: [str; 6] = ["bowed_cello", "solo_violin", "viola", "trumpet", "jazz_grand", "jazz_kit"]
+    let pitches: [u8; 6] = [50u8, 67u8, 57u8, 60u8, 60u8, 36u8]
+    for i in 0..6 {
+        let buf = match render_part(names[i], pitches[i], 6144u64, 128u64, 640u64) {
+            .Ok(v) => v
+            .Err(e) => { assert e.is_empty(); return }
+        }
+        assert signal.first_invalid(signal.Block { left: Vec.filled(1, 0.0f32), right: Vec.filled(1, 0.0f32) }) is .None
+        let pk = max_abs(buf.view_of())
+        assert pk > 0.0005
+        assert std.f32.is_finite(pk)
+    }
+}
+
+test "native-physical-reset-and-partition" {
+    let base = match render_part("bowed_cello", 50u8, 2048u64, 2048u64, 900u64) {
+        .Ok(v) => v
+        .Err(e) => { assert e.is_empty(); return }
+    }
+    assert base.len() == 4096
+    let sizes: [u64; 3] = [128u64, 100u64, 37u64]
+    for si in 0..3 {
+        let other = match render_part("bowed_cello", 50u8, 2048u64, sizes[si], 900u64) {
+            .Ok(v) => v
+            .Err(e) => { assert e.is_empty(); return }
+        }
+        assert max_diff(base.view_of(), other.view_of()) <= 1.0e-6
+    }
+    let d = match open(test_params("bowed_cello"), 48000u64) {
+        .Ok(x) => x
+        .Err(e) => { assert e.is_empty(); return }
+    }
+    let b1 = signal.silence(2048u64)
+    match process(mut d, mut b1, note_ctx(0u64, 50u8, 100u8, 900u64)) {
+        .Ok(_) => {}
+        .Err(e) => { assert e.is_empty(); return }
+    }
+    reset(mut d)
+    let b2 = signal.silence(2048u64)
+    match process(mut d, mut b2, note_ctx(0u64, 50u8, 100u8, 900u64)) {
+        .Ok(_) => {}
+        .Err(e) => { assert e.is_empty(); return }
+    }
+    let l1 = b1.left.items.slice_mut(0, 2048)
+    let l2 = b2.left.items.slice_mut(0, 2048)
+    assert max_diff(l1, l2) <= 1.0e-6
+}
+
+test "native-physical-expression-and-sustain" {
+    let d0 = match open(test_params("bowed_cello"), 48000u64) {
+        .Ok(x) => x
+        .Err(e) => { assert e.is_empty(); return }
+    }
+    let b0 = signal.silence(4096u64)
+    match process(mut d0, mut b0, note_ctx(0u64, 50u8, 100u8, 2500u64)) {
+        .Ok(_) => {}
+        .Err(e) => { assert e.is_empty(); return }
+    }
+    let d1 = match open(test_params("bowed_cello"), 48000u64) {
+        .Ok(x) => x
+        .Err(e) => { assert e.is_empty(); return }
+    }
+    let b1 = signal.silence(4096u64)
+    let controls: Vec<signal.NoteControl> = [
+        signal.NoteControl { offset: 0u64, kind: "pressure", pitch: 50u8, value: 0.95 }
+        signal.NoteControl { offset: 128u64, kind: "pressure", pitch: 50u8, value: 0.20 }
+        signal.NoteControl { offset: 256u64, kind: "brightness", pitch: 50u8, value: 0.90 }
+    ]
+    let events: Vec<signal.Automation> = [
+        signal.Automation { offset: 512u64, parameter: "brightness", value: 0.15 }
+    ]
+    let ctx1 = note_ctx(0u64, 50u8, 100u8, 2500u64)
+    ctx1.controls = controls
+    ctx1.events = events
+    match process(mut d1, mut b1, ctx1) {
+        .Ok(_) => {}
+        .Err(e) => { assert e.is_empty(); return }
+    }
+    assert max_abs(b1.left.items.slice_mut(0, 4096)) > 0.0005
+    let l0 = b0.left.items.slice_mut(0, 4096)
+    let l1 = b1.left.items.slice_mut(0, 4096)
+    assert max_diff(l0, l1) > 1.0e-5
+
+    let p0 = match open(test_params("jazz_grand"), 48000u64) {
+        .Ok(x) => x
+        .Err(e) => { assert e.is_empty(); return }
+    }
+    let pb0 = signal.silence(4096u64)
+    match process(mut p0, mut pb0, note_ctx(0u64, 60u8, 100u8, 800u64)) {
+        .Ok(_) => {}
+        .Err(e) => { assert e.is_empty(); return }
+    }
+    let p1 = match open(test_params("jazz_grand"), 48000u64) {
+        .Ok(x) => x
+        .Err(e) => { assert e.is_empty(); return }
+    }
+    let pb1 = signal.silence(4096u64)
+    let pctx = note_ctx(0u64, 60u8, 100u8, 800u64)
+    let pevents: Vec<signal.Automation> = [
+        signal.Automation { offset: 0u64, parameter: "cc64", value: 127.0 }
+    ]
+    pctx.events = pevents
+    match process(mut p1, mut pb1, pctx) {
+        .Ok(_) => {}
+        .Err(e) => { assert e.is_empty(); return }
+    }
+    assert max_diff(pb0.left.items.slice_mut(0, 4096), pb1.left.items.slice_mut(0, 4096)) > 1.0e-5
+}
+
+test "native-physical-jazz-kit-gm-map-and-errors" {
+    let pitches: [u8; 6] = [36u8, 38u8, 42u8, 46u8, 49u8, 51u8]
+    for i in 0..6 {
+        let d = match open(test_params("jazz_kit"), 48000u64) {
+            .Ok(x) => x
+            .Err(e) => { assert e.is_empty(); return }
+        }
+        let blk = signal.silence(1024u64)
+        match process(mut d, mut blk, note_ctx(0u64, pitches[i], 110u8, 200u64)) {
+            .Ok(_) => {}
+            .Err(e) => { assert e.is_empty(); return }
+        }
+        assert max_abs(blk.left.items.slice_mut(0, 1024)) > 0.0005
+    }
+    let d2 = match open(test_params("jazz_kit"), 48000u64) {
+        .Ok(x) => x
+        .Err(e) => { assert e.is_empty(); return }
+    }
+    let bad = signal.silence(256u64)
+    match process(mut d2, mut bad, note_ctx(0u64, 100u8, 100u8, 100u64)) {
+        .Ok(_) => assert false
+        .Err(e) => {
+            assert e.contains("jazz_kit")
+            assert e.contains("GM")
+        }
+    }
+    let good = signal.silence(1024u64)
+    match process(mut d2, mut good, note_ctx(0u64, 36u8, 100u8, 100u64)) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    assert max_abs(good.left.items.slice_mut(0, 1024)) > 0.0005
+}
+
+test "native-physical-open-validation" {
+    let okp = test_params("solo_violin")
+    let d = match open(okp, 48000u64) {
+        .Ok(x) => x
+        .Err(_) => { assert false; return }
+    }
+    assert latency(d) == 0u64
+    assert open(test_params("piano"), 48000u64) is .Err(_)
+    assert open(test_params("bowed_cello"), 7999u64) is .Err(_)
+    assert open(test_params("bowed_cello"), 768001u64) is .Err(_)
+    assert open(std.json.Value.parse(r#"{"seed":-1}"#)?, 48000u64) is .Err(_)
+    assert open(std.json.Value.parse(r#"{"seed":1.5}"#)?, 48000u64) is .Err(_)
+    assert open(std.json.Value.parse(r#"{"seed":2147483648}"#)?, 48000u64) is .Err(_)
+    assert open(std.json.Value.parse(r#"{"seed":"1"}"#)?, 48000u64) is .Err(_)
+    assert open(std.json.Value.parse(r#"{"instrument":7}"#)?, 48000u64) is .Err(_)
+    let d44 = match open(test_params("jazz_grand"), 44100u64) {
+        .Ok(x) => x
+        .Err(_) => { assert false; return }
+    }
+    let blk = signal.silence(2048u64)
+    match process(mut d44, mut blk, note_ctx(0u64, 60u8, 100u8, 500u64)) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    assert max_abs(blk.left.items.slice_mut(0, 2048)) > 0.0005
+    assert latency(d44) > 0u64
+}
+
+test "native-physical-rejects-unsupported-note-features" {
+    let d = match open(test_params("bowed_cello"), 48000u64) {
+        .Ok(x) => x
+        .Err(e) => { assert e.is_empty(); return }
+    }
+    let b = signal.silence(256u64)
+    let ns = Vec.new<signal.Note>()
+    ns.push(signal.Note { offset: 0u64, pitch: 50u8, velocity: 100u8, duration: 200u64, legato: true })
+    match process(mut d, mut b, signal.Context { notes: ns }) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.contains("legato")
+    }
+    let ns2 = Vec.new<signal.Note>()
+    ns2.push(signal.Note { offset: 0u64, pitch: 50u8, velocity: 100u8, duration: 200u64, detune: 1201.0 })
+    match process(mut d, mut b, signal.Context { notes: ns2 }) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.contains("detune")
+    }
+    let ns3 = Vec.new<signal.Note>()
+    ns3.push(signal.Note { offset: 0u64, pitch: 50u8, velocity: 100u8, duration: 200u64, pan: 0.5 })
+    match process(mut d, mut b, signal.Context { notes: ns3 }) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.contains("pan")
+    }
+    let ns4 = Vec.new<signal.Note>()
+    ns4.push(signal.Note { offset: 0u64, pitch: 50u8, velocity: 100u8, duration: 200u64, articulation: "pizz" })
+    match process(mut d, mut b, signal.Context { notes: ns4 }) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.contains("articulation")
+    }
+    let ns5 = Vec.new<signal.Note>()
+    ns5.push(signal.Note { offset: 0u64, pitch: 50u8, velocity: 100u8, duration: 200u64, expression: std.json.Value.parse("{}")? })
+    match process(mut d, mut b, signal.Context { notes: ns5 }) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.contains("expression")
+    }
+    let ctls: Vec<signal.NoteControl> = [
+        signal.NoteControl { offset: 0u64, kind: "tuning", pitch: 50u8, value: 61.0 }
+    ]
+    let cctx = note_ctx(0u64, 50u8, 100u8, 200u64)
+    cctx.controls = ctls
+    match process(mut d, mut b, cctx) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.contains("tuning")
+    }
+    let evs: Vec<signal.Automation> = [
+        signal.Automation { offset: 0u64, parameter: "cc1", value: 64.0 }
+    ]
+    let ectx = note_ctx(0u64, 50u8, 100u8, 200u64)
+    ectx.events = evs
+    match process(mut d, mut b, ectx) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.contains("cc1")
+    }
+    let okctx = note_ctx(0u64, 50u8, 100u8, 200u64)
+    match process(mut d, mut b, okctx) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+}
+
+test "generated-physical-rejects-invalid-seed" {
+    verify.property(seed: 314, trials: 64) { mut t =>
+        let raw = t.draw<u64>()
+        let kind = raw % 4u64
+        let b = std.json.object()
+        if kind == 0u64 {
+            b.push("seed", std.json.Value.from_f64(-1.0 - (raw % 1000u64).to_f64()))
+        } else if kind == 1u64 {
+            b.push("seed", std.json.Value.from_f64(0.5 + (raw % 1000u64).to_f64()))
+        } else if kind == 2u64 {
+            b.push("seed", std.json.Value.from_u64(2147483648u64 + (raw % 1000u64)))
+        } else {
+            b.push("seed", .Str { value: "1" })
+        }
+        open(b.finish(), 48000u64) is .Err(_)
+    }
+}
+test "native-physical-tuning-changes-the-render-and-is-repeatable" {
+    let .Ok(d) = open(test_params("bowed_cello"), 48000) else { assert false; return }
+    let a = signal.silence(8192)
+    let b = signal.silence(8192)
+    let c = signal.silence(8192)
+    let ctx = note_ctx(0, 48, 103, 7500)
+    assert process(mut d, mut a, ctx).is_ok()
+    reset(mut d)
+    ctx.notes[0].detune = 25.0
+    assert process(mut d, mut b, ctx).is_ok()
+    assert max_diff(a.left.view_of(), b.left.view_of()) > 0.001
+    reset(mut d)
+    ctx.notes[0].detune = 0.0
+    ctx.controls.push(signal.NoteControl { offset: 0, pitch: 48, kind: "tuning", value: 0.25 })
+    assert process(mut d, mut c, ctx).is_ok()
+    assert max_diff(b.left.view_of(), c.left.view_of()) < 1.0e-6
+}
+
+test "native-physical-held-blocks-reuse-event-storage" {
+    let .Ok(d) = open(test_params("bowed_cello"), 48000) else { assert false; return }
+    let b = signal.silence(256)
+    let ctx = signal.Context {}
+    assert process(mut d, mut b, note_ctx(5, 48, 100, 12000)).is_ok()
+    assert process(mut d, mut b, ctx).is_ok()
+    let a = std.perf.heap_allocs()
+    let c = std.perf.buffer_copies()
+    for _ in 0..10 { assert process(mut d, mut b, ctx).is_ok() }
+    assert std.perf.heap_allocs() == a
+    assert std.perf.buffer_copies() == c
+}
+
+test "native-physical-pedal-aliases-follow-midi-threshold" {
+    let .Ok(d) = open(test_params("jazz_grand"), 48000) else { assert false; return }
+    let dry = signal.silence(4096)
+    let input = note_ctx(0, 60, 91, 480)
+    assert process(mut d, mut dry, input).is_ok()
+    for parameter in ["cc64", "sustain"] {
+        for value in [0u64, 1, 63, 64, 127] {
+            reset(mut d)
+            let out = signal.silence(4096)
+            let ctx = note_ctx(0, 60, 91, 480)
+            ctx.events.push(signal.Automation { parameter: parameter.clone(), value: value.to_f64(), offset: 0 })
+            assert process(mut d, mut out, ctx).is_ok()
+            let diff = max_diff(dry.left.view_of(), out.left.view_of())
+            if value < 64 { assert diff <= 1.0e-6 } else { assert diff > 1.0e-5 }
+        }
+    }
+}

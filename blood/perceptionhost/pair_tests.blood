@@ -1,0 +1,38 @@
+namespace perceptionhost
+
+test "native-pair-check-uses-one-pair-for-analysis-and-pcm24" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let song = std.json.Value.parse(r#"{"version":1,"bpm":120,"patterns":[{"id":"p","length":960,"notes":[{"id":"hit","at":0,"pitch":60,"velocity":91,"duration":720}]}],"tracks":[{"id":"a","name":"A","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]},{"id":"b","name":"B","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}]}"#)?
+        let .Ok(_) = store.create(home, "pair", song) else { assert false; return }
+        let dir = std.path.join(home, "sessions/pair")
+        let n = 24000u64
+        let wave: Vec<f32> = []
+        for i in 0..n {
+            wave.push((0.65 * std.f64.sin(2.0 * std.f64.PI * 440.0 * i.to_f64() / 48000.0)).to_f32())
+        }
+        let tap = wav.Audio { rate: 48000, channels: [wave.clone(), wave.clone()] }
+        let ids: Vec<str> = ["a", "b"]
+        let taps: Vec<wav.Audio> = [tap.clone(), move tap]
+        let out = match pair_check(dir, song, ids.view_of(), taps.view_of(), 0) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert out.get("integratedLufs")?.as_f64().is_some()
+        assert (out.get("total")?.as_u64() ?? 0) > 0
+        let gain = out.get("previewGain")?.as_f64() ?? 0.0
+        assert gain > 0.0 && gain < 1.0
+        let path = std.path.join(dir, out.get("preview")?.get("name")?.as_str() ?? "")
+        let raw = std.sys.Fs.read(path)?
+        let .Ok(rendered) = wav.decode(raw.view_of()) else { assert false; return }
+        assert rendered.channels.len() == 2 && rendered.channels[0].len() == n
+        for c in 0..2 {
+            for i in 0..n {
+                let expected = wave[i].to_f64() * 2.0 * gain
+                assert std.f64.abs(rendered.channels[c][i].to_f64() - expected) <= 1.0e-6
+            }
+        }
+    }
+}

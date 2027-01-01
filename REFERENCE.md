@@ -4,6 +4,118 @@ See the [quick start and agent prompt](README.md). In the examples below,
 `soundloop` means the native executable (`artifacts/soundloop-blood` in a source
 checkout; see [install](README.md#install)).
 
+## From a performance to a score
+
+These tools work on a session WAV asset or export. Supply its ID, not a
+path. Use `import` for a recording or `bounce` with `tap` for an isolated
+track. Use a mono or stereo WAV at 16–96 kHz, up to 30 seconds and 24 MiB.
+`match-modes` accepts up to 10 seconds. The tools leave the score unchanged.
+
+```sh
+soundloop transcribe '{"session":"ID","audio":"WAV_ID","mode":"melody"}'
+soundloop transcribe '{"session":"ID","audio":"WAV_ID","mode":"taps","startTick":3840}'
+soundloop prosody '{"session":"ID","audio":"WAV_ID","transcript":"Pause here. Then go."}'
+soundloop match-modes '{"session":"ID","audio":"WAV_ID","maxModes":6}'
+```
+
+- **Transcription:** start with a single hummed or sung line. For a rhythm,
+  choose `taps` for object strikes or `beatbox` for vocal percussion. The
+  returned `pattern` is a draft. Check short notes, slides, repeated pitches
+  and percussion assignments against the recording. Timing follows the
+  session tempo map; `startTick` locates the beginning of the take. Preserve
+  intentional timing when editing. Assign unique IDs before combining
+  patterns. A key or tempo estimate is a hint; a full mix or several
+  simultaneous voices can give misleading results.
+- **Speech:** use syllable centers to place accents, and find pauses for
+  replies. The suggested `cuePattern` places timing notes at pitch 60.
+  Word timing requires supplied text (up to 1,024 bytes of printable ASCII,
+  256 words and 65,536 word–syllable combinations) and uses English syllable
+  estimates. Check estimates against the voice, especially proper names and
+  contractions. This tool does no speech recognition.
+- **Sound design:** give `match-modes` one clean, decaying hit with a short
+  lead-in. It fits resonances and returns editable `source`. `gain` and
+  `decayS` describe the fit; `voiceGain` and `voiceDecayS` give the
+  coefficients used in the generated voice. Test with
+  `dsl` and `probe`; check level and decay at several pitches before placing
+  the voice on a track. The fitted modes capture ringing, and may leave out
+  the attack or a noisy scrape.
+
+## Score variation and playability
+
+In PsychoScript use `music.motif(notes, options)` or pass the same values
+to the `motif` tool. Times are integer ticks. Choose `invert` around
+`pivot`, `retrograde` within `length`, `scale` by `factor`, or `arpeggiate`
+by `step` with optional `duration`. Use an explicit phrase length to mirror
+rests at the ends of a phrase. Rename note IDs when keeping both versions.
+
+```sh
+soundloop motif '{"notes":[{"id":"n","at":120,"duration":240,"pitch":64,"velocity":90}],"options":{"op":"retrograde","length":960}}'
+soundloop playability '{"session":"ID","parts":[{"track":"keys-L","role":"left","fingers":{"n1":5,"n2":3}},{"track":"keys-R","role":"right"},{"track":"horn","role":"wind"}],"spanSemitones":12,"breathSeconds":10}'
+```
+
+Label each hand on a separate track. Finger numbers go from thumb (1) to
+little finger (5). Use `mono` to check a solo line without imposing breath
+limits. Review the reported bars for sustained overlaps, leaps, stretches
+and pedal conflicts. A player's reach, breathing and intended articulation
+can change which passages work. Passing the checks cannot certify a score
+as playable. A role applies across its selected tracks. Finger checks are
+partial when only some notes have assigned fingers. The report lists up to
+128 findings; `counts` covers the whole selection. Pedal timing follows
+score ticks; each track may have up to 4,096 pedal points.
+
+## Physical instruments and rooms
+
+Put `stock.physical` first in a track's chain. Its `instrument` can be
+`bowed_cello`, `solo_violin`, `viola`, `trumpet`, `jazz_grand` or `jazz_kit`.
+Use a fixed `seed` for repeatable comparisons. These are synthesized models.
+Use `probe` and then `bounce` to check the intended register and release.
+Set the instrument and seed when opening the device. Bowed strings and
+trumpet support `detuneCents` and note expression curves for pressure,
+brightness and tuning. Use velocity and CC64 sustain on the piano.
+The kit uses one-shot hits (36 kick, 38 snare, 42 closed hat, 44 pedal,
+46 open hat, 49 crash, 51 ride). Durations do not truncate drum tails.
+Use track pan. Per-note pan, explicit legato, articulation labels,
+`bendCents` ramps and gain ramps on notes are unsupported on this device.
+
+```sh
+soundloop probe '{"session":"ID","chain":[{"id":"cello","type":"stock.physical","params":{"instrument":"bowed_cello","seed":7}}],"seconds":1,"textOnly":true}'
+soundloop room '{"session":"ID","fromBar":1,"untilBar":3,"room":"club","sources":[{"track":"keys","x":2,"y":3,"z":1.2},{"track":"horn","x":4,"y":3,"z":1.5}],"mics":[{"x":2.8,"y":1,"z":1.4},{"x":3.2,"y":1,"z":1.4}],"tailSeconds":1.5}'
+```
+
+`room` renders the selected post-fader tracks together. Each stereo track
+folds to a mono point source. Place one to eight sources and two microphones
+(left, right) inside the room. Coordinates in metres are width `x`, depth
+`y` and height `z`. The origin is the floor center. Both `x` and `y` may
+be negative; keep them within half the corresponding dimension. Room dimensions are 29 × 17.5 × 14.5 for `studio`,
+11.5 × 7.8 × 2.95 for `club` and 4 × 3.5 × 2.6 for `booth`. Select up to
+30 seconds of bars, excluding `untilBar`, and allow 0–6 seconds for decay.
+Use `artifact-path` on the returned `id` for the stereo float32 WAV.
+The result is a separate room recording. The original routes stay intact.
+
+## Check the rendered attacks and timbre
+
+```sh
+soundloop groove-audio '{"session":"ID","tracks":["kick","bass"],"fromBar":1,"untilBar":3,"toleranceMs":5,"windowMs":45,"pairCheck":true}'
+soundloop perceptual '{"session":"ID","audio":"WAV_ID","mode":"hits","hitsMs":[25,525,1025,1525],"windowMs":160}'
+soundloop loop-check '{"session":"ID","audio":"WAV_ID","maxStep":0.02}'
+```
+
+`groove-audio` compares scheduled and measured attacks in two isolated tracks.
+Use a range of at most 30 seconds. Positive offsets mean late. Check for a
+slow envelope or a sample lead-in before moving notes. Ambiguous matches,
+legato, heavy reverb and overlapping hits need manual review. The optional
+`pairCheck` uses both taps from the same render. It reports possible masking
+near written attacks, pre-attenuation loudness when measurable, and a
+24-bit WAV preview under `pairCheck.preview`. Preview gain only prevents
+sample clipping in that file. Use `verify` on the final master.
+
+Use `perceptual` with `texture` on a held sound, `space` on a stereo render,
+`hits` on 3–24 isolated repetitions, or `ir` on an impulse response. Select
+comparable hit lengths and leave enough room for each window. Regularity
+may be intentional. A sparse echo tail or a band with a long decay suggests
+where to investigate. `loop-check` measures the wrap of the whole WAV, so
+export the exact loop first. Its step limit uses linear sample amplitude.
+
 ## Discover instruments before arranging
 
 `capabilities` is the read-only entry point for agents. It does not scan,

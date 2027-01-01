@@ -1,0 +1,81 @@
+namespace acceptance
+
+priv fn studio_call(home: str, tool: str, args: str) -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.json.Bad } {
+    let r = command(home, [tool.clone(), args.clone()], "")?
+    if !(r.status == std.sys.Exit.Code { code: 0 }) {
+        std.test.fail_msg("${tool}: ${r.stderr}")
+    }
+    std.json.Value.parse(r.stdout)?
+}
+
+test "native-studio-score-tools-cli-and-mcp" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let notes = r#"[{"id":"n","at":240,"duration":480,"pitch":64,"velocity":94}]"#
+        let motif = studio_call(home, "motif", "{\"notes\":$notes,\"options\":{\"op\":\"invert\",\"pivot\":60}}")?
+        assert motif.get("notes")?.at(0)?.get("pitch")?.as_i64() == .Some(56)
+        let source = "const notes = music.motif($notes, {op:'invert',pivot:60});"
+        source.push(r#"
+            return {version:1,bpm:240,patterns:[{id:'p',length:3840,notes}],
+                tracks:['first','second'].map(id=>({id,name:id,clips:[{pattern:'p',at:0,repeats:1,transpose:0}]})),
+                devices:[{id:'v',type:'stock.physical',params:{instrument:'bowed_cello',seed:29}}],
+                chains:[{id:'c',owner:'first',order:['v']}]}
+        "#)
+        let made = run(home, ["create", source])?
+        let id = made.get("session")?.encode()
+        let checked = studio_call(home, "playability", "{\"session\":$id,\"parts\":[{\"track\":\"first\",\"role\":\"wind\"}]}")?
+        assert checked.get("revision")? == made.get("revision")?
+        let excerpt = "\"session\":$id,\"fromBar\":1,\"untilBar\":2"
+        let args = "{$excerpt,\"tracks\":[\"first\",\"second\"],\"pairCheck\":true}"
+        let groove = studio_call(home, "groove-audio", args)?
+        assert groove.get("untilFrame")?.as_u64() == .Some(48000)
+        let preview = groove.get("pairCheck")?.get("preview")?.get("id")?.encode()
+        let info = run(home, ["inspect", "{\"session\":$id,\"audio\":$preview}"])?
+        assert info.get("file")?.get("bitDepth")?.as_u64() == .Some(24)
+        let room_args = "{$excerpt,\"room\":\"booth\",\"tailSeconds\":0.25,"
+        room_args.push(r#""sources":[{"track":"first","x":-1,"y":0.8,"z":1},{"track":"second","x":1,"y":0.8,"z":1}],"mics":[{"x":-0.4,"y":-1,"z":1},{"x":0.4,"y":-1,"z":1}]}"#)
+        let rendered = studio_call(home, "room", room_args)?
+        assert rendered.get("frames")?.as_u64() == .Some(60000)
+        let room_id = rendered.get("id")?.encode()
+        let measured = studio_call(home, "perceptual", "{\"session\":$id,\"audio\":$room_id,\"mode\":\"space\"}")?
+        assert measured.get("audio")?.encode() == room_id
+        let reply = command(home, ["mcp"], packet(7, "groove-audio", args))?
+        let repeated = std.json.Value.parse(reply.stdout)?.get("result")?.get("structuredContent")?
+        assert repeated == groove
+        assert run(home, ["read", id.replace("\"", "")])?.get("revision")? == made.get("revision")?
+    }
+}
+
+test "native-studio-audio-tools-cli-and-mcp" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = r#"return {version:1,bpm:120,patterns:[{id:'p',length:3840,notes:[{id:'n',at:96,duration:1200,pitch:69,velocity:96}]}],
+            tracks:[{id:'tone',name:'Tone',clips:[{pattern:'p',at:0,repeats:1,transpose:0}]}],
+            devices:[{id:'voice',type:'dsl',params:{},source:'function voice(v,p,s,d){return 0.4 * Math.sin(v.age * v.freq * 6.2831853) * Math.exp(-6 * v.age) * v.gate}'}],
+            chains:[{id:'chain',owner:'tone',order:['voice']}]} "#
+        let created = run(home, ["create", source])?
+        let id = created.get("session")?.encode()
+        let wave = run(home, ["bounce", "{\"session\":$id,\"untilFrame\":48000}"])?
+        let audio = wave.get("id")?.encode()
+        let args = "{\"session\":$id,\"audio\":$audio}"
+        let check = studio_call(home, "loop-check", args)?
+        assert check.get("seamOk")?.as_bool() == .Some(true)
+        let transcription = studio_call(home, "transcribe", args)?
+        assert transcription.get("pattern")?.get("notes")?.at(0)?.get("pitch")?.as_u64() == .Some(69)
+        let fit = studio_call(home, "match-modes", args)?
+        let patch = fit.get("source")?.encode()
+        let probe = run(home, ["probe", "{\"session\":$id,\"source\":$patch,\"seconds\":0.3,\"textOnly\":true}"])?
+        assert probe.get("id")?.is_str()
+        let reply = command(home, ["mcp"], packet(3, "prosody", args))?
+        let prosody = std.json.Value.parse(reply.stdout)?.get("result")?.get("structuredContent")?
+        assert prosody.get("audio")?.encode() == audio
+        assert prosody.get("revision")? == created.get("revision")?
+        let invalid = command(home, ["loop-check", "{\"session\":$id,\"audio\":$audio,\"maxStep\":-1}"], "")?
+        assert invalid.status == std.sys.Exit.Code { code: 1 }
+        assert std.json.Value.parse(invalid.stderr)?.get("code")?.as_str() == .Some("INVALID_ARGUMENT")
+    }
+}

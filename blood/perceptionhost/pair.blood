@@ -1,0 +1,76 @@
+namespace perceptionhost
+
+priv fn pair_stem(expanded: std.json.Value, grid: timing.Timing, id: str, tap: wav.Audio, origin: u64) -> Result<sounds.Stem, str> {
+    if tap.rate != SAMPLE_RATE || tap.channels.len() != 2 || tap.channels[0].len() != tap.channels[1].len() {
+        return .Err("BAD_TRACKS: Expected stereo track output at 48 kHz")
+    }
+    let n = tap.channels[0].len()
+    let hits: Vec<sounds.HitStamp> = []
+    for j in 0..expanded.len() {
+        let .Some(track) = expanded.at_view(j) else { continue }
+        if str_arg(track, "id") != .Some(id.clone()) { continue }
+        let .Some(notes) = track.get_view("notes") else { continue }
+        for i in 0..notes.len() {
+            let .Some(note) = notes.at_view(i) else { continue }
+            let .Some(tick) = (note.get("at") ?? .Null).as_u64() else { return .Err("BAD_TRACKS: Invalid note position") }
+            timing.validate_tick(tick)?
+            let frame = timing.frame_at(grid, tick, SAMPLE_RATE)
+            if frame < origin || frame >= origin + n { continue }
+            let at = frame - origin
+            if !hits.is_empty() && hits[hits.len() - 1].contact == at { continue }
+            if hits.len() >= 512 { return .Err("TOO_MANY_NOTES: Choose a shorter passage for pairCheck (512 attacks per track)") }
+            hits.push(sounds.HitStamp { asked: at, contact: at })
+        }
+        break
+    }
+    if hits.is_empty() { return .Err("BAD_TRACKS: pairCheck needs written note attacks on ${id} in the selected bars") }
+    let buf = sounds.buf_from_lr(SAMPLE_RATE.to_u32(), tap.channels[0].view_of(), tap.channels[1].view_of())
+    .Ok(sounds.Stem { name: id.clone(), audio: move buf, hits: move hits })
+}
+
+priv fn pair_check(dir: str, song: std.json.Value, ids: [str], taps: [wav.Audio], origin: u64) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let grid = timing.parse(song)?
+    let expanded = expand_score(song)?
+    let stems: Vec<sounds.Stem> = []
+    for i in 0..ids.len() { stems.push(pair_stem(expanded, grid, ids[i], taps[i], origin)?) }
+    let take = sounds.mixdown(stems.view_of(), sounds.ChainSpec.new(), sounds.StreamSpec { trace_s: 0.0 })
+    let mix = take.audio
+    let peak = 0.0f32
+    for x in mix.samples.view_of() {
+        if !std.f32.is_finite(x) { return .Err("ERROR: Non-finite pair mix") }
+        peak = std.f32.max(peak, x.abs())
+    }
+    if peak <= 0.0 { return .Err("BAD_TRACKS: Pair sums to silence. Check track levels, mute and polarity.") }
+    let findings = sounds.verify.analyze_masking(stems.view_of(), mix)
+    let rows = std.buf.new<std.json.Value>()
+    for i in 0..std.num.min<u64>(12, findings.advisories.len()) {
+        let a = findings.advisories[i]
+        let row = std.json.object()
+        let start = origin + sounds.SampleRate.studio().frames(a.start_s.to_f64())
+        row.push("frame", uv(start))
+        row.push("bar", uv(timing.bar_at(grid, timing.tick_at(grid, start, SAMPLE_RATE))))
+        row.push("durationMs", fv(r2(a.dur_s.to_f64() * 1000.0)))
+        row.push("bandHz", fv(r2(a.band_hz.to_f64())))
+        row.push("levelGapDb", fv(r2(a.overlap_db.to_f64())))
+        row.push("suggestion", sv(a.suggested_edit))
+        rows.push(row.finish())
+    }
+    let result = std.json.object()
+    result.push("tracks", str_list(ids.to_vec()))
+    result.push("conflicts", .List { items: rows })
+    result.push("total", uv(findings.advisories.len()))
+    result.push("method", sv("Post-fader pair only. Similar band levels sustained near both written attacks suggest possible masking. Check the preview before editing. Levels precede preview attenuation."))
+    let loudness = sounds.measure_lufs(mix.samples.view_of(), mix.sample_rate)
+    if mix.frames() >= SAMPLE_RATE * 2 / 5 && loudness.integrated_lufs > -120.0 && std.f32.is_finite(loudness.integrated_lufs) {
+        result.push("integratedLufs", fv(r2(loudness.integrated_lufs.to_f64())))
+    }
+    let gain = std.f32.min(1.0, 0.95 / peak)
+    if gain < 1.0 {
+        for x in mut mix.samples { x *= gain }
+    }
+    let bytes = sounds.encode_wav_i24(mix)
+    let published = libraries.publish(dir, bytes.view_of(), "wav")?
+    result.push("preview", published)
+    result.push("previewGain", fv(gain.to_f64()))
+    .Ok(result.finish())
+}

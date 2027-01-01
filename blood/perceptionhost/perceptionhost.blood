@@ -50,6 +50,22 @@ priv fn contains_str(xs: [str], want: str) -> bool {
 
 priv fn arg_kind(tool: str, key: str) -> str {
     if key == "session" || key == "revision" { return "string" }
+    if tool == "playability" {
+        if key == "parts" { return "array" }
+        if key == "spanSemitones" { return "integer" }
+        if key == "breathSeconds" { return "number" }
+    } else if tool == "groove-audio" || tool == "room" {
+        if key == "fromBar" || key == "untilBar" { return "integer" }
+        if tool == "room" {
+            if key == "sources" || key == "mics" { return "array" }
+            if key == "room" { return "string" }
+            if key == "tailSeconds" { return "number" }
+        } else {
+            if key == "tracks" { return "array" }
+            if key == "pairCheck" { return "boolean" }
+            if key == "toleranceMs" || key == "windowMs" { return "number" }
+        }
+    }
     if tool == "layers" {
         if key == "fromBar" || key == "untilBar" { return "integer" }
         if key == "tracks" { return "array" }
@@ -88,11 +104,17 @@ priv fn arg_kind(tool: str, key: str) -> str {
 
 priv fn first_missing(tool: str, args: std.json.Value) -> Option<str> {
     if args.get_view("session").is_none() { return .Some("session") }
+    if tool == "playability" && args.get_view("parts").is_none() { return .Some("parts") }
+    if tool == "groove-audio" && args.get_view("tracks").is_none() { return .Some("tracks") }
+    if tool == "room" {
+        if args.get_view("sources").is_none() { return .Some("sources") }
+        if args.get_view("mics").is_none() { return .Some("mics") }
+    }
     if tool == "arrangement" {
         if args.get_view("fromBar").is_none() { return .Some("fromBar") }
         if args.get_view("untilBar").is_none() { return .Some("untilBar") }
         if args.get_view("againstBar").is_none() { return .Some("againstBar") }
-    } else if tool == "masking" {
+    } else if tool == "masking" || tool == "groove-audio" || tool == "room" {
         if args.get_view("fromBar").is_none() { return .Some("fromBar") }
         if args.get_view("untilBar").is_none() { return .Some("untilBar") }
     } else if tool == "impact" {
@@ -139,6 +161,8 @@ priv fn validate_args(tool: str, args: std.json.Value) -> Result<(), str> {
                         .Some(x) => std.f64.is_finite(x) && x == std.f64.trunc(x) && x >= -9007199254740991.0 && x <= 9007199254740991.0,
                         .None => false,
                     }
+                } else if kind == "number" {
+                    v.is_number()
                 } else if kind == "boolean" {
                     v.is_bool()
                 } else {
@@ -207,7 +231,7 @@ priv fn ensure_code(e: str) -> str {
 }
 
 pub fn handles(name: str) -> bool {
-    name == "layers" || name == "arrangement" || name == "masking" || name == "impact"
+    name == "playability" || name == "groove-audio" || name == "room" || name == "layers" || name == "arrangement" || name == "masking" || name == "impact"
         || name == "transients" || name == "audition" || name == "fingerprint"
         || name == "timbre" || name == "palette"
 }
@@ -2143,6 +2167,8 @@ pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value
             },
             .Err(e) => .Err(e),
         }
+    } else if name == "playability" || name == "groove-audio" || name == "room" {
+        performance(home, name, args)
     } else if name == "masking" {
         masking_result(home, args)
     } else if name == "impact" {
