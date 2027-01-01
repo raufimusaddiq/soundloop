@@ -78,7 +78,9 @@ priv layer NoSystemPluginsFs: std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
-priv fn prepare_assets() -> bool needs { std.sys.Env, std.sys.Process, std.test.Asserts } {
+priv fn prepare_assets() -> bool needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.test.Asserts } {
+    let temp = provide { std.sys.SystemEnv } { std.sys.temp_dir() }
+    std.sys.Env.Test.set(if std.os.windows() { "TEMP" } else { "TMPDIR" }, temp)
     let root: str = assets_root()
     let cmd = if std.os.windows() {
         let c = std.sys.command("pwsh")
