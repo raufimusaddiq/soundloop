@@ -238,10 +238,13 @@ test "native-multisampler-roundrobin-velocity-crossfade-and-rate" {
     let .Ok(_) = sampler.set_regions_json(mut d2, regs2) else { assert false; return }
     let block2 = signal.silence(4)
     let .Ok(_) = sampler.process(mut d2, mut block2, signal.Context { notes: [note(0, 60, 127, 4)] }) else { assert false; return }
-    assert near(block2.left.items[0].to_f64(), 0.15352706646250464, 1e-6)
-    assert near(block2.left.items[1].to_f64(), 1.0907512209057, 1e-6)
-    assert near(block2.left.items[2].to_f64(), 1.8249932785305103, 1e-6)
-    assert near(block2.left.items[3].to_f64(), 2.6094766450396896, 1e-6)
+    let source: Vec<f32> = Vec.filled(2 * 68, 0.0)
+    for i in 0..4u64 { source[2 * (i + 32)] = (2 * i).to_f32() }
+    let reference = audio.PolyphaseResampler.new(500, 1000)
+    for i in 0..4u64 {
+        let expected = reference.sample_stereo(source, 0, 68, 64 + i)
+        assert near(block2.left[i].to_f64(), expected.0.to_f64(), 1e-6)
+    }
 
     let params3 = std.json.Value.parse(r#"{"quality":"hermite","maxVoices":4}"#)?
     let .Ok(d3) = sampler.open("stock.multisampler", params3, 1000) else { assert false; return }

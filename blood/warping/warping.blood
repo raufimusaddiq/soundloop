@@ -28,6 +28,36 @@ priv fn hann(n: u64) -> Vec<f64> {
     out
 }
 
+priv const SRC_HALF: u64 = 16u64
+priv const SRC_PHASES: u64 = 2048u64
+priv const SRC_TAPS: u64 = 32u64
+
+priv fn blackman_harris(x: f64) -> f64 {
+    let t: f64 = std.f64.PI * (x + 1.0)
+    0.35875 - 0.48829 * std.f64.cos(t) + 0.14128 * std.f64.cos(2.0 * t) - 0.01168 * std.f64.cos(3.0 * t)
+}
+
+priv fn resample_table(fc: f64) -> Vec<f32> {
+    let table: Vec<f32> = Vec.with_capacity<f32>((SRC_PHASES + 1u64) * SRC_TAPS)
+    let row: [f64; 32] = [0.0; 32]
+    for p in 0..=SRC_PHASES {
+        let frac: f64 = p.to_f64() / SRC_PHASES.to_f64()
+        let sum: f64 = 0.0
+        for k in 0..SRC_TAPS {
+            let d: f64 = k.to_f64() + 1.0 - SRC_HALF.to_f64() - frac
+            let a: f64 = std.f64.PI * fc * d
+            let sinc: f64 = if std.f64.abs(d) < 1e-12 { 1.0 } else { std.f64.sin(a) / a }
+            let w: f64 = sinc * fc * blackman_harris(d / SRC_HALF.to_f64())
+            row[k] = w
+            sum += w
+        }
+        for k in 0..SRC_TAPS {
+            table.push((row[k] / sum).to_f32())
+        }
+    }
+    table
+}
+
 priv fn fit(x: Vec<f64>, n: u64) -> Vec<f64> {
     if x.len() == n { return x.clone() }
     let out: Vec<f64> = Vec.filled(n, 0.0)
@@ -38,17 +68,17 @@ priv fn fit(x: Vec<f64>, n: u64) -> Vec<f64> {
 
 priv fn varispeed(l: Vec<f64>, r: Vec<f64>, factor: f64, frames: u64) -> Pair {
     if factor == 1.0 { return Pair { l: fit(l, frames), r: fit(r, frames) } }
-    let table = signal.resample_table(minf(1.0, 1.0 / factor) * 0.95)
-    let stride = signal.SRC_TAPS
+    let table = resample_table(minf(1.0, 1.0 / factor) * 0.95)
+    let stride = SRC_TAPS
     let left: Vec<f64> = Vec.filled(frames, 0.0)
     let right: Vec<f64> = Vec.filled(frames, 0.0)
     let n = std.num.min(frames, std.f64.floor(l.len().to_f64() / factor).to_u64())
     for j in 0..n {
         let t = j.to_f64() * factor
         let i0 = std.f64.floor(t)
-        let phase = js_round((t - i0) * signal.SRC_PHASES.to_f64()).to_u64()
+        let phase = js_round((t - i0) * SRC_PHASES.to_f64()).to_u64()
         let base = phase * stride
-        let start = i0.to_i64() + 1 - signal.SRC_HALF.to_i64()
+        let start = i0.to_i64() + 1 - SRC_HALF.to_i64()
         let sum_l = 0.0
         let sum_r = 0.0
         for k in 0..stride {
@@ -99,14 +129,14 @@ priv fn dst_for_src(map: Vec<clips.Knot>, s: f64) -> f64 {
 
 priv fn varispeed_mapped(x: Vec<f64>, map: Vec<clips.Knot>, out_len: u64) -> Vec<f64> {
     let out: Vec<f64> = Vec.filled(out_len, 0.0)
-    let stride = signal.SRC_TAPS
+    let stride = SRC_TAPS
     for s in 0..(map.len() - 1) {
         let a = map[s]
         let b = map[s + 1]
         let span = maxf(1.0, b.dst.to_f64() - a.dst.to_f64())
         let rate = maxf(1e-6, (b.src.to_f64() - a.src.to_f64()) / span)
         let fc = minf(1.0, 1.0 / rate) * 0.95
-        let table = signal.resample_table(fc)
+        let table = resample_table(fc)
         let from = if a.dst < 0 { 0u64 } else { a.dst.to_u64() }
         let to_raw = b.dst
         let to = if to_raw < 0 { 0u64 } else if to_raw.to_u64() > out_len { out_len } else { to_raw.to_u64() }
@@ -114,12 +144,12 @@ priv fn varispeed_mapped(x: Vec<f64>, map: Vec<clips.Knot>, out_len: u64) -> Vec
             for j in from..to {
                 let t = a.src.to_f64() + ((j.to_f64() - a.dst.to_f64()) * (b.src.to_f64() - a.src.to_f64())) / span
                 let i0 = std.f64.floor(t)
-                let phase = js_round((t - i0) * signal.SRC_PHASES.to_f64()).to_u64()
+                let phase = js_round((t - i0) * SRC_PHASES.to_f64()).to_u64()
                 let base = phase * stride
                 let i0i = i0.to_i64()
                 let sum = 0.0
                 for k in 0..stride {
-                    let idx = i0i + k.to_i64() + 1 - signal.SRC_HALF.to_i64()
+                    let idx = i0i + k.to_i64() + 1 - SRC_HALF.to_i64()
                     if idx >= 0 && idx < x.len().to_i64() {
                         sum += x[idx.to_u64()] * table[base + k].to_f64()
                     }

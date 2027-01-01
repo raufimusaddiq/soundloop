@@ -631,6 +631,9 @@ become `<home>`, `<repo>` or `<tmp>` in every message and detail.
   `stock.sampler` device's `asset` to that digest. FLAC files can be indexed
   into the sample library (8-24-bit, up to eight channels); sampler playback
   currently requires WAV at the session rate (48 kHz).
+  Audio clips and SFZ instruments can play FLAC. The decoder checks the
+  frame CRCs and any supplied stream MD5. A checksum error calls for a new
+  copy of the source. Header inspection alone cannot verify audio integrity.
 
 ### Plugins and frozen tracks
 
@@ -795,8 +798,11 @@ original chain.
 
 A track may carry MIDI `clips`, `audioClips`, or both; an audio-only track
 (`clips: []`) needs no instrument. Audio renders ahead of the track's insert
-chain. `asset` is a sha256 asset id (WAV 8/16/24/32/float or FLAC, any rate;
-converted to the session rate with the windowed-sinc SRC used by the sampler).
+chain. `asset` is a sha256 asset id (WAV 8/16/24/32/float or FLAC). From
+0.2.10, clips and SFZ instruments use Blood's polyphase rate converter.
+Output lengths still round down to whole frames. Re-bounce and check earlier
+mixes that convert sample rates: the new filter changes high frequencies
+and may take longer to render. Same-rate sources bypass rate conversion.
 
 - `anchor.tick` follows `tempoMap`/`meterMap`; `anchor.frame` is a session-rate
   frame that survives tempo changes. `sourceStartFrame`/`sourceEndFrame` are

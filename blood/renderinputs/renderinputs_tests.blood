@@ -488,60 +488,12 @@ test "native-renderinputs-collect-active-refuses-header-valid-broken-recordings"
     }
 }
 
-priv struct FlacWriter {
-    bytes: std.bytes.Bytes,
-    acc: u64,
-    used: u64,
-}
-
-priv fn fw_bits(mut w: FlacWriter, n: u64, v: u64) {
-    if n == 0u64 { return }
-    w.acc = (w.acc << n) | (v & ((1u64 << n) - 1u64))
-    w.used += n
-    while w.used >= 8u64 {
-        w.used -= 8u64
-        w.bytes.push_byte(((w.acc >> w.used) & 255u64).to_u8())
-    }
-    w.acc = if w.used == 0u64 { 0u64 } else { w.acc & ((1u64 << w.used) - 1u64) }
-}
-
-priv fn fw_signed(mut w: FlacWriter, n: u64, v: i64) {
-    let u: u64 = if v < 0i64 { (1u64 << n) - (0i64 - v).to_u64() } else { v.to_u64() }
-    fw_bits(mut w, n, u & ((1u64 << n) - 1u64))
-}
-
-priv fn flac_formula(channels: u64, frames: u64) -> Vec<u8> {
-    let w: FlacWriter = FlacWriter { bytes: std.bytes.Bytes.with_capacity(2048u64), acc: 0u64, used: 0u64 }
-    for x in [102u8, 76u8, 97u8, 67u8] { fw_bits(mut w, 8u64, x.to_u64()) }
-    fw_bits(mut w, 8u64, 128u64); fw_bits(mut w, 24u64, 34u64)
-    for _ in 0..10u64 { fw_bits(mut w, 8u64, 0u64) }
-    fw_bits(mut w, 20u64, 48000u64)
-    fw_bits(mut w, 3u64, channels - 1u64)
-    fw_bits(mut w, 5u64, 15u64)
-    fw_bits(mut w, 36u64, frames)
-    for _ in 0..16u64 { fw_bits(mut w, 8u64, 0u64) }
-    fw_bits(mut w, 14u64, 0x3ffeu64); fw_bits(mut w, 1u64, 0u64); fw_bits(mut w, 1u64, 0u64)
-    fw_bits(mut w, 4u64, 7u64); fw_bits(mut w, 4u64, 0u64); fw_bits(mut w, 4u64, channels - 1u64)
-    fw_bits(mut w, 3u64, 0u64); fw_bits(mut w, 1u64, 0u64); fw_bits(mut w, 8u64, 0u64)
-    fw_bits(mut w, 16u64, frames - 1u64); fw_bits(mut w, 8u64, 0u64)
-    for c in 0..channels {
-        fw_bits(mut w, 1u64, 0u64); fw_bits(mut w, 6u64, 1u64); fw_bits(mut w, 1u64, 0u64)
-        for i in 0..frames {
-            let phase: u64 = (i * 59u64 + c * 2900u64) % 16384u64
-            fw_signed(mut w, 16u64, phase.to_i64() - 8192i64)
-        }
-    }
-    if w.used != 0u64 { fw_bits(mut w, 8u64 - w.used, 0u64) }
-    fw_bits(mut w, 16u64, 0u64)
-    w.bytes.into_vec()
-}
-
 test "native-renderinputs-six-channel-flac-clip-and-multisampler" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let dir = temp.path()
-        let flac = flac_formula(6u64, 8u64)
+        let flac = testflac.formula(6, 48000, 8, 59, 2900)
         let hash = put_asset(dir, flac.view_of()) ?? ""
         let clip_score = parse("{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${hash}\",\"hash\":\"${hash}\",\"meta\":{\"role\":\"sample\"}}],\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${hash}\",\"anchor\":{\"frame\":0}}]}]}")
         let collected: Inputs = match collect(dir, dir, clip_score, 48000u64) {
@@ -558,7 +510,7 @@ test "native-renderinputs-six-channel-flac-clip-and-multisampler" {
         let ms_i = sample_index(ms, "ms") ?? 999u64
         assert ms_i < ms.samples.len()
         assert ms.samples[ms_i].name == hash
-        let huge = flac_formula(6u64, 8u64)
+        let huge = testflac.formula(6, 48000, 8, 59, 2900)
         huge[22] = 0x00u8
         huge[23] = 0x5bu8
         huge[24] = 0x8du8

@@ -9,14 +9,15 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- Pin Blood, audio, regex and verify to the 0.0.29 release. Native audio
+- Pin Blood, audio, flac, regex and verify to the 0.0.29 release. Native audio
   now supplies the K-weighting coefficients for loudness analysis and
   writes float32 WAVs for mono DSP generators. All eleven `music.scale`
   types use Blood's native key and scale-degree lookup.
-- Share sample-rate conversion across audio clips, SFZ loading, the sampler
-  and render preparation. Varispeed uses the same filter table. The existing
-  frame counts, filter response and mono/stereo layout are preserved.
-- Use one STREAMINFO field reader for FLAC metadata and decoding.
+- Use Blood's native polyphase resampler for sample-rate conversion in
+  audio clips, SFZ instruments and render preparation. Converted assets keep
+  their frame counts but may sound different. Varispeed is unchanged.
+- Decode FLAC through Blood's native decoder. Corrupt checksums and malformed
+  streams now stop decoding. Multichannel imports retain their channel order.
 
 ## [0.2.9] - 2026-12-31
 

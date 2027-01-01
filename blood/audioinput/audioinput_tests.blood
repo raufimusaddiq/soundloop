@@ -105,7 +105,7 @@ test "native-layer-frame-anchor-fades-reverse-and-window" {
 }
 
 test "native-source-trim-native-rate-and-channel-duplication" {
-    let xs: Vec<f32> = Vec.filled(64u64, 1.0f32)
+    let xs: Vec<f32> = Vec.filled(96u64, 1.0f32)
     let w = wav_mono(2u64, xs.view_of())
     let assets = assets_one("a", w.view_of())
     let score = score_value("")
@@ -219,60 +219,8 @@ test "native-streamer-repeated-reads-and-errors" {
     assert close(bt.left[3u64], 4.0f32)
 }
 
-priv struct FlacWriter {
-    bytes: std.bytes.Bytes,
-    acc: u64,
-    used: u64,
-}
-
-priv fn fw_new(cap: u64) -> FlacWriter {
-    FlacWriter { bytes: std.bytes.Bytes.with_capacity(cap), acc: 0u64, used: 0u64 }
-}
-
-priv fn fw_bits(mut w: FlacWriter, n: u64, v: u64) {
-    if n == 0u64 { return }
-    w.acc = (w.acc << n) | (v & ((1u64 << n) - 1u64))
-    w.used += n
-    while w.used >= 8u64 {
-        w.used -= 8u64
-        w.bytes.push_byte(((w.acc >> w.used) & 255u64).to_u8())
-    }
-    w.acc = if w.used == 0u64 { 0u64 } else { w.acc & ((1u64 << w.used) - 1u64) }
-}
-
-priv fn fw_signed(mut w: FlacWriter, n: u64, v: i64) {
-    let u: u64 = if v < 0i64 { (1u64 << n) - (0i64 - v).to_u64() } else { v.to_u64() }
-    fw_bits(mut w, n, u & ((1u64 << n) - 1u64))
-}
-
-priv fn flac_formula(channels: u64, rate: u64, frames: u64) -> Vec<u8> {
-    let w: FlacWriter = fw_new(4096u64)
-    for x in [102u8, 76u8, 97u8, 67u8] { fw_bits(mut w, 8u64, x.to_u64()) }
-    fw_bits(mut w, 8u64, 128u64); fw_bits(mut w, 24u64, 34u64)
-    for _ in 0..10u64 { fw_bits(mut w, 8u64, 0u64) }
-    fw_bits(mut w, 20u64, rate)
-    fw_bits(mut w, 3u64, channels - 1u64)
-    fw_bits(mut w, 5u64, 15u64)
-    fw_bits(mut w, 36u64, frames)
-    for _ in 0..16u64 { fw_bits(mut w, 8u64, 0u64) }
-    fw_bits(mut w, 14u64, 0x3ffeu64); fw_bits(mut w, 1u64, 0u64); fw_bits(mut w, 1u64, 0u64)
-    fw_bits(mut w, 4u64, 7u64); fw_bits(mut w, 4u64, 0u64); fw_bits(mut w, 4u64, channels - 1u64)
-    fw_bits(mut w, 3u64, 0u64); fw_bits(mut w, 1u64, 0u64); fw_bits(mut w, 8u64, 0u64)
-    fw_bits(mut w, 16u64, frames - 1u64); fw_bits(mut w, 8u64, 0u64)
-    for c in 0..channels {
-        fw_bits(mut w, 1u64, 0u64); fw_bits(mut w, 6u64, 1u64); fw_bits(mut w, 1u64, 0u64)
-        for i in 0..frames {
-            let phase: u64 = (i * 61u64 + c * 3000u64) % 16384u64
-            fw_signed(mut w, 16u64, phase.to_i64() - 8192i64)
-        }
-    }
-    if w.used != 0u64 { fw_bits(mut w, 8u64 - w.used, 0u64) }
-    fw_bits(mut w, 16u64, 0u64)
-    w.bytes.into_vec()
-}
-
 test "native-flac-six-channel-clip-uses-first-two-channels" {
-    let flac = flac_formula(6u64, 4u64, 4u64)
+    let flac = testflac.formula(6, 4, 4, 61, 3000)
     let assets = assets_one("a", flac.view_of())
     let score = score_value("")
     let track = track_value("{\"id\":\"c\",\"asset\":\"a\",\"anchor\":{\"frame\":0}}")
@@ -286,7 +234,7 @@ test "native-flac-six-channel-clip-uses-first-two-channels" {
         assert close(b.left[i], want_l)
         assert close(b.right[i], want_r)
     }
-    let huge = flac_formula(1u64, 4u64, 4u64)
+    let huge = testflac.formula(1, 4, 4, 61, 3000)
     huge[22] = 0x02u8
     huge[23] = 0x00u8
     huge[24] = 0x00u8

@@ -51,55 +51,7 @@ test "native-sfz-base64-resampling-and-failed-load-preserve-voice" {
     assert load(mut device, source, std.json.Value.parse(r#"{"one.wav":"???"}"#)?, 48000).is_err()
     let active = strike(mut device, 60)
     assert signal.first_invalid(active).is_none()
-    assert std.f64.abs(active.left[6].to_f64() - 0.7387121915817261 * 10.0 / 64.0) < 1e-7
-}
-
-priv struct FlacWriter {
-    bytes: std.bytes.Bytes,
-    acc: u64,
-    used: u64,
-}
-
-priv fn fw_bits(mut w: FlacWriter, n: u64, v: u64) {
-    if n == 0u64 { return }
-    w.acc = (w.acc << n) | (v & ((1u64 << n) - 1u64))
-    w.used += n
-    while w.used >= 8u64 {
-        w.used -= 8u64
-        w.bytes.push_byte(((w.acc >> w.used) & 255u64).to_u8())
-    }
-    w.acc = if w.used == 0u64 { 0u64 } else { w.acc & ((1u64 << w.used) - 1u64) }
-}
-
-priv fn fw_signed(mut w: FlacWriter, n: u64, v: i64) {
-    let u: u64 = if v < 0i64 { (1u64 << n) - (0i64 - v).to_u64() } else { v.to_u64() }
-    fw_bits(mut w, n, u & ((1u64 << n) - 1u64))
-}
-
-priv fn flac_formula(channels: u64, frames: u64) -> Vec<u8> {
-    let w: FlacWriter = FlacWriter { bytes: std.bytes.Bytes.with_capacity(2048u64), acc: 0u64, used: 0u64 }
-    for x in [102u8, 76u8, 97u8, 67u8] { fw_bits(mut w, 8u64, x.to_u64()) }
-    fw_bits(mut w, 8u64, 128u64); fw_bits(mut w, 24u64, 34u64)
-    for _ in 0..10u64 { fw_bits(mut w, 8u64, 0u64) }
-    fw_bits(mut w, 20u64, 48000u64)
-    fw_bits(mut w, 3u64, channels - 1u64)
-    fw_bits(mut w, 5u64, 15u64)
-    fw_bits(mut w, 36u64, frames)
-    for _ in 0..16u64 { fw_bits(mut w, 8u64, 0u64) }
-    fw_bits(mut w, 14u64, 0x3ffeu64); fw_bits(mut w, 1u64, 0u64); fw_bits(mut w, 1u64, 0u64)
-    fw_bits(mut w, 4u64, 7u64); fw_bits(mut w, 4u64, 0u64); fw_bits(mut w, 4u64, channels - 1u64)
-    fw_bits(mut w, 3u64, 0u64); fw_bits(mut w, 1u64, 0u64); fw_bits(mut w, 8u64, 0u64)
-    fw_bits(mut w, 16u64, frames - 1u64); fw_bits(mut w, 8u64, 0u64)
-    for c in 0..channels {
-        fw_bits(mut w, 1u64, 0u64); fw_bits(mut w, 6u64, 1u64); fw_bits(mut w, 1u64, 0u64)
-        for i in 0..frames {
-            let phase: u64 = (i * 53u64 + c * 2800u64) % 16384u64
-            fw_signed(mut w, 16u64, phase.to_i64() - 8192i64)
-        }
-    }
-    if w.used != 0u64 { fw_bits(mut w, 8u64 - w.used, 0u64) }
-    fw_bits(mut w, 16u64, 0u64)
-    w.bytes.into_vec()
+    assert std.f64.abs(active.left[6].to_f64() - 0.75 * 10.0 / 64.0) < 1e-7
 }
 
 test "native-sfz-six-channel-flac-sample-uses-first-two-channels" {
@@ -107,10 +59,10 @@ test "native-sfz-six-channel-flac-sample-uses-first-two-channels" {
     let six = fixture()
     let source = "<region> sample=one.flac key=60 ampeg_attack=0 ampeg_release=0"
     let files_ref: Map<str, Vec<u8>> = Map.new()
-    files_ref.insert("one.flac", flac_formula(2u64, 8u64))
+    files_ref.insert("one.flac", testflac.formula(2, 48000, 8, 53, 2800))
     if load_bytes(mut stereo, source, files_ref, 48000u64) is .Err(reason) { std.test.fail_msg(reason) }
     let files_six: Map<str, Vec<u8>> = Map.new()
-    files_six.insert("one.flac", flac_formula(6u64, 8u64))
+    files_six.insert("one.flac", testflac.formula(6, 48000, 8, 53, 2800))
     if load_bytes(mut six, source, files_six, 48000u64) is .Err(reason) { std.test.fail_msg(reason) }
     let ref_block = strike(mut stereo, 60)
     let six_block = strike(mut six, 60)

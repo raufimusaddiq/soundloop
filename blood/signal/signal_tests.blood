@@ -65,8 +65,8 @@ test "native-rate-conversion-preserves-frame-count-and-channel-order" {
         let right = Vec.filled(1025, 0.0f32)
         left[200] = 0.75
         right[800] = -0.5
-        let mono = signal.resample_pair(left.clone(), [], from, 48000)
-        let (l, r) = signal.resample_pair(move left, move right, from, 48000)
+        let .Ok(mono) = signal.resample_pair(left.clone(), [], from, 48000) else { assert false; return }
+        let .Ok((l, r)) = signal.resample_pair(move left, move right, from, 48000) else { assert false; return }
         assert mono.1.is_empty() && mono.0 == l
         assert l.len() == 1025u64 * 48000 / from && l.len() == r.len()
         let a = (200u64 * 48000 + from / 2) / from
@@ -78,46 +78,56 @@ test "native-rate-conversion-preserves-frame-count-and-channel-order" {
 
 priv fn resample_input(n: u64) -> Block {
     let b = silence(n)
-    for i in 0..n {
+    for i in 1..(n - 1) {
         b.left[i] = (0.75 * std.f64.sin(0.73 * i.to_f64())).to_f32()
         b.right[i] = (0.38 * std.f64.cos(1.4 * i.to_f64())).to_f32()
     }
     b
 }
 
-test "native-shared-stereo-resampler-matches-scalar-at-both-edges" {
+test "native-planar-resampling-matches-blood-stereo-on-zero-ended-signals" {
     verify.compare(
         .{ name: "resample", seed: 497, trials: 30 },
         |mut t: std.Tape| -> (u64, u64) {
             let rates: [u64; 6] = [8000, 22050, 44100, 47999, 88200, 96000]
-            (t.uint_span(1, 255), rates[t.pick(6)])
+            (t.uint_span(2, 255), rates[t.pick(6)])
         },
-        |shape: (u64, u64)| -> (Vec<f32>, Vec<f32>) {
+        |shape: (u64, u64)| -> Result<(Vec<f32>, Vec<f32>), str> {
             let b = resample_input(shape.0)
             resample_pair(move b.left, move b.right, shape.1, 48000)
         },
-        |shape: (u64, u64)| -> (Vec<f32>, Vec<f32>) {
+        |shape: (u64, u64)| -> Result<(Vec<f32>, Vec<f32>), str> {
             let (n, rate) = shape
             let b = resample_input(n)
-            let table = resample_table(0.95 * std.f64.min(1.0, 48000.0 / rate.to_f64()))
+            let stereo: Vec<f32> = Vec.with_capacity(n * 2)
+            for i in 0..n {
+                stereo.push(b.left[i])
+                stereo.push(b.right[i])
+            }
+            let filter = audio.PolyphaseResampler.new(rate.to_u32(), 48000)
             let out = silence(n * 48000 / rate)
             for j in 0..out.left.len() {
-                let t = j.to_f64() * rate.to_f64() / 48000.0
-                let center = std.f64.floor(t)
-                let row = std.f64.round((t - center) * 2048.0).to_u64() * 32
-                let l = 0.0
-                let r = 0.0
-                for k in 0..32u64 {
-                    let p = center.to_i64() + k.to_i64() - 15
-                    if p >= 0 && p.to_u64() < n {
-                        l += b.left[p.to_u64()].to_f64() * table[row + k].to_f64()
-                        r += b.right[p.to_u64()].to_f64() * table[row + k].to_f64()
-                    }
-                }
-                out.left[j] = l.to_f32()
-                out.right[j] = r.to_f32()
+                let (l, r) = filter.sample_stereo(stereo, 0, n, j)
+                out.left[j] = l
+                out.right[j] = r
             }
-            (out.left, out.right)
+            .Ok((out.left, out.right))
         },
     )
+}
+
+test "native-resampler-rejects-aliases-and-keeps-upper-passband" {
+    let b = silence(9600)
+    for i in 0..9600u64 {
+        b.left[i] = std.f64.sin(2.0 * std.f64.PI * 20000.0 * i.to_f64() / 96000.0).to_f32()
+        b.right[i] = std.f64.sin(2.0 * std.f64.PI * 25000.0 * i.to_f64() / 96000.0).to_f32()
+    }
+    let .Ok((l,r)) = resample_pair(move b.left, move b.right, 96000, 48000) else { assert false; return }
+    assert l.len() == 4800 && r.len() == 4800
+    for i in 256..4544u64 {
+        let expected = std.f64.sin(2.0 * std.f64.PI * 20000.0 * i.to_f64() / 48000.0)
+        assert (l[i].to_f64() - expected).abs() < 0.001
+        assert r[i].abs() < 0.0002
+    }
+    assert resample([0.2f32], [], 44100, 48000, 10).is_err()
 }

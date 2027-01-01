@@ -40,11 +40,12 @@ stage=$(mktemp -d blood/.vendor.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
 stage_packages() {
   local out=$1 release=$2 audio=$3 pkg commit
+  shift 3
   mkdir -p "$out/psychoscript"
   git -C "$ps_repo" archive "$ps" blood/psychoscript/package.blood blood/psychoscript/src |
     tar -xf - -C "$out/psychoscript" --strip-components=2
   git -C "$ps_repo" show "$ps:LICENSE" > "$out/psychoscript/LICENSE"
-  for pkg in regex verify audio; do
+  for pkg in "$@"; do
     commit=$release
     if [[ $pkg == audio ]]; then commit=$audio; fi
     mkdir "$out/$pkg"
@@ -53,14 +54,17 @@ stage_packages() {
   done
 }
 
-stage_packages "$stage/out" "$bl" "$bl"
+stage_packages "$stage/out" "$bl" "$bl" regex verify audio flac
 if [[ -e $vendor ]]; then
   [[ -d $vendor ]] || die 'unexpected vendor path'
   [[ -z $(find "$vendor" ! -type f ! -type d -print -quit) ]] || die 'non-regular file in vendor tree'
   if ! diff -qr "$stage/out" "$vendor" >/dev/null; then
     [[ $mode == fetch ]] || die 'staged dependencies differ from the pins; run tools/blood-deps --fetch to upgrade a pristine checkout'
-    stage_packages "$stage/previous" c3b7430d145ebedb7248e0b92a86780d14c8c211 1d74852ad7c01e6fd5e5c6adcb3b91ec65122101
-    diff -qr "$stage/previous" "$vendor" || die 'vendor differs from pinned upstream; refusing to overwrite'
+    stage_packages "$stage/previous" "$bl" "$bl" regex verify audio
+    if ! diff -qr "$stage/previous" "$vendor" >/dev/null; then
+      stage_packages "$stage/old-release" c3b7430d145ebedb7248e0b92a86780d14c8c211 1d74852ad7c01e6fd5e5c6adcb3b91ec65122101 regex verify audio
+      diff -qr "$stage/old-release" "$vendor" || die 'vendor differs from pinned upstream; refusing to overwrite'
+    fi
     mv "$vendor" "$stage/old"
     mv "$stage/out" "$vendor" || { mv "$stage/old" "$vendor"; exit 1; }
   fi
@@ -69,4 +73,4 @@ elif [[ $mode == check ]]; then
 else
   mv "$stage/out" "$vendor"
 fi
-printf 'Verified PsychoScript %.12s and Blood %.12s (audio, regex, verify)\n' "$ps" "$bl"
+printf 'Verified PsychoScript %.12s and Blood %.12s (audio, flac, regex, verify)\n' "$ps" "$bl"

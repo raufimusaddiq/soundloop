@@ -1,75 +1,35 @@
 namespace signal
 
-pub const SRC_HALF: u64 = 16u64
-pub const SRC_PHASES: u64 = 2048u64
-pub const SRC_TAPS: u64 = 32u64
-
-priv fn blackman_harris(x: f64) -> f64 {
-    let t: f64 = std.f64.PI * (x + 1.0)
-    0.35875 - 0.48829 * std.f64.cos(t) + 0.14128 * std.f64.cos(2.0 * t) - 0.01168 * std.f64.cos(3.0 * t)
-}
-
-pub fn resample_table(fc: f64) -> Vec<f32> {
-    let table: Vec<f32> = Vec.with_capacity<f32>((SRC_PHASES + 1u64) * SRC_TAPS)
-    let row: [f64; 32] = [0.0; 32]
-    for p in 0..=SRC_PHASES {
-        let frac: f64 = p.to_f64() / SRC_PHASES.to_f64()
-        let sum: f64 = 0.0
-        for k in 0..SRC_TAPS {
-            let d: f64 = k.to_f64() + 1.0 - SRC_HALF.to_f64() - frac
-            let a: f64 = std.f64.PI * fc * d
-            let sinc: f64 = if std.f64.abs(d) < 1e-12 { 1.0 } else { std.f64.sin(a) / a }
-            let w: f64 = sinc * fc * blackman_harris(d / SRC_HALF.to_f64())
-            row[k] = w
-            sum += w
-        }
-        for k in 0..SRC_TAPS {
-            table.push((row[k] / sum).to_f32())
+priv fn convert_channel(mut converter: audio.MonoResampler, input: [f32], frames: u64) -> Result<Vec<f32>, str> {
+    let output: Vec<f32> = Vec.filled(frames, 0.0)
+    let counts = converter.process(input, mut output.items.slice_mut(0, frames))
+    if counts.written < frames {
+        let tail = converter.flush(mut output.items.slice_mut(counts.written, frames))
+        if counts.written + tail != frames {
+            return .Err("BAD_AUDIO: sample-rate converter could not fill the requested frame range")
         }
     }
-    table
+    .Ok(output)
 }
 
-pub fn resample(left: [f32], right: [f32], from: u64, to: u64, frames: u64) -> (Vec<f32>, Vec<f32>) requires from > 0 && to > 0 && (right.is_empty() || left.len() == right.len()) {
-    let fc = std.f64.min(1.0, to.to_f64() / from.to_f64()) * 0.95
-    let table = resample_table(fc)
-    let stereo = !right.is_empty()
-    let l: Vec<f32> = Vec.with_capacity(frames)
-    let r: Vec<f32> = Vec.with_capacity(if stereo { frames } else { 0 })
-    for j in 0..frames {
-        let t = j.to_f64() * from.to_f64() / to.to_f64()
-        let center = std.f64.floor(t)
-        let phase = std.f64.floor((t - center) * SRC_PHASES.to_f64() + 0.5).to_u64()
-        let start = center.to_i64() + 1 - SRC_HALF.to_i64()
-        let lo = std.num.max(0i64, -start).to_u64()
-        let hi = std.num.min(SRC_TAPS.to_i64(), left.len().to_i64() - start)
-        let a = 0.0
-        let b = 0.0
-        if hi > lo.to_i64() {
-            let n = hi.to_u64() - lo
-            let pos = (start + lo.to_i64()).to_u64()
-            let offset = phase * SRC_TAPS + lo
-            let coeff = table[offset..offset + n]
-            let xs = left[pos..pos + n]
-            if stereo {
-                let ys = right[pos..pos + n]
-                for i in 0..n {
-                    let w = coeff[i].to_f64()
-                    a += xs[i].to_f64() * w
-                    b += ys[i].to_f64() * w
-                }
-            } else {
-                for i in 0..n { a += xs[i].to_f64() * coeff[i].to_f64() }
-            }
-        }
-        l.push(a.to_f32())
-        if stereo { r.push(b.to_f32()) }
+pub fn resample(left: [f32], right: [f32], from: u64, to: u64, frames: u64) -> Result<(Vec<f32>, Vec<f32>), str> {
+    if from == 0 || to == 0 || from > std.u32.MAX_U64 || to > std.u32.MAX_U64 {
+        return .Err("BAD_AUDIO: unsupported sample rate")
     }
-    (l, r)
+    if !right.is_empty() && left.len() != right.len() {
+        return .Err("BAD_AUDIO: sample channels have unequal length")
+    }
+    let converter = audio.MonoResampler.new(from.to_u32(), to.to_u32())
+    let l = convert_channel(mut converter, left, frames)?
+    if right.is_empty() { return .Ok((l, [])) }
+    converter.reset()
+    let r = convert_channel(mut converter, right, frames)?
+    .Ok((l, r))
 }
 
-pub fn resample_pair(move left: Vec<f32>, move right: Vec<f32>, from: u64, to: u64) -> (Vec<f32>, Vec<f32>) requires from > 0 && to > 0 {
-    if from == to { return (left, right) }
+pub fn resample_pair(move left: Vec<f32>, move right: Vec<f32>, from: u64, to: u64) -> Result<(Vec<f32>, Vec<f32>), str> {
+    if from == 0 { return .Err("BAD_AUDIO: missing source sample rate") }
+    if from == to { return .Ok((left, right)) }
     let frames = std.f64.floor(left.len().to_f64() * to.to_f64() / from.to_f64()).to_u64()
     resample(left.view_of(), right.view_of(), from, to, frames)
 }

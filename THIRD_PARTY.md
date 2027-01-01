@@ -75,6 +75,7 @@ upgrade check are used only to verify the old files.
 | `blood/pkg/regex` | [anomalyco/blood `e81cbcb1b714fe58b5f7105029795fb684385674`](https://github.com/anomalyco/blood/tree/e81cbcb1b714fe58b5f7105029795fb684385674) | `pkg/regex` | tree `d243d663725fcb42894ab23b0a7767c1ff0af51e` |
 | `blood/pkg/verify` | same | `pkg/verify` | tree `888f16e463dab6e97eba01cd9bc8b7d87884149c` |
 | `blood/pkg/audio` | same | `pkg/audio` | tree `cb97eba896f8bd5b3125ebe30111ee965336b358` |
+| `blood/pkg/flac` | same | `pkg/flac` | tree `061ae7181c355f040ae8c01c816fe6c6a17c5430` |
 
 Both upstream repositories license these files under MIT (Copyright (c) 2026
 Anomaly) via the same `LICENSE` blob
