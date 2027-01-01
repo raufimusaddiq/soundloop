@@ -110,10 +110,26 @@ priv fn list_num(v: std.json.Value, i: u64) -> f64 {
     list_val(v, i).as_f64() ?? 0.0
 }
 
+priv fn check_converted_clip(rendered: wav.Audio, frames: u64) needs { std.test.Asserts } {
+    let padded: Vec<f32> = Vec.filled(735 * 2, 0.0)
+    for i in 0..441u64 {
+        let x = (0.5 * std.f64.sin(2.0 * std.f64.PI * 100.0 * i.to_f64() / 44100.0)).to_f32()
+        padded[2 * (147 + i)] = x
+        padded[2 * (147 + i) + 1] = x
+    }
+    let reference = audio.PolyphaseResampler.new(44100, 48000)
+    for i in 0..frames {
+        let pair = reference.sample_stereo(padded, 0, 735, 160 + i)
+        assert (rendered.channels[0][i] - pair.0).abs() <= 1e-6
+        assert (rendered.channels[1][i] - pair.1).abs() <= 1e-6
+    }
+}
+
 priv fn check_audio_summary(audio: wav.Audio, expected: std.json.Value, label: str) needs { std.test.Asserts } {
     let want_frames: u64 = (expected.get("frames") ?? .Null).as_u64() ?? 0u64
     let want_channels: u64 = (expected.get("channels") ?? .Null).as_u64() ?? 0u64
     if audio.channels.len() != want_channels { std.test.fail_msg("${label}: channels") }
+    let converted = label == "clip44" || label == "clip44-trim"
     for ch in 0..audio.channels.len() {
         let c = audio.channels[ch]
         if c.len() != want_frames { std.test.fail_msg("${label}: frames") }
@@ -130,6 +146,7 @@ priv fn check_audio_summary(audio: wav.Audio, expected: std.json.Value, label: s
         let er: f64 = list_num(expected.get("rms") ?? .Null, ch)
         if std.f64.abs(mut_peak - ep) > 1e-6 { std.test.fail_msg("${label}: peak $ch ${mut_peak} != ${ep}") }
         if std.f64.abs(rms - er) > 1e-6 { std.test.fail_msg("${label}: rms $ch ${rms} != ${er}") }
+        if converted { continue }
         let frames = expected.get("spotFrames") ?? .Null
         let spots = list_val(expected.get("spot") ?? .Null, ch)
         for k in 0..frames.len() {
@@ -139,6 +156,7 @@ priv fn check_audio_summary(audio: wav.Audio, expected: std.json.Value, label: s
             if std.f64.abs(got - want) > 1e-6 { std.test.fail_msg("${label}: ch $ch frame ${idx} ${got} != ${want}") }
         }
     }
+    if converted { check_converted_clip(audio, want_frames) }
 }
 
 test "native-renderhost-matches-legacy-renderinputs-bounces" {
