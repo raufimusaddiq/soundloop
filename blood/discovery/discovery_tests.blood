@@ -214,7 +214,7 @@ test "native-discovery-lab-dynamic" {
     assert f(lab, "modeling").is_object()
     assert f(f(lab, "modeling"), "excitation").is_object()
     assert f(lab, "music").is_array()
-    assert (f(lab, "devices").len()) == 25
+    assert (f(lab, "devices").len()) == 27
     assert fs(f(lab, "plugins"), "inventoryState") == "scanned"
     assert fs(f(lab, "plugins"), "host") == "CLAP+VST3"
     assert fb(f(lab, "plugins"), "nativeHostInstalled") == true
@@ -229,4 +229,34 @@ test "native-discovery-lab-dynamic" {
     assert fb(f(cold, "plugins"), "scanned") == false
     assert (f(f(cold, "plugins"), "detectionOnly").len()) == 3
     assert fb(f(cold, "plugins"), "nativeHostInstalled") == false
+}
+
+test "native-discovery-physical-patches-and-kit-probes" {
+    for name in ["concert_flute", "handpan", "erhu", "dan_tranh", "steel_drum", "breakbeat", "jazz_brush", "afro_latin"] {
+        let page = okv(discovery.capabilities(json("{\"query\":\"$name\"}"), .Null, .Null, .Null, .Null))
+        let probe = f(page, "probe")
+        let device = f(probe, "chain").at(0)?
+        assert fs(device, "type") == "stock.physical"
+        assert fs(f(device, "params"), "instrument") == name
+        if name == "breakbeat" || name == "jazz_brush" || name == "afro_latin" {
+            assert discovery.classify_device(device) == "stockDrum"
+            assert fu(f(probe,"notes").at(0)?, "pitch") == 36
+        } else {
+            assert discovery.classify_device(device) == "stockSynth"
+        }
+    }
+}
+
+test "native-discovery-sound-effect-probes" {
+    for name in ["dynamic eq", "transient shaper"] {
+        let page = okv(discovery.capabilities(json("{\"query\":\"$name\"}"), .Null, .Null, .Null, .Null))
+        let device = f(f(page, "probe"), "chain").at(0)?
+        if name == "dynamic eq" {
+            assert fs(device, "type") == "stock.dynamicEq"
+            assert fu(f(device, "params"), "band3Enabled") == 1
+        } else {
+            assert fs(device, "type") == "stock.transientShaper"
+            assert f(f(device, "params"), "attack").as_f64() == .Some(0.2)
+        }
+    }
 }

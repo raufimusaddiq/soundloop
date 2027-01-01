@@ -145,7 +145,7 @@ test "native-describe-shape-tools-guide-workflow-music-local" {
     assert names_joined(stages, "tool") == "preflight,bounce,review,verify,deliver"
     let tools = member_or(d, "tools")
     assert list_len(member_or(tools, "doesnotexist")) == 0
-    assert keys_of(tools).len() == 91
+    assert keys_of(tools).len() == 93
     assert text_of(member_or(member_or(tools, "guide"), "description")).contains("production decisions")
     let device_tool = member_or(tools, "device")
     assert keys_joined(member_or(device_tool, "inputSchema"), ",") == "type,properties,required,additionalProperties"
@@ -181,7 +181,8 @@ test "native-guide-topics-filtering-alias-and-errors" {
     assert keys_joined(topic, ",") == "topic,question,actions,evidence,tools"
     assert text_of(member_or(topic, "topic")) == "instruments"
     let actions = member_or(topic, "actions")
-    assert list_len(actions) == 7
+    assert list_len(actions) == 8
+    assert has_str(member_or(topic, "tools"), "sounds")
     let all = topic.encode()
     assert pos(all, "function voice") > 0 && pos(all, "function voice") < pos(all, "stock.multisampler")
     assert has_str(member_or(topic, "tools"), "capabilities") && has_str(member_or(topic, "tools"), "dsl")
@@ -254,11 +255,11 @@ test "native-workflow-contract" {
 
 test "native-device-catalog-details-defaults-and-errors" {
     let catalog_list = ok_value(catalog.query("device", args("{}")))
-    assert list_len(catalog_list) == 25
+    assert list_len(catalog_list) == 27
     assert keys_joined(at(catalog_list, 0), ",") == "type,kind,summary,params"
     assert text_of(member_or(at(catalog_list, 0), "type")) == "stock.gain"
     assert text_of(member_or(at(catalog_list, 0), "summary")) == "trim, fadeDb attenuation (automate it for a fade), stereo width, mono fold and polarity"
-    assert names_joined(catalog_list, "type") == "stock.gain,stock.eq,stock.convolver,stock.compressor,stock.delay,stock.reverb,stock.saturation,stock.limiter,stock.synth,stock.drum,stock.sampler,stock.multisampler,stock.gate,stock.filter,stock.chorus,stock.tape,stock.bitcrusher,stock.flanger,stock.phaser,stock.multiband,stock.deesser,stock.transient,dsl,plugin,stock.physical"
+    assert names_joined(catalog_list, "type") == "stock.gain,stock.eq,stock.convolver,stock.compressor,stock.delay,stock.reverb,stock.saturation,stock.limiter,stock.synth,stock.drum,stock.sampler,stock.multisampler,stock.gate,stock.filter,stock.chorus,stock.tape,stock.bitcrusher,stock.flanger,stock.phaser,stock.multiband,stock.deesser,stock.transient,dsl,plugin,stock.physical,stock.dynamicEq,stock.transientShaper"
     let gain = ok_value(catalog.query("device", args("{\"type\":\"stock.gain\"}")))
     assert text_of(member_or(gain, "id")) == "stock.gain"
     assert bool_of(member_or(gain, "sidechain")) == false
@@ -304,7 +305,7 @@ test "native-device-catalog-details-defaults-and-errors" {
     assert bool_of(member_or(plugin, "sidechain")) == false
     assert keys_joined(plugin, ",") == "id,kind,channels,latencyMs,tailMs,sidechain,meters,params,summary"
     let unknown = err_text(catalog.query("device", args("{\"type\":\"stock.nope\"}")))
-    assert unknown == "UNKNOWN_DEVICE: unknown device type stock.nope; valid types: stock.gain, stock.eq, stock.convolver, stock.compressor, stock.delay, stock.reverb, stock.saturation, stock.limiter, stock.synth, stock.drum, stock.sampler, stock.multisampler, stock.gate, stock.filter, stock.chorus, stock.tape, stock.bitcrusher, stock.flanger, stock.phaser, stock.multiband, stock.deesser, stock.transient, dsl, plugin, stock.physical"
+    assert unknown == "UNKNOWN_DEVICE: unknown device type stock.nope; valid types: stock.gain, stock.eq, stock.convolver, stock.compressor, stock.delay, stock.reverb, stock.saturation, stock.limiter, stock.synth, stock.drum, stock.sampler, stock.multisampler, stock.gate, stock.filter, stock.chorus, stock.tape, stock.bitcrusher, stock.flanger, stock.phaser, stock.multiband, stock.deesser, stock.transient, dsl, plugin, stock.physical, stock.dynamicEq, stock.transientShaper"
     assert err_text(catalog.query("device", args("{\"type\":true}"))) == "INVALID_ARGUMENT: Invalid argument type"
     assert err_text(catalog.query("device", args("{\"nope\":\"x\"}"))) == "UNKNOWN_ARGUMENT: Invalid argument nope"
 }

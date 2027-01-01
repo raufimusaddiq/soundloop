@@ -194,6 +194,179 @@ priv struct Generated {
     frames: u64
 }
 
+priv const SOUND_GUIDANCE: str = "Use an item id as sound in generate, with session, base, requestId and kind oneshot. Optional: seconds (up to 10 including the tail), seed (default 17), velocity (1–127) and size (0–1). Use the asset on stock.sampler. Check meta.frames for actual duration at 48 kHz."
+
+priv fn compact_key(s: str) -> str {
+    std.text.ascii_lower_str(s).replace(" ", "").replace("_", "").replace("\t", "")
+}
+
+priv fn bounded_int(args: std.json.Value, name: str, low: u64, high: u64, def: u64) -> Result<u64, str> {
+    let .Some(v) = args.get_view(name) else { return .Ok(def) }
+    if v.as_f64() is .Some(x) && std.f64.is_finite(x) && x == std.f64.floor(x) && x >= low.to_f64() && x <= high.to_f64() {
+        return .Ok(x.to_u64())
+    }
+    .Err("INVALID_ARGUMENT: ${name} must be an integer in ${low}..${high}")
+}
+
+priv fn search_key(args: std.json.Value, key: str) -> Result<str, str> {
+    let .Some(v) = args.get_view(key) else { return .Ok("") }
+    let .Some(s) = v.as_str() else { return .Err("INVALID_ARGUMENT: ${key} must be a string") }
+    if s.len() > 256 { return .Err("INVALID_ARGUMENT: ${key} is limited to 256 bytes") }
+    let k = compact_key(s)
+    if key == "category" && k.is_empty() { return .Err("INVALID_ARGUMENT: category must be non-empty") }
+    .Ok(k)
+}
+
+pub fn sound_catalog(args: std.json.Value) -> Result<std.json.Value, str> {
+    let .Object { keys, .. } = args else { return .Err("INVALID_ARGUMENT: sounds requires a JSON object") }
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if k != "query" && k != "category" && k != "limit" && k != "offset" {
+            return .Err("UNKNOWN_ARGUMENT: unknown argument ${k}")
+        }
+    }
+    let query = search_key(args, "query")?
+    let category = search_key(args, "category")?
+    let limit = bounded_int(args, "limit", 1, 100, 24)?
+    let offset = bounded_int(args, "offset", 0, 10000, 0)?
+    let all = sounds.sfx_catalog()
+    let total = 0u64
+    let items = std.buf.new<std.json.Value>()
+    for e in all.view_of() {
+        if !category.is_empty() && compact_key(e.category) != category { continue }
+        if !query.is_empty() && !compact_key(e.id).contains(query) && !compact_key(e.category).contains(query) { continue }
+        if total >= offset && items.len() < limit {
+            let item = std.json.object()
+            item.push("id", .Str { value: e.id.clone() })
+            item.push("category", .Str { value: e.category.clone() })
+            item.push("defaultSeconds", std.json.Value.from_f64(std.f64.round(e.default_dur_s.to_f64() * 1000.0) / 1000.0))
+            item.push("loopable", .Bool { value: e.loopable })
+            item.push("rateAware", .Bool { value: e.rate_aware })
+            items.push(item.finish())
+        }
+        total += 1
+    }
+    let out = std.json.object()
+    out.push("total", std.json.Value.from_u64(total))
+    out.push("offset", std.json.Value.from_u64(offset))
+    out.push("items", .List { items })
+    out.push("guidance", .Str { value: SOUND_GUIDANCE })
+    .Ok(out.finish())
+}
+
+priv fn sound_seconds(args: std.json.Value) -> Result<f32, str> {
+    match field(args, "seconds") {
+        .None => .Ok(0.0f32),
+        .Some(v) => match v.as_f64() {
+            .Some(x) => {
+                if !std.f64.is_finite(x) || !(x > 0.0) || x > 10.0 {
+                    return .Err("generateAsset: seconds must be > 0 and <= 10, got ${v.encode()}")
+                }
+                let s: f32 = x.to_f32()
+                if !std.f32.is_finite(s) || !(s > 0.0f32) {
+                    return .Err("generateAsset: seconds must be > 0 and <= 10, got ${v.encode()}")
+                }
+                .Ok(s)
+            },
+            .None => .Err("generateAsset: seconds must be > 0 and <= 10, got ${v.encode()}"),
+        },
+    }
+}
+
+priv fn sound_size(args: std.json.Value) -> Result<f64, str> {
+    match field(args, "size") {
+        .None => .Ok(0.5),
+        .Some(v) => match v.as_f64() {
+            .Some(x) => {
+                if !std.f64.is_finite(x) || x < 0.0 || x > 1.0 {
+                    return .Err("generateAsset: size must be a number in 0..1, got ${v.encode()}")
+                }
+                .Ok(x)
+            },
+            .None => .Err("generateAsset: size must be a number in 0..1, got ${v.encode()}"),
+        },
+    }
+}
+
+priv fn generate_sound(args: std.json.Value) -> Result<(Vec<u8>, std.json.Value), str> {
+    match args {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                if !(k == "session" || k == "base" || k == "requestId" || k == "sound" || k == "kind" || k == "sampleRate" || k == "seed" || k == "seconds" || k == "velocity" || k == "size") {
+                    return .Err("generateAsset: unsupported argument ${k} for sound rendering")
+                }
+            }
+        },
+        _ => return .Err("generateAsset: args must be a JSON object"),
+    }
+    let sound_id: str = match field(args, "sound") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => if s.len() == 0u64 { return .Err("generateAsset: sound must be a non-empty preset ID") } else { s.clone() },
+            .None => return .Err("generateAsset: sound must be a preset ID string, got ${v.encode()}"),
+        },
+        .None => return .Err("generateAsset: sound must be a preset ID string"),
+    }
+    let kind: str = kind_of(args)?
+    if kind != "oneshot" {
+        return .Err("generateAsset: sound rendering requires kind \"oneshot\", got \"${kind}\"")
+    }
+    let sr: u64 = sample_rate_of(args)?
+    if sr != DEFAULT_RATE {
+        return .Err("generateAsset: sound rendering requires sampleRate 48000, got ${sr}")
+    }
+    let seed = bounded_int(args, "seed", 0, 2147483647, 17)?
+    let seconds: f32 = sound_seconds(args)?
+    let velocity = bounded_int(args, "velocity", 1, 127, 100)?
+    let size: f64 = sound_size(args)?
+    let opts: sounds.SfxRenderOptions = sounds.SfxRenderOptions {
+        vel: (velocity.to_f64() / 127.0).to_f32()
+        size: size.to_f32()
+        dur_s: seconds
+        seed: seed
+    }
+    let rate = sounds.SampleRate.studio()
+    let buf = match sounds.render_sfx_by_id(sound_id, opts, rate) {
+        .Some(b) => b,
+        .None => return .Err("generateAsset: unknown sound \"${sound_id}\"; call sounds to list presets"),
+    }
+    if buf.sample_rate != 48000u32 {
+        return .Err("generateAsset: sound rendered at unsupported sampleRate ${buf.sample_rate}")
+    }
+    let sample_count: u64 = buf.samples.len()
+    if sample_count == 0u64 || sample_count % 2u64 != 0u64 {
+        return .Err("generateAsset: sound renderer returned an empty or malformed stereo buffer")
+    }
+    for i in 0..sample_count {
+        if !std.f32.is_finite(buf.samples[i]) {
+            return .Err("generateAsset: sound rendered a non-finite sample at ${i}")
+        }
+    }
+    let frames = sample_count / 2
+    if frames > MAX_SECONDS * DEFAULT_RATE {
+        return .Err("TOO_LONG: ${sound_id} rendered ${frames} frames including its tail; choose a shorter duration to fit 10 seconds")
+    }
+    let samples = audio.Buffer { sample_rate: buf.sample_rate, samples: move buf.samples }
+    let bytes = try { audio.encode_wav_f32(samples)? } catch {
+        audio.Error { detail } => return .Err("generateAsset: ${sound_id}: ${detail}"),
+    }
+    let meta: std.json.ObjectBuilder = std.json.object()
+    meta.push("source", std.json.Value.Str { value: "generated" })
+    meta.push("engine", std.json.Value.Str { value: "blood-sound" })
+    meta.push("version", std.json.Value.Str { value: "0.3.0" })
+    meta.push("sound", std.json.Value.Str { value: sound_id })
+    if seconds > 0.0f32 {
+        meta.push("requestedSeconds", std.json.Value.from_f64(seconds.to_f64()))
+    }
+    meta.push("seed", std.json.Value.from_u64(seed))
+    meta.push("velocity", std.json.Value.from_u64(velocity))
+    meta.push("size", std.json.Value.from_f64(size))
+    meta.push("kind", std.json.Value.Str { value: "oneshot" })
+    meta.push("frames", std.json.Value.from_u64(frames))
+    meta.push("channels", std.json.Value.from_u64(2u64))
+    meta.push("sampleRate", std.json.Value.from_u64(DEFAULT_RATE))
+    .Ok((bytes, meta.finish()))
+}
 priv fn generate_dsp(normalized: str, args: std.json.Value, sr: u64, kind: str, max_frames: u64) -> Result<Generated, str> {
     if kind == "wavetable" {
         return .Err("generateAsset: dsl voice/process cannot build wavetables; use a script returning 2048-sample frames")
@@ -340,8 +513,15 @@ priv fn generate_script(normalized: str, args: std.json.Value, sr: u64, kind: st
 }
 
 pub fn generate(source: str, args: std.json.Value) -> Result<(Vec<u8>, std.json.Value), str> needs { std.sys.Clock } {
+    let sound_arg = args.get_view("sound").is_some()
     if source.len() == 0u64 {
+        if sound_arg {
+            return generate_sound(args)
+        }
         return .Err("generateAsset: source must be a non-empty string")
+    }
+    if sound_arg {
+        return .Err("generateAsset: pass either source or sound, not both")
     }
     let normalized: str = normalize_newlines(source)
     if utf16_length(normalized) > MAX_SOURCE_UNITS {

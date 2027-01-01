@@ -483,10 +483,69 @@ priv const DEVICES_CATALOG_JSON: str = r####"[
   {
     "type": "stock.physical",
     "kind": "instrument",
-    "summary": "Modeled solo cello, violin, viola, trumpet, jazz grand piano or acoustic jazz drum kit. Deterministic seed; use a separate device for each instrument.",
+    "summary": "Modeled cello, violin, viola, trumpet, acoustic grand piano, upright and electric bass, nylon guitar, concert harp, marimba, concert flute, clarinet, erhu, dan tranh, steel drum, handpan and seven drum kits. Use device stock.physical for IDs.",
     "params": [
       "instrument",
       "seed"
+    ]
+  },
+  {
+    "type": "stock.dynamicEq",
+    "kind": "effect",
+    "summary": "Four-band stereo dynamic EQ: low shelf, two bells and high shelf. Enable bands with band1Enabled through band4Enabled (0 or 1). Internal detection. Set parameters when opening the device.",
+    "params": [
+      "band1Enabled",
+      "band1Hz",
+      "band1Q",
+      "band1GainDb",
+      "band1ThresholdDb",
+      "band1Ratio",
+      "band1RangeDb",
+      "band1AttackMs",
+      "band1ReleaseMs",
+      "band2Enabled",
+      "band2Hz",
+      "band2Q",
+      "band2GainDb",
+      "band2ThresholdDb",
+      "band2Ratio",
+      "band2RangeDb",
+      "band2AttackMs",
+      "band2ReleaseMs",
+      "band3Enabled",
+      "band3Hz",
+      "band3Q",
+      "band3GainDb",
+      "band3ThresholdDb",
+      "band3Ratio",
+      "band3RangeDb",
+      "band3AttackMs",
+      "band3ReleaseMs",
+      "band4Enabled",
+      "band4Hz",
+      "band4Q",
+      "band4GainDb",
+      "band4ThresholdDb",
+      "band4Ratio",
+      "band4RangeDb",
+      "band4AttackMs",
+      "band4ReleaseMs",
+      "outputDb",
+      "mix"
+    ]
+  },
+  {
+    "type": "stock.transientShaper",
+    "kind": "effect",
+    "summary": "Stereo transient shaper with detector focus and soft clipping. Positive attack sharpens hits; negative sustain shortens tails. Set parameters when opening the device.",
+    "params": [
+      "attack",
+      "sustain",
+      "focusHz",
+      "speed",
+      "softClip",
+      "mix",
+      "outputDb"
     ]
   }
 ]"####
@@ -1760,7 +1819,7 @@ priv const DEVICES_DETAILS_JSON: str = r####"{
     "id": "stock.convolver",
     "kind": "effect",
     "channels": 2,
-    "latencyMs": 0,
+    "latencyMs": 10.666666666666666,
     "tailMs": 0,
     "sidechain": false,
     "meters": [
@@ -1853,7 +1912,10 @@ priv const DEVICES_DETAILS_JSON: str = r####"{
         "default": 0
       }
     ],
-    "summary": "partitioned FFT impulse-response reverb (built-in presets or WAV IR asset)"
+    "summary": "partitioned FFT impulse-response reverb (built-in presets or WAV IR asset)",
+    "latencyFrames": 512,
+    "latencySampleRate": 48000,
+    "latencyNote": "Fixed 512 frames. Convert to milliseconds at the render rate."
   },
   "stock.compressor": {
     "id": "stock.compressor",
@@ -2269,7 +2331,7 @@ priv const DEVICES_DETAILS_JSON: str = r####"{
     "id": "stock.limiter",
     "kind": "effect",
     "channels": 2,
-    "latencyMs": 0,
+    "latencyMs": 4,
     "tailMs": 0,
     "sidechain": false,
     "meters": [
@@ -2319,7 +2381,10 @@ priv const DEVICES_DETAILS_JSON: str = r####"{
         "default": 100
       }
     ],
-    "summary": "lookahead limiter with ceiling; allow at least 31 frames for full true-peak support (1 ms at 48 kHz); zero lookahead is sample-only"
+    "summary": "lookahead limiter with ceiling; allow at least 31 frames for full true-peak support (1 ms at 48 kHz); zero lookahead is sample-only",
+    "latencyFrames": 192,
+    "latencySampleRate": 48000,
+    "latencyNote": "Defaults at 48 kHz. Actual latency is lookaheadMs rounded to whole frames at the render rate."
   },
   "stock.synth": {
     "id": "stock.synth",
@@ -4396,7 +4461,7 @@ priv const DEVICES_DETAILS_JSON: str = r####"{
     "params": [
       {
         "name": "instrument",
-        "unit": "bowed_cello|solo_violin|viola|trumpet|jazz_grand|jazz_kit",
+        "unit": "bowed_cello|solo_violin|viola|trumpet|jazz_grand|jazz_kit|upright_bass|electric_bass|nylon_guitar|concert_harp|marimba|concert_flute|clarinet|erhu|dan_tranh|steel_drum|handpan|studio_tight|jazz_brush|breakbeat|lofi_dusty|afro_latin|dub_reggae",
         "def": 0,
         "auto": false,
         "type": "string",
@@ -4407,7 +4472,24 @@ priv const DEVICES_DETAILS_JSON: str = r####"{
           "viola",
           "trumpet",
           "jazz_grand",
-          "jazz_kit"
+          "jazz_kit",
+          "upright_bass",
+          "electric_bass",
+          "nylon_guitar",
+          "concert_harp",
+          "marimba",
+          "concert_flute",
+          "clarinet",
+          "erhu",
+          "dan_tranh",
+          "steel_drum",
+          "handpan",
+          "studio_tight",
+          "jazz_brush",
+          "breakbeat",
+          "lofi_dusty",
+          "afro_latin",
+          "dub_reggae"
         ]
       },
       {
@@ -4421,6 +4503,525 @@ priv const DEVICES_DETAILS_JSON: str = r####"{
         "default": 1
       }
     ],
-    "summary": "Modeled solo cello, violin, viola, trumpet, jazz grand piano or acoustic jazz drum kit. Deterministic seed; use a separate device for each instrument."
+    "summary": "Modeled cello, violin, viola, trumpet, acoustic grand piano, upright and electric bass, nylon guitar, concert harp, marimba, concert flute, clarinet, erhu, dan tranh, steel drum, handpan and seven drum kits. Use device stock.physical for IDs."
+  },
+  "stock.dynamicEq": {
+    "id": "stock.dynamicEq",
+    "kind": "effect",
+    "channels": 2,
+    "latencyMs": 0,
+    "tailMs": 0,
+    "sidechain": false,
+    "meters": [],
+    "params": [
+      {
+        "name": "band1Enabled",
+        "unit": "integer",
+        "min": 0,
+        "max": 1,
+        "def": 0,
+        "auto": false,
+        "type": "number",
+        "default": 0,
+        "description": "Enable the low shelf: 0 off, 1 on."
+      },
+      {
+        "name": "band1Hz",
+        "unit": "Hz",
+        "min": 20,
+        "max": 20000,
+        "def": 120,
+        "auto": false,
+        "type": "number",
+        "default": 120,
+        "description": "Frequency of this low shelf."
+      },
+      {
+        "name": "band1Q",
+        "unit": "Q",
+        "min": 0.2,
+        "max": 12,
+        "def": 0.707,
+        "auto": false,
+        "type": "number",
+        "default": 0.707,
+        "description": "Filter resonance."
+      },
+      {
+        "name": "band1GainDb",
+        "unit": "dB",
+        "min": -18,
+        "max": 18,
+        "def": 0,
+        "auto": false,
+        "type": "number",
+        "default": 0,
+        "description": "Static gain before the dynamic adjustment."
+      },
+      {
+        "name": "band1ThresholdDb",
+        "unit": "dBFS",
+        "min": -60,
+        "max": 0,
+        "def": -18,
+        "auto": false,
+        "type": "number",
+        "default": -18,
+        "description": "Signal level where dynamic gain starts."
+      },
+      {
+        "name": "band1Ratio",
+        "unit": "ratio",
+        "min": 1,
+        "max": 20,
+        "def": 3,
+        "auto": false,
+        "type": "number",
+        "default": 3,
+        "description": "Gain response above the threshold."
+      },
+      {
+        "name": "band1RangeDb",
+        "unit": "dB",
+        "min": -24,
+        "max": 24,
+        "def": -6,
+        "auto": false,
+        "type": "number",
+        "default": -6,
+        "description": "Maximum adjustment. Negative cuts, positive boosts."
+      },
+      {
+        "name": "band1AttackMs",
+        "unit": "ms",
+        "min": 0.2,
+        "max": 200,
+        "def": 8,
+        "auto": false,
+        "type": "number",
+        "default": 8,
+        "description": "Time to engage the gain change."
+      },
+      {
+        "name": "band1ReleaseMs",
+        "unit": "ms",
+        "min": 5,
+        "max": 2000,
+        "def": 120,
+        "auto": false,
+        "type": "number",
+        "default": 120,
+        "description": "Time to recover."
+      },
+      {
+        "name": "band2Enabled",
+        "unit": "integer",
+        "min": 0,
+        "max": 1,
+        "def": 0,
+        "auto": false,
+        "type": "number",
+        "default": 0,
+        "description": "Enable the bell: 0 off, 1 on."
+      },
+      {
+        "name": "band2Hz",
+        "unit": "Hz",
+        "min": 20,
+        "max": 20000,
+        "def": 400,
+        "auto": false,
+        "type": "number",
+        "default": 400,
+        "description": "Frequency of this bell."
+      },
+      {
+        "name": "band2Q",
+        "unit": "Q",
+        "min": 0.2,
+        "max": 12,
+        "def": 1.2,
+        "auto": false,
+        "type": "number",
+        "default": 1.2,
+        "description": "Filter resonance."
+      },
+      {
+        "name": "band2GainDb",
+        "unit": "dB",
+        "min": -18,
+        "max": 18,
+        "def": 0,
+        "auto": false,
+        "type": "number",
+        "default": 0,
+        "description": "Static gain before the dynamic adjustment."
+      },
+      {
+        "name": "band2ThresholdDb",
+        "unit": "dBFS",
+        "min": -60,
+        "max": 0,
+        "def": -18,
+        "auto": false,
+        "type": "number",
+        "default": -18,
+        "description": "Signal level where dynamic gain starts."
+      },
+      {
+        "name": "band2Ratio",
+        "unit": "ratio",
+        "min": 1,
+        "max": 20,
+        "def": 3,
+        "auto": false,
+        "type": "number",
+        "default": 3,
+        "description": "Gain response above the threshold."
+      },
+      {
+        "name": "band2RangeDb",
+        "unit": "dB",
+        "min": -24,
+        "max": 24,
+        "def": -6,
+        "auto": false,
+        "type": "number",
+        "default": -6,
+        "description": "Maximum adjustment. Negative cuts, positive boosts."
+      },
+      {
+        "name": "band2AttackMs",
+        "unit": "ms",
+        "min": 0.2,
+        "max": 200,
+        "def": 8,
+        "auto": false,
+        "type": "number",
+        "default": 8,
+        "description": "Time to engage the gain change."
+      },
+      {
+        "name": "band2ReleaseMs",
+        "unit": "ms",
+        "min": 5,
+        "max": 2000,
+        "def": 120,
+        "auto": false,
+        "type": "number",
+        "default": 120,
+        "description": "Time to recover."
+      },
+      {
+        "name": "band3Enabled",
+        "unit": "integer",
+        "min": 0,
+        "max": 1,
+        "def": 0,
+        "auto": false,
+        "type": "number",
+        "default": 0,
+        "description": "Enable the bell: 0 off, 1 on."
+      },
+      {
+        "name": "band3Hz",
+        "unit": "Hz",
+        "min": 20,
+        "max": 20000,
+        "def": 2800,
+        "auto": false,
+        "type": "number",
+        "default": 2800,
+        "description": "Frequency of this bell."
+      },
+      {
+        "name": "band3Q",
+        "unit": "Q",
+        "min": 0.2,
+        "max": 12,
+        "def": 1.6,
+        "auto": false,
+        "type": "number",
+        "default": 1.6,
+        "description": "Filter resonance."
+      },
+      {
+        "name": "band3GainDb",
+        "unit": "dB",
+        "min": -18,
+        "max": 18,
+        "def": 0,
+        "auto": false,
+        "type": "number",
+        "default": 0,
+        "description": "Static gain before the dynamic adjustment."
+      },
+      {
+        "name": "band3ThresholdDb",
+        "unit": "dBFS",
+        "min": -60,
+        "max": 0,
+        "def": -18,
+        "auto": false,
+        "type": "number",
+        "default": -18,
+        "description": "Signal level where dynamic gain starts."
+      },
+      {
+        "name": "band3Ratio",
+        "unit": "ratio",
+        "min": 1,
+        "max": 20,
+        "def": 3,
+        "auto": false,
+        "type": "number",
+        "default": 3,
+        "description": "Gain response above the threshold."
+      },
+      {
+        "name": "band3RangeDb",
+        "unit": "dB",
+        "min": -24,
+        "max": 24,
+        "def": -6,
+        "auto": false,
+        "type": "number",
+        "default": -6,
+        "description": "Maximum adjustment. Negative cuts, positive boosts."
+      },
+      {
+        "name": "band3AttackMs",
+        "unit": "ms",
+        "min": 0.2,
+        "max": 200,
+        "def": 8,
+        "auto": false,
+        "type": "number",
+        "default": 8,
+        "description": "Time to engage the gain change."
+      },
+      {
+        "name": "band3ReleaseMs",
+        "unit": "ms",
+        "min": 5,
+        "max": 2000,
+        "def": 120,
+        "auto": false,
+        "type": "number",
+        "default": 120,
+        "description": "Time to recover."
+      },
+      {
+        "name": "band4Enabled",
+        "unit": "integer",
+        "min": 0,
+        "max": 1,
+        "def": 0,
+        "auto": false,
+        "type": "number",
+        "default": 0,
+        "description": "Enable the high shelf: 0 off, 1 on."
+      },
+      {
+        "name": "band4Hz",
+        "unit": "Hz",
+        "min": 20,
+        "max": 20000,
+        "def": 8500,
+        "auto": false,
+        "type": "number",
+        "default": 8500,
+        "description": "Frequency of this high shelf."
+      },
+      {
+        "name": "band4Q",
+        "unit": "Q",
+        "min": 0.2,
+        "max": 12,
+        "def": 0.707,
+        "auto": false,
+        "type": "number",
+        "default": 0.707,
+        "description": "Filter resonance."
+      },
+      {
+        "name": "band4GainDb",
+        "unit": "dB",
+        "min": -18,
+        "max": 18,
+        "def": 0,
+        "auto": false,
+        "type": "number",
+        "default": 0,
+        "description": "Static gain before the dynamic adjustment."
+      },
+      {
+        "name": "band4ThresholdDb",
+        "unit": "dBFS",
+        "min": -60,
+        "max": 0,
+        "def": -18,
+        "auto": false,
+        "type": "number",
+        "default": -18,
+        "description": "Signal level where dynamic gain starts."
+      },
+      {
+        "name": "band4Ratio",
+        "unit": "ratio",
+        "min": 1,
+        "max": 20,
+        "def": 3,
+        "auto": false,
+        "type": "number",
+        "default": 3,
+        "description": "Gain response above the threshold."
+      },
+      {
+        "name": "band4RangeDb",
+        "unit": "dB",
+        "min": -24,
+        "max": 24,
+        "def": -6,
+        "auto": false,
+        "type": "number",
+        "default": -6,
+        "description": "Maximum adjustment. Negative cuts, positive boosts."
+      },
+      {
+        "name": "band4AttackMs",
+        "unit": "ms",
+        "min": 0.2,
+        "max": 200,
+        "def": 8,
+        "auto": false,
+        "type": "number",
+        "default": 8,
+        "description": "Time to engage the gain change."
+      },
+      {
+        "name": "band4ReleaseMs",
+        "unit": "ms",
+        "min": 5,
+        "max": 2000,
+        "def": 120,
+        "auto": false,
+        "type": "number",
+        "default": 120,
+        "description": "Time to recover."
+      },
+      {
+        "name": "outputDb",
+        "unit": "dB",
+        "min": -24,
+        "max": 12,
+        "def": 0,
+        "auto": false,
+        "type": "number",
+        "default": 0,
+        "description": "Output trim."
+      },
+      {
+        "name": "mix",
+        "unit": "ratio",
+        "min": 0,
+        "max": 1,
+        "def": 1,
+        "auto": false,
+        "type": "number",
+        "default": 1,
+        "description": "Dry at 0, fully processed at 1."
+      }
+    ],
+    "summary": "Four-band stereo dynamic EQ: low shelf, two bells and high shelf. Enable bands with band1Enabled through band4Enabled (0 or 1). Internal detection. Set parameters when opening the device."
+  },
+  "stock.transientShaper": {
+    "id": "stock.transientShaper",
+    "kind": "effect",
+    "channels": 2,
+    "latencyMs": 0,
+    "tailMs": 0,
+    "sidechain": false,
+    "meters": [],
+    "params": [
+      {
+        "name": "attack",
+        "unit": "amount",
+        "min": -1,
+        "max": 1,
+        "def": 0,
+        "auto": false,
+        "type": "number",
+        "default": 0,
+        "description": "Negative softens the attack; positive sharpens it."
+      },
+      {
+        "name": "sustain",
+        "unit": "amount",
+        "min": -1,
+        "max": 1,
+        "def": 0,
+        "auto": false,
+        "type": "number",
+        "default": 0,
+        "description": "Negative tightens the tail; positive lengthens it."
+      },
+      {
+        "name": "focusHz",
+        "unit": "Hz",
+        "min": 0,
+        "max": 12000,
+        "def": 0,
+        "auto": false,
+        "type": "number",
+        "default": 0,
+        "description": "0 for full range or 40–12000 Hz for the detector."
+      },
+      {
+        "name": "speed",
+        "unit": "ratio",
+        "min": 0,
+        "max": 1,
+        "def": 0.5,
+        "auto": false,
+        "type": "number",
+        "default": 0.5,
+        "description": "Envelope speed, from slow to fast."
+      },
+      {
+        "name": "softClip",
+        "unit": "integer",
+        "min": 0,
+        "max": 1,
+        "def": 1,
+        "auto": false,
+        "type": "number",
+        "default": 1,
+        "description": "Soft clipping: 0 off, 1 on."
+      },
+      {
+        "name": "mix",
+        "unit": "ratio",
+        "min": 0,
+        "max": 1,
+        "def": 1,
+        "auto": false,
+        "type": "number",
+        "default": 1,
+        "description": "Dry at 0, fully processed at 1."
+      },
+      {
+        "name": "outputDb",
+        "unit": "dB",
+        "min": -24,
+        "max": 24,
+        "def": 0,
+        "auto": false,
+        "type": "number",
+        "default": 0,
+        "description": "Output trim."
+      }
+    ],
+    "summary": "Stereo transient shaper with detector focus and soft clipping. Positive attack sharpens hits; negative sustain shortens tails. Set parameters when opening the device."
   }
 }"####

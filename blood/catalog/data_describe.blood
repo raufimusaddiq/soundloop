@@ -17,7 +17,8 @@ priv const DESCRIBE_JSON: str = r####"{
           "samples",
           "ensure",
           "plugins.list",
-          "probe"
+          "probe",
+          "sounds"
         ]
       },
       {
@@ -43,7 +44,8 @@ priv const DESCRIBE_JSON: str = r####"{
           "compare",
           "audition",
           "asset.adopt",
-          "edit"
+          "edit",
+          "repair"
         ]
       },
       {
@@ -323,7 +325,10 @@ priv const DESCRIBE_JSON: str = r####"{
           "groove-audio",
           "room",
           "perceptual",
-          "loop-check"
+          "loop-check",
+          "sounds",
+          "generate",
+          "repair"
         ]
       }
     ],
@@ -4522,7 +4527,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "generate": {
-      "description": "Create a 48 kHz WAV asset from a bounded script returning samples, or from a DSL voice (oneshot) or process (ir). Wavetables require a script returning 2048-sample frames. Use a unique requestId and current base. DSL output reports meta.engine=dspvm.",
+      "description": "Create a 48 kHz WAV asset. Supply either source (bounded script, DSL voice or impulse response) or sound (ID from sounds, kind oneshot). For sound, use velocity 1–127, optional size and seed. Check meta.frames for the actual tail. Use a unique requestId and current base. Wavetables require a script returning 2048-sample frames.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4575,13 +4580,28 @@ priv const DESCRIBE_JSON: str = r####"{
               2
             ],
             "description": "Effect output: 1 for left only, 2 for stereo (default). Voices are mono."
+          },
+          "sound": {
+            "type": "string",
+            "description": "Procedural sound ID, mutually exclusive with source. Requires kind oneshot."
+          },
+          "seed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647,
+            "description": "Procedural sound seed, default 17."
+          },
+          "size": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Procedural sound size where supported, default 0.5."
           }
         },
         "required": [
           "session",
           "base",
           "requestId",
-          "source",
           "kind"
         ],
         "additionalProperties": false
@@ -5942,6 +5962,76 @@ priv const DESCRIBE_JSON: str = r####"{
         "required": [
           "session",
           "audio"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "sounds": {
+      "description": "Browse 240 procedural one-shots and textures by name or category. Use the returned id as sound in generate with kind oneshot. No session needed.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Search preset IDs or categories."
+          },
+          "category": {
+            "type": "string",
+            "description": "Filter by category, for example impact or body."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "description": "Page size, default 24."
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000,
+            "description": "Zero-based result offset."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "repair": {
+      "description": "Repair a mono or stereo 48 kHz session WAV up to 30 seconds. Reconstruct clipped peaks or remove short crackles. Exports another WAV without editing the input. Compare with the original before asset.adopt.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string",
+            "description": "Session WAV asset or export ID."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "declip",
+              "decrackle"
+            ]
+          },
+          "threshold": {
+            "type": "number",
+            "minimum": 0.5,
+            "maximum": 0.999,
+            "description": "Declip only: set a manual amplitude threshold instead of automatic detection."
+          },
+          "sensitivity": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 10,
+            "description": "Decrackle only: 0 disables removal, default 5."
+          }
+        },
+        "required": [
+          "session",
+          "audio",
+          "mode"
         ],
         "additionalProperties": false
       }

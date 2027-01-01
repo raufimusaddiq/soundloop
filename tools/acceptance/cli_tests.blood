@@ -492,7 +492,7 @@ test "native-release-entire-tool-catalog" {
         let expected = reference.get("tools")?
         let actual = catalog.get("tools")?
         assert expected.len() == 82
-        assert actual.len() == 91
+        assert actual.len() == 93
         let descriptors = reference.get("descriptors")?
         assert descriptors.len() == 22
         let shipped: Vec<std.json.Value> = []
@@ -500,7 +500,9 @@ test "native-release-entire-tool-catalog" {
             shipped.push(run(home, ["device", descriptors.at(i)?.get("id")?.as_str() ?? ""])?)
         }
         let list = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/contract_changes.json")?)?
-        shipped.push(run(home, ["device", "stock.physical"])?)
+        for name in ["stock.physical", "stock.dynamicEq", "stock.transientShaper"] {
+            shipped.push(run(home, ["device", name.clone()])?)
+        }
         let checked = contractlist.check(reference, list, actual, shipped)
         std.test.assert_eq("contract changes", std.text.join(checked.problems, "\n"), "")
         assert actual.encode() == checked.tools.encode()

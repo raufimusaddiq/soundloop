@@ -1,0 +1,260 @@
+namespace mediahost.tests
+
+test "native-mediahost-repair-declips-clipped-audio-and-preserves-format" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let _ = create_session(home, "s1", "{}")
+        let dir: str = session_dir(home, "s1")
+        mkdir(std.path.join(dir, "exports"))
+        assert mediahost.handles("repair")
+        let n: u64 = 4096u64
+        let ceil: f32 = 0.58
+        let left: Vec<f32> = Vec.filled(n, 0.0)
+        for i in 0..n {
+            let t = i.to_f64() / 48000.0
+            let env = std.num.min(1.0, t / 0.012) * std.num.min(1.0, (n.to_f64() / 48000.0 - t) / 0.012)
+            let raw = 0.9 * env * (0.55 * std.f64.sin(std.f64.TAU * 220.0 * t)
+                + 0.30 * std.f64.sin(std.f64.TAU * 440.0 * t + 0.3)
+                + 0.18 * std.f64.sin(std.f64.TAU * 660.0 * t + 0.7)
+                + 0.12 * std.f64.sin(std.f64.TAU * 1100.0 * t + 1.1))
+            let v = raw.to_f32()
+            if v > ceil { left[i] = ceil } else if v < -ceil { left[i] = -ceil } else { left[i] = v }
+        }
+        let mono_chs: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+        mono_chs.push(left.clone())
+        let mono_bytes: Vec<u8> = encode_float(wav.Audio { rate: 48000u64, channels: mono_chs })
+        let mono_id: str = identity.digest(mono_bytes.view_of())
+        write_bytes(std.path.join(std.path.join(dir, "exports"), "${mono_id}.wav"), mono_bytes.view_of())
+        let repaired: std.json.Value = ok(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${mono_id}\",\"mode\":\"declip\"}")))
+        assert txt(repaired, "source") == mono_id
+        assert txt(repaired, "mode") == "declip"
+        assert u64_at(repaired, "frames") == n
+        assert u64_at(repaired, "sampleRate") == 48000u64
+        let rep: std.json.Value = field(repaired, "report")
+        assert txt(rep, "mode") == "declip"
+        assert txt(rep, "source") == mono_id
+        assert u64_at(rep, "frames") == n
+        assert u64_at(rep, "sampleRate") == 48000u64
+        assert u64_at(rep, "channels") == 1u64
+        assert u64_at(rep, "clippedRuns") > 0u64
+        assert u64_at(rep, "repairedSamples") > 0u64
+        let gain: f64 = field(rep, "makeupGainDb").as_f64() ?? -99.0
+        assert std.f64.abs(gain) <= 1.0e-6
+        let pb: f64 = field(rep, "peakBeforeDb").as_f64() ?? -999.0
+        let pa: f64 = field(rep, "peakAfterDb").as_f64() ?? -999.0
+        assert pa > pb
+        match field(rep, "limitations") {
+            .List { items } => assert items.len() > 0u64,
+            _ => assert false,
+        }
+        match field(rep, "nextActions") {
+            .List { items } => assert items.len() > 0u64,
+            _ => assert false,
+        }
+        let new_id: str = txt(repaired, "id")
+        assert new_id.len() == 64u64
+        assert new_id != mono_id
+        assert txt(repaired, "name") == "exports/${new_id}.wav"
+        let new_file: std.json.Value = field(ok(mediahost.call(home, "inspect", json("{\"session\":\"s1\",\"audio\":\"${new_id}\"}"))), "file")
+        assert u64_at(new_file, "channels") == 1u64
+        assert u64_at(new_file, "frames") == n
+        assert u64_at(new_file, "sampleRate") == 48000u64
+        assert txt(new_file, "format") == "float32"
+        let source_file: std.json.Value = field(ok(mediahost.call(home, "inspect", json("{\"session\":\"s1\",\"audio\":\"${mono_id}\"}"))), "file")
+        assert u64_at(source_file, "frames") == n
+        assert txt(source_file, "format") == "float32"
+
+        let manual_miss: std.json.Value = ok(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${mono_id}\",\"mode\":\"declip\",\"threshold\":0.9}")))
+        let miss_rep: std.json.Value = field(manual_miss, "report")
+        assert field(miss_rep, "autoDetect").as_bool() == .Some(false)
+        assert u64_at(miss_rep, "repairedSamples") == 0u64
+        assert txt(manual_miss, "id") == mono_id
+        let manual_hit: std.json.Value = ok(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${mono_id}\",\"mode\":\"declip\",\"threshold\":0.58}")))
+        let hit_rep: std.json.Value = field(manual_hit, "report")
+        assert field(hit_rep, "autoDetect").as_bool() == .Some(false)
+        assert u64_at(hit_rep, "repairedSamples") > 0u64
+        let det: f64 = field(hit_rep, "detectedThreshold").as_f64() ?? 0.0
+        assert std.f64.abs(det - 0.58) <= 1.0e-4
+
+        let right: Vec<f32> = Vec.filled(n, 0.0)
+        for i in 0..n {
+            let t = i.to_f64() / 48000.0
+            right[i] = (0.25 * std.f64.sin(std.f64.TAU * 330.0 * t)).to_f32()
+        }
+        let stereo_chs: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+        stereo_chs.push(move left)
+        stereo_chs.push(move right)
+        let stereo_bytes: Vec<u8> = encode_float(wav.Audio { rate: 48000u64, channels: stereo_chs })
+        let stereo_id: str = identity.digest(stereo_bytes.view_of())
+        write_bytes(std.path.join(std.path.join(dir, "exports"), "${stereo_id}.wav"), stereo_bytes.view_of())
+        let st: std.json.Value = ok(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${stereo_id}\",\"mode\":\"declip\"}")))
+        assert u64_at(st, "frames") == n
+        let st_rep: std.json.Value = field(st, "report")
+        assert u64_at(st_rep, "channels") == 2u64
+        assert u64_at(st_rep, "repairedSamples") > 0u64
+        let st_new_id: str = txt(st, "id")
+        let st_file: std.json.Value = field(ok(mediahost.call(home, "inspect", json("{\"session\":\"s1\",\"audio\":\"${st_new_id}\"}"))), "file")
+        assert u64_at(st_file, "channels") == 2u64
+        assert u64_at(st_file, "frames") == n
+        assert txt(st_file, "format") == "float32"
+    }
+}
+
+test "native-mediahost-repair-decrackles-impulses-and-validates-options" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let _ = create_session(home, "s1", "{}")
+        let dir: str = session_dir(home, "s1")
+        mkdir(std.path.join(dir, "exports"))
+        let n: u64 = 4096u64
+        let clean: Vec<f32> = Vec.filled(n, 0.0)
+        for i in 0..n {
+            let t = i.to_f64() / 48000.0
+            let s = 0.22 * std.f64.sin(std.f64.TAU * 180.0 * t)
+                + 0.14 * std.f64.sin(std.f64.TAU * 360.0 * t + 0.4)
+                + 0.08 * std.f64.sin(std.f64.TAU * 720.0 * t + 0.9)
+            clean[i] = s.to_f32()
+        }
+        let dirty: Vec<f32> = clean.clone()
+        for k in 0..9u64 {
+            let pos: u64 = 400u64 * (k + 1u64)
+            if k % 2u64 == 0u64 { dirty[pos] = 0.9f32 } else { dirty[pos] = -0.9f32 }
+        }
+        let mono_chs: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+        mono_chs.push(dirty.clone())
+        let mono_bytes: Vec<u8> = encode_float(wav.Audio { rate: 48000u64, channels: mono_chs })
+        let mono_id: str = identity.digest(mono_bytes.view_of())
+        write_bytes(std.path.join(std.path.join(dir, "exports"), "${mono_id}.wav"), mono_bytes.view_of())
+        let repaired: std.json.Value = ok(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${mono_id}\",\"mode\":\"decrackle\"}")))
+        assert txt(repaired, "mode") == "decrackle"
+        assert u64_at(repaired, "frames") == n
+        assert u64_at(repaired, "sampleRate") == 48000u64
+        let rep: std.json.Value = field(repaired, "report")
+        assert txt(rep, "mode") == "decrackle"
+        assert u64_at(rep, "channels") == 1u64
+        assert u64_at(rep, "changedSamples") > 0
+        assert u64_at(rep, "firstChangedFrame") <= u64_at(rep, "lastChangedFrame")
+        assert u64_at(rep, "lastChangedFrame") < n
+        assert u64_at(rep, "impulsesFound") > 0u64
+        assert u64_at(rep, "repairedSamples") > 0u64
+        assert field(rep, "maxResidualDb").as_f64().is_some()
+        match field(rep, "limitations") {
+            .List { items } => assert items.len() > 0u64,
+            _ => assert false,
+        }
+        match field(rep, "nextActions") {
+            .List { items } => assert items.len() > 0u64,
+            _ => assert false,
+        }
+        let new_id: str = txt(repaired, "id")
+        assert new_id != mono_id
+        assert txt(repaired, "name") == "exports/${new_id}.wav"
+        let new_file: std.json.Value = field(ok(mediahost.call(home, "inspect", json("{\"session\":\"s1\",\"audio\":\"${new_id}\"}"))), "file")
+        assert u64_at(new_file, "channels") == 1u64
+        assert u64_at(new_file, "frames") == n
+        assert txt(new_file, "format") == "float32"
+
+        let bypass: std.json.Value = ok(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${mono_id}\",\"mode\":\"decrackle\",\"sensitivity\":0}")))
+        let bypass_rep: std.json.Value = field(bypass, "report")
+        assert u64_at(bypass_rep, "repairedSamples") == 0u64
+        assert u64_at(bypass_rep, "impulsesFound") == 0u64
+        assert u64_at(bypass_rep, "changedSamples") == 0
+        assert bypass_rep.get_view("firstChangedFrame").is_none()
+        assert txt(bypass, "id") == mono_id
+
+        let stereo_chs: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+        stereo_chs.push(move dirty)
+        stereo_chs.push(move clean)
+        let stereo_bytes: Vec<u8> = encode_float(wav.Audio { rate: 48000u64, channels: stereo_chs })
+        let stereo_id: str = identity.digest(stereo_bytes.view_of())
+        write_bytes(std.path.join(std.path.join(dir, "exports"), "${stereo_id}.wav"), stereo_bytes.view_of())
+        let st: std.json.Value = ok(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${stereo_id}\",\"mode\":\"decrackle\"}")))
+        let st_rep: std.json.Value = field(st, "report")
+        assert u64_at(st_rep, "channels") == 2u64
+        assert u64_at(st_rep, "repairedSamples") > 0u64
+        let st_new_id: str = txt(st, "id")
+        let st_file: std.json.Value = field(ok(mediahost.call(home, "inspect", json("{\"session\":\"s1\",\"audio\":\"${st_new_id}\"}"))), "file")
+        assert u64_at(st_file, "channels") == 2u64
+        assert u64_at(st_file, "frames") == n
+
+        let bad_mode: std.json.Value = err(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${mono_id}\",\"mode\":\"declick\"}")))
+        assert txt(bad_mode, "code") == "INVALID_ARGUMENT"
+        assert txt(bad_mode, "message").contains("declip or decrackle")
+        assert_no_home(bad_mode, home)
+        let missing_mode: std.json.Value = err(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${mono_id}\"}")))
+        assert txt(missing_mode, "code") == "MISSING_ARGUMENT"
+        assert txt(missing_mode, "message") == "Missing mode"
+        let unknown_arg: std.json.Value = err(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${mono_id}\",\"mode\":\"declip\",\"strength\":1}")))
+        assert txt(unknown_arg, "code") == "UNKNOWN_ARGUMENT"
+        let low_threshold: std.json.Value = err(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${mono_id}\",\"mode\":\"declip\",\"threshold\":0.4}")))
+        assert txt(low_threshold, "code") == "INVALID_ARGUMENT"
+        assert txt(low_threshold, "message").contains("[0.5, 0.999]")
+        let high_threshold: std.json.Value = err(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${mono_id}\",\"mode\":\"declip\",\"threshold\":1}")))
+        assert txt(high_threshold, "code") == "INVALID_ARGUMENT"
+        let text_threshold: std.json.Value = err(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${mono_id}\",\"mode\":\"declip\",\"threshold\":\"0.8\"}")))
+        assert txt(text_threshold, "code") == "INVALID_ARGUMENT"
+        let threshold_decrackle: std.json.Value = err(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${mono_id}\",\"mode\":\"decrackle\",\"threshold\":0.8}")))
+        assert txt(threshold_decrackle, "code") == "INVALID_ARGUMENT"
+        assert txt(threshold_decrackle, "message").contains("declip")
+        let low_sens: std.json.Value = err(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${mono_id}\",\"mode\":\"decrackle\",\"sensitivity\":-0.1}")))
+        assert txt(low_sens, "code") == "INVALID_ARGUMENT"
+        assert txt(low_sens, "message").contains("[0, 10]")
+        let high_sens: std.json.Value = err(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${mono_id}\",\"mode\":\"decrackle\",\"sensitivity\":10.1}")))
+        assert txt(high_sens, "code") == "INVALID_ARGUMENT"
+        let text_sens: std.json.Value = err(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${mono_id}\",\"mode\":\"decrackle\",\"sensitivity\":\"5\"}")))
+        assert txt(text_sens, "code") == "INVALID_ARGUMENT"
+        let sens_declip: std.json.Value = err(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${mono_id}\",\"mode\":\"declip\",\"sensitivity\":5}")))
+        assert txt(sens_declip, "code") == "INVALID_ARGUMENT"
+        assert txt(sens_declip, "message").contains("decrackle")
+        let nan_args = std.json.object()
+        nan_args.push("session", .Str { value: "s1" })
+        nan_args.push("audio", .Str { value: mono_id.clone() })
+        nan_args.push("mode", .Str { value: "declip" })
+        nan_args.push("threshold", std.json.Value.from_f64(std.f64.NAN))
+        let nan_threshold: std.json.Value = err(mediahost.call(home, "repair", nan_args.finish()))
+        assert txt(nan_threshold, "code") == "INVALID_ARGUMENT"
+        let inf_args = std.json.object()
+        inf_args.push("session", .Str { value: "s1" })
+        inf_args.push("audio", .Str { value: mono_id.clone() })
+        inf_args.push("mode", .Str { value: "decrackle" })
+        inf_args.push("sensitivity", std.json.Value.from_f64(std.f64.INFINITY))
+        let inf_sens: std.json.Value = err(mediahost.call(home, "repair", inf_args.finish()))
+        assert txt(inf_sens, "code") == "INVALID_ARGUMENT"
+
+        let bad_rate_bytes: Vec<u8> = mono_wav(44100u64, [0u16, 1000u16, 0u16, 1000u16])
+        let bad_rate_id: str = identity.digest(bad_rate_bytes.view_of())
+        write_bytes(std.path.join(std.path.join(dir, "exports"), "${bad_rate_id}.wav"), bad_rate_bytes.view_of())
+        let bad_rate: std.json.Value = err(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${bad_rate_id}\",\"mode\":\"declip\"}")))
+        assert txt(bad_rate, "code") == "INVALID_ARGUMENT"
+        assert txt(bad_rate, "message").contains("48 kHz")
+        let ch3: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+        for _c in 0..3u64 { ch3.push(Vec.filled(64u64, 0.1f32)) }
+        let ch3_bytes: Vec<u8> = encode_float(wav.Audio { rate: 48000u64, channels: ch3 })
+        let ch3_id: str = identity.digest(ch3_bytes.view_of())
+        write_bytes(std.path.join(std.path.join(dir, "exports"), "${ch3_id}.wav"), ch3_bytes.view_of())
+        let bad_channels: std.json.Value = err(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${ch3_id}\",\"mode\":\"declip\"}")))
+        assert txt(bad_channels, "code") == "INVALID_ARGUMENT"
+        assert txt(bad_channels, "message").contains("mono or stereo")
+        let nan_samples: Vec<f32> = Vec.filled(64u64, 0.1f32)
+        nan_samples[10] = std.f32.NAN
+        let nan_chs: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+        nan_chs.push(move nan_samples)
+        let nan_bytes: Vec<u8> = encode_float(wav.Audio { rate: 48000u64, channels: nan_chs })
+        let nan_id: str = identity.digest(nan_bytes.view_of())
+        write_bytes(std.path.join(std.path.join(dir, "exports"), "${nan_id}.wav"), nan_bytes.view_of())
+        let bad_samples: std.json.Value = err(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${nan_id}\",\"mode\":\"declip\"}")))
+        assert txt(bad_samples, "code") == "INVALID_ARGUMENT"
+        assert txt(bad_samples, "message").contains("non-finite")
+        let long_samples: Vec<u16> = Vec.filled(30u64 * 48000u64 + 1u64, 0u16)
+        let long_bytes: Vec<u8> = mono_wav(48000u64, long_samples.view_of())
+        let long_id: str = identity.digest(long_bytes.view_of())
+        write_bytes(std.path.join(std.path.join(dir, "exports"), "${long_id}.wav"), long_bytes.view_of())
+        let too_long: std.json.Value = err(mediahost.call(home, "repair", json("{\"session\":\"s1\",\"audio\":\"${long_id}\",\"mode\":\"declip\"}")))
+        assert txt(too_long, "code") == "INVALID_ARGUMENT"
+        assert txt(too_long, "message").contains("30 seconds")
+    }
+}

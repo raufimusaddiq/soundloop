@@ -212,7 +212,11 @@ test "native-guardmix-stock-parameter-edges" {
         expect_ok(base_score("[${dmax}]", ""))
         checked += 1
     }
-    assert checked == 23
+    assert checked == 25
+    for bad in [r#"{"type":"stock.dynamicEq","id":"d","params":{"band1Enabled":0.5}}"#, r#"{"type":"stock.transientShaper","id":"d","params":{"focusHz":20}}"#] {
+        let rejected = expect_err(base_score("[${bad}]", ""))
+        assert jstr(rejected,"code") == "INVALID_MIX"
+    }
     let bad_model = expect_err(base_score(r#"[{"id":"d","type":"stock.physical","params":{"instrument":"absent"}}]"#, ""))
     assert has_message(bad_model, "instrument absent not in")
     let bad_seed = expect_err(base_score(r#"[{"id":"d","type":"stock.physical","params":{"seed":0.5}}]"#, ""))

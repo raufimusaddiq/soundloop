@@ -646,9 +646,12 @@ priv fn numeric_range_error(p: std.json.Value, value: std.json.Value) -> Option<
 priv fn param_error(p: std.json.Value, value: std.json.Value, bpm: f64) -> Option<str> {
     let name = text(p, "name", "")
     let unit = text(p, "unit", "")
-    if name == "seed" && unit == "integer" {
-        let .Some(x) = value.as_f64() else { return .Some("seed must be an integer") }
-        if std.f64.trunc(x) != x { return .Some("seed must be an integer") }
+    if unit == "integer" {
+        let .Some(x) = value.as_f64() else { return .Some("${name} must be an integer") }
+        if std.f64.trunc(x) != x { return .Some("${name} must be an integer") }
+    }
+    if name == "focusHz" && unit == "Hz" {
+        if value.as_f64() is .Some(x) && x > 0.0 && x < 40.0 { return .Some("focusHz must be 0 or 40..12000") }
     }
     if name == "oversample" && value is .Bool { return .None }
     if unit == "bool" {

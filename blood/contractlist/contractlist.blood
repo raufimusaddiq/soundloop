@@ -283,6 +283,13 @@ priv fn device_rules(old: std.json.Value, new: std.json.Value, place: str, mut o
         let after = or_null(field(new, key))
         if key == "summary" || key == "note" || key == "source" {
             if after.as_str().is_none() { out.push("$place.$key: is no longer text") }
+        } else if key == "latencyMs" && before.as_f64() == .Some(0.0) && after.as_f64() != before.as_f64() && (place == "device stock.convolver" || place == "device stock.limiter") {
+            let frames: u64 = if place == "device stock.convolver" { 512 } else { 192 }
+            if after.as_f64() != .Some(frames.to_f64() * 1000.0 / 48000.0)
+                || or_null(field(new, "latencyFrames")).as_u64() != .Some(frames)
+                || or_null(field(new, "latencySampleRate")).as_u64() != .Some(48000u64) {
+                out.push("$place: expected the default latency of $frames frames at 48000 Hz")
+            }
         } else if key == "params" || key == "presets" {
             let label = if key == "params" { "name" } else { "id" }
             for item in items_of(before) {
