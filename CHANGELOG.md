@@ -5,7 +5,9 @@ All notable changes to Soundloop are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project uses [Semantic Versioning](https://semver.org/).
 
-## [0.2.10] - Unreleased
+## [Unreleased]
+
+## [0.2.10] - 2027-01-01
 
 ### Changed
 
@@ -15,7 +17,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
   types use Blood's native key and scale-degree lookup.
 - Use Blood's native polyphase resampler for sample-rate conversion in
   audio clips, SFZ instruments and render preparation. Converted assets keep
-  their frame counts but may sound different. Varispeed is unchanged.
+  their frame counts but may sound different. Re-bounce projects with
+  rate-converted assets and recheck peaks and loudness. Varispeed is unchanged.
 - Decode FLAC through Blood's native decoder. Corrupt checksums and malformed
   streams now stop decoding. Multichannel imports retain their channel order.
 
@@ -261,7 +264,7 @@ First release of the Soundloop agent-native audio workstation.
   enforcing a studio-quality bar across sound design, effects, mixing,
   mastering and spatial/stereo spacing.
 
-[0.2.10]: https://github.com/raufimusaddiq/soundloop/compare/v0.2.9...HEAD
+[0.2.10]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.10
 [0.2.9]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.9
 [0.2.8]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.8
 [0.2.7]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.7
