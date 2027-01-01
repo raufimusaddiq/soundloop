@@ -157,12 +157,17 @@ priv fn query_device(args: std.json.Value) -> Result<std.json.Value, str> {
     let ty = optional_str(args, "type")?
     match ty {
         .None => .Ok(parse_const(DEVICES_CATALOG_JSON)),
-        .Some(t) => {
-            let details = parse_const(DEVICES_DETAILS_JSON)
-            match get_member(details, t) {
-                .Some(v) => .Ok(v),
-                .None => .Err("UNKNOWN_DEVICE: unknown device type ${t}; valid types: ${object_keys_joined(details, ", ")}"),
+        .Some(t) => try {
+            let cursor = std.json.Cursor.new(DEVICES_DETAILS_JSON)
+            match cursor.get_field(t)? {
+                .Some(row) => .Ok(std.json.Value.parse_bytes(row.raw()?)?),
+                .None => {
+                    let details = std.json.Value.parse(DEVICES_DETAILS_JSON)?
+                    .Err("UNKNOWN_DEVICE: unknown device type ${t}; valid types: ${object_keys_joined(details, ", ")}")
+                },
             }
+        } catch {
+            e => .Err("Invalid device catalog for ${t}: ${e.format()}"),
         },
     }
 }

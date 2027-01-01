@@ -11,6 +11,12 @@ patch, vary exactly one control, and compare level-matched previews.
 
 ## Tool calls
 
+Use `sounds` for procedural one-shots. A query such as `finger snap`
+returns preset IDs. Use one in `generate` with `kind:"oneshot"` and
+`sound:"finger_snap"` in place of script source. Keep the seed with the
+sound choice, check `meta.frames` for the tail and use the returned asset
+on `stock.sampler`. For playable instruments inspect `device stock.physical`.
+
 1. Start from `capabilities`, `guide design`, `guide instruments`, `lab`,
    `patches`/`patch` and `device {type}`. For realistic acoustic instruments
    prefer recordings when allowed; `guide acoustic` has details. Use `dsl` for synths, textures,

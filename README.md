@@ -8,7 +8,13 @@ measurements, images and files. There is no live playback.
 The app, audio engine, PsychoScript runtime and CLAP and VST3 hosts are
 written in [Blood](https://github.com/anomalyco/blood).
 
-In 0.3.0, run `soundloop guide studio` to [turn a take into editable notes](REFERENCE.md#from-a-performance-to-a-score),
+Run `soundloop sounds clap` to browse built-in procedural sounds.
+Use `generate` to [save a one-shot for the sampler](REFERENCE.md#built-in-sounds)
+or `device stock.physical` to choose a playable model. The
+[new processing tools](REFERENCE.md#dynamic-eq-transient-shaping-and-repair)
+include dynamic EQ, transient shaping and repair for clipping and crackles.
+
+Run `soundloop guide studio` to [turn a take into editable notes](REFERENCE.md#from-a-performance-to-a-score),
 [check a part's playability](REFERENCE.md#score-variation-and-playability),
 [place modeled instruments in a room](REFERENCE.md#physical-instruments-and-rooms)
 or [compare written and rendered attacks](REFERENCE.md#check-the-rendered-attacks-and-timbre).

@@ -1,6 +1,7 @@
 namespace sessions
 
 pub fn handles(name: str) -> bool {
+    if name == "sounds" { return true }
     name == "sfz.import" || name == "import-instrument" || name == "generate" || name == "pack" || name == "unpack" || name == "import" || name == "asset.adopt" || name == "create" || name == "edit" || name == "script" || name == "restore"
 }
 
@@ -105,6 +106,12 @@ pub fn call_memo(home: str, name: str, args: std.json.Value, mut memo: dspcheck.
 pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, plugrun.Plugins } {
     if name == "sfz.import" { return import_sfz(home, args) }
     if name == "import-instrument" { return import_folder(home, args) }
+    if name == "sounds" {
+        return match generation.sound_catalog(args) {
+            .Ok(page) => .Ok(page),
+            .Err(reason) => .Err(errors.project(reason, "")),
+        }
+    }
     if name == "generate" { return generate(home, args) }
     if name == "create" { return create(home, args) }
     if name == "pack" { return pack(home, args) }

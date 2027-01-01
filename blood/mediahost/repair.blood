@@ -1,0 +1,196 @@
+namespace mediahost
+
+priv fn repair_audio(audio_id: str, audio: wav.Audio, mode: str, threshold_opt: Option<f64>, sensitivity_opt: Option<f64>) -> (wav.Audio, std.json.Value) {
+    let rate: sounds.SampleRate = sounds.SampleRate.studio()
+    let frames: u64 = audio.channels[0].len()
+    let out = std.json.object()
+    out.push("mode", sval(mode))
+    out.push("source", sval(audio_id))
+    out.push("frames", std.json.Value.from_u64(frames))
+    out.push("sampleRate", std.json.Value.from_u64(audio.rate))
+    out.push("channels", std.json.Value.from_u64(audio.channels.len()))
+    let limitations: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let next_actions: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let repaired_channels: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+    if mode == "declip" {
+        let spec: sounds.DeclipSpec = match threshold_opt {
+            .Some(t) => sounds.DeclipSpec { threshold: t.to_f32(), auto_detect: false, makeup_headroom_db: 1.0 },
+            .None => sounds.DeclipSpec { makeup_headroom_db: 1.0 },
+        }
+        out.push("autoDetect", .Bool { value: threshold_opt.is_none() })
+        match threshold_opt {
+            .Some(t) => out.push("threshold", std.json.Value.from_f64(t)),
+            .None => {},
+        }
+        if audio.channels.len() == 1u64 {
+            let result = sounds.declip_mono(audio.channels[0].view_of(), rate, spec)
+            let rep = result.report
+            out.push("repairedSamples", std.json.Value.from_u64(rep.repaired_samples.to_u64()))
+            out.push("clippedRuns", std.json.Value.from_u64(rep.clipped_runs.to_u64()))
+            out.push("detectedThreshold", std.json.Value.from_f64(rep.detected_threshold.to_f64()))
+            out.push("peakBeforeDb", std.json.Value.from_f64(rep.peak_before_db.to_f64()))
+            out.push("peakAfterDb", std.json.Value.from_f64(rep.peak_after_db.to_f64()))
+            out.push("makeupGainDb", std.json.Value.from_f64(rep.makeup_gain_db.to_f64()))
+            let y = result.audio
+            repaired_channels.push(move y)
+        } else {
+            let buf = sounds.buf_from_lr(audio.rate.to_u32(), audio.channels[0].view_of(), audio.channels[1].view_of())
+            let result = sounds.declip(buf, spec)
+            let rep = result.report
+            out.push("repairedSamples", std.json.Value.from_u64(rep.repaired_samples.to_u64()))
+            out.push("clippedRuns", std.json.Value.from_u64(rep.clipped_runs.to_u64()))
+            out.push("detectedThreshold", std.json.Value.from_f64(rep.detected_threshold.to_f64()))
+            out.push("peakBeforeDb", std.json.Value.from_f64(rep.peak_before_db.to_f64()))
+            out.push("peakAfterDb", std.json.Value.from_f64(rep.peak_after_db.to_f64()))
+            out.push("makeupGainDb", std.json.Value.from_f64(rep.makeup_gain_db.to_f64()))
+            let l = sounds.channel_from_buf(result.audio, 0u64)
+            let r = sounds.channel_from_buf(result.audio, 1u64)
+            repaired_channels.push(move l)
+            repaired_channels.push(move r)
+        }
+        limitations.push(sval("Declipping reconstructs clipped peaks with an autoregressive model; it cannot restore information lost to clipping or distinguish intentional saturation. Listen to the exported WAV before accepting it."))
+        next_actions.push(sval("Run verify and compare on the exported WAV against the source; if clipping remains, set threshold manually or run repair with mode decrackle for impulses."))
+    } else {
+        let sens: f64 = match sensitivity_opt {
+            .Some(s) => s,
+            .None => 5.0,
+        }
+        let spec = sounds.DecrackleSpec { sensitivity: sens.to_f32() }
+        out.push("sensitivity", std.json.Value.from_f64(sens))
+        if audio.channels.len() == 1u64 {
+            let (y, rep) = sounds.decrackle_mono(audio.channels[0].view_of(), rate, spec)
+            out.push("repairedSamples", std.json.Value.from_u64(rep.repaired_samples.to_u64()))
+            out.push("impulsesFound", std.json.Value.from_u64(rep.impulses_found.to_u64()))
+            out.push("maxResidualDb", std.json.Value.from_f64(rep.max_residual_db.to_f64()))
+            repaired_channels.push(move y)
+        } else {
+            let buf = sounds.buf_from_lr(audio.rate.to_u32(), audio.channels[0].view_of(), audio.channels[1].view_of())
+            let (out_buf, rep) = sounds.decrackle(buf, spec)
+            out.push("repairedSamples", std.json.Value.from_u64(rep.repaired_samples.to_u64()))
+            out.push("impulsesFound", std.json.Value.from_u64(rep.impulses_found.to_u64()))
+            out.push("maxResidualDb", std.json.Value.from_f64(rep.max_residual_db.to_f64()))
+            let l = sounds.channel_from_buf(out_buf, 0u64)
+            let r = sounds.channel_from_buf(out_buf, 1u64)
+            repaired_channels.push(move l)
+            repaired_channels.push(move r)
+        }
+        limitations.push(sval("Decrackle removes short low-amplitude impulses; longer transients and dense broadband noise are left untouched. Listen to the exported WAV before accepting it."))
+        next_actions.push(sval("Run verify and compare on the exported WAV against the source; if impulses remain, raise sensitivity, or lower it if clean audio changed."))
+    }
+    let first = frames
+    let last = 0u64
+    let changed = 0u64
+    let peak_delta = 0.0f64
+    for ch in 0..repaired_channels.len() {
+        for i in 0..frames {
+            let delta = (repaired_channels[ch][i].to_f64() - audio.channels[ch][i].to_f64()).abs()
+            if delta > 0.0 {
+                changed += 1
+                first = std.num.min(first, i)
+                last = std.num.max(last, i)
+                peak_delta = std.num.max(peak_delta, delta)
+            }
+        }
+    }
+    out.push("changedSamples", std.json.Value.from_u64(changed))
+    out.push("maxAbsChange", std.json.Value.from_f64(peak_delta))
+    if changed > 0 {
+        out.push("firstChangedFrame", std.json.Value.from_u64(first))
+        out.push("lastChangedFrame", std.json.Value.from_u64(last))
+    }
+    out.push("limitations", .List { items: limitations })
+    out.push("nextActions", .List { items: next_actions })
+    (wav.Audio { rate: audio.rate, channels: repaired_channels }, out.finish())
+}
+
+priv fn tool_repair(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    check_keys(home, args, ["session", "audio", "mode", "threshold", "sensitivity"])?
+    let session: str = need_str(home, args, "session")?
+    let audio_id: str = need_str(home, args, "audio")?
+    let mode: str = need_str(home, args, "mode")?
+    if mode != "declip" && mode != "decrackle" {
+        return .Err(err_code(home, "INVALID_ARGUMENT", "mode must be declip or decrackle"))
+    }
+    let threshold_opt: Option<f64> = match member(args, "threshold") {
+        .None => .None,
+        .Some(v) => match v.as_f64() {
+            .Some(x) => if !std.f64.is_finite(x) || x < 0.5 || x > 0.999 {
+                return .Err(err_code(home, "INVALID_ARGUMENT", "threshold must be a finite number in [0.5, 0.999]"))
+            } else { .Some(x) },
+            .None => return .Err(err_code(home, "INVALID_ARGUMENT", "threshold must be a finite number in [0.5, 0.999]")),
+        },
+    }
+    let sensitivity_opt: Option<f64> = match member(args, "sensitivity") {
+        .None => .None,
+        .Some(v) => match v.as_f64() {
+            .Some(x) => if !std.f64.is_finite(x) || x < 0.0 || x > 10.0 {
+                return .Err(err_code(home, "INVALID_ARGUMENT", "sensitivity must be a finite number in [0, 10]"))
+            } else { .Some(x) },
+            .None => return .Err(err_code(home, "INVALID_ARGUMENT", "sensitivity must be a finite number in [0, 10]")),
+        },
+    }
+    if mode == "decrackle" && threshold_opt.is_some() {
+        return .Err(err_code(home, "INVALID_ARGUMENT", "threshold is only valid for mode declip"))
+    }
+    if mode == "declip" && sensitivity_opt.is_some() {
+        return .Err(err_code(home, "INVALID_ARGUMENT", "sensitivity is only valid for mode decrackle"))
+    }
+    let (project_dir, revision) = session_project(home, session)?
+    check_digest(home, audio_id, "audio")?
+    let raw = project_wave_bytes(home, project_dir, audio_id, 24 * MIB)?
+    let header = match wav.whole_frame_info(raw.view_of()) {
+        .Ok(info) => info,
+        .Err(e) => return .Err(err_code(home, "BAD_AUDIO", e)),
+    }
+    let ch_count = json_u64(header, "channels")
+    if ch_count < 1 || ch_count > 2 {
+        return .Err(err_code(home, "INVALID_ARGUMENT", "Repair requires mono or stereo audio"))
+    }
+    if json_u64(header, "sampleRate") != 48000 {
+        return .Err(err_code(home, "INVALID_ARGUMENT", "Repair requires 48 kHz audio"))
+    }
+    let frame_count = json_u64(header, "frames")
+    if frame_count == 0 {
+        return .Err(err_code(home, "INVALID_ARGUMENT", "Repair requires nonempty audio"))
+    }
+    if frame_count > 30 * 48000u64 {
+        return .Err(err_code(home, "INVALID_ARGUMENT", "Repair supports up to 30 seconds of audio"))
+    }
+    let audio = match wav.decode(raw.view_of()) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(err_code(home, "BAD_AUDIO", e)),
+    }
+    for c in 0..ch_count {
+        if audio.channels[c].len() != frame_count {
+            return .Err(err_code(home, "INVALID_ARGUMENT", "Repair requires equal channel lengths"))
+        }
+        for i in 0..frame_count {
+            if !std.f32.is_finite(audio.channels[c][i]) {
+                return .Err(err_code(home, "INVALID_ARGUMENT", "Repair rejects non-finite audio samples"))
+            }
+        }
+    }
+    let repaired: (wav.Audio, std.json.Value) = repair_audio(audio_id, audio, mode, threshold_opt, sensitivity_opt)
+    let cleaned: wav.Audio = repaired.0
+    let raw_report: std.json.Value = repaired.1
+    let frames_out: u64 = cleaned.channels[0].len()
+    let rate_out: u64 = cleaned.rate
+    let bytes: Vec<u8> = match wav.encode(cleaned, "float32") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    let published: std.json.Value = match libraries.publish(project_dir, bytes.view_of(), "wav") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("source", sval(audio_id))
+    out.push("revision", sval(revision))
+    out.push("id", sval(need_str(home, published, "id")?))
+    out.push("name", sval(need_str(home, published, "name")?))
+    out.push("mode", sval(mode))
+    out.push("frames", std.json.Value.from_u64(frames_out))
+    out.push("sampleRate", std.json.Value.from_u64(rate_out))
+    out.push("report", raw_report)
+    .Ok(out.finish())
+}

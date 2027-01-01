@@ -5,6 +5,24 @@ All notable changes to Soundloop are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2027-01-02
+
+### Added
+
+- Browse 240 procedural sounds with `sounds` and render reusable one-shot
+  assets using `generate` with a sound ID and seed.
+- `stock.physical` adds eleven pitched instruments and six drum kits.
+- `stock.dynamicEq` and `stock.transientShaper` add level-dependent EQ
+  and focused attack and sustain control.
+- `repair` exports a separate WAV for clipping or crackle removal.
+
+### Changed
+
+- Use Blood Sound v0.3.0 with Blood 0.0.30. Run `tools/blood-deps --fetch`
+  after upgrading a source checkout.
+- Correct the default latency reported for `stock.convolver` and
+  `stock.limiter`. Existing signal paths and compensation are unchanged.
+
 ## [0.3.0] - 2027-01-01
 
 ### Added
@@ -289,6 +307,7 @@ First release of the Soundloop agent-native audio workstation.
   enforcing a studio-quality bar across sound design, effects, mixing,
   mastering and spatial/stereo spacing.
 
+[0.3.1]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.3.1
 [0.3.0]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.3.0
 [0.2.10]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.10
 [0.2.9]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.9

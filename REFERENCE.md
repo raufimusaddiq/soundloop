@@ -63,16 +63,100 @@ partial when only some notes have assigned fingers. The report lists up to
 128 findings; `counts` covers the whole selection. Pedal timing follows
 score ticks; each track may have up to 4,096 pedal points.
 
+## Built-in sounds
+
+`sounds` searches 240 procedurally synthesized presets. It needs no session
+and writes no files. Use `query` for words in the ID or category, or
+`category` to restrict the results. Pages start at `offset:0` with
+`limit:24` by default (maximum 100). For example:
+
+```sh
+soundloop sounds "finger snap"
+soundloop sounds '{"query":"snap","limit":8}'
+soundloop sounds '{"category":"impact","offset":0,"limit":12}'
+soundloop generate '{"session":"ID","base":"REVISION","requestId":"snap-1","kind":"oneshot","sound":"finger_snap","seed":17,"velocity":100,"size":0.5,"seconds":0.25}'
+```
+
+Use a current `base` and a unique `requestId`. Supply exactly one of `sound`
+or `source`. The `sound` route is for `oneshot` only. `seed` is an integer
+from 0 through 2147483647 (default 17), `velocity` is 1–127 (default 100)
+and `size` is 0–1 (default 0.5). Presets differ in which controls they use.
+Omit `seconds` for the preset duration. Some engines add a tail; use the
+returned `meta.frames` at 48 kHz for the actual length. Assets are limited
+to 10 seconds. Check asset timing and level with `inspect`. Assign the returned
+`asset` to `stock.sampler` on the device itself, outside `params`:
+
+```json
+{"id":"snap","type":"stock.sampler","asset":"ASSET_ID","params":{"rootPitch":60}}
+```
+
+Use `bounce` on the track to check the sampler with its asset. The project
+retains the rendered WAV by digest. Keep the returned revision
+for the next edit. For a mapped set of recordings use `import-instrument`
+or import an SFZ file and choose `stock.multisampler`.
+
+## Dynamic EQ, transient shaping and repair
+
+`stock.dynamicEq` uses four internally detected bands: a low shelf, two
+bells and a high shelf. Bands are off by default. Set `band1Enabled` to
+`1` to activate the low shelf, or use the corresponding number for any
+other band. Each band has `Hz`, `Q`, `GainDb`, `ThresholdDb`, `Ratio`,
+`RangeDb`, `AttackMs` and `ReleaseMs` controls after the `bandN` prefix.
+Static gain applies continuously. Above threshold a negative range cuts,
+while a positive range boosts. For example, control a harsh attack around
+2.8 kHz and shorten its tail with these inserts:
+
+```json
+[
+  {"id":"presence","type":"stock.dynamicEq","params":{"band3Enabled":1,"band3Hz":2800,"band3ThresholdDb":-28,"band3RangeDb":-4,"band3AttackMs":3}},
+  {"id":"shape","type":"stock.transientShaper","params":{"attack":0.2,"sustain":-0.3,"focusHz":1800,"speed":0.6,"softClip":1}}
+]
+```
+
+`stock.transientShaper` adjusts attack and sustain from −1 to 1. Use
+`focusHz:0` for full range or 40–12000 for a focused detector. Speed
+runs from 0 to 1. `softClip` is 0 or 1. Both inserts support `mix` and
+`outputDb`. Set parameters in the score; these inserts do not accept
+automation or an external sidechain. Existing `stock.eq` and
+`stock.transient` keep their original controls.
+
+`repair` exports a float WAV from a mono or stereo 48 kHz session asset
+or export up to 30 seconds long. It leaves the score and input intact.
+
+```sh
+soundloop repair '{"session":"ID","audio":"WAV_ID","mode":"declip"}'
+soundloop repair '{"session":"ID","audio":"WAV_ID","mode":"decrackle","sensitivity":5}'
+```
+
+Declip detects flattened peaks automatically. Set `threshold` to a manual
+amplitude from 0.5 to 0.999 when you know the clipping level. Decrackle
+targets short impulses; `sensitivity` runs from 0 (off) to 10. Run one
+mode at a time. Inspect the report and compare the returned `id` against
+the input before `asset.adopt`. Reconstructed peaks are estimates; check
+that attacks and consonants survived.
+
+`device stock.convolver` reports its fixed 512 frames (10.67 ms at 48 kHz).
+`device stock.limiter` reports the default 4 ms lookahead (192 frames at
+48 kHz). Use `plan` for the actual total latency after changing settings.
+
 ## Physical instruments and rooms
 
-Put `stock.physical` first in a track's chain. Its `instrument` can be
-`bowed_cello`, `solo_violin`, `viola`, `trumpet`, `jazz_grand` or `jazz_kit`.
+Put `stock.physical` first in a track's chain. Choose one `instrument`:
+
+| Family | IDs |
+| --- | --- |
+| Bowed strings | `bowed_cello`, `solo_violin`, `viola`, `erhu` |
+| Bass and plucked strings | `upright_bass`, `electric_bass`, `nylon_guitar`, `concert_harp`, `dan_tranh` |
+| Winds and brass | `trumpet`, `concert_flute`, `clarinet` |
+| Keys and pitched percussion | `jazz_grand`, `marimba`, `steel_drum`, `handpan` |
+| Kits | `jazz_kit`, `studio_tight`, `jazz_brush`, `breakbeat`, `lofi_dusty`, `afro_latin`, `dub_reggae` |
+
 Use a fixed `seed` for repeatable comparisons. These are synthesized models.
 Use `probe` and then `bounce` to check the intended register and release.
 Set the instrument and seed when opening the device. Bowed strings and
 trumpet support `detuneCents` and note expression curves for pressure,
 brightness and tuning. Use velocity and CC64 sustain on the piano.
-The kit uses one-shot hits (36 kick, 38 snare, 42 closed hat, 44 pedal,
+The kits use one-shot hits (36 kick, 38 snare, 42 closed hat, 44 pedal,
 46 open hat, 49 crash, 51 ride). Durations do not truncate drum tails.
 Use track pan. Per-note pan, explicit legato, articulation labels,
 `bendCents` ramps and gain ramps on notes are unsupported on this device.

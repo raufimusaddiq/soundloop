@@ -413,3 +413,191 @@ test "native-generation-dsp-legacy-voice-and-ir-assets" {
         assert identity.digest(b2.view_of()) == "d5845aac8f009d23354e35ce63f0d9ed43bc889699fbc5864f1a5d71d3d8f118"
     }
 }
+priv fn meta_f64(meta: std.json.Value, key: str) -> f64 {
+    (meta.get(key) ?? std.json.Value.Null).as_f64() ?? 0.0
+}
+
+priv fn ok_catalog(args: str) -> std.json.Value {
+    match generation.sound_catalog(json(args)) {
+        .Ok(v) => v,
+        .Err(e) => {
+            dbg(e.clone())
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+priv fn err_catalog(args: str) -> str {
+    match generation.sound_catalog(json(args)) {
+        .Ok(_) => {
+            assert false
+            "<ok>"
+        },
+        .Err(e) => e,
+    }
+}
+
+test "native-generation-sound-catalog-search" {
+    let all = ok_catalog("{}")
+    assert (all.get("total") ?? std.json.Value.Null).as_u64() == .Some(240u64)
+    assert (all.get("offset") ?? std.json.Value.Null).as_u64() == .Some(0u64)
+    let items: std.json.Value = all.get("items") ?? std.json.Value.Null
+    assert items.is_array()
+    assert items.len() == 24u64
+    let first: std.json.Value = items.at(0u64) ?? std.json.Value.Null
+    assert (first.get("id") ?? std.json.Value.Null).as_str() == .Some("tight_blast")
+    assert (first.get("category") ?? std.json.Value.Null).as_str() == .Some("explosion")
+    assert (first.get("defaultSeconds") ?? std.json.Value.Null).as_f64() == .Some(1.8)
+    assert (first.get("loopable") ?? std.json.Value.Null).as_bool() == .Some(false)
+    assert (first.get("rateAware") ?? std.json.Value.Null).as_bool() == .Some(true)
+    let guidance: str = (all.get("guidance") ?? std.json.Value.Null).as_str() ?? ""
+    assert guidance.contains("sound")
+    assert guidance.contains("seed")
+    assert guidance.contains("velocity")
+    let spaced = ok_catalog("{\"query\":\"TIGHT blast\"}")
+    assert (spaced.get("total") ?? std.json.Value.Null).as_u64() == .Some(1u64)
+    let spaced_items: std.json.Value = spaced.get("items") ?? std.json.Value.Null
+    assert spaced_items.len() == 1u64
+    let spaced_first: std.json.Value = spaced_items.at(0u64) ?? std.json.Value.Null
+    assert (spaced_first.get("id") ?? std.json.Value.Null).as_str() == .Some("tight_blast")
+    let underscores = ok_catalog("{\"query\":\"glass_tap\"}")
+    assert (underscores.get("total") ?? std.json.Value.Null).as_u64() == .Some(1u64)
+    let tactile = ok_catalog("{\"category\":\"TACTILE\"}")
+    assert (tactile.get("total") ?? std.json.Value.Null).as_u64() == .Some(18u64)
+    let tactile_items: std.json.Value = tactile.get("items") ?? std.json.Value.Null
+    assert tactile_items.len() == 18u64
+    let page = ok_catalog("{\"limit\":5,\"offset\":3}")
+    assert (page.get("total") ?? std.json.Value.Null).as_u64() == .Some(240u64)
+    assert (page.get("offset") ?? std.json.Value.Null).as_u64() == .Some(3u64)
+    let page_items: std.json.Value = page.get("items") ?? std.json.Value.Null
+    assert page_items.len() == 5u64
+    let page_first: std.json.Value = page_items.at(0u64) ?? std.json.Value.Null
+    let all_first: std.json.Value = items.at(3u64) ?? std.json.Value.Null
+    assert (page_first.get("id") ?? std.json.Value.Null).as_str() == (all_first.get("id") ?? std.json.Value.Null).as_str()
+    let none = ok_catalog("{\"query\":\"no such preset name\"}")
+    assert (none.get("total") ?? std.json.Value.Null).as_u64() == .Some(0u64)
+    assert (none.get("items") ?? std.json.Value.Null).len() == 0u64
+    let last = ok_catalog("{\"limit\":100,\"offset\":10000}")
+    assert (last.get("total") ?? std.json.Value.Null).as_u64() == .Some(240u64)
+    assert (last.get("items") ?? std.json.Value.Null).len() == 0u64
+}
+
+test "native-generation-sound-catalog-errors" {
+    assert err_catalog("[]").contains("JSON object")
+    assert err_catalog("{\"bogus\":1}").contains("unknown argument bogus")
+    assert err_catalog("{\"query\":1}").contains("query")
+    assert err_catalog("{\"category\":1}").contains("category")
+    assert err_catalog("{\"category\":\"\"}").contains("category")
+    assert err_catalog("{\"category\":\"   \"}").contains("category")
+    assert err_catalog("{\"limit\":0}").contains("limit")
+    assert err_catalog("{\"limit\":101}").contains("limit")
+    assert err_catalog("{\"limit\":1.5}").contains("limit")
+    assert err_catalog("{\"limit\":\"x\"}").contains("limit")
+    assert err_catalog("{\"offset\":-1}").contains("offset")
+    assert err_catalog("{\"offset\":10001}").contains("offset")
+    assert err_catalog("{\"offset\":2.5}").contains("offset")
+    assert err_catalog("{\"offset\":\"x\"}").contains("offset")
+}
+
+test "native-generation-sound-oneshot-deterministic" {
+    provide { std.sys.Clock.Live } {
+        let args = "{\"sound\":\"tight_blast\",\"seconds\":0.1}"
+        let (bytes, meta) = ok_gen("", args)
+        assert meta_str(meta, "source") == "generated"
+        assert meta_str(meta, "engine") == "blood-sound"
+        assert meta_str(meta, "version") == "0.3.0"
+        assert meta_str(meta, "sound") == "tight_blast"
+        assert meta_u64(meta, "seed") == 17u64
+        assert meta_u64(meta, "velocity") == 100u64
+        assert meta_f64(meta, "size") == 0.5
+        assert meta_str(meta, "kind") == "oneshot"
+        assert meta_u64(meta, "frames") == 4800u64
+        assert meta_u64(meta, "channels") == 2u64
+        assert meta_u64(meta, "sampleRate") == 48000u64
+        assert bytes.len() == 44u64 + 4800u64 * 2u64 * 4u64
+        let dec: wav.Audio = decode_ok(bytes)
+        assert dec.rate == 48000u64
+        assert dec.channels.len() == 2u64
+        assert dec.channels[0].len() == 4800u64
+        assert dec.channels[1].len() == 4800u64
+        let peak: f32 = 0.0f32
+        for x in dec.channels[0] {
+            assert std.f32.is_finite(x)
+            let a = std.f32.abs(x)
+            if a > peak { peak = a }
+        }
+        for x in dec.channels[1] { assert std.f32.is_finite(x) }
+        assert peak > 0.00001f32
+        let (bytes2, meta2) = ok_gen("", args)
+        assert meta.encode() == meta2.encode()
+        assert bytes == bytes2
+    }
+}
+
+test "native-generation-sound-params-defaults-and-tail" {
+    provide { std.sys.Clock.Live } {
+        let (bytes, meta) = ok_gen("", "{\"sound\":\"whoosh\",\"kind\":\"oneshot\",\"sampleRate\":48000,\"seed\":123,\"seconds\":0.25,\"velocity\":64,\"size\":0.25}")
+        assert meta_str(meta, "sound") == "whoosh"
+        assert meta_u64(meta, "seed") == 123u64
+        assert meta_u64(meta, "velocity") == 64u64
+        assert meta_f64(meta, "size") == 0.25
+        assert meta_u64(meta, "frames") > 12000u64
+        assert meta_u64(meta, "frames") <= 480000u64
+        assert bytes.len() == 44u64 + meta_u64(meta, "frames") * 2u64 * 4u64
+        let dec: wav.Audio = decode_ok(bytes)
+        assert dec.channels.len() == 2u64
+        assert dec.channels[0].len() == meta_u64(meta, "frames")
+        let (default_bytes, default_meta) = ok_gen("", "{\"sound\":\"whoosh\"}")
+        assert meta_u64(default_meta, "seed") == 17u64
+        assert meta_u64(default_meta, "velocity") == 100u64
+        assert meta_f64(default_meta, "size") == 0.5
+        assert meta_u64(default_meta, "frames") > 0u64
+        assert meta_u64(default_meta, "frames") <= 480000u64
+        assert default_bytes.len() == 44u64 + meta_u64(default_meta, "frames") * 2u64 * 4u64
+        let (long_bytes, long_meta) = ok_gen("", r#"{"sound":"heartbeat","seconds":10}"#)
+        let n = meta_u64(long_meta, "frames")
+        assert n > 288000 && n < 480000
+        assert long_bytes.len() == 44 + n * 8
+        let (edge_bytes, edge_meta) = ok_gen("", "{\"sound\":\"heartbeat\",\"seconds\":0.0001,\"seed\":2147483647,\"velocity\":1,\"size\":0}")
+        assert meta_u64(edge_meta, "seed") == 2147483647u64
+        assert meta_u64(edge_meta, "velocity") == 1u64
+        assert meta_f64(edge_meta, "size") == 0.0
+        assert meta_u64(edge_meta, "frames") > 0u64
+        assert edge_bytes.len() == 44u64 + meta_u64(edge_meta, "frames") * 2u64 * 4u64
+    }
+}
+
+test "native-generation-sound-errors" {
+    provide { std.sys.Clock.Live } {
+        assert err_gen("return [1]", "{\"sound\":\"tight_blast\"}").contains("either source or sound")
+        assert err_gen("", "{\"sound\":\"does_not_exist\"}").contains("unknown sound")
+        assert err_gen("", "{\"sound\":\"TIGHT BLAST\"}").contains("unknown sound")
+        assert err_gen("", "{\"sound\":\"\"}").contains("sound")
+        assert err_gen("", "{\"sound\":1}").contains("sound")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"bogus\":1}").contains("unsupported argument bogus")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"lengthS\":1}").contains("unsupported argument lengthS")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"durationS\":1}").contains("unsupported argument durationS")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"kind\":\"wavetable\"}").contains("oneshot")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"kind\":\"ir\"}").contains("oneshot")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"kind\":\"bogus\"}").contains("unknown kind")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"sampleRate\":44100}").contains("sampleRate 48000")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"sampleRate\":0}").contains("sampleRate")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"seed\":-1}").contains("seed")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"seed\":2147483648}").contains("seed")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"seed\":1.5}").contains("seed")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"seed\":\"17\"}").contains("seed")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"seconds\":0}").contains("seconds")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"seconds\":-1}").contains("seconds")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"seconds\":10.0001}").contains("seconds")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"seconds\":\"1\"}").contains("seconds")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"velocity\":0}").contains("velocity")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"velocity\":128}").contains("velocity")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"velocity\":1.5}").contains("velocity")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"velocity\":\"100\"}").contains("velocity")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"size\":-0.01}").contains("size")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"size\":1.01}").contains("size")
+        assert err_gen("", "{\"sound\":\"whoosh\",\"size\":\"0.5\"}").contains("size")
+        assert err_gen("", "{}").contains("source must be a non-empty string")
+    }
+}

@@ -48,7 +48,7 @@ and asset IDs: no shell, no plugin loading.
   the path. Mark unheard audio `unlistened`; a technical receipt is not
   creative approval.
 
-## Performance tools (0.3.0)
+## Performance tools (0.3.1)
 
 Check `help TOOL` or the MCP schema for each operation.
 
@@ -59,12 +59,21 @@ Check `help TOOL` or the MCP schema for each operation.
   wind and mono tracks for `playability`. Check `groove-audio` on two
   rendered tracks alongside the written groove. Use `pairCheck:true` for
   a preview and possible frequency conflicts.
-- `device stock.physical` lists modeled strings, trumpet, piano and drums.
+- `sounds {query}` searches procedural presets. To make a sampler asset,
+  use `generate` with `session`, `base`, `requestId`, `kind:"oneshot"`,
+  `sound:"finger_snap"` and a fixed `seed`. Omit `source` for this route.
+  Check `meta.frames` for the actual duration including the tail.
+- `device stock.physical` lists 16 pitched models and seven kits.
   `match-modes` fits a voice from a single ringing hit. Always `probe`
   before arranging. `room` creates a separate stereo WAV from track taps.
 - Use `perceptual` on sustained sounds, repeated hits, stereo or impulse
   responses. Use `loop-check` on the exact loop export. A measurement
   cannot establish whether a performance feels right.
+- For level-dependent EQ try `stock.dynamicEq` with `band3Enabled:1`.
+  For attack and tail balance use `stock.transientShaper`. Set these
+  inserts when opening the chain. For damaged 48 kHz WAVs, `repair`
+  exports a separate result with mode `declip` or `decrackle`.
+  Compare before `asset.adopt`; neither mode recovers the original take.
 
 ## Project rules
 

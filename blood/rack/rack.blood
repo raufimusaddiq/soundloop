@@ -8,6 +8,8 @@ const VC: u8 = 5
 const DSL: u8 = 6
 const PLUGIN: u8 = 7
 priv const PHYSICAL: u8 = 8
+priv const DYN_EQ: u8 = 9
+priv const TSHAPER: u8 = 10
 const MAX_RATE: u64 = 384000
 
 priv struct PluginState {
@@ -37,6 +39,8 @@ pub struct Device {
     priv smp: Option<sampler.Device>
     priv vc: Option<voices.Device>
     priv model: Vec<physical.Device> = []
+    priv deq: Vec<sounds.DynamicEq> = []
+    priv tsh: Vec<sounds.ChannelTransient> = []
     priv dsl: Option<dspvm.Instance>
     priv dsl_meta: Option<DslMeta>
     priv dsl_peak: f32
@@ -178,6 +182,8 @@ pub fn open_dsl_inactive(prog: dspvm.Program, params: std.json.Value, tables: Ve
 }
 
 priv fn family(kind: str) -> Result<u8, str> {
+    if kind == "stock.dynamicEq" { return .Ok(DYN_EQ) }
+    if kind == "stock.transientShaper" { return .Ok(TSHAPER) }
     if kind == "stock.gain" || kind == "stock.eq" || kind == "stock.filter" || kind == "stock.tape" || kind == "stock.bitcrusher" || kind == "stock.saturation" {
         return .Ok(FX)
     }
@@ -233,8 +239,26 @@ priv fn mod_key(key: str) -> bool {
     false
 }
 
+priv fn dyn_eq_band_key(key: str) -> bool {
+    for b in 1..=4u64 {
+        if key == "band${b}Enabled" || key == "band${b}Hz" || key == "band${b}Q" ||
+           key == "band${b}GainDb" || key == "band${b}ThresholdDb" || key == "band${b}Ratio" ||
+           key == "band${b}RangeDb" || key == "band${b}AttackMs" || key == "band${b}ReleaseMs" {
+            return true
+        }
+    }
+    false
+}
+
 priv fn param_allowed(kind: str, key: str) -> bool {
     if kind == "stock.physical" { return key == "instrument" || key == "seed" }
+    if kind == "stock.dynamicEq" {
+        if key == "outputDb" || key == "mix" { return true }
+        return dyn_eq_band_key(key)
+    }
+    if kind == "stock.transientShaper" {
+        return in_list(key, ["attack", "sustain", "focusHz", "speed", "softClip", "mix", "outputDb"])
+    }
     if kind == "stock.gain" {
         return in_list(key, ["trimDb", "fadeDb", "width", "mono", "invertL", "invertR"])
     }
@@ -324,6 +348,130 @@ priv fn check_params(kind: str, params: view std.json.Value) -> Result<(), str> 
     .Err("rack.open: params must be a JSON object")
 }
 
+priv fn param_f64(params: std.json.Value, key: str, lo: f64, hi: f64, def: f64) -> Result<f64, str> {
+    let .Some(v) = params.get_view(key) else { return .Ok(def) }
+    let .Some(n) = v.as_f64() else { return .Err("rack.open: ${key} must be numeric") }
+    if !std.f64.is_finite(n) || n < lo || n > hi {
+        return .Err("rack.open: ${key} must be finite and in ${lo}..${hi}")
+    }
+    .Ok(n)
+}
+
+priv fn param_flag(params: std.json.Value, key: str, def: bool) -> Result<bool, str> {
+    let n = param_f64(params, key, 0.0, 1.0, if def { 1.0 } else { 0.0 })?
+    if n != 0.0 && n != 1.0 { return .Err("rack.open: ${key} must be numeric 0 or 1") }
+    .Ok(n == 1.0)
+}
+
+priv fn param_focus(params: std.json.Value, def: f64) -> Result<f64, str> {
+    let n = param_f64(params, "focusHz", 0.0, 12000.0, def)?
+    if n > 0.0 && n < 40.0 { return .Err("rack.open: focusHz must be 0 or between 40 and 12000") }
+    .Ok(n)
+}
+
+priv fn parse_dynamic_eq(params: std.json.Value, rate: u64) -> Result<sounds.DynamicEqSpec, str> {
+    if rate < 8000u64 || rate > MAX_RATE {
+        return .Err("rack.open: stock.dynamicEq sample rate must be between 8000 and 384000 Hz")
+    }
+    let spec = sounds.DynamicEqSpec.flat()
+    for b in 0..4u64 {
+        let n = b + 1u64
+        let band = spec.bands[b]
+        let enabled = param_flag(params, "band${n}Enabled", band.enabled)?
+        let hz = param_f64(params, "band${n}Hz", 20.0, 20000.0, band.freq_hz.to_f64())?
+        let q = param_f64(params, "band${n}Q", 0.2, 12.0, band.q.to_f64())?
+        let gain = param_f64(params, "band${n}GainDb", -18.0, 18.0, band.static_db.to_f64())?
+        let thresh = param_f64(params, "band${n}ThresholdDb", -60.0, 0.0, band.thresh_db.to_f64())?
+        let ratio = param_f64(params, "band${n}Ratio", 1.0, 20.0, band.ratio.to_f64())?
+        let range = param_f64(params, "band${n}RangeDb", -24.0, 24.0, band.range_db.to_f64())?
+        let attack = param_f64(params, "band${n}AttackMs", 0.2, 200.0, band.attack_ms.to_f64())?
+        let release = param_f64(params, "band${n}ReleaseMs", 5.0, 2000.0, band.release_ms.to_f64())?
+        spec.bands[b].enabled = enabled
+        spec.bands[b].freq_hz = hz.to_f32()
+        spec.bands[b].q = q.to_f32()
+        spec.bands[b].static_db = gain.to_f32()
+        spec.bands[b].thresh_db = thresh.to_f32()
+        spec.bands[b].ratio = ratio.to_f32()
+        spec.bands[b].range_db = range.to_f32()
+        spec.bands[b].attack_ms = attack.to_f32()
+        spec.bands[b].release_ms = release.to_f32()
+    }
+    let out_db = param_f64(params, "outputDb", -24.0, 12.0, spec.output_db.to_f64())?
+    let mix = param_f64(params, "mix", 0.0, 1.0, spec.mix.to_f64())?
+    spec.output_db = out_db.to_f32()
+    spec.mix = mix.to_f32()
+    .Ok(spec)
+}
+
+priv fn parse_transient_shaper(params: std.json.Value, rate: u64) -> Result<sounds.ChannelTransientSpec, str> {
+    if rate < 8000u64 || rate > MAX_RATE {
+        return .Err("rack.open: stock.transientShaper sample rate must be between 8000 and 384000 Hz")
+    }
+    let def = sounds.ChannelTransientSpec {}
+    let attack = param_f64(params, "attack", -1.0, 1.0, def.attack.to_f64())?
+    let sustain = param_f64(params, "sustain", -1.0, 1.0, def.sustain.to_f64())?
+    let focus = param_focus(params, def.focus_hz.to_f64())?
+    let speed = param_f64(params, "speed", 0.0, 1.0, def.speed.to_f64())?
+    let soft_clip = param_flag(params, "softClip", def.soft_clip)?
+    let mix = param_f64(params, "mix", 0.0, 1.0, def.mix.to_f64())?
+    let out_db = param_f64(params, "outputDb", -24.0, 24.0, def.output_db.to_f64())?
+    let spec = sounds.ChannelTransientSpec {
+        attack: attack.to_f32(),
+        sustain: sustain.to_f32(),
+        focus_hz: focus.to_f32(),
+        speed: speed.to_f32(),
+        soft_clip: soft_clip,
+        mix: mix.to_f32(),
+        output_db: out_db.to_f32(),
+    }
+    .Ok(spec)
+}
+
+priv fn open_dynamic_eq(params: std.json.Value, rate: u64) -> Result<sounds.DynamicEq, str> {
+    let spec = parse_dynamic_eq(params, rate)?
+    let sr = sounds.SampleRate.from_hz(rate.to_u32()) catch {
+        sounds.RateError { hz } => return .Err("rack.open: stock.dynamicEq sample rate ${hz} Hz is unsupported; use 8000..384000 Hz")
+    }
+    let eq = sounds.DynamicEq.new(move spec)
+    sounds.Module.prepare(mut eq, sounds.StreamSpec { rate: sr, seed: 1u64 })
+    .Ok(eq)
+}
+
+priv fn open_transient_shaper(params: std.json.Value, rate: u64) -> Result<sounds.ChannelTransient, str> {
+    let spec = parse_transient_shaper(params, rate)?
+    let sr = sounds.SampleRate.from_hz(rate.to_u32()) catch {
+        sounds.RateError { hz } => return .Err("rack.open: stock.transientShaper sample rate ${hz} Hz is unsupported; use 8000..384000 Hz")
+    }
+    let t = sounds.ChannelTransient.new(spec)
+    sounds.Module.prepare(mut t, sounds.StreamSpec { rate: sr, seed: 1u64 })
+    .Ok(t)
+}
+
+priv fn process_sound_fx<E: sounds.Effect>(mut fx: E, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    let n = block.left.len()
+    if n == 0u64 { return .Ok(()) }
+    let key = sounds.StereoBlock {}
+    let io = sounds.StereoBlock {}
+    let m = sounds.Meter {}
+    let pos = 0u64
+    while pos < n {
+        let len = std.num.min(sounds.QUANTUM, n - pos)
+        for i in 0..len {
+            io.l[i] = block.left[pos + i]
+            io.r[i] = block.right[pos + i]
+        }
+        let pctx = sounds.ProcessContext { frame: ctx.frame + pos, lo: 0u64, hi: len, bpm: ctx.bpm.to_f32() }
+        m.clear()
+        fx.process(pctx, key, mut io, mut m)
+        for i in 0..len {
+            block.left[pos + i] = io.l[i]
+            block.right[pos + i] = io.r[i]
+        }
+        pos += len
+    }
+    .Ok(())
+}
+
 pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str> {
     open_inner(kind, params, rate, .None)
 }
@@ -343,6 +491,14 @@ pub fn open_inactive(kind: str, params: std.json.Value, rate: u64) -> Result<Dev
         return .Err("rack.open: sample rate must be between 1 and 384000 Hz")
     }
     check_params(kind, params)?
+    if kind == "stock.dynamicEq" {
+        let _valid = parse_dynamic_eq(params, rate)?
+        let _ = _valid
+    }
+    if kind == "stock.transientShaper" {
+        let _valid = parse_transient_shaper(params, rate)?
+        let _ = _valid
+    }
     if kind == "stock.sampler" {
         let _valid = sampler.open(kind, params, rate)?
         let _ = _valid
@@ -444,6 +600,14 @@ priv fn open_inner(kind: str, params: std.json.Value, rate: u64, max_latency_ms:
         return .Err("rack.open: sample rate must be between 1 and 384000 Hz")
     }
     check_params(kind, params)?
+    if fam == DYN_EQ {
+        let dev = open_dynamic_eq(params, rate)?
+        return .Ok(Device { kind: kind.clone(), tag: DYN_EQ, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, deq: [move dev], dsl: .None, dsl_meta: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
+    }
+    if fam == TSHAPER {
+        let dev = open_transient_shaper(params, rate)?
+        return .Ok(Device { kind: kind.clone(), tag: TSHAPER, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, tsh: [move dev], dsl: .None, dsl_meta: .None, dsl_peak: 0.0, dsl_calls: 0, pl: .None })
+    }
     if fam == FX {
         let dev = match max_latency_ms {
             .Some(ms) => effects.open_with_latency(kind, params, rate, ms)?,
@@ -856,6 +1020,13 @@ priv fn device_apply(mut d: Device, mut block: signal.Block, ctx: signal.Context
         }
         return res
     }
+    if d.tag == DYN_EQ || d.tag == TSHAPER {
+        if !ctx.events.is_empty() { return .Err("rack.process: automation is unsupported for ${d.kind}") }
+        if ctx.sidechain.is_some() { return .Err("rack.process: sidechain is unsupported for ${d.kind}") }
+        if !d.deq.is_empty() { return process_sound_fx(mut d.deq[0], mut block, ctx) }
+        if !d.tsh.is_empty() { return process_sound_fx(mut d.tsh[0], mut block, ctx) }
+        return .Err("rack.process: inactive ${d.kind} device")
+    }
     if d.tag == FX {
         let dev = match std.mem.replace<std.Option<effects.Device>>(mut d.fx, .None) {
             .Some(x) => x,
@@ -923,6 +1094,11 @@ pub fn reset(mut d: Device) {
         d.dsl_calls = 0
         return
     }
+    if d.tag == DYN_EQ || d.tag == TSHAPER {
+        if !d.deq.is_empty() { sounds.Module.reset(mut d.deq[0], 0u64) }
+        if !d.tsh.is_empty() { sounds.Module.reset(mut d.tsh[0], 0u64) }
+        return
+    }
     if d.tag == FX {
         let dev = match std.mem.replace<std.Option<effects.Device>>(mut d.fx, .None) {
             .Some(x) => x,
@@ -973,6 +1149,8 @@ pub fn latency(d: Device) -> u64 {
         if d.pl is .Some(p) { return p.latency }
         return 0u64
     }
+    if !d.deq.is_empty() { return sounds.Effect.latency(d.deq[0]).to_u64() }
+    if !d.tsh.is_empty() { return sounds.Effect.latency(d.tsh[0]).to_u64() }
     if d.fx is .Some(dev) { return effects.latency(dev) }
     if d.dy is .Some(dev) { return dynamics.latency(dev) }
     if d.sfx is .Some(dev) { return spacefx.latency(dev) }
@@ -1030,6 +1208,23 @@ pub fn telemetry(d: Device) -> std.json.Value {
         out.push("latencyFrames", std.json.Value.from_u64(latency(d)))
         return out.finish()
     }
+    if d.tag == DYN_EQ {
+        let out = std.json.object()
+        out.push("latencyFrames", std.json.Value.from_u64(latency(d)))
+        if !d.deq.is_empty() {
+            let gr = sounds.DynamicEq.band_gr_db(d.deq[0])
+            out.push("band1Db", std.json.Value.from_f64(gr[0].to_f64()))
+            out.push("band2Db", std.json.Value.from_f64(gr[1].to_f64()))
+            out.push("band3Db", std.json.Value.from_f64(gr[2].to_f64()))
+            out.push("band4Db", std.json.Value.from_f64(gr[3].to_f64()))
+        }
+        return out.finish()
+    }
+    if d.tag == TSHAPER {
+        let out = std.json.object()
+        out.push("latencyFrames", std.json.Value.from_u64(latency(d)))
+        return out.finish()
+    }
     if d.fx is .Some(dev) { return effects.telemetry(dev) }
     if d.dy is .Some(dev) { return dynamics.telemetry(dev) }
     if d.sfx is .Some(dev) { return spacefx.telemetry(dev) }
@@ -1041,6 +1236,7 @@ pub fn telemetry(d: Device) -> std.json.Value {
 pub fn set_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
     if d.tag == PHYSICAL { return .Err("rack.set_param: change stock.physical instrument or seed in the score and reopen the device") }
     if d.tag == PLUGIN { return .Err("rack.set_param: plugin parameters are set through plugrun") }
+    if d.tag == DYN_EQ || d.tag == TSHAPER { return .Err("rack.set_param: ${d.kind} parameters are open-time only; reopen the device") }
     if d.tag == DSL {
         let inst = match std.mem.replace<Option<dspvm.Instance>>(mut d.dsl, .None) {
             .Some(x) => x,

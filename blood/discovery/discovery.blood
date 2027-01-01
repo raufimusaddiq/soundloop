@@ -237,7 +237,13 @@ priv fn rank_stock(q: str, stock: Vec<std.json.Value>) -> (Vec<std.json.Value>, 
         let kind: str = jstr(d, "kind")
         let summary: str = jstr(d, "summary")
         if q.len() > 0 {
-            let sc: u64 = search_score(q, SearchFields { id: ty.clone(), name: "", kind: kind.clone(), role: summary.clone(), detail: "", tags: "" })
+            let model = match ty {
+                "stock.physical" => physical_match(q) ?? "",
+                "stock.dynamicEq" => "dynamic eq",
+                "stock.transientShaper" => "transient shaper",
+                _ => "",
+            }
+            let sc: u64 = search_score(q, SearchFields { id: ty.clone(), name: model, kind: kind.clone(), role: summary.clone(), detail: "", tags: "" })
             if sc > 0 {
                 values.push(d.clone())
                 scores.push(sc)
@@ -579,6 +585,16 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
                     let params = std.json.object()
                     params.push("instrument", sval(physical_choice(q)))
                     example.push("params", params.finish())
+                } else if ty == "stock.dynamicEq" {
+                    let params = std.json.object()
+                    params.push("band3Enabled", uval(1))
+                    params.push("band3ThresholdDb", std.json.Value.from_f64(-28.0))
+                    example.push("params", params.finish())
+                } else if ty == "stock.transientShaper" {
+                    let params = std.json.object()
+                    params.push("attack", std.json.Value.from_f64(0.2))
+                    params.push("sustain", std.json.Value.from_f64(-0.3))
+                    example.push("params", params.finish())
                 }
                 let co: std.json.ObjectBuilder = std.json.object()
                 co.push("kind", sval(jstr(d, "kind")))
@@ -622,7 +638,7 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
     let use_notes: bool = have_example && example_kind == "instrument" &&
         (percussion || example_patch == "808" || example_patch == "clap" || example_patch == "metallic_hat" ||
             (has_key(example, "preset") && example_preset == "stock.kit") || example_type == "stock.drum" ||
-            (example_type == "stock.physical" && physical_choice(q) == "jazz_kit"))
+            (example_type == "stock.physical" && physical_kit(physical_choice(q))))
     let mut_pitch: u64 = 36
     if q.contains("snare") {
         mut_pitch = 38
@@ -751,6 +767,7 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
     let sampling: buf<std.json.Value> = std.buf.new<std.json.Value>()
     sampling.push(sval("sfz.import"))
     sampling.push(sval("samples"))
+    sampling.push(sval("sounds"))
     sampling.push(sval("generate"))
     sampling.push(sval("install"))
     sampling.push(sval("ensure"))
@@ -759,6 +776,7 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
     instruments.push(sval("dsl"))
     instruments.push(sval("lab"))
     instruments.push(sval("generate"))
+    instruments.push(sval("sounds"))
     instruments.push(sval("device"))
     instruments.push(sval("patches"))
     instruments.push(sval("packages"))
@@ -768,6 +786,7 @@ pub fn capabilities(args: std.json.Value, project: std.json.Value, inventory: st
     tools.push("instruments", .List { items: instruments })
     let mixing: buf<std.json.Value> = std.buf.new<std.json.Value>()
     mixing.push(sval("mix"))
+    mixing.push(sval("repair"))
     mixing.push(sval("phase"))
     mixing.push(sval("masking"))
     mixing.push(sval("contribution"))

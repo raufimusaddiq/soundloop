@@ -566,7 +566,27 @@ priv fn preset_note() -> str {
     "Procedural generated SFZ samples, not recordings; a stock placeholder or reference only."
 }
 
+priv fn physical_kit(id: str) -> bool {
+    match id {
+        "jazz_kit" | "studio_tight" | "jazz_brush" | "breakbeat" | "lofi_dusty" | "afro_latin" | "dub_reggae" => true,
+        _ => false,
+    }
+}
+
+priv fn physical_match(q: str) -> Option<str> {
+    let text = norm_tokens(q)
+    for id in ["bowed_cello", "solo_violin", "viola", "trumpet", "jazz_grand", "jazz_kit", "upright_bass", "electric_bass", "nylon_guitar", "concert_harp", "marimba", "concert_flute", "clarinet", "erhu", "dan_tranh", "steel_drum", "handpan", "studio_tight", "jazz_brush", "breakbeat", "lofi_dusty", "afro_latin", "dub_reggae"] {
+        if (" $text ").contains(" ${id.replace("_", " ")} ") { return .Some(id.clone()) }
+    }
+    if text == "harp" { return .Some("concert_harp") }
+    if text == "flute" { return .Some("concert_flute") }
+    if text == "double bass" { return .Some("upright_bass") }
+    if text == "acoustic piano" { return .Some("jazz_grand") }
+    .None
+}
+
 priv fn physical_choice(q: str) -> str {
+    if physical_match(q) is .Some(id) { return id }
     if q.contains("violin") { return "solo_violin" }
     if q.contains("viola") { return "viola" }
     if q.contains("trumpet") || q.contains("brass") { return "trumpet" }

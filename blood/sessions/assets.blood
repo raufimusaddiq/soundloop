@@ -115,6 +115,13 @@ priv fn save_assets(home: str, session: str, request: store.WriteRequest, origin
 }
 
 priv fn generate(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let procedural = args.get_view("sound").is_some()
+    if procedural == args.get_view("source").is_some() {
+        return .Err(errors.project("INVALID_ARGUMENT: generate needs exactly one of source or sound; use sounds to find a preset ID", ""))
+    }
+    if !procedural && (args.get_view("size").is_some() || args.get_view("seed").is_some()) {
+        return .Err(errors.project("INVALID_ARGUMENT: seed and size require a procedural sound ID", ""))
+    }
     let session = field(args, "session")
     let base = field(args, "base")
     let request = field(args, "requestId")

@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 
 ps=aebf7d674d4c1467d543d125d1b00e3827797ac8
 bl=c28f09053cb2fdabfd3bd6ee6aa8222ad3614309
-bs=3b5b9b32494c6929ca154880a3291ee4499c14fa
+bs=5baacd6ea3c660ea42fb451b1aac41c386c4b39c
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/soundloop/sources
 export GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1
 
@@ -94,10 +94,16 @@ if [[ -e $vendor ]]; then
     [[ $mode == fetch ]] || die 'staged dependencies differ from the pins; run tools/blood-deps --fetch to upgrade a pristine checkout'
     stage_packages "$stage/previous" "$bl" "$bl" regex verify audio flac
     if ! diff -qr "$stage/previous" "$vendor" >/dev/null; then
-      previous_sound=2993f167034e32c7a5d48a8c47873e92d911e1bf
       if [[ -e "$vendor/sounds" ]]; then
-        source_repo blood-sound "$bs_repo" "$previous_sound"
-        stage_sound "$stage/previous" "$previous_sound"
+        for previous_sound in 3b5b9b32494c6929ca154880a3291ee4499c14fa 2993f167034e32c7a5d48a8c47873e92d911e1bf; do
+          if [[ $mode != fetch || $bs_repo != "$cache/blood-sound.git" ]]; then
+            git -C "$bs_repo" cat-file -e "$previous_sound^{commit}" 2>/dev/null || continue
+          fi
+          source_repo blood-sound "$bs_repo" "$previous_sound"
+          rm -rf -- "$stage/previous/sounds"
+          stage_sound "$stage/previous" "$previous_sound"
+          if diff -qr "$stage/previous" "$vendor" >/dev/null; then break; fi
+        done
         diff -qr "$stage/previous" "$vendor" || die 'staged sources differ from the previous pins; refusing to overwrite'
       else
         stage_packages "$stage/early" "$bl" "$bl" regex verify audio

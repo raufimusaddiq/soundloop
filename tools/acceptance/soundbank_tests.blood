@@ -1,0 +1,143 @@
+namespace acceptance
+
+priv fn mcp_result(home: str, name: str, args: str) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.test.Asserts } fails { std.sys.IoError, std.json.Bad, std.NotFound } {
+    let out = command(home, ["mcp"], packet(41, name, args))?
+    assert out.status == std.sys.Exit.Code { code: 0 }
+    let result = std.json.Value.parse(out.stdout)?.get("result")?
+    if result.get_view("isError") is .Some(x) && x.as_bool() == .Some(true) {
+        std.test.fail_msg("$name: ${result.encode()}")
+    }
+    result.get("structuredContent")?
+}
+
+test "native-sound-bank-generates-reusable-sampler-assets" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let query = r#"{"query":"finger snap","limit":1}"#
+        let page = run(home, ["sounds",query.clone()])?
+        assert mcp_result(home,"sounds",query)? == page
+        assert page.get("items")?.at(0)?.get("id")?.as_str() == .Some("finger_snap")
+        assert run(home,["sounds","finger snap"])?.get("items")?.at(0)?.get("id")?.as_str() == .Some("finger_snap")
+        let ids: Vec<str> = []
+        for offset in [0u64,100,200] {
+            let catalog = run(home,["sounds","{\"limit\":100,\"offset\":$offset}"])?
+            assert catalog.get("total")?.as_u64() == .Some(240)
+            let items = catalog.get("items")?
+            assert items.len() == std.num.min(100u64,240u64-offset)
+            for i in 0..items.len() {
+                let .Some(preset) = items.at(i)?.get("id")?.as_str() else { assert false; return }
+                assert !preset.is_empty() && !ids.contains(preset)
+                ids.push(preset.clone())
+            }
+        }
+        assert ids.len() == 240
+        let source = r#"return {version:1,bpm:120,tracks:[{id:"t",name:"Hits",clips:[{pattern:"p",at:0,repeats:1,transpose:0}]}],patterns:[{id:"p",length:3840,notes:[{id:"hit",at:0,pitch:60,duration:960,velocity:100}]}]}"#
+        let made = run(home,["create",source])?
+        let id = made.get("session")?.encode()
+        let rev = made.get("revision")?.encode()
+        let start = "{\"session\":$id,\"base\":$rev,\"requestId\":\"sfx\",\"kind\":\"oneshot\""
+        for bad in [",\"sound\":\"missing\"}", ",\"sound\":\"wood_tap\",\"source\":\"return []\"}", ",\"sound\":\"wood_tap\",\"seed\":-1}", ",\"sound\":\"wood_tap\",\"seconds\":11}"] {
+            let refusal = command(home,["generate","$start$bad"],"")?
+            assert refusal.status == std.sys.Exit.Code { code: 1 }
+        }
+        let request = "$start,\"sound\":\"finger_snap\",\"seconds\":0.25,\"seed\":17,\"velocity\":100,\"size\":0.5}"
+        let saved = mcp_result(home,"generate",request)?
+        assert run(home,["generate",request])? == saved
+        let meta = saved.get("meta")?
+        assert meta.get("engine")?.as_str() == .Some("blood-sound")
+        assert meta.get("frames")?.as_u64() == .Some(16560)
+        let asset = saved.get("asset")?.encode()
+        let base = saved.get("revision")?.encode()
+        let edit = "{\"session\":$id,\"base\":$base,\"requestId\":\"use-snap\",\"replace\":[{\"kind\":\"device\",\"id\":\"sample\",\"type\":\"stock.sampler\",\"params\":{},\"asset\":$asset},{\"kind\":\"chain\",\"id\":\"c\",\"owner\":\"t\",\"order\":[\"sample\"]}]}"
+        let changed = studio_call(home,"edit",edit)?
+        let rendered = studio_call(home,"bounce","{\"session\":$id,\"untilFrame\":24000}")?
+        assert rendered.get("revision")? == changed.get("revision")?
+        let audio = rendered.get("id")?.encode()
+        let info = studio_call(home,"inspect","{\"session\":$id,\"audio\":$audio}")?
+        assert info.get("levels")?.get("truePeakDbtp")?.get("kind")?.as_str() == .Some("measured")
+    }
+}
+
+test "native-studio-repair-exports-preserve-revision" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let made = run(home,["create"])?
+        let id = made.get("session")?.encode()
+        let base = made.get("revision")?.encode()
+        let src = "return Array.from({length:4800},(_,i)=>Math.min(0.81,Math.max(-0.81,1.1*Math.sin(i*0.08))))"
+        let saved = studio_call(home,"generate","{\"session\":$id,\"base\":$base,\"requestId\":\"clip\",\"source\":${std.json.encode(src)},\"kind\":\"oneshot\"}")?
+        let asset = saved.get("asset")?.encode()
+        let args = "{\"session\":$id,\"audio\":$asset,\"mode\":\"declip\",\"threshold\":0.8}"
+        let result = mcp_result(home,"repair",args)?
+        assert result == studio_call(home,"repair",args)?
+        assert result.get("frames")?.as_u64() == .Some(4800)
+        assert result.get("id")?.encode() != asset
+        let other = result.get("id")?.encode()
+        let clean = studio_call(home,"repair","{\"session\":$id,\"audio\":$other,\"mode\":\"decrackle\",\"sensitivity\":4}")?
+        assert clean.get("frames")? == result.get("frames")?
+        let bad = command(home,["repair","{\"session\":$id,\"audio\":$asset,\"mode\":\"decrackle\",\"threshold\":0.9}"],"")?
+        assert bad.status == std.sys.Exit.Code { code: 1 }
+        assert run(home,["read",id.replace("\"","")])?.get("revision")? == saved.get("revision")?
+    }
+}
+
+test "native-physical-band-and-transient-inserts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let src = r#"return {version:1,bpm:120,patterns:[{id:"p",length:3840,notes:[{id:"hit",at:0,duration:480,pitch:60,velocity:100}]}],
+         tracks:[{id:"t",name:"T",clips:[{pattern:"p",at:0,repeats:1,transpose:0}]}],
+         devices:[{id:"i",type:"stock.physical",params:{instrument:"marimba",seed:7}},
+         {id:"eq",type:"stock.dynamicEq",params:{band3Enabled:1,band3Hz:2600,band3GainDb:-3,band3ThresholdDb:-38}},
+         {id:"tr",type:"stock.transientShaper",params:{attack:0.5,sustain:-0.2,focusHz:2400}}],
+         chains:[{id:"c",owner:"t",order:["i","eq","tr"]}]}"#
+        let made = run(home,["create",src])?
+        let id = made.get("session")?.encode()
+        let query = "{\"session\":$id,\"untilFrame\":24000}"
+        let wave = studio_call(home,"bounce",query)?
+        assert wave.get("frames")?.as_u64() == .Some(24000)
+        let audio = wave.get("id")?.encode()
+        let check = studio_call(home,"inspect","{\"session\":$id,\"audio\":$audio}")?
+        assert check.get("levels")?.get("truePeakDbtp")?.get("kind")?.as_str() == .Some("measured")
+        assert mcp_result(home,"bounce",query)?.get("id")?.encode() == audio
+        for name in ["erhu","handpan","dan_tranh","steel_drum","afro_latin","breakbeat"] {
+            let pitch:u64 = if name == "afro_latin" || name == "breakbeat" { 36 } else { 69 }
+            let req = "{\"session\":$id,\"chain\":[{\"id\":\"v\",\"type\":\"stock.physical\",\"params\":{\"instrument\":\"$name\"}}],\"notes\":[{\"id\":\"hit\",\"pitch\":$pitch,\"at\":0,\"duration\":240,\"velocity\":100}],\"seconds\":0.4,\"textOnly\":true}"
+            let out = studio_call(home,"probe",req)?
+            assert out.get("levels")?.get("truePeakDbtp")?.get("kind")?.as_str() == .Some("measured")
+        }
+    }
+}
+
+test "native-default-latency-matches-plan" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let conv = run(home, ["device","stock.convolver"])?
+        let lim = run(home, ["device","stock.limiter"])?
+        assert conv.get("latencyFrames")?.as_u64() == .Some(512)
+        assert lim.get("latencyFrames")?.as_u64() == .Some(192)
+        for device in [conv,lim] {
+            let .Some(rate) = device.get("latencySampleRate")?.as_f64() else { assert false; return }
+            let .Some(frames) = device.get("latencyFrames")?.as_f64() else { assert false; return }
+            assert rate == 48000.0
+            let .Some(ms) = device.get("latencyMs")?.as_f64() else { assert false; return }
+            assert (ms * rate - frames * 1000.0).abs() < 1.0e-6
+        }
+        let config = ["{}","{lookaheadMs:0}","{lookaheadMs:10}"]
+        let latency = [704u64,512,992]
+        for i in 0..config.len() {
+            let score = "return {version:1,bpm:120,tracks:[{id:'lead',name:'Lead',clips:[]}],patterns:[],devices:[{id:'conv',type:'stock.convolver',params:{}},{id:'lim',type:'stock.limiter',params:${config[i]}}],chains:[{id:'c',owner:'lead',order:['conv','lim']}]}"
+            let created = run(home,["create",score])?
+            let id = created.get("session")?.encode()
+            let plan = run(home,["plan","{\"session\":$id}"])?
+            assert plan.get("latencyFrames")?.as_u64() == .Some(latency[i])
+        }
+    }
+}

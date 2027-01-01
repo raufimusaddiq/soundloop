@@ -81,16 +81,16 @@ The upstream repositories license their code under MIT (Copyright (c) 2026
 Anomaly) via the same `LICENSE` blob
 `66aed1269d38e8aa2c090fbe20c52775e0fa9b32`. The script copies that unmodified
 `LICENSE` into each staged directory. Only the pure sources are staged; FFI,
-host, and CLI packages are excluded. The old Blood Sound pin in the upgrade
-check only identifies a pristine checkout from early 0.3.0 development.
+host, and CLI packages are excluded. The previous Blood Sound pins in the
+upgrade check identify pristine 0.3.0 and earlier development checkouts.
 
 ### Blood Sound
 
-`blood/pkg/sounds` uses [anomalyco/blood-sound main, 1 January 2027](https://github.com/anomalyco/blood-sound/tree/3b5b9b32494c6929ca154880a3291ee4499c14fa)
-at `3b5b9b32494c6929ca154880a3291ee4499c14fa`. From `pkg/sounds` (tree
-`8d8cf9f3bf470edd361dff429d56c4205251ca6b`) we stage the package manifest,
+`blood/pkg/sounds` uses [anomalyco/blood-sound v0.3.0](https://github.com/anomalyco/blood-sound/releases/tag/v0.3.0)
+at `5baacd6ea3c660ea42fb451b1aac41c386c4b39c`. From `pkg/sounds` (tree
+`6340c9ff06e176341f30274bf0815230877c37aa`) we stage the package manifest,
 `core`, `dsp`, `phys`, `synth`, `voice`, `score`, `tests` and `verify`
-(tree `eb93e64e275a22654f4879fc9d517e9cd53fce85`). Its MIT license is
+(tree `7a4b2a5e67026217985ab44ffbc59f2511836e49`). Its MIT license is
 identical to the included `blood-LICENSE.txt`. Credits and license links
 for the fitted acoustic models and impulse responses are preserved in
 [`blood-sound-THIRD-PARTY-NOTICES.md`](tools/notices/blood-sound-THIRD-PARTY-NOTICES.md),
