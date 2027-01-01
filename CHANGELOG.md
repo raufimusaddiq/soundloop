@@ -5,7 +5,7 @@ All notable changes to Soundloop are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project uses [Semantic Versioning](https://semver.org/).
 
-## [0.3.0] - Unreleased
+## [0.3.0] - 2027-01-01
 
 ### Added
 
@@ -29,6 +29,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
   ARM64, builds require Clang 18+ or Apple Clang 17+.
 - Export MIDI with the native Blood Sound writer. Keep Soundloop’s 960 ticks
   per quarter, note ordering, bend ranges, tempo changes and meter events.
+- Run Linux and Windows tests in parallel groups and check their combined
+  coverage. Verify both release archives against the build jobs’ checksums.
 
 ## [0.2.10] - 2027-01-01
 
@@ -287,6 +289,7 @@ First release of the Soundloop agent-native audio workstation.
   enforcing a studio-quality bar across sound design, effects, mixing,
   mastering and spatial/stereo spacing.
 
+[0.3.0]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.3.0
 [0.2.10]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.10
 [0.2.9]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.9
 [0.2.8]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.2.8
